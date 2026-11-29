@@ -75,8 +75,25 @@ async function fixture({ model = "fixture/executor", catalog = [executor], agent
   }
   const routing = await registerDelegation(context, { OPENCODE_DEFAULT_MODEL: model })
   let generation = 0
+  const configuredBase = typeof model === "string" ? model.split("#")[0] : ""
+  const configuredVariants = catalog.find(
+    entry => `${entry.providerID}/${entry.id}` === configuredBase
+  )?.variants ?? []
+  const defaultEffort =
+    typeof model === "string" &&
+    !model.includes("#") &&
+    configuredVariants.length > 1 &&
+    configuredVariants.some(variant => variant.id === "low")
+      ? `${configuredBase}#low`
+      : null
   const before = async (input = work, options = {}) => {
-    const event = { id: "call_1", tool: "subagent", sessionID: root.id, agent, input, ...options }
+    const selected =
+      defaultEffort &&
+      !Object.hasOwn(input, "model") &&
+      !Object.hasOwn(input, "sessionID")
+        ? { ...input, model: defaultEffort }
+        : input
+    const event = { id: "call_1", tool: "subagent", sessionID: root.id, agent, input: selected, ...options }
     await hooks.get("tool:execute.before")?.(event)
     return event
   }
@@ -1783,7 +1800,7 @@ test("missing and blank executor settings reject instead of inheriting the contr
 
 test("Build route explicitly selects the executor without modifying the controller", async () => {
   const f = await fixture()
-  const invocation = await f.before()
+  const invocation = await f.before({ ...work, model: "fixture/executor#low" })
 
   assert.equal(invocation.input.model, "fixture/executor#low")
   assert.deepEqual(f.root.model, primary)
@@ -1824,6 +1841,24 @@ test("effort and override use only supported variants of the configured deployme
 test("unsupported default effort is omitted", async () => {
   const f = await fixture({ catalog: [{ ...executor, variants: [] }] })
   assert.equal((await f.before()).input.model, "fixture/executor")
+})
+
+test("fresh multi-variant delegation requires an explicit supported variant", async () => {
+  const catalog = [{ ...executor, variants: [{ id: "low" }, { id: "high" }, { id: "max" }] }]
+  const f = await fixture({ catalog })
+  await assert.rejects(
+    f.before({ ...work, model: undefined }),
+    /explicit.*variant.*low.*high.*max/i
+  )
+  await assert.rejects(f.before({ ...work, model: "fixture/executor" }), /explicit.*variant/i)
+  assert.equal(
+    (await f.before({ ...work, model: "fixture/executor#high" })).input.model,
+    "fixture/executor#high"
+  )
+  const pinned = await fixture({ model: "fixture/executor#high", catalog })
+  assert.equal((await pinned.before()).input.model, "fixture/executor#high")
+  const single = await fixture({ catalog: [{ ...executor, variants: [{ id: "high" }] }] })
+  assert.equal((await single.before()).input.model, "fixture/executor")
 })
 
 test("explicit max uses the advertised deepest variant", async () => {

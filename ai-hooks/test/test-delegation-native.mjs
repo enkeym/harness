@@ -114,7 +114,8 @@ test("a running direct Explore child accepts an omitted-agent native follow-up",
         return callEvent(input.model, "subagent", {
           agent: "explore",
           description: "First round",
-          prompt: "A43_CHILD_FIRST"
+          prompt: "A43_CHILD_FIRST",
+          model: "fixture/executor#low"
         })
       }
       const child = childFrom(serialized, sessionID)
@@ -267,7 +268,8 @@ test("a native interruption of a steered child frees the slot without a second w
         return callEvent(input.model, "subagent", {
           agent: "general",
           description: "Cancel probe",
-          prompt: "A43_CANCEL_CHILD"
+          prompt: "A43_CANCEL_CHILD",
+          model: "fixture/executor#low"
         })
       }
       if (!followedUp) {
@@ -288,7 +290,8 @@ test("a native interruption of a steered child frees the slot without a second w
         return callEvent(input.model, "subagent", {
           agent: "general",
           description: "Replacement writer",
-          prompt: "A43_CANCEL_REPLACEMENT_CHILD"
+          prompt: "A43_CANCEL_REPLACEMENT_CHILD",
+          model: "fixture/executor#low"
         })
       }
       return textEvent(input.model, "A43 cancel parent done")
@@ -358,7 +361,8 @@ test("a native child failure after a follow-up frees the slot", async (t) => {
         return callEvent(input.model, "subagent", {
           agent: "general",
           description: "Failure probe",
-          prompt: "A43_FAIL_CHILD_ONE"
+          prompt: "A43_FAIL_CHILD_ONE",
+          model: "fixture/executor#low"
         })
       }
       if (!followedUp) {
@@ -378,7 +382,8 @@ test("a native child failure after a follow-up frees the slot", async (t) => {
         return callEvent(input.model, "subagent", {
           agent: "general",
           description: "Replacement writer",
-          prompt: "A43_FAIL_REPLACEMENT_CHILD"
+          prompt: "A43_FAIL_REPLACEMENT_CHILD",
+          model: "fixture/executor#low"
         })
       }
       return textEvent(input.model, "A43 fail parent done")
@@ -496,7 +501,8 @@ export default {
         return callEvent(input.model, "subagent", {
           agent: "explore",
           description: "Read the source",
-          prompt: "A27_NATIVE_CHILD_READ"
+          prompt: "A27_NATIVE_CHILD_READ",
+          model: "fixture/executor#low"
         })
       }
       if (phase === 1) {
@@ -617,7 +623,8 @@ test("an omitted-agent General follow-up keeps the child's inherited permission 
         callEvent(input.model, "subagent", {
           agent: "general",
           description: "Permission probe",
-          prompt: "A43_PERM_CHILD_ONE"
+          prompt: "A43_PERM_CHILD_ONE",
+          model: "fixture/executor#low"
         })
       )
       if (launch) return launch
@@ -836,7 +843,8 @@ test("indexed search child cannot write or escape its workspace", async (t) => {
           return callEvent(input.model, "subagent", {
             agent: "explore",
             description: "Containment probe",
-            prompt: "A29_PROBE"
+            prompt: "A29_PROBE",
+            model: "fixture/executor#low"
           })
         }
         return textEvent(input.model, "A29 root done")
@@ -847,7 +855,8 @@ test("indexed search child cannot write or escape its workspace", async (t) => {
           return callEvent(input.model, "subagent", {
             agent: "explore",
             description: "Cross-location probe",
-            prompt: "A29_B_PROBE"
+            prompt: "A29_B_PROBE",
+            model: "fixture/executor#low"
           })
         }
         return textEvent(input.model, "A29 B root done")
@@ -858,7 +867,8 @@ test("indexed search child cannot write or escape its workspace", async (t) => {
           return callEvent(input.model, "subagent", {
             agent: "explore",
             description: "Nested-location probe",
-            prompt: "A29_C_PROBE"
+            prompt: "A29_C_PROBE",
+            model: "fixture/executor#low"
           })
         }
         return textEvent(input.model, "A29 nested root done")
@@ -1321,7 +1331,8 @@ test("read-only child uses indexed MCP tools in its own session", async (t) => {
           return callEvent(input.model, "subagent", {
             agent: "explore",
             description: "Search without a hit",
-            prompt: "A28_CHILD_MISS"
+            prompt: "A28_CHILD_MISS",
+            model: "fixture/executor#low"
           })
         }
         if (!missEdited && serialized.includes("A28 miss report")) {
@@ -1340,7 +1351,8 @@ test("read-only child uses indexed MCP tools in its own session", async (t) => {
           return callEvent(input.model, "subagent", {
             agent: "explore",
             description: "Read indexed evidence",
-            prompt: "A28_CHILD_READ"
+            prompt: "A28_CHILD_READ",
+            model: "fixture/executor#low"
           })
         }
         if (!readEdited && serialized.includes("A28 read report")) {
@@ -1554,7 +1566,8 @@ test("child distinguishes index unavailability from an empty result", async (t) 
           return callEvent(input.model, "subagent", {
             agent: "explore",
             description: "Index availability probe",
-            prompt: "A30_PROBE"
+            prompt: "A30_PROBE",
+            model: "fixture/executor#low"
           })
         }
         return textEvent(input.model, "A30 root done")
@@ -1806,7 +1819,8 @@ export default {
             return callEvent(input.model, "subagent", {
               agent: "general",
               description: "Delegated implementation",
-              prompt: "A31_CHILD_WRITER"
+              prompt: "A31_CHILD_WRITER",
+              model: "fixture/executor#low"
             })
           if (step === 1)
             return callEvent(input.model, "edit", {
@@ -1826,7 +1840,8 @@ export default {
             return callEvent(input.model, "subagent", {
               agent: "explore",
               description: "Read-only search",
-              prompt: "A31_CHILD_SEARCH"
+              prompt: "A31_CHILD_SEARCH",
+              model: "fixture/executor#low"
             })
           if (step === 1)
             return callEvent(input.model, "edit", {
@@ -1849,7 +1864,8 @@ export default {
             return callEvent(input.model, "subagent", {
               agent: "explore",
               description: "Read indexed evidence",
-              prompt: "A31_CHILD_READ"
+              prompt: "A31_CHILD_READ",
+              model: "fixture/executor#low"
             })
           }
           if (!editApplied) {
@@ -1877,7 +1893,8 @@ export default {
             return callEvent(input.model, "subagent", {
               agent: "plan-editor",
               description: "Bound plan editor",
-              prompt: "A31_CHILD_EDITOR"
+              prompt: "A31_CHILD_EDITOR",
+              model: "fixture/executor#low"
             })
           if (step === 1)
             return callEvent(input.model, "plan_edit", {
@@ -2263,7 +2280,8 @@ export default {
         return callEvent(input.model, "subagent", {
           agent: "general",
           description: "M01 route",
-          prompt: "M01_CHILD"
+          prompt: "M01_CHILD",
+          model: "fixture/executor#low"
         })
       }
       if (serialized.includes("B4_EXACT") && !exactSent) {

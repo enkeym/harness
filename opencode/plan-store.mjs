@@ -1241,9 +1241,15 @@ const planEditorCheck = (value, root) => {
   return check
 }
 
-const planEditorEvidence = (value, root) => {
+const planEditorEvidence = (value, root, expected) => {
+  const expectation = expected
+    ? ` Use the declared check: ${expected.kind} ${expected.anchor}.`
+    : ""
   const match = /^(test|source)\s+(.+)$/i.exec(String(value ?? "").trim())
-  if (!match) throw new Error("Evidence must start with test or source.")
+  if (!match)
+    throw new Error(
+      `Evidence must start with "test " or "source ", e.g. test node --test file.test.mjs -t "scenario" => 1 passed, or source path/file.mjs:symbol => observed result.${expectation}`
+    )
   const parsed = splitEvidence(match[2])
   const evidence = {
     kind: match[1].toLowerCase(),
@@ -1252,9 +1258,13 @@ const planEditorEvidence = (value, root) => {
     raw: `${match[1].toLowerCase()}: ${match[2].trim()}`
   }
   if (evidence.kind === "test" && !validateTestEvidence(evidence))
-    throw new Error("Test evidence must record a passing scenario and result.")
+    throw new Error(
+      `Test evidence must record a passing scenario and result, e.g. test node --test file.test.mjs -t "scenario" => 1 passed (no failures, no 0 tests). Got: ${evidence.anchor}${evidence.result ? ` => ${evidence.result}` : ""}.${expectation}`
+    )
   if (evidence.kind === "source" && !validateSourceEvidence(evidence, root))
-    throw new Error("Source evidence must reference the declared source and result.")
+    throw new Error(
+      `Source evidence must reference the declared source and result, e.g. source path/file.mjs:symbol => observed result, with an existing file and symbol or in-range lines. Got: ${evidence.anchor}${evidence.result ? ` => ${evidence.result}` : ""}.${expectation}`
+    )
   return evidence
 }
 
@@ -1286,10 +1296,21 @@ const planEditorText = (text, changes, root) => {
       const status = change.status ?? current.status
       if (!["not checked", "closed", "defect"].includes(status))
         throw new Error(`Unsupported acceptance status: ${status}`)
-      const evidence =
-        change.evidence === undefined
-          ? parsed.evidence
-          : planEditorEvidence(change.evidence, root)
+      if (change.evidence !== undefined && change.result !== undefined)
+        throw new Error(`${id} accepts either result or evidence, not both.`)
+      let evidence = parsed.evidence
+      if (change.result !== undefined) {
+        if (!parsed.check)
+          throw new Error(
+            `${id} has no declared check; supply full evidence as "test ... => ..." or "source ... => ...".`
+          )
+        evidence = planEditorEvidence(
+          `${parsed.check.kind} ${parsed.check.anchor} => ${change.result}`,
+          root,
+          parsed.check
+        )
+      } else if (change.evidence !== undefined)
+        evidence = planEditorEvidence(change.evidence, root, parsed.check)
       if (status === "closed" && !evidence)
         throw new Error(`${id} cannot be closed without evidence.`)
       if (
@@ -1300,7 +1321,7 @@ const planEditorText = (text, changes, root) => {
           normalizeAnchor(parsed.check.anchor) !== normalizeAnchor(evidence.anchor))
       )
         throw new Error(
-          `${id} evidence does not match its declared ${parsed.check.kind} check.`
+          `${id} evidence does not match its declared ${parsed.check.kind} check; use "${parsed.check.kind} ${parsed.check.anchor}".`
         )
       const parts = current.detail.split(" | ")
       const criterion = parts.shift().trim()
@@ -1317,7 +1338,7 @@ const planEditorText = (text, changes, root) => {
       throw new Error(`${id} is a future criterion; add it as not checked.`)
     if (typeof change.criterion !== "string" || !change.criterion.trim())
       throw new Error(`${id} needs a criterion.`)
-    if (change.evidence !== undefined)
+    if (change.evidence !== undefined || change.result !== undefined)
       throw new Error(
         `${id} is a future criterion; record evidence after its check runs.`
       )
@@ -1344,7 +1365,7 @@ const planEditorText = (text, changes, root) => {
 export async function registerPlanEditor(context, delegation) {
   await context.tool.transform((editor) => editor.add({
     name: "plan_edit",
-    description: "Edit only the managed plan bound to this editor's parent: add future acceptance criteria or record evidence for an existing criterion. Criterion text and declared checks are immutable. Never edits code, another plan or an arbitrary path.",
+    description: "Edit only the managed plan bound to this editor's parent: add future acceptance criteria or record evidence for an existing criterion. Criterion text and declared checks are immutable. Never edits code, another plan or an arbitrary path. For an existing criterion with a declared check, pass `result` with only the observed outcome; its immutable kind and anchor become the evidence anchor. Alternatively pass one full `evidence` line: `test <exact test command with -t/--test-name-pattern or a *.test/*.spec file::scenario> => <current pass such as 1 passed>` or `source <file:symbol|file:start-end|file#Lstart-Lend> => <observed result>`. A test result must be a passing run with no failures; a source anchor must name an existing file and symbol or in-range lines in this project. When the edit is rejected, correct that one field from the message instead of retrying a guessed format.",
     input: {
       type: "object",
       properties: {
@@ -1362,7 +1383,8 @@ export async function registerPlanEditor(context, delegation) {
               },
               criterion: { type: "string", minLength: 1 },
               check: { type: "string", minLength: 1 },
-              evidence: { type: "string", minLength: 1 }
+              evidence: { type: "string", minLength: 1 },
+              result: { type: "string", minLength: 1 }
             },
             required: ["id"],
             additionalProperties: false
@@ -1381,17 +1403,17 @@ export async function registerPlanEditor(context, delegation) {
         input.criteria.some((change) =>
           Object.keys(change).some(
             (key) =>
-              !["id", "status", "criterion", "check", "evidence"].includes(key)
+              !["id", "status", "criterion", "check", "evidence", "result"].includes(key)
           )
         )
       )
-        throw new Error("plan_edit accepts only id, status, criterion, check and evidence.")
+        throw new Error("plan_edit accepts only id, status, criterion, check, evidence and result.")
       if (
         input.criteria.some(
           (change) =>
             typeof change.id !== "string" ||
             !/^[a-z0-9][a-z0-9.-]*$/i.test(change.id) ||
-            ["criterion", "check", "evidence"].some(
+            ["criterion", "check", "evidence", "result"].some(
               (key) =>
                 typeof change[key] === "string" && /[\r\n]/.test(change[key])
             )

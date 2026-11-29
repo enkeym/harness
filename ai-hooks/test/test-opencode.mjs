@@ -767,6 +767,7 @@ export default { id: "harness", setup: async context => {
             arguments: JSON.stringify({
               agent: "explore",
               description: "Read fixture contract",
+              model: "fixture/executor#low",
               ...(delegationStage === "followup"
                 ? { sessionID: delegatedChild, prompt: "DELEGATION_NATIVE_LIMIT" }
                 : { prompt: "DELEGATION_NATIVE_CHILD: report one fact." })
@@ -2517,6 +2518,7 @@ test("native children use the executor independently of the primary selection", 
       if (serialized.includes("A4_START") && !launches.has("A4_START")) {
         launches.add("A4_START")
         return callEvent(input.model, "subagent", {
+          model: "fixture/executor#low",
           agent: "general",
           description: "Implement bounded change",
           prompt: "A4_CHILD"
@@ -2673,6 +2675,7 @@ test("an unfinished plan asks for the user decision and resumes the blocked row"
         return textEvent(input.model, "A24 row staged")
       }) ?? once("A24_DELEGATE", () =>
         callEvent(input.model, "subagent", {
+          model: "fixture/executor#low",
           agent: "general",
           description: "A24 child",
           prompt: "A24_CHILD"
@@ -2866,6 +2869,7 @@ test("unfinished work continues without a question or a duplicate turn", async (
         if (!launched.has("A25_STEP_DELEGATE")) {
           launched.add("A25_STEP_DELEGATE")
           return callEvent(input.model, "subagent", {
+            model: "fixture/executor#low",
             agent: "explore",
             description: "A25 step read",
             prompt: "A25_STEP_CHILD"
@@ -2885,6 +2889,7 @@ test("unfinished work continues without a question or a duplicate turn", async (
         if (!launched.has("A25_CHILD_CALL")) {
           launched.add("A25_CHILD_CALL")
           return callEvent(input.model, "subagent", {
+            model: "fixture/executor#low",
             agent: "explore",
             description: "A25 read",
             prompt: "A25_CHILD_WORK"
@@ -3116,6 +3121,7 @@ test("parallel Explore readers finish real search before the exact root edit", a
       if (!launched.has("PARALLEL_SEARCH_LAUNCH")) {
         launched.add("PARALLEL_SEARCH_LAUNCH")
         return callEvent(input.model, "subagent", {
+          model: "fixture/executor#low",
           agent: "explore",
           description: "Parallel source search",
           prompt: "PARALLEL_SEARCH"
@@ -3124,6 +3130,7 @@ test("parallel Explore readers finish real search before the exact root edit", a
       if (!launched.has("PARALLEL_REVIEW_LAUNCH")) {
         launched.add("PARALLEL_REVIEW_LAUNCH")
         return callEvent(input.model, "subagent", {
+          model: "fixture/executor#low",
           agent: "explore",
           description: "Parallel primary review",
           prompt: "PARALLEL_REVIEW"
@@ -3308,6 +3315,7 @@ test("orchestrator plans and delegates but never writes source, even after compa
       if (serialized.includes("P2_ORCH_START")) {
         return step("P2_ORCH_READ", true, () =>
           callEvent(input.model, "subagent", {
+            model: "fixture/executor#low",
             agent: "explore",
             description: "Orchestrator source read",
             prompt: "P2_ORCH_READ"
@@ -3320,6 +3328,7 @@ test("orchestrator plans and delegates but never writes source, even after compa
           })
         ) ?? step("P2_ORCH_WRITE", done, () =>
           callEvent(input.model, "subagent", {
+            model: "fixture/executor#low",
             agent: "general",
             description: "Orchestrator delegated change",
             prompt: "P2_WRITE"
@@ -3539,6 +3548,7 @@ test("native writer stops repeated automation listings before execution", async 
         if (!serialized.includes(token) || launched.has(token)) return null
         launched.add(token)
         return callEvent(input.model, "subagent", {
+          model: "fixture/executor#low",
           agent: "general",
           description: token,
           prompt: token + "_WORK"
@@ -3666,7 +3676,12 @@ test("native readers overlap with a single writer outside a plan", async (t) => 
       const turn = turns.get(sessionID) ?? 0
       turns.set(sessionID, turn + 1)
       const launch = (agent, description, prompt) =>
-        callEvent(input.model, "subagent", { agent, description, prompt })
+        callEvent(input.model, "subagent", {
+          model: "fixture/executor#low",
+          agent,
+          description,
+          prompt
+        })
       if (serialized.includes("A21_WRITERS")) {
         if (turn === 0) return launch("general", "Write one", "A21_WRITE1")
         if (turn === 1) return launch("general", "Write two", "A21_WRITE2")
@@ -4048,6 +4063,7 @@ test("native parent waits for its terminal child report before acceptance", asyn
         return textEvent(input.model, "A12 row staged")
       }) ?? once("A12_DELEGATE", () =>
         callEvent(input.model, "subagent", {
+          model: "fixture/executor#low",
           agent: "explore",
           description: "Gated read-only research",
           prompt: "A12_CHILD"
@@ -4851,12 +4867,14 @@ test("managed subagents use MCP with ordinary OpenCode permissions", async (t) =
           textEvent(input.model, "child idle")
       return once(serialized, "A30_EXPLORE", () =>
         callEvent(input.model, "subagent", {
+          model: "fixture/executor#low",
           agent: "explore",
           description: "Read indexed fixture",
           prompt: "A30_EXPLORE_CHILD"
         })
       ) ?? once(serialized, "A30_GENERAL", () =>
         callEvent(input.model, "subagent", {
+          model: "fixture/executor#low",
           agent: "general",
           description: "Read indexed fixture",
           prompt: "A30_GENERAL_CHILD"
@@ -5043,6 +5061,7 @@ test("controller cannot edit its managed plan during planning and still asks the
         if (!launched.has("A7_READ_DELEGATE")) {
           launched.add("A7_READ_DELEGATE")
           return callEvent(input.model, "subagent", {
+            model: "fixture/executor#low",
             agent: "explore",
             description: "A7 read",
             prompt: "A7_CHILD_READ"
@@ -5329,6 +5348,7 @@ test("only an authorized native writer can edit and test", async (t) => {
       }
       return once("A8_FREE", () =>
         callEvent(input.model, "subagent", {
+          model: "fixture/executor#low",
           agent: "general",
           description: "A8 free writer",
           prompt: free.token
@@ -5346,6 +5366,7 @@ test("only an authorized native writer can edit and test", async (t) => {
         })
       ) ?? once("A8_PLANNED", () =>
         callEvent(input.model, "subagent", {
+          model: "fixture/executor#low",
           agent: "general",
           description: "A8 planned writer",
           prompt: planned.token
@@ -5363,12 +5384,14 @@ test("only an authorized native writer can edit and test", async (t) => {
         })
       ) ?? once("A8_ASK_CHILD", () =>
         callEvent(input.model, "subagent", {
+          model: "fixture/executor#low",
           agent: "general",
           description: "A8 ask writer",
           prompt: "A8_ASK_CHILD"
         })
       ) ?? once("A8_PLANNING_CHILD", () =>
         callEvent(input.model, "subagent", {
+          model: "fixture/executor#low",
           agent: "general",
           description: "A8 planning writer",
           prompt: "A8_PLANNING_CHILD"
@@ -5615,6 +5638,7 @@ test("native writer obeys controller permission decisions", async (t) => {
       const shell = (command) => callEvent(input.model, "shell", { command })
       const delegate = (child) =>
         callEvent(input.model, "subagent", {
+          model: "fixture/executor#low",
           agent: "general",
           description: "Permission probe",
           prompt: child
@@ -6030,6 +6054,7 @@ test("exact executor and a paid lookalike write natively and delegate", async (t
         if (!launched.has(token + "_READ")) {
           launched.add(token + "_READ")
           return callEvent(input.model, "subagent", {
+            model: "fixture/executor#low",
             agent: "explore",
             description: "A19 read before write",
             prompt: "A19_READ_CHILD"
@@ -6071,18 +6096,21 @@ test("exact executor and a paid lookalike write natively and delegate", async (t
         callEvent(input.model, "write", { path: "other.js", content: "export const other = 1\n" })
       ) ?? once("A19_DELEGATE", () =>
         callEvent(input.model, "subagent", {
+          model: "fixture/executor#low",
           agent: "general",
           description: "Small bounded change",
           prompt: "A19_CHILD"
         })
       ) ?? once("A19_EXACT_DELEGATE", () =>
         callEvent(input.model, "subagent", {
+          model: "fixture/executor#low",
           agent: "general",
           description: "Exact executor delegation",
           prompt: "A19_EXACT_CHILD"
         })
       ) ?? once("A19_PERM_DELEGATE", () =>
         callEvent(input.model, "subagent", {
+          model: "fixture/executor#low",
           agent: "general",
           description: "Permission-preserving child",
           prompt: "A19_PERM_CHILD"
@@ -6727,6 +6755,7 @@ test("native delegated test receipts belong to the current parent plan", async (
         code: 'return await tools.context_cache({"action":"complete"})'
       })
     return callEvent(input.model, "subagent", {
+      model: "fixture/executor#low",
       agent: "general",
       description: "Run the machine check",
       prompt: step + " run"
@@ -6984,12 +7013,14 @@ test("native plan editor edits only its bound plan while a writer is active", as
         const step = denyStep++
         if (step === 0)
           return callEvent(input.model, "subagent", {
+            model: "fixture/executor#low",
             agent: "plan-editor",
             description: "Second plan editor",
             prompt: "A42_SECOND_EDITOR_CHILD"
           })
         if (step === 1)
           return callEvent(input.model, "subagent", {
+            model: "fixture/executor#low",
             agent: "general",
             description: "Second writer",
             prompt: "A42_SECOND_WRITER_CHILD"
@@ -7020,12 +7051,14 @@ test("native plan editor edits only its bound plan while a writer is active", as
         return textEvent(input.model, "A42 plan primed")
       }) ?? at(serialized, "A42_WRITER", () =>
         callEvent(input.model, "subagent", {
+          model: "fixture/executor#low",
           agent: "general",
           description: "Concurrent writer",
           prompt: "A42_WRITER_CHILD"
         })
       ) ?? at(serialized, "A42_EDITOR", () =>
         callEvent(input.model, "subagent", {
+          model: "fixture/executor#low",
           agent: "plan-editor",
           description: "Bound plan editor",
           prompt: "A42_EDITOR_CHILD"

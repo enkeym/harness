@@ -10,6 +10,8 @@ import { commandRunsMachineCheck, parseRunnerOutput, parseTestCommand, shellResu
 
 const delegationModelDescription =
   "Effort for this delegation. Set `provider/model#variant` with an advertised variant to choose the effort for the fixed executor deployment; the provider and model stay unchanged. A variant pinned in `OPENCODE_DEFAULT_MODEL` stays fixed. On a follow-up to the same child, omit it to keep the child's current variant."
+const delegationEffortDescription =
+  "Choose the effort deliberately for a fresh unpinned dispatch through the model field: low for a bounded lookup, edit or check; high for competing hypotheses or a risky integration; max only for coupled invariants. A fresh unpinned child with several advertised variants must name one; omission is rejected instead of assuming low. Omit model only on a follow-up to the same child to keep its variant; a variant pinned in OPENCODE_DEFAULT_MODEL stays fixed."
 const reader = "explore"
 const writer = "general"
 const editor = planEditorAgent
@@ -187,6 +189,10 @@ function chooseExecutor(catalog, configured, override, previous) {
     throw new Error("An override must use the configured executor variant.")
   if (previous && pinned && pinned !== previous.variant)
     throw new Error("A follow-up must use the same executor variant.")
+  if (!requested?.variant && !pinned && !previous && variants.size > 1)
+    throw new Error(
+      `A fresh delegation with several advertised variants needs an explicit effort: set model to "${configured.providerID}/${configured.id}#<variant>" using one of ${[...variants].join(", ")}.`
+    )
   const defaultVariant = variants.has("low") ? "low" : undefined
   const variant = requested?.variant ?? pinned ?? (previous ? previous.variant : defaultVariant)
   if (variant && !variants.has(variant))
@@ -675,6 +681,10 @@ export async function registerDelegation(context, env = process.env) {
     if (!rootAgents.has(session.agent)) return
     if (tool === "subagent") return
     if (session.agent === "build" && canRootWrite(session) && ["read", "grep", "glob"].includes(tool)) return
+    if (tool === "websearch" || tool === "webfetch")
+      throw new Error(
+        `Root Build cannot call ${tool}; delegate this web research to an ${reader} child with subagent in this turn, then continue from its report.`
+      )
     if (rootBlockedTools.has(tool))
       throw new Error(`Root Build cannot call ${tool}; delegate routine discovery, checks and review to a child.`)
     if (tool === "execute") {
@@ -1095,6 +1105,8 @@ export async function registerDelegation(context, env = process.env) {
   if (configured.model)
     await context.tool?.transform?.((tools) => {
       tools.update("subagent", (tool) => {
+        if (!tool.description?.includes(delegationEffortDescription))
+          tool.description = `${tool.description ?? ""}\n\n${delegationEffortDescription}`.trim()
         const signatures = tool.input?.ast?.propertySignatures
         const model = Array.isArray(signatures)
           ? signatures.find(entry => entry.name === "model")

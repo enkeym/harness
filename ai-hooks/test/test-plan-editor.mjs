@@ -284,6 +284,44 @@ test("plan editor and completion agree on test outcomes", async (t) => {
   )
 })
 
+test("the plan editor derives the evidence anchor from the declared check for a result-only update", async (t) => {
+  const f = await fixture(t)
+  await f.launch(planEditorAgent, "ses_editor")
+  await f.edit("ses_editor", {
+    criteria: [{ id: "A1", status: "closed", result: "1 passed" }]
+  })
+  assert.match(fs.readFileSync(f.plan.file, "utf8"), /test: node .* => 1 passed/)
+  const accepted = await readAcceptance(f.context, f.root.id)
+  assert.equal(accepted.issues.length, 0)
+  assert.equal(accepted.pending.length, 0)
+
+  const negative = await fixture(t)
+  await negative.launch(planEditorAgent, "ses_editor")
+  await assert.rejects(
+    negative.edit("ses_editor", {
+      criteria: [{ id: "A1", status: "closed", result: "FAIL" }]
+    }),
+    /passing scenario/
+  )
+  await assert.rejects(
+    negative.edit("ses_editor", { criteria: [{ id: "A1", status: "closed" }] }),
+    /without evidence/
+  )
+  await assert.rejects(
+    negative.edit("ses_editor", {
+      criteria: [
+        {
+          id: "A1",
+          status: "closed",
+          result: "1 passed",
+          evidence: `test ${check} => 1 passed`
+        }
+      ]
+    }),
+    /either result or evidence/
+  )
+})
+
 test("the editor cannot target code another plan or indirect writes", async (t) => {
   const f = await fixture(t)
   await f.launch(planEditorAgent, "ses_editor")
