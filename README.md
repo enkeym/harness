@@ -30,7 +30,7 @@ opencode.jsonc обновляется с сохранением пользова
 - vscode/ и git/ — сохранённые пользовательские настройки; автоматически не ставятся.
 
 ```bash
-node --test --test-concurrency=1 ai-hooks/test/test-*.mjs
+node --test --test-concurrency=8 ai-hooks/test/test-*.mjs
 node bin/mcp-sync.mjs --check
 ```
 

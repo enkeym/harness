@@ -1,4 +1,5 @@
 import handoffRpc from "./handoff-rpc.mjs"
+import notifyRpc from "./notify-rpc.mjs"
 import {
   deepseekCostBreakdownAt,
   isPeakAt,
@@ -116,7 +117,12 @@ const activeSubagents = (context, sessionID) =>
 const cycleSubagent = (context, direction) => {
   const current = context.ui.router.current()
   if (current.type !== "session") return
-  const sessions = activeSubagents(context, current.sessionID)
+  const ownSubagents = activeSubagents(context, current.sessionID)
+  const parentID = context.data.session.get(current.sessionID)?.parentID
+  const sessions =
+    ownSubagents.length || !parentID
+      ? ownSubagents
+      : activeSubagents(context, parentID)
   if (!sessions.length) return
   const index = sessions.findIndex(
     (session) => session.id === current.sessionID
@@ -195,17 +201,30 @@ export default {
         }
       ]
     }))
-    return context.client.rpc(handoffRpc).events.on("changed", ({ data }) => {
-      const current = context.ui.router.current()
-      if (current.type !== "session" || current.sessionID !== data.sessionID) return
-      context.ui.toast.show({
-        title: "Handoff",
-        message: data.message,
-        variant: data.status === "error" ? "error" : data.status === "ready" ? "success" : "info"
+    const subscriptions = [
+      context.client.rpc(handoffRpc).events.on("changed", ({ data }) => {
+        const current = context.ui.router.current()
+        if (current.type !== "session" || current.sessionID !== data.sessionID) return
+        context.ui.toast.show({
+          title: "Handoff",
+          message: data.message,
+          variant: data.status === "error" ? "error" : data.status === "ready" ? "success" : "info"
+        })
+        if (data.status === "ready" && data.targetID) {
+          context.ui.router.navigate({ type: "session", sessionID: data.targetID })
+        }
+      }),
+      context.client.rpc(notifyRpc).events.on("warning", ({ data }) => {
+        context.ui.toast.show({
+          title: data.title,
+          message: data.message,
+          variant: "warning"
+        })
       })
-      if (data.status === "ready" && data.targetID) {
-        context.ui.router.navigate({ type: "session", sessionID: data.targetID })
-      }
-    })
+    ]
+    return () => {
+      for (const dispose of subscriptions)
+        if (typeof dispose === "function") dispose()
+    }
   }
 }

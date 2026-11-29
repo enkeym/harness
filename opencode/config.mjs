@@ -1,15 +1,12 @@
 import fs from "node:fs"
-import os from "node:os"
 import path from "node:path"
 import { applyEdits, modify, parse, printParseErrorCode } from "jsonc-parser"
+import { harnessConfigHome } from "./harness-env.mjs"
 
 export function configDirectory() {
   return (
     process.env.OPENCODE_CONFIG_DIR ||
-    path.join(
-      process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"),
-      "opencode"
-    )
+    path.join(harnessConfigHome(), "opencode")
   )
 }
 

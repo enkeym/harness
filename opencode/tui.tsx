@@ -82,6 +82,32 @@ const sessionSpend = (context, sessionID) => {
   return costText(context.data.session.cost?.(sessionID))
 }
 
+const titlecase = (value) =>
+  value ? value[0].toUpperCase() + value.slice(1) : ""
+
+const subagentMetadata = (context, sessionID) => {
+  const session = context.data.session.get(sessionID)
+  if (!session?.parentID) return undefined
+  const location = session.location
+  const model = session.model
+  const modelName = model
+    ? context.data.location.model
+        .list(location)
+        ?.find((item) => item.providerID === model.providerID && item.id === model.id)?.name ?? model.id
+    : undefined
+  const providerName = model
+    ? context.data.location.provider
+        .list(location)
+        ?.find((item) => item.id === model.providerID)?.name ?? model.providerID
+    : undefined
+  return {
+    agent: session.agent ? titlecase(session.agent) : undefined,
+    model: modelName,
+    provider: providerName,
+    variant: model?.variant && model.variant !== "default" ? model.variant : undefined
+  }
+}
+
 const PromptFooter = (props) => {
   const location = createMemo(() => {
     const target = props.context.location ?? props.context.data.location.default()
@@ -127,6 +153,41 @@ const PromptFooter = (props) => {
   )
 }
 
+const SubagentMetadata = (props) => {
+  const display = createMemo(() => subagentMetadata(props.context, props.sessionID))
+  return (
+    <Show when={display()}>
+      {(value) => (
+        <box paddingLeft={1} flexDirection="row" flexShrink={0}>
+          <Show when={value().agent}>
+            {(agent) => <text fg={props.context.theme.text.base}>{agent()}</text>}
+          </Show>
+          <Show when={value().model}>
+            {(model) => (
+              <text fg={props.context.theme.text.base}>{`${value().agent ? " · " : ""}${model()}`}</text>
+            )}
+          </Show>
+          <Show when={value().provider}>
+            {(provider) => (
+              <text fg={props.context.theme.text.muted}>{` · ${provider()}`}</text>
+            )}
+          </Show>
+          <Show when={value().variant}>
+            {(variant) => (
+              <>
+                <text fg={props.context.theme.text.muted}>{" · "}</text>
+                <text fg={props.context.theme.text.feedback.warning.base}>
+                  <b>{variant()}</b>
+                </text>
+              </>
+            )}
+          </Show>
+        </box>
+      )}
+    </Show>
+  )
+}
+
 export default {
   id: plugin.id,
   setup: async (context) => {
@@ -166,6 +227,12 @@ export default {
       )
     })
     if (typeof replace === "function") disposals.push(replace)
+
+    const subagent = context.ui.slot?.({
+      append: "session.composer.top",
+      render: (input) => <SubagentMetadata context={context} sessionID={input.sessionID} />
+    })
+    if (typeof subagent === "function") disposals.push(subagent)
 
     return () => disposals.reverse().forEach((dispose) => dispose())
   }

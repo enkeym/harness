@@ -330,10 +330,19 @@
   "commands": {},
   "agents": {
     "compaction": {
-      "model": "{env:OPENCODE_DEFAULT_MODEL}#low"
+      "model": "{env:OPENCODE_DEFAULT_MODEL}"
     },
     "plan": {
       "disabled": true
+    },
+    "explore": {
+      "permissions": [
+        { "action": "isolated_check", "resource": "*", "effect": "allow" },
+        { "action": "tokensave_tokensave_status", "resource": "*", "effect": "allow" },
+        { "action": "tokensave_tokensave_search", "resource": "*", "effect": "allow" },
+        { "action": "tokensave_tokensave_read", "resource": "*", "effect": "allow" },
+        { "action": "ragsave_rag_search", "resource": "*", "effect": "allow" }
+      ]
     }
   },
   "compaction": {

@@ -66,7 +66,7 @@ function observedLines(messages, file) {
   return result
 }
 
-export async function registerContextCache(context) {
+export async function registerContextCache(context, runWithoutBackground = (_, run) => run()) {
   const root = await fs.realpath(context.location.directory)
   const directory = path.join(root, ".opencode", "context-cache")
   const legacyDirectory = path.join(root, ".opencode", "task-context")
@@ -337,7 +337,7 @@ export async function registerContextCache(context) {
         })
         const saved = await load(sessionID)
         const plan = await readPlan(context, sessionID)
-        if (action === "complete") {
+        if (action === "complete") return runWithoutBackground(sessionID, async () => {
           if (!plan?.completedAt && plan?.stage === "implementation") {
             const acceptance = await readAcceptance(context, sessionID, {
               apply: true
@@ -349,7 +349,7 @@ export async function registerContextCache(context) {
                   `${id} [${status}]${reason ? ` (${reason})` : ""}`
                 )
               ]
-              throw new Error(`Task acceptance is unfinished: ${problems.join("; ")}`)
+              throw new Error(`${problems.join("; ")}. Task acceptance is unfinished: Finish its exact check before reporting completion.`)
             }
             await completePlan(context, sessionID)
             for (const row of acceptance?.rows ?? [])
@@ -378,7 +378,7 @@ export async function registerContextCache(context) {
           return {
             content: `${cleanup}${receipt} Other tasks and plan files were preserved.`
           }
-        }
+        })
         if (action === "save") {
           if (sources === undefined) {
             if (!saved)
@@ -502,7 +502,9 @@ export async function registerContextCache(context) {
         const callID = event.id
         if (typeof callID !== "string" || !callID) return
         const workdir = event.input?.workdir
-        const plan = await readPlan(context, event.sessionID)
+        const source = await context.session.get({ sessionID: event.sessionID }).catch(() => null)
+        const ownerID = source?.parentID ?? event.sessionID
+        const plan = await readPlan(context, ownerID)
         if (!plan || plan.stage !== "implementation" || plan.completedAt) return
         if (
           typeof workdir === "string" &&
@@ -510,7 +512,7 @@ export async function registerContextCache(context) {
           path.resolve(plan.root, workdir) !== plan.root
         )
           return
-        const acceptance = await readAcceptance(context, event.sessionID)
+        const acceptance = await readAcceptance(context, ownerID)
         if (!acceptance) return
         const snapshots = []
         for (const row of acceptance.rows) {
@@ -526,7 +528,7 @@ export async function registerContextCache(context) {
           } catch {}
         }
         if (snapshots.length)
-          pendingTests.set(`${event.sessionID}\0${callID}`, { plan, snapshots })
+          pendingTests.set(`${event.sessionID}\0${callID}`, { plan, ownerID, snapshots })
       } catch (error) {
         process.stderr.write(
           `Harness test receipt failed: ${error.message}\n`
@@ -546,7 +548,7 @@ export async function registerContextCache(context) {
         const { exitCode, text } = shellResult(event.result)
         if (exitCode !== 0) return
         if (!text) return
-        const { plan } = pending
+        const { plan, ownerID } = pending
         for (const { row, spec, before } of pending.snapshots) {
           if (!row.criterionHash) continue
           let after
@@ -559,7 +561,7 @@ export async function registerContextCache(context) {
           const parsed = parseRunnerOutput(text, spec.testName)
           if (!parsed.ok) continue
           await context.storage.set(
-            testReceiptKey(event.sessionID, plan.id, row.id),
+            testReceiptKey(ownerID, plan.id, row.id),
             {
               version: 1,
               planID: plan.id,
@@ -737,6 +739,12 @@ export async function registerContextCache(context) {
       content: [{ type: "text", text }]
     })
   })
-  await prune()
+  try {
+    await prune()
+  } catch (error) {
+    process.stderr.write(
+      `Harness context cache startup cleanup failed: ${error.message}\n`
+    )
+  }
   return memory
 }

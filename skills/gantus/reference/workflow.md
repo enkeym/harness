@@ -10,9 +10,9 @@ part of the test suite.
 Values come from the process environment. Add only the named `GANTUS_*`
 assignments below through the environment setup you already use — append them
 to `~/.config/harness/env` or export them in the shell — without replacing that
-shared file or overwriting unrelated variables. `../.env.example` lists the
-names with empty values as a template; it is not sourced. Never commit a real
-cookie. The CLI reads the process environment and never the file itself.
+shared file or overwriting unrelated variables. `docs/opencode.md` lists every
+name with empty values as the single template; it is not sourced. Never commit a
+real cookie. The CLI reads the process environment and never the file itself.
 
 | Variable | Meaning |
 |---|---|

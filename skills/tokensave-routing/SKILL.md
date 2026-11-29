@@ -64,7 +64,7 @@ for a new dialogue as a substitute for diagnosis.
   initialized root through `graph_root`. Do not guess the root or interpret
   empty results from the wrong project as missing code or a broken index.
 - No index, unavailable/broken MCP, a file explicitly reported unscanned or
-  excluded by the project's index configuration →
+  excluded by the project's index configuration, or a verified stale scope →
   state the failing call or coverage evidence and affected paths once, then
   use `rg` and bounded shell reads for that scope. An empty query alone does
   not authorize shell-reading an indexed file: try `tokensave_read` on its
@@ -72,11 +72,16 @@ for a new dialogue as a substitute for diagnosis.
   Missing one optional tool does not disable the others. Config paths outside
   the index use local tools. A handoff or simple task does not waive routing;
   built-in read/grep/glob and shell scripts obey the same fallback conditions.
-  Refresh existing indexes autonomously when stale or after changing coverage.
+  Where the role is authorized to write the index, refresh existing indexes
+  autonomously when stale or after changing coverage; a read-only role reports
+  the stale,
+  mismatched or unknown freshness and leaves refresh and permissions to the
+  authorized parent, never presenting stale content as current.
   Initial indexing is the user's choice; do not run `init` automatically.
-- No hits → broaden the query once and use RAG for synonyms; do not repeat
-  the same empty call. Use `rg` only under the evidenced fallback conditions
-  above. RAG proximity is not proof of an exact match.
+- `No results` is a healthy miss → broaden the query once and use RAG for
+  synonyms; do not repeat the same empty call. Use `rg` only under the
+  evidenced fallback conditions above. RAG proximity is not proof of an exact
+  match.
 - Start RAG with 3–5 fragments and a path scope when known; expand only for
   missing evidence. Reuse fragments already read. A fresh index still may lag
   behind an edit: verify exact code in the working tree before changing it.

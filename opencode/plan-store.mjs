@@ -5,6 +5,7 @@ import { execFile } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { cachePolicy } from "./cache-policy.mjs"
 import { hash } from "../ai-hooks/bin/context-state.mjs"
+import { serialByKey } from "./lifecycle-metrics.mjs"
 import {
   parseMachineCheck,
   parseMachineCheckDeclaration,
@@ -19,10 +20,32 @@ import {
 } from "./local-state.mjs"
 
 export const planKey = (sessionID) => `plan:${sessionID}`
+export const planEditorAgent = "plan-editor"
 export const planIndexKey = (id) => `plan-index:${id}`
 export const steeringKey = (sessionID) => `plan-steering:${sessionID}`
+const acceptanceSerial = serialByKey()
+const rowBinding = (row) =>
+  `${Number(row?.revision ?? 0)}:${normalize(row?.criterion ?? "")}`
 export async function recordSteering(context, sessionID, text = "") {
-  await context.storage.set(steeringKey(sessionID), { at: Date.now(), text })
+  return acceptanceSerial(sessionID, async () => {
+    const previous = await context.storage.get(steeringKey(sessionID))
+    const entries = Array.isArray(previous) ? previous : previous ? [previous] : []
+    const entry = { at: Date.now(), text }
+    let plan = null
+    try {
+      plan = await readPlan(context, sessionID)
+    } catch {}
+    if (plan && !plan.completedAt && plan.stage === "implementation") {
+      entry.planID = plan.id
+      entry.rows = Object.fromEntries(
+        (plan.acceptanceBaseline ?? [])
+          .filter((row) => row.criterion)
+          .map((row) => [row.id.toLowerCase(), rowBinding(row)])
+      )
+    }
+    entries.push(entry)
+    await context.storage.set(steeringKey(sessionID), entries.slice(-64))
+  })
 }
 export const checkpointHeading = "## Checkpoint"
 export const remainingHeading = "## Оставшиеся шаги"
@@ -37,15 +60,74 @@ const testAnchorPattern =
   /(?:node\s+--test|npm\s+(?:run\s+)?test|pnpm\s+(?:run\s+)?test|yarn\s+test|pytest|cargo\s+test|go\s+test|[\w./-]+\.(?:test|spec)\.[cm]?[jt]sx?)/i
 const scenarioPattern =
   /(?:-t\s+|--test-name-pattern\s+|::|"[^"]+"|'[^']+')/i
-const successPattern = /\b(?:passed|ok|green)\b|(?:^|\s)exit\s*0\b/i
+const successPattern = /\b(?:pass(?:ed)?|ok|green)\b|(?:^|\s)exit\s*0\b/i
 const failurePattern =
-  /\b(?:[1-9]\d*\s+failed|failed|failure|not ok|red)\b|\b0\s+passed\b|(?:^|\s)exit\s*[1-9]\d*\b/i
-const zeroTestPattern = /\b0\s+tests?\b/i
+  /\b(?:[1-9]\d*\s+failed|fail(?:ed|ure|ing|s)?|not\s+(?:passed|ok|green|pass)|not ok|red)\b|\b0\s+passed\b|(?:^|\s)exit\s*[1-9]\d*\b/i
+const zeroTestPattern = /\b0\s+(?:tests?|executed|passed)\b/i
+const historicalClause = /^\s*(?:previous\s+run|предыдущий\s+прогон)\s*:/iu
+const delegationPrefix =
+  /^\s*delegation\s+(?:rejected|refused|declined|cancelled|failed)\s*:\s*/i
+const descriptiveStart =
+  /\b(?:agent|child|subagent|executor|writer|process)\s+failed\s+to\s+start\b/gi
+const currentOutcome = (result) =>
+  String(result ?? "")
+    .split(";")
+    .filter((part) => !historicalClause.test(part))
+    .map((part) => part.replace(delegationPrefix, "").replace(descriptiveStart, ""))
+    .join("; ")
+    .trim()
 const sourceAnchorPattern =
   /^((?:\.{0,2}\/)?[\w@./-]+\.[a-z0-9]+)(?::([^\s]+)|#L(\d+)(?:-L?(\d+))?)$/i
 const numericRange = /^(\d+)(?:-L?(\d+))?$/
 
 const normalize = (text) => text.trim().replace(/\s+/g, " ").toLowerCase()
+const protectLiterals = (text) => {
+  const literals = []
+  const masked = text.replace(/`[^`]*`|"[^"]*"|'[^']*'/g, (value) => {
+    literals.push(value)
+    return `\u0000${literals.length - 1}\u0000`
+  })
+  return {
+    masked,
+    restore: (value) =>
+      value.replace(/\u0000(\d+)\u0000/g, (_, index) => literals[Number(index)])
+  }
+}
+const presentation = (text) => {
+  const { masked, restore } = protectLiterals(String(text ?? "").trim())
+  let value = masked
+    .replace(
+      /(?<![\p{L}\p{N}_])\*\*(?=\S)([^*]*?\S)\*\*(?![\p{L}\p{N}_])/gu,
+      "$1"
+    )
+    .replace(/\s+/g, " ")
+    .trim()
+  if (value.endsWith(".")) {
+    const before = value.slice(0, -1).trimEnd()
+    const last = before.split(" ").at(-1) ?? ""
+    const placeholder = /^\u0000\d+\u0000$/.test(last)
+    const meaningful =
+      /:\/\//.test(last) ||
+      /[\\/]/.test(last) ||
+      (!placeholder && /\./.test(last))
+    if (!meaningful && before) value = before
+  }
+  return restore(value)
+}
+const hasCaseSensitiveSyntax = (text) =>
+  /`[^`]*[A-Za-z][^`]*`|"[^"]*[A-Za-z][^"]*"|'[^']*[A-Za-z][^']*'|https?:\/\/\S*[A-Za-z]\S*|(?:^|\s)(?:\.{0,2}\/|\/)?[^\s]*[\\/][^\s]*[A-Za-z][^\s]*|(?:^|\s)[\w@-]+(?:\.[a-z0-9]+)+(?=\s|$)|(?:^|\s)__\w+__(?=\s|$)/.test(
+    text
+  )
+const criterionComparison = (criterion, baselineRow) => {
+  const current = presentation(criterion)
+  if (baselineRow.text != null)
+    return current === presentation(baselineRow.text) ? "same" : "changed"
+  if (hasCaseSensitiveSyntax(baselineRow.criterion)) return "ambiguous"
+  const legacy = presentation(baselineRow.criterion)
+  if (current === legacy) return "same"
+  if (current.toLowerCase() === legacy.toLowerCase()) return "ambiguous"
+  return "changed"
+}
 const normalizeAnchor = (text) => text.trim()
 const checkKey = (check) =>
   check
@@ -68,16 +150,19 @@ const splitEvidence = (text) => {
 }
 
 const changeDirective =
-  /(?<![\p{L}\p{N}_])(?:change|update|replace|set|rewrite|make|use|измени|изменить|замени|заменить|смени|сменить|обнови|обновить|перепиши|переписать|установи|установить|исправь|исправить|поменяй|поменять)(?![\p{L}\p{N}_])/iu
+  /(?<![\p{L}\p{N}_])(?:change|update|replace|set|rewrite|make|use|измени|изменить|замени|заменить|смени|сменить|меняй|менять|обнови|обновить|перепиши|переписать|установи|установить|исправь|исправить|поменяй|поменять)(?![\p{L}\p{N}_])/iu
 const changeProhibition =
   /(?:^|[\s,;:—–-])(?:не|not|never|don't|do not|no)\s+(?:\S+\s+){0,4}(?:change|update|replace|set|rewrite|make|use|измен|замен|смен|обнов|перепис|установ|исправ|меня)/i
+
+const revokeDirective =
+  /(?:^|[\s,;:—–-])(?:cancel|revoke|withdraw|отмени|отменить|отзови|отозвать)\s+(?:the\s+)?(?:approval|consent|согласие)(?:\s+(?:for|of|on|from|для|на))?\s*/giu
 
 const escapeID = (value) =>
   String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 
 const directiveFiller =
   /^(?:[\s:,"'«»“”()\[\]—–-]|(?:the|a|an|criterion|row|item|пункт|критерий|строк[а-яё]*)(?![\p{L}\p{N}_]))*$/iu
-const quotedRange = /«[^»]*»|“[^”]*”|"[^"]*"|`[^`]*`|'[^']*'/g
+const quotedRange = /```[\s\S]*?```|~~~[\s\S]*?~~~|«[^»]*»|“[^”]*”|"[^"]*"|`[^`]*`|'[^']*'/g
 const insideQuote = (text, index) => {
   for (const match of text.matchAll(quotedRange))
     if (index > match.index && index < match.index + match[0].length)
@@ -85,9 +170,44 @@ const insideQuote = (text, index) => {
   return false
 }
 
-const authorizesChange = (text, id, criterion, ids = [id]) => {
+const clauseBounds = (text, index) => {
+  const before = text.slice(0, index)
+  const start =
+    Math.max(
+      before.lastIndexOf(". "),
+      before.lastIndexOf("! "),
+      before.lastIndexOf("? "),
+      before.lastIndexOf("; "),
+      before.lastIndexOf("\n")
+    ) + 1
+  const rest = text.slice(index)
+  const ends = [". ", "! ", "? ", "; ", "\n"]
+    .map((separator) => rest.indexOf(separator))
+    .filter((offset) => offset !== -1)
+  return {
+    start,
+    end: ends.length ? index + Math.min(...ends) : text.length
+  }
+}
+
+const newTextFiller =
+  /^(?:[\s:,\-—–"'«»“”()[\]]|(?:to|into|на|as|равно)(?![\p{L}\p{N}_]))*/iu
+
+const unwrapQuotes = (value) => {
+  const quoted =
+    /^(?:"([^"]*)"|«([^»]*)»|“([^”]*)”|'([^']*)'|`([^`]*)`)$/u.exec(value)
+  if (!quoted) return value
+  return quoted.slice(1).find((part) => part !== undefined) ?? value
+}
+
+const checkApprovalDirective =
+  /(?:^|[\s,;:—–-])(?:change|update|replace|set|rewrite|измени|изменить|замени|заменить|смени|сменить|обнови|обновить|поменяй|поменять)\s+(?:check|проверку|проверка|проверки)(?![\p{L}\p{N}_])\s+/giu
+
+const checkTargetClause = new RegExp(checkApprovalDirective.source, "iu")
+
+const steeringDecision = (text, id, ids = [id]) => {
   const known = [...new Set(ids.map(String))]
-  if (!known.length) return false
+  if (!known.length) return null
   const idPattern = new RegExp(
     `(?<![\\w.-])(?:${known
       .sort((left, right) => right.length - left.length)
@@ -95,77 +215,128 @@ const authorizesChange = (text, id, criterion, ids = [id]) => {
       .join("|")})(?![\\w.-])`,
     "gi"
   )
-  let index = text.indexOf(criterion)
-  while (index !== -1) {
-    const before = text.slice(Math.max(0, index - 400), index)
-    const boundary = Math.max(
-      before.lastIndexOf(". "),
-      before.lastIndexOf("! "),
-      before.lastIndexOf("? "),
-      before.lastIndexOf("; "),
-      before.lastIndexOf("\n")
-    )
-    const start = Math.max(0, index - 400) + boundary + 1
-    const rest = text.slice(index + criterion.length)
-    const ends = [". ", "! ", "? ", "; ", "\n"]
-      .map((separator) => rest.indexOf(separator))
-      .filter((offset) => offset !== -1)
-    const end = ends.length ? index + criterion.length + Math.min(...ends) : text.length
+  let decision = null
+  for (const directive of text.matchAll(
+    new RegExp(changeDirective.source, "giu")
+  )) {
+    if (insideQuote(text, directive.index)) continue
+    const { start, end } = clauseBounds(text, directive.index)
     const clause = text.slice(start, end)
-    const directives = [
-      ...clause.matchAll(new RegExp(changeDirective.source, "giu"))
-    ].map((match) => ({
+    if (checkTargetClause.test(clause)) continue
+    const localDirective = directive.index - start
+    const localEnd = localDirective + directive[0].length
+    const matches = [...clause.matchAll(idPattern)].map((match) => ({
       index: match.index,
-      end: match.index + match[0].length
+      end: match.index + match[0].length,
+      id: match[0]
     }))
-    for (let position = 0; position < directives.length; position++) {
-      const directive = directives[position]
-      const segmentStart =
-        position === 0 ? 0 : directives[position - 1].end
-      const segmentEnd =
-        position + 1 < directives.length
-          ? directives[position + 1].index
-          : clause.length
-      if (index < start + directive.end || index >= start + segmentEnd)
-        continue
-      if (insideQuote(text, start + directive.index)) continue
-      const segment = clause.slice(segmentStart, segmentEnd)
-      if (changeProhibition.test(segment)) continue
-      const localEnd = directive.end - segmentStart
-      const matches = [...segment.matchAll(idPattern)].map((match) => ({
-        index: match.index,
-        end: match.index + match[0].length,
-        id: match[0]
-      }))
-      const next = matches.find((match) => match.index >= localEnd)
-      let target = null
-      if (next && directiveFiller.test(segment.slice(localEnd, next.index)))
-        target = next
-      if (!target) {
-        const previous = matches
-          .filter((match) => match.end <= directive.index - segmentStart)
-          .at(-1)
-        if (
-          previous &&
-          directiveFiller.test(
-            segment.slice(previous.end, directive.index - segmentStart)
-          )
-        )
-          target = previous
-      }
-      if (!target) continue
-      if (target.id.toLowerCase() !== String(id).toLowerCase()) continue
-      const criterionIndex = index - start - segmentStart
-      const between = matches.some(
-        (match) =>
-          match.index > target.end && match.index < criterionIndex
+    const next = matches.find(
+      (match) =>
+        match.index >= localEnd &&
+        directiveFiller.test(clause.slice(localEnd, match.index))
+    )
+    let target = next
+    if (!target) {
+      const previous = matches
+        .filter((match) => match.end <= localDirective)
+        .at(-1)
+      if (
+        previous &&
+        directiveFiller.test(clause.slice(previous.end, localDirective))
       )
-      if (!between) return true
+        target = previous
     }
-    index = text.indexOf(criterion, index + criterion.length)
+    if (!target || target.id.toLowerCase() !== String(id).toLowerCase())
+      continue
+    if (changeProhibition.test(clause)) {
+      decision = { kind: "refuse", criterion: null }
+      continue
+    }
+    const tail = unwrapQuotes(
+      clause.slice(Math.max(target.end, localEnd)).replace(newTextFiller, "").trim()
+    )
+    if (tail)
+      decision = { kind: "approve", criterion: normalize(tail), text: tail }
   }
-  return false
+  if (decision) return decision
+  for (const directive of text.matchAll(
+    new RegExp(revokeDirective.source, "giu")
+  )) {
+    if (insideQuote(text, directive.index)) continue
+    const { start, end } = clauseBounds(text, directive.index)
+    const clause = text.slice(start, end)
+    const localEnd = directive.index - start + directive[0].length
+    const target = [...clause.matchAll(idPattern)].find(
+      (match) =>
+        match.index >= localEnd &&
+        directiveFiller.test(clause.slice(localEnd, match.index))
+    )
+    if (target && target[0].toLowerCase() === String(id).toLowerCase())
+      return { kind: "refuse", criterion: null }
+  }
+  return decision
 }
+
+const checkApprovalDecision = (text, id, ids = [id]) => {
+  const known = [...new Set(ids.map(String))]
+  if (!known.length) return null
+  const idPattern = new RegExp(
+    `^(${known
+      .sort((left, right) => right.length - left.length)
+      .map(escapeID)
+      .join("|")})(?![\\w.-])\\s*:\\s*`,
+    "iu"
+  )
+  let decision = null
+  for (const directive of text.matchAll(checkApprovalDirective)) {
+    if (insideQuote(text, directive.index)) continue
+    const { start, end } = clauseBounds(text, directive.index)
+    const clause = text.slice(start, end)
+    const localEnd =
+      directive.index - start + directive[0].length
+    const tail = clause.slice(localEnd).trimStart()
+    const match = idPattern.exec(tail)
+    if (!match || match[1].toLowerCase() !== String(id).toLowerCase())
+      continue
+    if (changeProhibition.test(clause)) {
+      decision = { kind: "refuse" }
+      continue
+    }
+    const body = unwrapQuotes(
+      tail.slice(match[0].length).trim()
+    )
+    const parts = body.split(/\s*\|\s*inputs?\s*:\s*/iu)
+    const spec = /^(test|source)\s+([\s\S]+)$/iu.exec(parts[0].trim())
+    if (!spec) continue
+    const inputs = (parts[1] ?? "")
+      .split(",")
+      .map((value) => unwrapQuotes(value.trim()))
+      .filter(Boolean)
+    decision = {
+      kind: "approve",
+      check: {
+        kind: spec[1].toLowerCase(),
+        anchor: unwrapQuotes(spec[2].trim()),
+        ...(inputs.length ? { inputs } : {})
+      }
+    }
+  }
+  return decision
+}
+
+const sameCheck = (left, right) =>
+  Boolean(left && right) &&
+  left.kind === right.kind &&
+  normalizeAnchor(left.anchor) === normalizeAnchor(right.anchor) &&
+  (left.inputs ?? []).map((value) => value.trim()).join(",") ===
+    (right.inputs ?? []).map((value) => value.trim()).join(",")
+
+const checkApprovalHint = (id, check) =>
+  check
+    ? `Change check ${id}: ${check.kind} ${check.anchor}${
+        check.inputs?.length ? ` | inputs: ${check.inputs.join(", ")}` : ""
+      }`
+    : `Change check ${id}: <kind> <exact anchor>`
 
 const evidenceKey = (evidence) =>
   evidence
@@ -212,10 +383,11 @@ const parseAcceptanceDetail = (detail) => {
 }
 
 const validateTestEvidence = ({ anchor, result }) => {
-  const outcome = result.replace(/\b0\s+failed\b/gi, "")
+  const outcome = currentOutcome(result).replace(/\b0\s+failed\b/gi, "")
   return (
     testAnchorPattern.test(anchor) &&
     scenarioPattern.test(anchor) &&
+    Boolean(outcome) &&
     successPattern.test(outcome) &&
     !failurePattern.test(outcome) &&
     !zeroTestPattern.test(outcome)
@@ -470,14 +642,24 @@ async function acceptanceFrom(text, { baseline = [], root, receiptFor } = {}) {
       )
     let activeCheck = check
     if (baselineRow) {
-      if (normalize(criterion) !== baselineRow.criterion) {
+      const comparison = criterionComparison(criterion, baselineRow)
+      if (comparison !== "same") {
         if (!parsed.changed) {
           issues.push(
-            `${id} criterion changed from its approved baseline; mark the requirement change explicitly`
+            comparison === "ambiguous"
+              ? `${id} legacy criterion lost its original case; approve the exact current text explicitly`
+              : `${id} criterion changed from its approved baseline; mark the requirement change explicitly`
           )
           continue
         }
-        changed.push({ id, criterion, check, evidence, rawLine: line })
+        changed.push({
+          id,
+          criterion,
+          check,
+          evidence,
+          rawLine: line,
+          ambiguous: comparison === "ambiguous"
+        })
         activeCheck = check ?? baselineRow.check
         pending.push({
           id,
@@ -507,6 +689,9 @@ async function acceptanceFrom(text, { baseline = [], root, receiptFor } = {}) {
       }
       if (!activeCheck) activeCheck = baselineRow.check
     }
+    const rowCriterionHash = baselineRow
+      ? criterionHash(baselineRow)
+      : criterionHash({ criterion, check: activeCheck, revision: 1 })
     if (status === "closed") {
       const mismatch =
         activeCheck &&
@@ -534,7 +719,7 @@ async function acceptanceFrom(text, { baseline = [], root, receiptFor } = {}) {
           )
         else {
           const receipt = receiptFor
-            ? await receiptFor(id, activeCheck, baselineRow)
+            ? await receiptFor(id, activeCheck, baselineRow, rowCriterionHash)
             : null
           if (!receipt)
             issues.push(
@@ -584,7 +769,7 @@ async function acceptanceFrom(text, { baseline = [], root, receiptFor } = {}) {
       check: activeCheck,
       evidence,
       changed: false,
-      criterionHash: baselineRow ? criterionHash(baselineRow) : null
+      criterionHash: rowCriterionHash
     })
   }
   if (!section) issues.push(`Add ${acceptanceHeading} to the task plan before completing`)
@@ -603,6 +788,7 @@ const snapshotAcceptance = (rows, root) =>
     return {
       id: row.id,
       criterion: normalize(row.criterion),
+      text: row.criterion.trim(),
       check,
       machine: Boolean(check && parseMachineCheckDeclaration(check, root)),
       revision,
@@ -618,7 +804,13 @@ const snapshotAcceptance = (rows, root) =>
     }
   })
 
-export async function readAcceptance(context, sessionID, { apply = false } = {}) {
+export async function readAcceptance(context, sessionID, options = {}) {
+  return acceptanceSerial(sessionID, () =>
+    acceptanceSnapshot(context, sessionID, options)
+  )
+}
+
+const acceptanceSnapshot = async (context, sessionID, { apply = false } = {}) => {
   const plan = await readPlan(context, sessionID)
   if (plan?.stage !== "implementation" || plan.completedAt) return null
 
@@ -626,16 +818,20 @@ export async function readAcceptance(context, sessionID, { apply = false } = {})
   let baseline =
     plan.acceptanceBaseline ??
     (plan.acceptanceIDs ?? []).map((id) => ({ id, criterion: "", check: null }))
-  const receiptFor = async (criterionID, check, baselineRow) => {
+  const receiptFor = async (criterionID, check, baselineRow, rowCriterionHash) => {
     const spec = parseMachineCheck(check, plan.root)
     if (!spec) return null
     const receipt = await context.storage.get(
       testReceiptKey(sessionID, plan.id, criterionID)
     )
     if (!receipt || receipt.checkHash !== spec.checkHash) return null
+    if (receipt.isolated === true && (receipt.ok !== true || receipt.stale === true))
+      return null
+    const expectedCriterionHash =
+      baselineRow?.criterionHash ?? rowCriterionHash
     if (
-      baselineRow?.criterionHash &&
-      receipt.criterionHash !== baselineRow.criterionHash
+      expectedCriterionHash &&
+      receipt.criterionHash !== expectedCriterionHash
     )
       return null
     try {
@@ -652,103 +848,162 @@ export async function readAcceptance(context, sessionID, { apply = false } = {})
     receiptFor
   })
   if (apply && acceptance.changed.length) {
-    const baselineAt = Number(plan.acceptanceBaselineAt ?? plan.updatedAt ?? 0)
     const steering = await context.storage.get(steeringKey(sessionID))
-    const steeringAt = Number(
-      typeof steering === "object" && steering ? steering.at : steering
-    ) || 0
-    const steeringText = normalize(
-      typeof steering === "object" && steering && typeof steering.text === "string"
-        ? steering.text
-        : ""
+    const recent = (Array.isArray(steering) ? steering : steering ? [steering] : [])
+      .map((entry) =>
+        typeof entry === "string"
+          ? { at: 0, text: entry }
+          : {
+              at: Number(entry?.at) || 0,
+              text: typeof entry?.text === "string" ? entry.text : "",
+              planID: entry?.planID,
+              rows: entry?.rows
+            }
+      )
+    const knownIDs = [...acceptance.ids.values()]
+    const approved = new Map(
+      baseline
+        .filter((row) => row.criterion)
+        .map((row) => [row.id.toLowerCase(), row])
     )
-    if (!(steeringAt > baselineAt)) {
-      for (const change of acceptance.changed)
-        acceptance.issues.push(
-          `${change.id} requirement change needs a new user message after the approved baseline`
+    const decisionFor = (change) => {
+      const key = change.id.toLowerCase()
+      const row = approved.get(key)
+      if (!row) return { decision: null, checkDecision: null, seen: false }
+      const binding = rowBinding(row)
+      let decision = null
+      let checkDecision = null
+      let seen = false
+      for (const entry of recent) {
+        if (entry.planID !== plan.id || !entry.rows) continue
+        if (entry.rows[key] !== binding) continue
+        seen = true
+        const found = steeringDecision(entry.text, change.id, knownIDs)
+        if (found) decision = found
+        const foundCheck = checkApprovalDecision(
+          entry.text,
+          change.id,
+          knownIDs
         )
-    } else {
-      const knownIDs = [...acceptance.ids.values()]
-      const unauthorized = acceptance.changed.filter(
-        (change) =>
-          !authorizesChange(
-            steeringText,
-            change.id,
-            normalize(change.criterion),
-            knownIDs
-          )
-      )
-      for (const change of unauthorized)
-        acceptance.issues.push(
-          `${change.id} requirement change needs an explicit new criterion in a user message after the approved baseline`
-        )
-      acceptance.changed = acceptance.changed.filter(
-        (change) => !unauthorized.includes(change)
-      )
-      if (acceptance.changed.length) {
-        const approved = new Map(
-          baseline
-            .filter((row) => row.criterion)
-            .map((row) => [row.id.toLowerCase(), row])
-        )
-        for (const change of acceptance.changed) {
-          const previous = approved.get(change.id.toLowerCase())
-          const activeCheck = change.check ?? previous?.check
-          const revision = Number(previous?.revision ?? 0) + 1
-          approved.set(change.id.toLowerCase(), {
-            id: change.id,
-            criterion: normalize(change.criterion),
-            check: activeCheck ?? null,
-            machine: Boolean(
-              activeCheck &&
-                parseMachineCheckDeclaration(activeCheck, plan.root)
-            ),
-            revision,
-            criterionHash: criterionHash({
-              criterion: change.criterion,
-              check: activeCheck,
-              revision
-            }),
-            evidence: null,
-            invalidatedEvidence:
-              change.evidence ?? previous?.evidence ?? previous?.invalidatedEvidence ?? null
-          })
-          const replacement = `- ${change.id} [not checked] ${change.criterion}${
-            activeCheck
-              ? ` | check: ${activeCheck.kind} ${activeCheck.anchor}${
-                  activeCheck.inputs?.length
-                    ? ` | inputs: ${activeCheck.inputs.join(", ")}`
-                    : ""
-                }`
-              : ""
-          }`
-          text = text.replace(change.rawLine, replacement)
-        }
-        await writePrivateText(plan.file, text)
-        baseline = [...approved.values()]
-        const updated = {
-          ...plan,
-          acceptanceBaseline: baseline,
-          acceptanceBaselineAt: Date.now(),
-          updatedAt: Date.now()
-        }
-        await context.storage.set(planKey(sessionID), updated)
-        await indexPlan(context, updated)
-        const changedIDs = new Set(acceptance.changed.map((change) => change.id))
-        acceptance = await acceptanceFrom(text, {
-          baseline,
-          root: plan.root,
-          receiptFor
-        })
-        acceptance.pending = acceptance.pending.map((problem) =>
-          changedIDs.has(problem.id)
-            ? {
-                ...problem,
-                reason: "requirement changed explicitly; run its check again"
-              }
-            : problem
-        )
+        if (foundCheck) checkDecision = foundCheck
       }
+      return { decision, checkDecision, seen }
+    }
+    const evaluated = acceptance.changed.map((change) => ({
+      change,
+      ...decisionFor(change)
+    }))
+    const checkChanged = (change) => {
+      const previous = approved.get(change.id.toLowerCase())?.check ?? null
+      const next = change.check ?? null
+      if (!next || !previous) return Boolean(next) !== Boolean(previous)
+      return !sameCheck(previous, next)
+    }
+    const authorized = ({ change, decision }) => {
+      if (decision?.kind !== "approve") return false
+      if (change.ambiguous)
+        return (
+          presentation(decision.text ?? "") === presentation(change.criterion)
+        )
+      return decision.criterion === normalize(change.criterion)
+    }
+    const checkAuthorized = ({ change, checkDecision }) =>
+      !checkChanged(change) ||
+      (checkDecision?.kind === "approve" &&
+        sameCheck(checkDecision.check, change.check))
+    const unauthorized = evaluated.filter((entry) => !authorized(entry))
+    for (const { change, seen } of unauthorized)
+      acceptance.issues.push(
+        seen
+          ? `${change.id} requirement change needs an explicit new criterion in a user message after the approved baseline`
+          : `${change.id} requirement change needs a new user message after the approved baseline`
+      )
+    const unauthorizedCheck = evaluated.filter(
+      (entry) =>
+        authorized(entry) &&
+        !checkAuthorized(entry)
+    )
+    for (const { change, checkDecision, seen } of unauthorizedCheck)
+      acceptance.issues.push(
+        checkDecision?.kind === "approve"
+          ? `${change.id} check change needs its own explicit approval matching ${checkApprovalHint(
+              change.id,
+              change.check
+            )} exactly`
+          : seen
+            ? `${change.id} check change needs its own explicit approval in a user message: ${checkApprovalHint(
+                change.id,
+                change.check
+              )}`
+            : `${change.id} check change needs a new user message with its own explicit approval: ${checkApprovalHint(
+                change.id,
+                change.check
+              )}`
+      )
+    acceptance.changed = evaluated
+      .filter(
+        (entry) => authorized(entry) && checkAuthorized(entry)
+      )
+      .map(({ change }) => change)
+    if (acceptance.changed.length) {
+      for (const change of acceptance.changed) {
+        const previous = approved.get(change.id.toLowerCase())
+        const activeCheck = change.check ?? previous?.check
+        const revision = Number(previous?.revision ?? 0) + 1
+        approved.set(change.id.toLowerCase(), {
+          id: change.id,
+          criterion: normalize(change.criterion),
+          text: change.criterion,
+          check: activeCheck ?? null,
+          machine: Boolean(
+            activeCheck &&
+              parseMachineCheckDeclaration(activeCheck, plan.root)
+          ),
+          revision,
+          criterionHash: criterionHash({
+            criterion: change.criterion,
+            check: activeCheck,
+            revision
+          }),
+          evidence: null,
+          invalidatedEvidence:
+            change.evidence ?? previous?.evidence ?? previous?.invalidatedEvidence ?? null
+        })
+        const replacement = `- ${change.id} [not checked] ${change.criterion}${
+          activeCheck
+            ? ` | check: ${activeCheck.kind} ${activeCheck.anchor}${
+                activeCheck.inputs?.length
+                  ? ` | inputs: ${activeCheck.inputs.join(", ")}`
+                  : ""
+              }`
+            : ""
+        }`
+        text = text.replace(change.rawLine, replacement)
+      }
+      await writePrivateText(plan.file, text)
+      baseline = [...approved.values()]
+      const updated = {
+        ...plan,
+        acceptanceBaseline: baseline,
+        acceptanceBaselineAt: Date.now(),
+        updatedAt: Date.now()
+      }
+      await context.storage.set(planKey(sessionID), updated)
+      await indexPlan(context, updated)
+      const changedIDs = new Set(acceptance.changed.map((change) => change.id))
+      acceptance = await acceptanceFrom(text, {
+        baseline,
+        root: plan.root,
+        receiptFor
+      })
+      acceptance.pending = acceptance.pending.map((problem) =>
+        changedIDs.has(problem.id)
+          ? {
+              ...problem,
+              reason: "requirement changed explicitly; run its check again"
+            }
+          : problem
+      )
     }
   }
   for (const id of plan.acceptanceIDs ?? []) {
@@ -762,10 +1017,52 @@ export async function completePlan(context, sessionID) {
   const plan = await readPlan(context, sessionID)
   if (!plan) return null
   if (plan.completedAt) return plan
-  const completed = { ...plan, completedAt: Date.now(), updatedAt: Date.now() }
-  await context.storage.set(planKey(sessionID), completed)
-  await indexPlan(context, completed)
-  return completed
+  return acceptanceSerial(sessionID, async () => {
+    const current = await readPlan(context, sessionID)
+    if (!current) return null
+    if (current.completedAt) return current
+    const revoked = await revokedApproval(context, sessionID, current)
+    if (revoked)
+      throw new Error(`${revoked} requirement changed explicitly; run its exact check again before reporting completion.`)
+    const completed = { ...current, completedAt: Date.now(), updatedAt: Date.now() }
+    await context.storage.set(planKey(sessionID), completed)
+    await indexPlan(context, completed)
+    return completed
+  })
+}
+
+const revokedApproval = async (context, sessionID, plan) => {
+  const baseline = plan.acceptanceBaseline ?? []
+  const changed = baseline.filter((row) => Number(row.revision ?? 1) > 1)
+  if (!changed.length) return null
+  const previous = await context.storage.get(steeringKey(sessionID))
+  const entries = (Array.isArray(previous) ? previous : previous ? [previous] : []).map(
+    (entry) =>
+      typeof entry === "string"
+        ? { at: 0, text: entry }
+        : {
+            at: Number(entry?.at) || 0,
+            text: typeof entry?.text === "string" ? entry.text : "",
+            planID: entry?.planID,
+            rows: entry?.rows
+          }
+  )
+  const ids = baseline.map((row) => row.id)
+  for (const row of changed) {
+    const key = row.id.toLowerCase()
+    const binding = rowBinding(row)
+    let decision = null
+    let seen = false
+    for (const entry of entries) {
+      if (entry.planID !== plan.id || !entry.rows) continue
+      if (entry.rows[key] !== binding) continue
+      seen = true
+      const found = steeringDecision(entry.text, row.id, ids)
+      if (found) decision = found
+    }
+    if (seen && decision?.kind === "refuse") return row.id
+  }
+  return null
 }
 
 export async function acceptanceStatus(context, sessionID) {
@@ -914,6 +1211,245 @@ export async function updatePlan(
   await context.storage.set(planKey(sessionID), updated)
   await indexPlan(context, updated)
   return updated
+}
+
+const planEditorCheck = (value, root) => {
+  const match = /^(test|source)\s+(.+)$/i.exec(String(value ?? "").trim())
+  if (!match) throw new Error("A declared check must start with test or source.")
+  const [declaration, inputsText] = match[2].split(" | inputs: ")
+  const check = { kind: match[1].toLowerCase(), anchor: declaration.trim() }
+  if (check.kind === "test" && !validateTestCheck(check.anchor))
+    throw new Error(
+      `Declared test check needs an exact scenario/command: ${check.anchor}`
+    )
+  if (check.kind === "source" && !validateSourceCheck(check.anchor))
+    throw new Error(
+      `Declared source check needs an exact file, symbol or range: ${check.anchor}`
+    )
+  if (inputsText) {
+    check.inputs = inputsText
+      .split(",")
+      .map((input) => input.trim())
+      .filter(Boolean)
+    if (
+      check.inputs.some(
+        (input) => !inside(root, path.resolve(root, input))
+      )
+    )
+      throw new Error("Declared test inputs must stay inside the project.")
+  }
+  return check
+}
+
+const planEditorEvidence = (value, root) => {
+  const match = /^(test|source)\s+(.+)$/i.exec(String(value ?? "").trim())
+  if (!match) throw new Error("Evidence must start with test or source.")
+  const parsed = splitEvidence(match[2])
+  const evidence = {
+    kind: match[1].toLowerCase(),
+    anchor: parsed.anchor,
+    result: parsed.result,
+    raw: `${match[1].toLowerCase()}: ${match[2].trim()}`
+  }
+  if (evidence.kind === "test" && !validateTestEvidence(evidence))
+    throw new Error("Test evidence must record a passing scenario and result.")
+  if (evidence.kind === "source" && !validateSourceEvidence(evidence, root))
+    throw new Error("Source evidence must reference the declared source and result.")
+  return evidence
+}
+
+const planEditorText = (text, changes, root) => {
+  const lines = sectionContent(text, acceptanceHeading)
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+  const rows = new Map()
+  for (const line of lines) {
+    const match = acceptanceRow.exec(line)
+    if (match) rows.set(match[1].toLowerCase(), {
+      id: match[1],
+      status: match[2],
+      detail: match[3]
+    })
+  }
+  const replacements = new Map()
+  for (const change of changes) {
+    const id = String(change.id).trim()
+    const key = id.toLowerCase()
+    const current = rows.get(key)
+    if (current) {
+      if (change.criterion !== undefined)
+        throw new Error(`${id} criterion text is immutable once declared.`)
+      if (change.check !== undefined)
+        throw new Error(`${id} declared check is immutable once declared.`)
+      const parsed = parseAcceptanceDetail(current.detail)
+      const status = change.status ?? current.status
+      if (!["not checked", "closed", "defect"].includes(status))
+        throw new Error(`Unsupported acceptance status: ${status}`)
+      const evidence =
+        change.evidence === undefined
+          ? parsed.evidence
+          : planEditorEvidence(change.evidence, root)
+      if (status === "closed" && !evidence)
+        throw new Error(`${id} cannot be closed without evidence.`)
+      if (
+        status === "closed" &&
+        parsed.check &&
+        evidence &&
+        (parsed.check.kind !== evidence.kind ||
+          normalizeAnchor(parsed.check.anchor) !== normalizeAnchor(evidence.anchor))
+      )
+        throw new Error(
+          `${id} evidence does not match its declared ${parsed.check.kind} check.`
+        )
+      const parts = current.detail.split(" | ")
+      const criterion = parts.shift().trim()
+      const kept = parts.filter((part) => !evidenceField.test(part.trim()))
+      const detail = [
+        criterion,
+        ...kept,
+        ...(evidence ? [evidence.raw] : [])
+      ].join(" | ")
+      replacements.set(key, `- ${current.id} [${status}] ${detail}`)
+      continue
+    }
+    if (change.status !== undefined && change.status !== "not checked")
+      throw new Error(`${id} is a future criterion; add it as not checked.`)
+    if (typeof change.criterion !== "string" || !change.criterion.trim())
+      throw new Error(`${id} needs a criterion.`)
+    if (change.evidence !== undefined)
+      throw new Error(
+        `${id} is a future criterion; record evidence after its check runs.`
+      )
+    const check = planEditorCheck(change.check, root)
+    const detail = `${change.criterion.trim()} | check: ${check.kind} ${check.anchor}${
+      check.inputs?.length ? ` | inputs: ${check.inputs.join(", ")}` : ""
+    }`
+    replacements.set(key, `- ${id} [not checked] ${detail}`)
+  }
+  const next = lines.map((line) => {
+    const match = acceptanceRow.exec(line)
+    return match ? replacements.get(match[1].toLowerCase()) ?? line : line
+  })
+  for (const [key, line] of replacements) {
+    const present = lines.some((value) => {
+      const match = acceptanceRow.exec(value)
+      return match && match[1].toLowerCase() === key
+    })
+    if (!present) next.push(line)
+  }
+  return replaceSection(text, acceptanceHeading, next.join("\n"))
+}
+
+export async function registerPlanEditor(context, delegation) {
+  await context.tool.transform((editor) => editor.add({
+    name: "plan_edit",
+    description: "Edit only the managed plan bound to this editor's parent: add future acceptance criteria or record evidence for an existing criterion. Criterion text and declared checks are immutable. Never edits code, another plan or an arbitrary path.",
+    input: {
+      type: "object",
+      properties: {
+        expectedRevision: { type: "string", minLength: 1 },
+        criteria: {
+          type: "array",
+          minItems: 1,
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string", minLength: 1 },
+              status: {
+                type: "string",
+                enum: ["not checked", "closed", "defect"]
+              },
+              criterion: { type: "string", minLength: 1 },
+              check: { type: "string", minLength: 1 },
+              evidence: { type: "string", minLength: 1 }
+            },
+            required: ["id"],
+            additionalProperties: false
+          }
+        }
+      },
+      required: ["criteria"],
+      additionalProperties: false
+    },
+    execute: async (input, invocation) => {
+      const keys = new Set(["expectedRevision", "criteria"])
+      if (Object.keys(input).some((key) => !keys.has(key)))
+        throw new Error("plan_edit accepts only expectedRevision and criteria.")
+      if (
+        !Array.isArray(input.criteria) ||
+        input.criteria.some((change) =>
+          Object.keys(change).some(
+            (key) =>
+              !["id", "status", "criterion", "check", "evidence"].includes(key)
+          )
+        )
+      )
+        throw new Error("plan_edit accepts only id, status, criterion, check and evidence.")
+      if (
+        input.criteria.some(
+          (change) =>
+            typeof change.id !== "string" ||
+            !/^[a-z0-9][a-z0-9.-]*$/i.test(change.id) ||
+            ["criterion", "check", "evidence"].some(
+              (key) =>
+                typeof change[key] === "string" && /[\r\n]/.test(change[key])
+            )
+        )
+      )
+        throw new Error("plan_edit rejects an invalid id or a multi-line field.")
+      const { expectedRevision, criteria } = input
+      const slot = delegation.editorSlot?.(invocation.sessionID)
+      if (!slot?.planFile)
+        throw new Error("Only the active plan editor child can edit its bound plan.")
+      return acceptanceSerial(slot.parentID, async () => {
+        const active = delegation.editorSlot?.(invocation.sessionID)
+        if (
+          !active ||
+          active.parentID !== slot.parentID ||
+          active.planID !== slot.planID ||
+          active.planFile !== slot.planFile
+        )
+          throw new Error("The plan editor binding is stale.")
+        const child = await context.session.get({ sessionID: invocation.sessionID })
+        if (
+          !child ||
+          child.parentID !== slot.parentID ||
+          child.agent !== planEditorAgent
+        )
+          throw new Error("The plan editor binding is stale.")
+        const plan = await readPlan(context, slot.parentID)
+        if (
+          !plan ||
+          plan.completedAt ||
+          plan.ownership !== "managed" ||
+          plan.id !== slot.planID ||
+          plan.file !== slot.planFile ||
+          plan.root !== slot.planRoot
+        )
+          throw new Error("The managed plan binding is stale.")
+        const text = await fs.readFile(plan.file, "utf8")
+        const revision = hash(text)
+        const expected =
+          expectedRevision === undefined ? slot.revision : expectedRevision
+        if (expected !== revision)
+          throw new Error("The managed plan changed since the expected revision.")
+        const next = planEditorText(text, criteria, plan.root)
+        const stillActive = delegation.editorSlot?.(invocation.sessionID)
+        if (!stillActive || stillActive.planID !== slot.planID)
+          throw new Error("The plan editor binding is stale.")
+        const current = await fs.readFile(plan.file, "utf8")
+        if (hash(current) !== revision)
+          throw new Error("The managed plan changed while the edit was prepared.")
+        await writePrivateText(plan.file, next)
+        const updated = { ...plan, updatedAt: Date.now() }
+        await context.storage.set(planKey(slot.parentID), updated)
+        await indexPlan(context, updated)
+        slot.revision = hash(next)
+        return { content: `Plan updated. Revision ${slot.revision}.` }
+      })
+    }
+  }))
 }
 
 const scanAll = async (context, prefix) => {

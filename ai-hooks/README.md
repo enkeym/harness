@@ -13,7 +13,7 @@ SessionStart/UserPromptSubmit вызывают `skill-context.mjs`: он пер�
 и sandbox управляются клиентом. Настройка интеграции: [OpenCode](../docs/opencode.md).
 Успешная установка не доказывает исполнение hooks.
 
-Проверка: node --test --test-concurrency=1 ai-hooks/test/test-*.mjs.
+Проверка: node --test --test-concurrency=8 ai-hooks/test/test-*.mjs.
 
 Шумная неинтерактивная команда: `bash ~/.ai-hooks/bin/brief-output.sh npm test`.
 При успехе выводятся последние 20 строк, при ошибке — первые 20 и последние 60.

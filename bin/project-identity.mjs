@@ -4,6 +4,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { good, warn, bad } from './report.mjs';
 import { resolveCommand } from './command-path.mjs';
+import { harnessEnvironmentFile } from '../opencode/harness-env.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
 const home = os.homedir();
@@ -213,7 +214,7 @@ if (!found.ragsave) {
 console.log('Playwright:');
 const envFileHasName = (name) => {
   try {
-    return fs.readFileSync(path.join(home, '.config/harness/env'), 'utf8')
+    return fs.readFileSync(harnessEnvironmentFile(), 'utf8')
       .split(/\r?\n/)
       .some((l) => l.trim() === name || l.trim().startsWith(`${name}=`) || l.trim().startsWith(`export ${name}=`));
   } catch {

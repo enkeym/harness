@@ -130,7 +130,8 @@ instructions.
 
 ## Removal
 
-Delete `skills/gantus/` (including this file, `reference/`, `scripts/`,
-`test/` and `.env.example`) and remove the installed `gantus` skill link. Then
-remove the optional Gantus paragraphs in `skills/git-flow/reference/mr.md` and
-`skills/review/SKILL.md`. No runtime or OpenCode configuration is involved.
+Delete `skills/gantus/` (including this file, `reference/`, `scripts/` and
+`test/`) and remove the installed `gantus` skill link. The shared example stays
+in `docs/opencode.md`. Then remove the optional Gantus paragraphs in
+`skills/git-flow/reference/mr.md` and `skills/review/SKILL.md`. No runtime or
+OpenCode configuration is involved.

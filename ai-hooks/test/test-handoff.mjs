@@ -364,17 +364,28 @@ test("Handoff reports when same-session compaction is unavailable", async (t) =>
 
 test("Handoff UI shows progress without navigating to another session", async () => {
   const { default: plugin } = await import("../../opencode/tui.js")
-  let listener
+  const listeners = new Map()
   const current = { type: "session", sessionID: "source" }
   const notifications = []
   const routes = []
   const cleanup = await plugin.setup({
-    client: { rpc: () => ({ events: { on: (name, callback) => { listener = callback; return () => { listener = undefined } } } }) },
+    client: {
+      rpc: (module) => ({
+        events: {
+          on: (name, callback) => {
+            const key = `${module.id}:${name}`
+            listeners.set(key, callback)
+            return () => listeners.delete(key)
+          }
+        }
+      })
+    },
     ui: {
       toast: { show: (value) => notifications.push(value) },
       router: { current: () => current, navigate: (value) => routes.push(value) }
     }
   })
+  const listener = (value) => listeners.get("harness.handoff:changed")(value)
   listener({ data: { sessionID: "source", status: "preparing", message: "Preparing Handoff" } })
   assert.equal(notifications[0].message, "Preparing Handoff")
   listener({ data: { sessionID: "source", status: "ready", message: "Ready" } })
@@ -382,7 +393,41 @@ test("Handoff UI shows progress without navigating to another session", async ()
   listener({ data: { sessionID: "source", status: "ready", targetID: "target", message: "Ready" } })
   assert.deepEqual(routes, [{ type: "session", sessionID: "target" }])
   cleanup()
-  assert.equal(listener, undefined)
+  assert.equal(listeners.has("harness.handoff:changed"), false)
+})
+
+test("Harness warnings reach the toast without touching Handoff state", async () => {
+  const { default: plugin } = await import("../../opencode/tui.js")
+  const listeners = new Map()
+  const notifications = []
+  const routes = []
+  const cleanup = await plugin.setup({
+    client: {
+      rpc: (module) => ({
+        events: {
+          on: (name, callback) => {
+            const key = `${module.id}:${name}`
+            listeners.set(key, callback)
+            return () => listeners.delete(key)
+          }
+        }
+      })
+    },
+    ui: {
+      toast: { show: (value) => notifications.push(value) },
+      router: { current: () => ({ type: "session", sessionID: "source" }), navigate: (value) => routes.push(value) }
+    }
+  })
+  listeners.get("harness.notify:warning")({
+    data: { title: "Дневной бюджет DeepSeek", message: "Лимит достигнут" }
+  })
+  assert.deepEqual(notifications, [
+    { title: "Дневной бюджет DeepSeek", message: "Лимит достигнут", variant: "warning" }
+  ])
+  assert.deepEqual(routes, [])
+  assert.equal(listeners.has("harness.notify:warning"), true)
+  cleanup()
+  assert.equal(listeners.has("harness.notify:warning"), false)
 })
 
 test("finishCompaction releases a completed request", async (t) => {

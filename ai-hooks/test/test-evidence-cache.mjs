@@ -9,7 +9,7 @@ import { adoptPlan, createPlan, planIndexKey, planKey } from "../../opencode/pla
 import { observationAPI } from "../../opencode/observations.mjs"
 import { cachePolicy } from "../../opencode/cache-policy.mjs"
 
-async function fixture(t) {
+async function fixture(t, runWithoutBackground) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "harness-evidence-cache-"))
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }))
   const source = "first\nsecond\nthird\n"
@@ -37,7 +37,7 @@ async function fixture(t) {
       context: async () => [{ type: "assistant", content: [{ type: "tool", name: "execute", state: { status: "completed", content: [{ type: "text", text: JSON.stringify({ source: text }) }] } }] }]
     }
   }
-  const memory = await registerContextCache(context)
+  const memory = await registerContextCache(context, runWithoutBackground)
   const run = (args, sessionID = "source") => execute(args, { sessionID })
   const save = () => run({ action: "save", sources: [{ file: "source.mjs", lines: "2-3" }] })
   const scan = async ({ prefix = "", limit = 100, after } = {}) => {
@@ -49,6 +49,22 @@ async function fixture(t) {
   }
   return { directory, context, hooks, memory, run, save, scan, stored, writes }
 }
+
+test("acceptance cannot finalize or delete evidence while a child is outstanding", async t => {
+  let running = true
+  const f = await fixture(t, (id, run) => {
+    if (id === "source" && running) throw new Error("outstanding subagent reports")
+    return run()
+  })
+  await f.save()
+
+  await assert.rejects(f.run({ action: "complete" }), /outstanding subagent reports/)
+  assert.ok(f.stored.has(contextCacheKey("source")))
+
+  running = false
+  await f.run({ action: "complete" })
+  assert.equal(f.stored.has(contextCacheKey("source")), false)
+})
 
 test("context cache survives a transfer and restores only selected unchanged evidence", async t => {
   const f = await fixture(t)
@@ -223,6 +239,12 @@ test("context cache completes through the native storage removal API and can be 
     remove: async key => stored.delete(key)
   }
   await f.save()
+  const secondary = await createPlan(f.context, {
+    sessionID: "other",
+    directory: f.directory,
+    objective: "Keep the unrelated task cache available",
+    stage: "implementation"
+  })
   await f.run(
     { action: "save", sources: [{ file: "source.mjs", lines: "2" }] },
     "other"
@@ -249,9 +271,12 @@ test("context cache completes through the native storage removal API and can be 
   assert.match(second.content, /Task acceptance completed for/)
   assert.equal(stored.has(contextCacheKey("source")), false)
   assert.match((await f.run({ action: "restore" })).content, /No saved/)
-  assert.match(
-    (await f.run({ action: "restore" }, "other")).content,
-    /Cached ranges: source.mjs:2-2/
+  const otherRestore = await f.run({ action: "restore" }, "other")
+  assert.match(otherRestore.content, /Cached ranges: source.mjs:2-2/)
+  assert.ok(
+    otherRestore.content.includes(
+      `Task plan: ${path.relative(f.directory, secondary.file)}`
+    )
   )
   assert.ok(fs.existsSync(path.join(plans, "user-plan.md")))
 })
@@ -702,6 +727,39 @@ test("expired managed plans and caches of a closed session are removed", async t
   assert.equal(f.stored.has(contextCacheKey("source")), false)
   assert.equal(f.stored.has(planKey("source")), false)
   assert.equal(f.stored.has(planIndexKey(plan.id)), false)
+})
+
+test("startup pruning keeps setup registered when a managed plan session is missing", async t => {
+  const f = await fixture(t)
+  await f.save()
+  const plan = await createPlan(f.context, {
+    sessionID: "source",
+    directory: f.directory,
+    objective: "Preserve the historical plan",
+    stage: "implementation"
+  })
+  const binding = f.stored.get(planIndexKey(plan.id))
+  f.stored.set(planIndexKey(plan.id), { ...binding, sessionID: "ses_missing" })
+  f.stored.delete(planKey("source"))
+  const old = new Date(Date.now() - cachePolicy.taskContextMs - 1000)
+  fs.utimesSync(plan.file, old, old)
+  f.context.session.get = async ({ sessionID }) => {
+    if (sessionID === "ses_missing")
+      throw Object.assign(new Error("Session not found"), {
+        _tag: "Session.NotFoundError",
+        name: "Session.NotFoundError",
+        sessionID
+      })
+    return { id: sessionID }
+  }
+  f.context.storage.scan = f.scan
+
+  const memory = await registerContextCache(f.context)
+
+  assert.equal(typeof memory.prepare, "function")
+  assert.equal(f.hooks.has("context"), true, "setup reaches its hook registration")
+  assert.equal(fs.existsSync(plan.file), true, "cleanup must not delete the historical plan")
+  assert.ok(f.stored.has(planIndexKey(plan.id)))
 })
 
 test("active context cache refreshes its idle window and a missing file clears its binding", async t => {

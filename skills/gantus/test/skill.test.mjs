@@ -36,7 +36,8 @@ test('the skill declares one catalog id and a single-line description', () => {
 test('commands, variables, disable and removal are documented', () => {
   const skillText = read('SKILL.md');
   const reference = read('reference/workflow.md');
-  const example = read('.env.example');
+  const example = fs.readFileSync(path.join(root, 'docs/opencode.md'), 'utf8');
+  assert.equal(fs.existsSync(path.join(skill, '.env.example')), false);
   for (const command of ['get', 'preflight', 'review-lookup', 'create', 'start', 'edit', 'comment', 'move', 'sync', 'review-merge', 'post-merge', 'review-ready', 'rename-branch']) {
     assert.match(reference, new RegExp(`\\b${command}\\b`));
   }

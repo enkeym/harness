@@ -8,7 +8,7 @@ import { recordLifecycle } from "./lifecycle-metrics.mjs"
 const registry = (name) =>
   (globalThis[Symbol.for(`harness.brief.${name}`)] ??= new Set())
 
-export async function registerBrief(context, handoff, policy = readBriefPolicy("opencode")) {
+export async function registerBrief(context, handoff, policy = readBriefPolicy("opencode"), runWithoutBackground = (_, run) => run()) {
   if (!policy.enabled) return { settle: async () => {} }
   const queueing = registry("queueing")
   const settling = registry("settling")
@@ -24,7 +24,7 @@ export async function registerBrief(context, handoff, policy = readBriefPolicy("
       required: ["stage", "handoff"],
       additionalProperties: false
     },
-    execute: async ({ stage, handoff: summary }, invocation) => {
+    execute: async ({ stage, handoff: summary }, invocation) => runWithoutBackground(invocation.sessionID, async () => {
       const sessionID = invocation.sessionID
       if (queueing.has(sessionID)) throw new Error("Brief transfer already being queued")
       queueing.add(sessionID)
@@ -41,7 +41,7 @@ export async function registerBrief(context, handoff, policy = readBriefPolicy("
         if (typeof summary !== "string" || !summary.trim() || summary.length > 6000) throw new Error("Expected a compact Handoff")
         if (hasRawConfiguration(summary)) throw new Error("Handoff contains raw configuration content")
         const source = await context.session.get({ sessionID })
-        const originalModel = stage === "plan" ? source.model : current.originalModel
+        const originalModel = source.model ?? current?.originalModel
         const next = stage === "plan" ? "planning" : "implementation"
         const plan = stage === "plan"
           ? await createPlan(context, { sessionID, directory: source.location.directory, objective: summary, stage: next })
@@ -63,7 +63,7 @@ export async function registerBrief(context, handoff, policy = readBriefPolicy("
       } finally {
         queueing.delete(sessionID)
       }
-    }
+    })
   }))
   await context.session.hook("prompt", async event => {
     if (!/^Task plan: /.test(event.prompt?.text ?? ""))
@@ -121,14 +121,14 @@ export async function registerBrief(context, handoff, policy = readBriefPolicy("
   }
   return {
     async settle(sessionID, succeeded) {
-      if (settling.has(sessionID)) return
+      if (settling.has(sessionID)) return false
       settling.add(sessionID)
       try {
         const state = await context.storage.get(`brief:${sessionID}`)
-        if (!state?.pending || state.submitted) return
+        if (!state?.pending || state.submitted) return false
         if (!succeeded) {
           await context.storage.set(`brief:${sessionID}`, { ...state, pending: undefined })
-          return
+          return false
         }
         const isCurrent = async () => (await context.storage.get(`brief:${sessionID}`))?.pending?.id === state.pending.id
         const handoffStarted = Date.now()
@@ -142,7 +142,7 @@ export async function registerBrief(context, handoff, policy = readBriefPolicy("
           { sessionID, stage: "settle-handoff", durationMs: Date.now() - handoffStarted, delivered: Boolean(delivered) },
           { directory: context.location?.directory }
         )
-        if (!delivered || !await isCurrent()) return
+        if (!delivered || !await isCurrent()) return false
         const { pending, submitted, ...rest } = state
         await context.storage.set(`brief:${sessionID}`, { ...rest, ...pending.brief })
         try {
@@ -161,7 +161,9 @@ export async function registerBrief(context, handoff, policy = readBriefPolicy("
               { sessionID, stage: "resumed-prompt", durationMs: Date.now() - promptStarted },
               { directory: context.location?.directory }
             )
+            return true
           }
+          return false
         } catch (error) {
           await context.storage.set(`brief:${sessionID}`, state)
           throw error

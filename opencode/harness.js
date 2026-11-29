@@ -14,14 +14,23 @@ import {
 import { readInstructions } from "./instructions.mjs"
 import { deduplicateContext } from "./context-cache.mjs"
 import { registerHandoff } from "./handoff.mjs"
+import { registerCompactionRouting } from "./compaction-routing.mjs"
+import notifyRpc from "./notify-rpc.mjs"
 import { finishCompaction } from "./session-compaction.mjs"
 import { registerBrief } from "./brief.mjs"
 import { registerContextCache } from "./evidence-cache.mjs"
-import { acceptanceStatus } from "./plan-store.mjs"
+import { acceptanceStatus, registerPlanEditor } from "./plan-store.mjs"
 import { registerLoopGuard } from "./loop-guard.mjs"
 import { registerQuestionGuard } from "./question-guard.mjs"
+import {
+  clearPlanReadiness,
+  createPlanResumeNotifier,
+  registerPlanReadiness
+} from "./plan-readiness.mjs"
 import { registerEmptyResponseGuard } from "./empty-response.mjs"
 import { registerFirstResponse } from "./first-response.mjs"
+import { boundSubagentReports, registerDelegation } from "./delegation.mjs"
+import { registerIsolatedCheck } from "./isolated-check.mjs"
 import { collectObservations, observationAPI } from "./observations.mjs"
 import {
   refreshCostReport,
@@ -37,6 +46,8 @@ import {
 import { deepseekModels } from "./model-routing.mjs"
 import { isPeakAt, deepseekTokenRates } from "./cost-policy.mjs"
 
+export { createPlanResumeNotifier }
+
 export function createAcceptanceNotifier(notify) {
   const seen = new Set()
   return async (context, sessionID) => {
@@ -50,6 +61,23 @@ export function createAcceptanceNotifier(notify) {
   }
 }
 
+export const LONG_SESSION_NOTICE =
+  "Контекст сессии растёт; запустите /handoff вручную, когда закончите текущий шаг."
+
+export function createLongSessionNotifier(synthetic) {
+  const seen = new Set()
+  return async (sessionID) => {
+    if (seen.has(sessionID)) return false
+    await synthetic({
+      sessionID,
+      text: LONG_SESSION_NOTICE,
+      resume: false
+    })
+    seen.add(sessionID)
+    return true
+  }
+}
+
 export async function handleSuccessfulTurn({
   context,
   sessionID,
@@ -57,23 +85,48 @@ export async function handleSuccessfulTurn({
   questionGuard,
   emptyResponseGuard,
   acceptanceNotifier,
-  settle
+  verificationBlocker,
+  settle,
+  planResume
 }) {
+  let injected = false
   try {
-    await questionGuard.check(sessionID, source)
+    injected = Boolean(await questionGuard.check(sessionID, source)) || injected
   } catch (error) {
     process.stderr.write(`Harness question guard failed: ${error.message}\n`)
   }
   try {
-    await emptyResponseGuard.check(sessionID, source)
+    injected = Boolean(await emptyResponseGuard.check(sessionID, source)) || injected
   } catch (error) {
     process.stderr.write(`Harness empty response guard failed: ${error.message}\n`)
   }
-  await settle()
+  injected = Boolean(await settle()) || injected
   try {
     await acceptanceNotifier(context, sessionID)
   } catch (error) {
     process.stderr.write(`Harness acceptance notice failed: ${error.message}\n`)
+  }
+  if (verificationBlocker) {
+    try {
+      if (
+        await verificationBlocker({
+          context,
+          sessionID,
+          source,
+          injected,
+          synthetic: input => context.session.synthetic(input)
+        })
+      )
+        return
+    } catch (error) {
+      process.stderr.write(`Harness required check failed: ${error.message}\n`)
+    }
+  }
+  if (!planResume) return
+  try {
+    await planResume({ context, sessionID, source, injected })
+  } catch (error) {
+    process.stderr.write(`Harness plan resume failed: ${error.message}\n`)
   }
 }
 
@@ -110,16 +163,16 @@ export default {
       }
     }
     sync(true)
+    const notifications = await context.rpc.register(notifyRpc, {})
     let budgetDate = null
     const budgetReached = () =>
       budgetDate !== null && budgetDate === localDate(Date.now())
-    const notify = (title, message) => {
-      const pending = context.client.tui?.showToast?.({
-        body: { title, message, variant: "warning", duration: 12000 }
-      })
-      pending?.catch?.(() => {})
-    }
+    const notify = (title, message) =>
+      notifications.events.emit("warning", { title, message })
     const acceptanceNotifier = createAcceptanceNotifier(notify)
+    const longSessionNotifier = createLongSessionNotifier((input) =>
+      context.session.synthetic(input)
+    )
     await context.model.transform((editor) => {
       for (const model of editor.list()) {
         if (model.limit.context <= 0) continue
@@ -158,7 +211,7 @@ export default {
       budgetDate = date
       notify(
         "Дневной бюджет DeepSeek",
-        `Достигнут дневной лимит ${defaultCostConfig.dailyNativeUSD} USD; Pro отключён до конца суток, сессия переведена на Flash.`
+        `Достигнут дневной лимит ${defaultCostConfig.dailyNativeUSD} USD; Pro отключён до конца суток.`
       )
       try {
         await context.model.reload()
@@ -167,19 +220,9 @@ export default {
           `Harness model budget reload failed: ${error.message}\n`
         )
       }
-      if (sessionID)
-        try {
-          await context.session.switchModel({
-            sessionID,
-            model: deepseekModels.flash
-          })
-        } catch (error) {
-          process.stderr.write(
-            `Harness model downgrade failed: ${error.message}\n`
-          )
-        }
     }
     const enqueueObservation = serialByKey()
+    const finishTurn = serialByKey()
     const collectEvidence = async (sessionID, target, stats, started, cancelled) => {
       try {
         await refreshBudgetDay()
@@ -294,10 +337,19 @@ export default {
           return []
         }
       })
-    const contextCache = await registerContextCache(context)
+    await registerCompactionRouting(context)
+    const delegation = await registerDelegation(context)
+    await registerIsolatedCheck(context, delegation)
+    await registerPlanReadiness(context)
+    const planResume = createPlanResumeNotifier({
+      synthetic: input => context.session.synthetic(input),
+      hasBackground: delegation.hasBackground
+    })
+    await registerPlanEditor(context, delegation)
+    const contextCache = await registerContextCache(context, delegation.runWithoutBackground)
     const loopGuard = await registerLoopGuard(context, contextCache)
     const handoff = await registerHandoff(context, observe)
-    const brief = await registerBrief(context, handoff)
+    const brief = await registerBrief(context, handoff, undefined, delegation.runWithoutBackground)
     const questionGuard = await registerQuestionGuard(context)
     const emptyResponseGuard = await registerEmptyResponseGuard(context)
     await registerFirstResponse(context, directory)
@@ -356,6 +408,7 @@ export default {
       event.messages = (event.messages ?? []).filter(
         (message) => !isHarnessInstructions(message)
       )
+      event.messages = boundSubagentReports(event.messages)
       sanitizeMessageTexts(event.messages)
       event.messages.unshift(harnessInstructions(event.sessionID))
       event.messages.push({
@@ -364,6 +417,10 @@ export default {
       })
     })
     const abort = new AbortController()
+    const reports = await context.event.subscribe({
+      signal: abort.signal,
+      types: ["session.inbox.enqueued", "experimental.job.updated"]
+    })
     const events = await context.event.subscribe({
       signal: abort.signal,
       types: [
@@ -375,6 +432,110 @@ export default {
         "session.compaction.failed"
       ]
     })
+    const handleTurnEnd = async (event) => {
+      const sessionID = event.data.sessionID
+      delegation.finishTurn(sessionID, event.type)
+      void recordLifecycle(
+        { sessionID, stage: "turn-finished", type: event.type },
+        { directory }
+      )
+      loopGuard.finishTurn(sessionID)
+      const source = await context.session
+        .get({ sessionID })
+        .catch(() => undefined)
+      const owner = source?.location.directory
+      sync(false, owner ?? directory)
+      const waitMs = observationWaitMs()
+      const observed = await awaitBounded(
+        observe(sessionID, owner ?? directory),
+        waitMs,
+        () => {
+          void recordLifecycle(
+            { sessionID, stage: "observe-deferred", waitedMs: waitMs },
+            { directory: owner ?? directory }
+          )
+          return null
+        }
+      )
+      const warnings = observed ?? []
+      if (
+        warnings.some(
+          (warning) =>
+            warning.code === "long-session" &&
+            warning.sessionID === sessionID
+        )
+      )
+        try {
+          await longSessionNotifier(sessionID)
+        } catch (error) {
+          process.stderr.write(
+            `Harness long-session notice failed: ${error.message}\n`
+          )
+        }
+      const settleTurn = async () => {
+        const settleStarted = Date.now()
+        try {
+          const settled = await brief.settle(
+            sessionID,
+            event.type === "session.execution.succeeded"
+          )
+          void recordLifecycle(
+            {
+              sessionID,
+              stage: "settle",
+              durationMs: Date.now() - settleStarted
+            },
+            { directory }
+          )
+          return settled === true
+        } catch (error) {
+          void recordLifecycle(
+            {
+              sessionID,
+              stage: "settle",
+              durationMs: Date.now() - settleStarted,
+              ok: false,
+              error: error.name
+            },
+            { directory }
+          )
+          process.stderr.write(
+            `Harness brief transfer failed: ${error.message}\n`
+          )
+          return false
+        }
+      }
+      if (event.type === "session.execution.succeeded")
+        await handleSuccessfulTurn({
+          context,
+          sessionID,
+          source,
+          questionGuard,
+          emptyResponseGuard,
+          acceptanceNotifier: delegation.hasBackground(sessionID) ? () => false : acceptanceNotifier,
+          verificationBlocker: delegation.verificationBlocker,
+          settle: settleTurn,
+          planResume
+        })
+      else {
+        try {
+          await clearPlanReadiness(context, sessionID)
+        } catch (error) {
+          process.stderr.write(
+            `Harness plan readiness cleanup failed: ${error.message}\n`
+          )
+        }
+        await settleTurn()
+      }
+      try {
+        await contextCache.prune()
+      } catch (error) {
+        process.stderr.write(
+          `Harness context cache cleanup failed: ${error.message}\n`
+        )
+      }
+    }
+
     const consume = async () => {
       for await (const event of events) {
         if (!claim(event)) continue
@@ -411,22 +572,6 @@ export default {
               "DeepSeek Pro",
               `Pro дороже Flash: вход ×${Math.round(pro.input / flash.input)}, выход ×${Math.round(pro.output / flash.output)}, чтение кеша ×${Math.round(pro.cacheRead / flash.cacheRead)}${peakNote}. Автоматические маршруты harness используют Flash, Pro — ручной выбор.`
             )
-            if (agent === "build" && sessionID) {
-              notify(
-                "build на Pro",
-                "build на Pro стоит ×4.5 за токен; harness переключает эту сессию на Flash."
-              )
-              try {
-                await context.session.switchModel({
-                  sessionID,
-                  model: deepseekModels.flash
-                })
-              } catch (error) {
-                process.stderr.write(
-                  `Harness build downgrade failed: ${error.message}\n`
-                )
-              }
-            }
           } else {
             if (peak)
               notify(
@@ -453,92 +598,25 @@ export default {
         }
         if (event.type.startsWith("session.execution.")) {
           const sessionID = event.data.sessionID
-          void recordLifecycle(
-            { sessionID, stage: "turn-finished", type: event.type },
-            { directory }
-          )
-          loopGuard.finishTurn(sessionID)
-          const source = await context.session
-            .get({ sessionID })
-            .catch(() => undefined)
-          const owner = source?.location.directory
-          sync(false, owner ?? directory)
-          const waitMs = observationWaitMs()
-          const observed = await awaitBounded(
-            observe(sessionID, owner ?? directory),
-            waitMs,
-            () => {
-              void recordLifecycle(
-                { sessionID, stage: "observe-deferred", waitedMs: waitMs },
-                { directory: owner ?? directory }
-              )
-              return null
-            }
-          )
-          const warnings = observed ?? []
-          if (
-            warnings.some(
-              (warning) =>
-                warning.code === "long-session" &&
-                warning.sessionID === sessionID
-            )
-          )
-            notify(
-              "Длинная сессия",
-              "Контекст сессии растёт; запустите /handoff вручную, когда закончите текущий шаг."
-            )
-          const settleTurn = async () => {
-            const settleStarted = Date.now()
-            try {
-              await brief.settle(
-                sessionID,
-                event.type === "session.execution.succeeded"
-              )
-              void recordLifecycle(
-                {
-                  sessionID,
-                  stage: "settle",
-                  durationMs: Date.now() - settleStarted
-                },
-                { directory }
-              )
-            } catch (error) {
-              void recordLifecycle(
-                {
-                  sessionID,
-                  stage: "settle",
-                  durationMs: Date.now() - settleStarted,
-                  ok: false,
-                  error: error.name
-                },
-                { directory }
-              )
+          void finishTurn(sessionID, () => handleTurnEnd(event)).catch((error) => {
+            if (!abort.signal.aborted)
               process.stderr.write(
-                `Harness brief transfer failed: ${error.message}\n`
+                `Harness session event handling failed: ${error.message}\n`
               )
-            }
-          }
-          if (event.type === "session.execution.succeeded")
-            await handleSuccessfulTurn({
-              context,
-              sessionID,
-              source,
-              questionGuard,
-              emptyResponseGuard,
-              acceptanceNotifier,
-              settle: settleTurn
-            })
-          else await settleTurn()
-          try {
-            await contextCache.prune()
-          } catch (error) {
-            process.stderr.write(
-              `Harness context cache cleanup failed: ${error.message}\n`
-            )
-          }
+          })
         }
       }
     }
+    const consumeReports = async () => {
+      for await (const { type, data, created } of reports) {
+        if (type === "experimental.job.updated") delegation.observeJob(data.info)
+        else if (data.item?.type === "synthetic") delegation.observeReport(data.sessionID, data.item.payload, created)
+      }
+    }
+    consumeReports().catch(error => {
+      if (!abort.signal.aborted)
+        process.stderr.write(`Harness subagent report stream failed: ${error.message}\n`)
+    })
     consume().catch((error) => {
       if (!abort.signal.aborted)
         process.stderr.write(
@@ -546,7 +624,7 @@ export default {
         )
     })
     await context.session.hook("context", (event) => {
-      event.messages = deduplicateContext(event.messages)
+      event.messages = boundSubagentReports(deduplicateContext(event.messages))
       for (let i = event.system.length - 1; i >= 0; i--) {
         const text = event.system[i].text
         if (
@@ -571,6 +649,7 @@ export default {
     })
     return async () => {
       abort.abort()
+      await finishTurn.drain()
       await enqueueObservation.drain()
     }
   }

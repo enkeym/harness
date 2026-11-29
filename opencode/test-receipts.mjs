@@ -94,7 +94,7 @@ const nodeTestCommand = (tokens) => {
   if (testName.startsWith("^")) testName = testName.slice(1)
   if (testName.endsWith("$")) testName = testName.slice(0, -1)
   if (!testName || regexMeta.test(testName)) return null
-  return { file, testName }
+  return { file, testName, pattern }
 }
 
 export function parseMachineCheckDeclaration(check, root) {
@@ -132,6 +132,7 @@ export function parseMachineCheckDeclaration(check, root) {
   return {
     file: path.relative(root, file),
     testName: command.testName,
+    pattern: command.pattern,
     inputs: resolved,
     checkHash: hash(
       JSON.stringify({ kind: check.kind, anchor: check.anchor, inputs: resolved })
@@ -149,6 +150,19 @@ export function parseMachineCheck(check, root) {
     return null
   }
   return definition
+}
+
+export function parseTestCommand(command, root) {
+  let parsed
+  try {
+    parsed = nodeTestCommand(splitCommand(command))
+  } catch {
+    return null
+  }
+  if (!parsed) return null
+  const file = path.resolve(root, parsed.file)
+  if (!inside(root, file)) return null
+  return { ...parsed, file: path.relative(root, file) }
 }
 
 export function commandRunsMachineCheck(command, spec, root) {

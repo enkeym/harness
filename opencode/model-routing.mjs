@@ -76,11 +76,11 @@ export function configureModelRouting(config) {
     if (config.agents) delete config.agents[name]
     if (config.commands) delete config.commands[name]
   }
-  const inherited = ["build", "plan", "general", "explore", "ask", "title", "summary"]
+  const inherited = ["build", "orchestrator", "plan", "general", "explore", "ask", "title", "summary"]
   for (const name of inherited) {
     const agent = config.agents?.[name]
     if (agent && bundledModelID(agent.model)) delete agent.model
   }
   const compaction = config.agents?.compaction
-  if (compaction) compaction.model = `${executorModelReference}#low`
+  if (compaction) compaction.model = executorModelReference
 }

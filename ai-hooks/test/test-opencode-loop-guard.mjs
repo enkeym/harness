@@ -99,12 +99,234 @@ async function fixture(
   }
 }
 
+const nativeRead = (path, offset, lines) => ({
+  content: [
+    {
+      type: "text",
+      text: [
+        `Read file ${path}, lines ${offset}-${offset + lines.length - 1}`,
+        ...lines.map((line, index) => `${offset + index}: ${line}`)
+      ].join("\n")
+    }
+  ]
+})
+
 test("the guard leaves read-digest substitution to the MCP proxy", async t => {
   const f = await fixture(t)
+  const before = f.toolHooks.get("execute.before")
+  assert.equal(typeof before, "function")
   assert.equal(
-    f.toolHooks.has("execute.before"),
-    false,
-    "the proxy owns the read identity and the digest injection"
+    await before({ tool: "read", sessionID: "session", agent: "build", id: "read-1", input: { file: "source.mjs" } }),
+    undefined,
+    "a read keeps its identity and digest with the proxy"
+  )
+})
+
+test("a repeated bounded read of an unchanged file is refused before execution", async t => {
+  const f = await fixture(t)
+  const before = f.toolHooks.get("execute.before")
+  const file = path.join(f.directory, "source.mjs")
+  fs.writeFileSync(file, "line one\n")
+  const input = { path: "source.mjs", offset: 1, limit: 20 }
+  const call = (id) =>
+    before({ tool: "read", sessionID: "session", agent: "build", id, input })
+
+  await call("read-1")
+  await f.after(
+    "read",
+    input,
+    nativeRead("source.mjs", 1, ["line one"]),
+    "session",
+    "completed",
+    "read-1"
+  )
+  await assert.rejects(call("read-2"), /already ran as tool call read-1/)
+
+  fs.writeFileSync(file, "line one changed\n")
+  assert.equal(await call("read-3"), undefined, "a changed file may be read again")
+
+  await f.after(
+    "read",
+    input,
+    nativeRead("source.mjs", 1, ["line one changed"]),
+    "session",
+    "completed",
+    "read-3"
+  )
+  await assert.rejects(call("read-4"), /already ran as tool call read-3/)
+  await f.sessionHooks.get("compaction")({ sessionID: "session", system: [] })
+  assert.equal(await call("read-5"), undefined, "compaction drops the retained result")
+
+  const failed = { path: "other.mjs", offset: 1, limit: 5 }
+  fs.writeFileSync(path.join(f.directory, "other.mjs"), "body\n")
+  const failedCall = (id) =>
+    before({ tool: "read", sessionID: "session", agent: "build", id, input: failed })
+  await failedCall("read-6")
+  await f.after("read", failed, { content: [] }, "session", "error", "read-6")
+  assert.equal(await failedCall("read-7"), undefined, "a failed read is never proof")
+
+  const alias = { path: "other.mjs", offset: 1, limit: 5, filePath: "other.mjs" }
+  const aliasCall = (id) =>
+    before({ tool: "read", sessionID: "session", agent: "build", id, input: alias })
+  assert.equal(await aliasCall("read-8"), undefined)
+  assert.equal(await aliasCall("read-9"), undefined, "malformed input is not retained")
+
+  const partial = { path: "partial.mjs", offset: 1, limit: 20 }
+  fs.writeFileSync(path.join(f.directory, "partial.mjs"), "first line\nsecond line\n")
+  const partialCall = (id) =>
+    before({ tool: "read", sessionID: "session", agent: "build", id, input: partial })
+  await partialCall("read-10")
+  await f.after(
+    "read",
+    partial,
+    nativeRead("partial.mjs", 1, ["first line"]),
+    "session",
+    "completed",
+    "read-10"
+  )
+  assert.equal(await partialCall("read-11"), undefined, "output missing a bounded line is not retained")
+})
+
+test("a read is retained only while its output still covers the file span", async t => {
+  const f = await fixture(t)
+  const before = f.toolHooks.get("execute.before")
+  const file = path.join(f.directory, "span.mjs")
+  fs.writeFileSync(file, "alpha\nbeta\n")
+  const input = { path: "span.mjs", offset: 2, limit: 1 }
+  const call = (id) =>
+    before({ tool: "read", sessionID: "session", agent: "build", id, input })
+
+  await call("span-1")
+  await f.after(
+    "read",
+    input,
+    nativeRead("span.mjs", 2, ["be"]),
+    "session",
+    "completed",
+    "span-1"
+  )
+  assert.equal(
+    await call("span-2"),
+    undefined,
+    "a truncated result line does not suppress the next read"
+  )
+})
+
+test("a truncated native read with repeated identical lines is not retained", async t => {
+  const f = await fixture(t)
+  const before = f.toolHooks.get("execute.before")
+  const file = path.join(f.directory, "dup.mjs")
+  fs.writeFileSync(file, "same\nsame\nsame\n")
+  const input = { path: "dup.mjs", offset: 1, limit: 20 }
+  const call = (id) =>
+    before({ tool: "read", sessionID: "session", agent: "build", id, input })
+
+  await call("dup-1")
+  await f.after(
+    "read",
+    input,
+    nativeRead("dup.mjs", 1, ["same", "same"]),
+    "session",
+    "completed",
+    "dup-1"
+  )
+  assert.equal(
+    await call("dup-2"),
+    undefined,
+    "a substring match on repeated lines is not proof that the later position was read"
+  )
+})
+
+test("a native read with a whitespace-only line must match it exactly", async t => {
+  const f = await fixture(t)
+  const before = f.toolHooks.get("execute.before")
+  const file = path.join(f.directory, "blank.mjs")
+  fs.writeFileSync(file, "alpha\n   \nbeta\n")
+  const input = { path: "blank.mjs", offset: 1, limit: 3 }
+  const call = (id) =>
+    before({ tool: "read", sessionID: "session", agent: "build", id, input })
+
+  await call("blank-1")
+  await f.after(
+    "read",
+    input,
+    nativeRead("blank.mjs", 1, ["alpha", " ", "beta"]),
+    "session",
+    "completed",
+    "blank-1"
+  )
+  assert.equal(
+    await call("blank-2"),
+    undefined,
+    "a whitespace-only line that does not match the file is not retained"
+  )
+
+  await call("blank-3")
+  await f.after(
+    "read",
+    input,
+    nativeRead("blank.mjs", 1, ["alpha", "   ", "beta"]),
+    "session",
+    "completed",
+    "blank-3"
+  )
+  await assert.rejects(
+    call("blank-4"),
+    /already ran as tool call blank-3/,
+    "an exact whitespace-only record is retained"
+  )
+})
+
+test("a read whose file changes during the call is not retained", async t => {
+  const f = await fixture(t)
+  const before = f.toolHooks.get("execute.before")
+  const file = path.join(f.directory, "racy.mjs")
+  fs.writeFileSync(file, "old content\n")
+  const input = { path: "racy.mjs", offset: 1, limit: 20 }
+  const call = (id) =>
+    before({ tool: "read", sessionID: "session", agent: "build", id, input })
+
+  await call("racy-1")
+  fs.writeFileSync(file, "new content\n")
+  await f.after(
+    "read",
+    input,
+    nativeRead("racy.mjs", 1, ["old content"]),
+    "session",
+    "completed",
+    "racy-1"
+  )
+  assert.equal(
+    await call("racy-2"),
+    undefined,
+    "a result that no longer matches the file must not suppress the next read"
+  )
+})
+
+test("a reread after another tool stays available", async t => {
+  const f = await fixture(t)
+  const before = f.toolHooks.get("execute.before")
+  const file = path.join(f.directory, "verify.mjs")
+  fs.writeFileSync(file, "fresh bytes\n")
+  const input = { path: "verify.mjs", offset: 1, limit: 20 }
+  const call = (id) =>
+    before({ tool: "read", sessionID: "session", agent: "build", id, input })
+
+  await call("verify-1")
+  await f.after(
+    "read",
+    input,
+    nativeRead("verify.mjs", 1, ["fresh bytes"]),
+    "session",
+    "completed",
+    "verify-1"
+  )
+  await assert.rejects(call("verify-2"), /already ran as tool call verify-1/)
+  await f.after("grep", { pattern: "fresh" }, { content: [] }, "session", "completed", "grep-1")
+  assert.equal(
+    await call("verify-3"),
+    undefined,
+    "an intervening check makes the reread justified"
   )
 })
 

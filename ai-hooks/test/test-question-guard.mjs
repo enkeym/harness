@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { lastTurn, pendingQuestion, registerQuestionGuard, REASON } from "../../opencode/question-guard.mjs"
+import { lastTurn, pendingQuestion, planOffer, registerQuestionGuard, REASON } from "../../opencode/question-guard.mjs"
 
 const user = (id, text) => ({ id, type: "user", text })
 const say = (...texts) => ({ type: "assistant", content: texts.map((text) => ({ type: "text", text })) })
@@ -45,6 +45,11 @@ test("an open question stated without a question mark is reported", () => {
     "Если согласны — сделаю так же в остальных хуках.",
     "Могу также покрыть тестами адаптер, если хотите.",
     "Если нужно — могу разнести на два коммита.",
+    "С чего начать и что берём из P0.",
+    "Вопрос 2: нужен ли адаптер.",
+    "Осталось два вопроса: рельеф и пересборки.",
+    "Если план ок, беру P0.",
+    "Дай добро на правки.",
     "Let me know if the wording works.",
     "Should I push it now.",
     "Want me to add the adapter test as well."
@@ -67,6 +72,7 @@ test("reports, code, quotes and headings are not questions", () => {
     "Текст ошибки обновлён.\n\nЕсли бэкенд ответит иначе, поправим текст.",
     "Установка идёт; если появится запрос UAC — подтвердите его.",
     "Открытых вопросов нет.",
+    "Вопрос 1 закрыт: рельеф подключён, провала больше нет.",
     "Открытый вопрос из плана закрылся: файл читается.",
     "Остался вопрос к Dockerfile: он не менялся.",
     "Открытый вопрос: кэш.\n\nРазобрался: кэш не сбрасывался.\n\nПочинил.",
@@ -75,6 +81,63 @@ test("reports, code, quotes and headings are not questions", () => {
   ])
     assert.equal(pendingQuestion(text), null, text)
 })
+
+test("a read-only analysis that offers to apply its list is reported", () => {
+  const text = "Разбор готов.\n\n1. Высоты (P0)\n- подписать слой на terrainProvider\n- убрать дубли сэмплов\n2. Пересборки (P1)\n- дебаунсить points\n\nКод не менял — это разбор и предложения."
+  assert.ok(pendingQuestion(text))
+  assert.equal(pendingQuestion("Код не менял — только прочитал файл."), null)
+  assert.equal(pendingQuestion("Готово.\n\n- хук\n- тест\n\nМогу выполнить отдельным коммитом."), "Могу выполнить отдельным коммитом.")
+})
+
+test("a plan offer asks for «Выполнить все пункты» in the menu", async () => {
+  const plan = "Разбор готов.\n\n1. Высоты\n- подписать слой\n2. Пересборки\n- дебаунсить points\n\nКод не менял — это разбор и предложения."
+  const { context, notices } = fixture(turn(plan))
+  const guard = await registerQuestionGuard(context)
+
+  assert.ok(await guard.check("ses_1"))
+  assert.ok(notices[0].text.includes("«Выполнить все пункты»"))
+})
+
+test("a binary question does not offer «Выполнить все пункты»", async () => {
+  const { context, notices } = fixture(turn("Починил.\n\nКоммитить сейчас?"))
+  const guard = await registerQuestionGuard(context)
+
+  assert.ok(await guard.check("ses_1"))
+  assert.equal(notices[0].text.includes("«Выполнить все пункты»"), false)
+})
+
+test("a proposal with letter-digit priorities or a plan cue is reported", () => {
+  for (const text of [
+    "План:\n\nP0 — высоты\nP1 — пересборки\nP2 — анимация",
+    "Что оптимизировать:\n\n1. Высоты\n2. Пересборки\n3. Анимация",
+    "Что исправить:\n\n- рельеф\n- пересборки",
+    "Осталось сделать:\n\nP0 — рельеф\nP1 — пересборки\n\nКод не менял.",
+    "Предлагаю P0 — высоты и P1 — пересборки."
+  ])
+    assert.ok(pendingQuestion(text), text)
+  for (const text of [
+    "Сделал по пунктам:\n\n1. Поправил кэш\n2. Прогнал тесты",
+    "Проверил P0 и P1: тесты зелёные, рельеф подключён.",
+    "Сделано:\n\nP0 — высоты\nP1 — пересборки. Коммит abc123."
+  ])
+    assert.equal(pendingQuestion(text), null, text)
+})
+
+test("bold headings and priority mentions in prose are not a plan", () => {
+  const report = "**Окно поиска.** Явные маркеры ищутся в последних 16 строках, а не в 1–2 абзацах.\n\n"
+    + "**Новые слои детекции:**\n"
+    + "- `QUESTION_LABEL_RE` — «Вопрос 1» и `Q1`.\n"
+    + "- `PRIORITY_RE` — `P0`–`P9`, «Шаг 1», «Этап 2».\n\n"
+    + "**Правило срабатывания:** структурный план — это 2+ пункта и либо заголовок плана, либо 2+ приоритета P0/P1."
+  assert.equal(pendingQuestion(report), null)
+  assert.equal(planOffer(report), null)
+})
+
+
+test("a report with the same list shape stays quiet", () => {
+  assert.equal(pendingQuestion("Отчёт по приоритетам:\n\nP0 — исправлено\nP1 — исправлено\n\nПроверил на стенде."), null)
+})
+
 
 test("the last turn stops at the last user message", () => {
   const { human, text, menu, tools } = lastTurn([
