@@ -56,24 +56,6 @@ export function createAcceptanceNotifier(notify) {
     const key = `${sessionID}:${status.planID ?? status.path ?? status.kind}:${status.kind}:${status.first ?? ""}`
     if (seen.has(key)) return false
     seen.add(key)
-    notify("Приёмка не завершена", status.message)
-    return true
-  }
-}
-
-export const LONG_SESSION_NOTICE =
-  "Контекст сессии растёт; запустите /handoff вручную, когда закончите текущий шаг."
-
-export function createLongSessionNotifier(synthetic) {
-  const seen = new Set()
-  return async (sessionID) => {
-    if (seen.has(sessionID)) return false
-    await synthetic({
-      sessionID,
-      text: LONG_SESSION_NOTICE,
-      resume: false
-    })
-    seen.add(sessionID)
     return true
   }
 }
@@ -170,9 +152,6 @@ export default {
     const notify = (title, message) =>
       notifications.events.emit("warning", { title, message })
     const acceptanceNotifier = createAcceptanceNotifier(notify)
-    const longSessionNotifier = createLongSessionNotifier((input) =>
-      context.session.synthetic(input)
-    )
     await context.model.transform((editor) => {
       for (const model of editor.list()) {
         if (model.limit.context <= 0) continue
@@ -446,7 +425,7 @@ export default {
       const owner = source?.location.directory
       sync(false, owner ?? directory)
       const waitMs = observationWaitMs()
-      const observed = await awaitBounded(
+      await awaitBounded(
         observe(sessionID, owner ?? directory),
         waitMs,
         () => {
@@ -457,21 +436,6 @@ export default {
           return null
         }
       )
-      const warnings = observed ?? []
-      if (
-        warnings.some(
-          (warning) =>
-            warning.code === "long-session" &&
-            warning.sessionID === sessionID
-        )
-      )
-        try {
-          await longSessionNotifier(sessionID)
-        } catch (error) {
-          process.stderr.write(
-            `Harness long-session notice failed: ${error.message}\n`
-          )
-        }
       const settleTurn = async () => {
         const settleStarted = Date.now()
         try {

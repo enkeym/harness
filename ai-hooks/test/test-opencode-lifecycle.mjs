@@ -15,10 +15,8 @@ import {
 import { observationTimeoutMs, observationWaitMs } from "../bin/context-policy.mjs"
 import plugin, {
   createAcceptanceNotifier,
-  createLongSessionNotifier,
   createPlanResumeNotifier,
-  handleSuccessfulTurn,
-  LONG_SESSION_NOTICE
+  handleSuccessfulTurn
 } from "../../opencode/harness.js"
 import { acceptanceStatus, planKey } from "../../opencode/plan-store.mjs"
 import { registerQuestionGuard } from "../../opencode/question-guard.mjs"
@@ -255,22 +253,20 @@ function acceptanceFixture(t, first = "First open criterion") {
   }
 }
 
-test("a successful turn reports open acceptance once without a receipt or a model call", async t => {
+test("a successful turn keeps open acceptance without a UI toast, receipt or model call", async t => {
   const f = acceptanceFixture(t)
 
   assert.equal(await f.notify(f.context, "ses_open"), true)
   assert.equal(await f.notify(f.context, "ses_open"), false)
 
-  assert.equal(f.notices.length, 1)
-  assert.match(f.notices[0].title, /Приёмка не завершена/)
-  assert.match(f.notices[0].message, /A1/)
-  assert.match(f.notices[0].message, /unfinished/i)
+  assert.equal(f.notices.length, 0)
+  assert.equal((await acceptanceStatus(f.context, "ses_open")).first, "A1")
   assert.equal(f.stored.get(planKey("ses_open")).completedAt, undefined)
   assert.equal(f.calls.length, 0)
   assert.match(fs.readFileSync(f.file, "utf8"), /A1 \[not checked\]/)
 })
 
-test("a successful turn reports acceptance that is closed but not finalized", async t => {
+test("a successful turn keeps closed but unfinalized acceptance without a toast", async t => {
   const f = acceptanceFixture(t)
   fs.writeFileSync(
     f.file,
@@ -282,14 +278,13 @@ test("a successful turn reports acceptance that is closed but not finalized", as
   assert.equal(await f.notify(f.context, "ses_open"), true)
   assert.equal(await f.notify(f.context, "ses_open"), false)
 
-  assert.equal(f.notices.length, 1)
-  assert.match(f.notices[0].message, /not finalized/i)
-  assert.match(f.notices[0].message, /context_cache/)
+  assert.equal(f.notices.length, 0)
+  assert.match((await acceptanceStatus(f.context, "ses_open")).message, /not finalized/i)
   assert.equal(f.stored.get(planKey("ses_open")).completedAt, undefined)
   assert.equal(f.calls.length, 0)
 })
 
-test("the successful-turn handler runs guards and one acceptance notice without model work", async t => {
+test("the successful-turn handler runs guards and keeps acceptance open without model work", async t => {
   const f = acceptanceFixture(t)
   const order = []
 
@@ -304,7 +299,8 @@ test("the successful-turn handler runs guards and one acceptance notice without 
   })
 
   assert.deepEqual(order, ["question", "empty", "settle"])
-  assert.equal(f.notices.length, 1)
+  assert.equal(f.notices.length, 0)
+  assert.equal((await acceptanceStatus(f.context, "ses_open")).first, "A1")
   assert.equal(f.calls.length, 0)
   assert.equal(f.stored.get(planKey("ses_open")).completedAt, undefined)
 })
@@ -357,8 +353,8 @@ test("a question, an agreed pause and an exact blocker start no model work", asy
         f.calls.filter(call => call.method === "synthetic").length,
         synthetic ? 1 : 0
       )
-      assert.equal(f.notices.length, 1)
-      assert.match(f.notices[0].message, /A1/)
+      assert.equal(f.notices.length, 0)
+      assert.equal((await acceptanceStatus(f.context, "ses_open")).first, "A1")
       assert.match(fs.readFileSync(f.file, "utf8"), new RegExp(criterion))
       assert.equal(f.stored.get(planKey("ses_open")).completedAt, undefined)
     })
@@ -578,7 +574,7 @@ test("a stale, mismatched or failed readiness mark never resumes the managed pla
   }
 })
 
-test("a plan issue without an exact criterion keeps the notice without a resume", async t => {
+test("a plan issue without an exact criterion keeps acceptance open without a resume", async t => {
   const f = acceptanceFixture(t)
   fs.writeFileSync(
     f.file,
@@ -591,7 +587,8 @@ test("a plan issue without an exact criterion keeps the notice without a resume"
   markReady(f, { row: status.first })
   await runSuccessfulTurn(f, planResumer(f))
 
-  assert.equal(f.notices.length, 1)
+  assert.equal(f.notices.length, 0)
+  assert.equal((await acceptanceStatus(f.context, "ses_open")).kind, "unfinished")
   assert.deepEqual(syntheticCalls(f), [])
   assert.equal(f.stored.has("plan-ready:ses_open"), false)
 })
@@ -650,7 +647,8 @@ test("a background started during settle suppresses the resume for the same turn
 
   assert.deepEqual(syntheticCalls(f), [])
   assert.ok(checks >= 2)
-  assert.equal(f.notices.length, 1)
+  assert.equal(f.notices.length, 0)
+  assert.equal((await acceptanceStatus(f.context, "ses_open")).first, "A1")
   assert.match(fs.readFileSync(f.file, "utf8"), /A1 \[not checked\]/)
 })
 
@@ -679,7 +677,8 @@ test("a guard or brief injection suppresses the managed-plan resume", async t =>
     settle: async () => true
   })
   assert.deepEqual(syntheticCalls(brief), [])
-  assert.equal(brief.notices.length, 1)
+  assert.equal(brief.notices.length, 0)
+  assert.equal((await acceptanceStatus(brief.context, "ses_open")).first, "A1")
 })
 
 test("a native question holds the managed-plan resume", async t => {
@@ -734,15 +733,15 @@ test("a repeated no-progress turn is deduplicated while a new criterion or human
   assert.equal(syntheticCalls(f).length, 3)
 })
 
-test("a missing plan keeps the notice without a synthetic resume", async t => {
+test("a missing plan stays reported without a toast or synthetic resume", async t => {
   const missing = acceptanceFixture(t)
   missing.setMessages(planTurn("msg_human"))
   fs.unlinkSync(missing.file)
   await runSuccessfulTurn(missing, planResumer(missing))
 
   assert.deepEqual(syntheticCalls(missing), [])
-  assert.equal(missing.notices.length, 1)
-  assert.match(missing.notices[0].message, /missing/i)
+  assert.equal(missing.notices.length, 0)
+  assert.match((await acceptanceStatus(missing.context, "ses_open")).message, /missing/i)
 
   const absent = acceptanceFixture(t)
   absent.setMessages(planTurn("msg_human"))
@@ -964,31 +963,7 @@ const runRealPlanResumeHook = (
   return { ...result, plan }
 }
 
-test("the long-session hint is delivered to the model without a toast", async t => {
-  const f = acceptanceFixture(t)
-  const longSessionNotifier = createLongSessionNotifier(input =>
-    f.context.session.synthetic(input)
-  )
-
-  assert.equal(await longSessionNotifier("ses_open"), true)
-  assert.equal(await longSessionNotifier("ses_open"), false)
-
-  assert.deepEqual(f.calls, [
-    {
-      method: "synthetic",
-      value: {
-        sessionID: "ses_open",
-        text: LONG_SESSION_NOTICE,
-        resume: false
-      }
-    }
-  ])
-  assert.equal(f.notices.length, 0)
-  assert.equal(f.calls.some(call => call.method === "prompt"), false)
-  assert.equal(f.calls.some(call => call.method === "generate"), false)
-})
-
-const runRealLongSessionHook = (t, { fail = false } = {}) => {
+const runRealLongSessionHook = (t) => {
   const directory = sandbox(t, "harness-real-hook-")
   const home = sandbox(t, "harness-real-home-")
   const runner = `
@@ -1008,9 +983,6 @@ const runRealLongSessionHook = (t, { fail = false } = {}) => {
     }));
     const synthetics = [];
     const emits = [];
-    let failFirst = process.env.TEST_FAIL === "1";
-    let attempts = 0;
-    let sent = 0;
     async function* events() {
       yield { id: "evt_1", type: "session.execution.succeeded", data: { sessionID: "ses_fixture" } };
       yield { id: "evt_2", type: "session.execution.succeeded", data: { sessionID: "ses_fixture" } };
@@ -1046,21 +1018,13 @@ const runRealLongSessionHook = (t, { fail = false } = {}) => {
         context: async () => messages,
         list: async () => ({ data: [] }),
         synthetic: async (input) => {
-          attempts++;
           synthetics.push(input);
-          if (failFirst) {
-            failFirst = false;
-            throw new Error("synthetic failed");
-          }
-          sent++;
         }
       }
     };
     const stop = await plugin.setup(context);
-    const deadline = Date.now() + 20000;
-    while (Date.now() < deadline && attempts < 1) await sleep(100);
-    await sleep(1500);
-    console.log(JSON.stringify({ synthetics, emits, attempts, sent }));
+    await sleep(3000);
+    console.log(JSON.stringify({ synthetics, emits }));
     await stop();
   `
   return spawnSync(process.execPath, ["--input-type=module", "-e", runner], {
@@ -1071,37 +1035,19 @@ const runRealLongSessionHook = (t, { fail = false } = {}) => {
       HOME: home,
       XDG_STATE_HOME: path.join(home, "state"),
       XDG_CONFIG_HOME: path.join(home, "config"),
-      TEST_PROJECT: directory,
-      TEST_FAIL: fail ? "1" : "0"
+      TEST_PROJECT: directory
     }
   })
 }
 
-test("the real execution hook delivers one long-session notice without a toast", async t => {
+test("the execution hook sends no unsolicited handoff reminder", async t => {
   const result = runRealLongSessionHook(t)
 
   assert.equal(result.status, 0, result.stderr)
-  const { synthetics, emits, attempts } = JSON.parse(result.stdout)
-  assert.deepEqual(synthetics, [
-    { sessionID: "ses_fixture", text: LONG_SESSION_NOTICE, resume: false }
-  ])
-  assert.equal(attempts, 1)
-  assert.deepEqual(emits, [])
-  assert.doesNotMatch(result.stderr, /long-session notice failed/)
-})
-
-test("a failed long-session delivery is logged once without a retry", async t => {
-  const result = runRealLongSessionHook(t, { fail: true })
-
-  assert.equal(result.status, 0, result.stderr)
-  const { synthetics, emits, attempts, sent } = JSON.parse(result.stdout)
-  assert.equal(attempts, 1)
-  assert.equal(sent, 0)
-  assert.equal(synthetics.length, 1)
-  assert.match(result.stderr, /Harness long-session notice failed: synthetic failed/)
+  const { synthetics, emits } = JSON.parse(result.stdout)
+  assert.deepEqual(synthetics, [])
   assert.deepEqual(emits, [])
 })
-
 
 const until = async (check) => {
   for (let index = 0; index < 2000; index++) {
