@@ -606,6 +606,16 @@ test('a lazy handshake longer than the request deadline still gives the request 
   assert.equal(fs.readFileSync(c.starts, 'utf8'), 'start\n');
 });
 
+test('a compact handshake longer than the request deadline is not failed as a request timeout', async t => {
+  const c = client(t, { handshakeDelayMs: 300, policy: { requestTimeoutMs: 150, shutdownGraceMs: 20 } });
+  const init = await c.rpc('initialize', initialize);
+  assert.equal(init.error, undefined);
+  const call = await c.rpc('tools/call', { name: 'read' });
+  assert.equal(call.error, undefined);
+  assert.equal(call.result.content[0].text, 'file content once');
+  assert.equal(c.p.exitCode, null);
+});
+
 test('cancelling during a delayed handshake neither sends the call nor breaks the next one', async t => {
   const c = client(t, { lazy: true, handshakeDelayMs: 300, recordCalls: true, policy: { requestTimeoutMs: 1000, shutdownGraceMs: 20 } });
   await c.rpc('initialize', initialize);

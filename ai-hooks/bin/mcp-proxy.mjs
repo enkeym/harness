@@ -83,6 +83,7 @@ const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`)
 const reply = (request, result) =>
   send({ jsonrpc: "2.0", id: request.id, result })
 const pending = new Map()
+const handshakeTimeoutMs = 10000
 const requestTimers = new Map()
 const retryTimers = new Set()
 const calls = new Map()
@@ -892,7 +893,7 @@ async function ready() {
     })
     handshakeTimer = setTimeout(
       () => fail(new Error("MCP backend initialization timed out")),
-      10000
+      handshakeTimeoutMs
     )
     handshakeTimer.unref()
   }
@@ -951,7 +952,7 @@ input.on("line", (line) => {
             )
             if (catalog) restartBackend(error)
             else fail(error)
-          }, policy.requestTimeoutMs)
+          }, message.method === "initialize" ? Math.max(handshakeTimeoutMs, policy.requestTimeoutMs) : policy.requestTimeoutMs)
         )
       write(message)
     })
