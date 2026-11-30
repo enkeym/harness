@@ -1699,8 +1699,10 @@ test("OpenCode MCP sync supports both configs and comments without writing in ch
       {
         env: {
           ...process.env,
+          HOME: directory,
           OPENCODE_CONFIG_DIR: directory,
-          PLAYWRIGHT_MCP_EXTENSION_TOKEN: "test-token"
+          PLAYWRIGHT_MCP_EXTENSION_TOKEN: "test-token",
+          PLAYWRIGHT_MCP_EXECUTABLE_PATH: ""
         },
         encoding: "utf8"
       }

@@ -4,6 +4,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { good, warn, bad } from './report.mjs';
 import { resolveCommand } from './command-path.mjs';
+import { resolveEnv } from './env.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
 const home = os.homedir();
@@ -211,16 +212,7 @@ if (!found.ragsave) {
 }
 
 console.log('Playwright:');
-const envFileHasName = (name) => {
-  try {
-    return fs.readFileSync(path.join(home, '.config/harness/env'), 'utf8')
-      .split(/\r?\n/)
-      .some((l) => l.trim() === name || l.trim().startsWith(`${name}=`) || l.trim().startsWith(`export ${name}=`));
-  } catch {
-    return false;
-  }
-};
-if (process.env.PLAYWRIGHT_MCP_EXTENSION_TOKEN || envFileHasName('PLAYWRIGHT_MCP_EXTENSION_TOKEN')) {
+if (resolveEnv('PLAYWRIGHT_MCP_EXTENSION_TOKEN', { harnessRoot: root })) {
   good('PLAYWRIGHT_MCP_EXTENSION_TOKEN задан');
 } else {
   warn('PLAYWRIGHT_MCP_EXTENSION_TOKEN не найден — browser-вызовы недоступны');
