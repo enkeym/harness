@@ -57,7 +57,7 @@ export function branchExists(cwd, name) {
   }).status === 0;
 }
 
-export function defaultRemoteBranch(cwd) {
+function defaultRemoteBranch(cwd) {
   const result = git(cwd, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], {
     allowFailure: true
   });

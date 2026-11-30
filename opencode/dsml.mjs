@@ -119,7 +119,7 @@ export function stripDsmlText(text) {
   return result
 }
 
-export function sanitizeDsmlJson(payload) {
+function sanitizeDsmlJson(payload) {
   const choices = payload?.choices
   if (!Array.isArray(choices)) return { changed: false }
   let changed = false
