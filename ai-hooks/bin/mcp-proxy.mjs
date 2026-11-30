@@ -118,6 +118,32 @@ const artifactTool = {
   },
   annotations: { readOnlyHint: true }
 }
+const artifactCache = new Map()
+const artifactCacheSize = 4
+
+function readArtifact(file) {
+  const fd = fs.openSync(
+    file,
+    fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW
+  )
+  try {
+    const stat = fs.fstatSync(fd)
+    if (!stat.isFile() || (stat.mode & 0o077) !== 0)
+      throw new Error("Artifact must be a private regular file")
+    const stamp = `${stat.ino}:${stat.size}:${stat.mtimeMs}`
+    const cached = artifactCache.get(file)
+    if (cached?.stamp === stamp) return cached.value
+    const value = JSON.parse(fs.readFileSync(fd, "utf8"))
+    artifactCache.delete(file)
+    artifactCache.set(file, { stamp, value })
+    while (artifactCache.size > artifactCacheSize)
+      artifactCache.delete(artifactCache.keys().next().value)
+    return value
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
 function artifactCall(message) {
   if (
     message.method !== "tools/call" ||
@@ -140,19 +166,7 @@ function artifactCall(message) {
       (input.bytes ?? policy.resultBytes) < 1
     )
       throw new Error("Invalid artifact arguments")
-    const fd = fs.openSync(
-      input.path,
-      fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW
-    )
-    let result
-    try {
-      const stat = fs.fstatSync(fd)
-      if (!stat.isFile() || (stat.mode & 0o077) !== 0)
-        throw new Error("Artifact must be a private regular file")
-      result = JSON.parse(fs.readFileSync(fd, "utf8"))
-    } finally {
-      fs.closeSync(fd)
-    }
+    const result = readArtifact(input.path)
     if (input.full)
       reply(message, {
         ...result,
@@ -225,29 +239,67 @@ function currentGeneration() {
   }
   return next
 }
+const gitDirectories = new Map()
+const gitHeads = new Map()
+
+function gitDirectory(project) {
+  const base = path.resolve(project)
+  const cached = gitDirectories.get(base)
+  if (cached) return cached
+  let root = base
+  let gitDir = path.join(root, ".git")
+  while (!fs.existsSync(gitDir)) {
+    const parent = path.dirname(root)
+    if (parent === root) return ""
+    root = parent
+    gitDir = path.join(root, ".git")
+  }
+  if (fs.statSync(gitDir).isFile()) {
+    const pointer = fs
+      .readFileSync(gitDir, "utf8")
+      .match(/^gitdir:[ \t]*(.+)$/m)
+    if (!pointer) return ""
+    gitDir = path.resolve(root, pointer[1].trim())
+  }
+  gitDirectories.set(base, gitDir)
+  return gitDir
+}
+
 function gitHeadIdentity(project) {
   try {
-    let root = path.resolve(project)
-    let gitDir = path.join(root, ".git")
-    while (!fs.existsSync(gitDir)) {
-      const parent = path.dirname(root)
-      if (parent === root) return ""
-      root = parent
-      gitDir = path.join(root, ".git")
-    }
-    if (fs.statSync(gitDir).isFile()) {
-      const pointer = fs
-        .readFileSync(gitDir, "utf8")
-        .match(/^gitdir:[ \t]*(.+)$/m)
-      if (!pointer) return ""
-      gitDir = path.resolve(root, pointer[1].trim())
-    }
-    const head = fs.readFileSync(path.join(gitDir, "HEAD"), "utf8").trim()
+    const gitDir = gitDirectory(project)
+    if (!gitDir) return ""
+    const file = path.join(gitDir, "HEAD")
+    const stat = fs.statSync(file)
+    const stamp = `${stat.mtimeMs}:${stat.size}`
+    const cached = gitHeads.get(gitDir)
+    if (cached?.stamp === stamp) return cached.identity
+    const head = fs.readFileSync(file, "utf8").trim()
     const ref = head.match(/^ref:[ \t]*(.+)$/)
-    if (ref) return ref[1].trim()
-    return /^[0-9a-f]{40,64}$/i.test(head) ? head : ""
+    const identity = ref
+      ? ref[1].trim()
+      : /^[0-9a-f]{40,64}$/i.test(head) ? head : ""
+    gitHeads.set(gitDir, { stamp, identity })
+    return identity
   } catch {
     return ""
+  }
+}
+
+const indexFiles = new Map()
+const indexKey = (root, database) => `${path.resolve(root)}\0${database}`
+
+function indexFile(root, database) {
+  const key = indexKey(root, database)
+  const cached = indexFiles.get(key)
+  if (cached) return cached
+  for (let dir = path.resolve(root); ; dir = path.dirname(dir)) {
+    const file = path.join(dir, database)
+    if (fs.existsSync(file)) {
+      indexFiles.set(key, file)
+      return file
+    }
+    if (dir === path.dirname(dir)) return null
   }
 }
 function readKey(params) {
@@ -397,18 +449,19 @@ function prepareCall(message) {
         const database = params.name?.startsWith("rag_")
           ? ".ragsave/rag.db"
           : ".tokensave/tokensave.db"
-        for (let dir = path.resolve(root); ; dir = path.dirname(dir)) {
+        const file = indexFile(root, database)
+        if (!file) return null
+        try {
+          const stat = fs.statSync(file)
+          let wal
           try {
-            const file = path.join(dir, database)
-            const stat = fs.statSync(file)
-            let wal
-            try {
-              const info = fs.statSync(`${file}-wal`)
-              wal = [info.ino, info.size, info.mtimeMs]
-            } catch {}
-            return [file, stat.ino, stat.size, stat.mtimeMs, wal]
+            const info = fs.statSync(`${file}-wal`)
+            wal = [info.ino, info.size, info.mtimeMs]
           } catch {}
-          if (dir === path.dirname(dir)) return null
+          return [file, stat.ino, stat.size, stat.mtimeMs, wal]
+        } catch {
+          indexFiles.delete(indexKey(root, database))
+          return null
         }
       })
     : null
