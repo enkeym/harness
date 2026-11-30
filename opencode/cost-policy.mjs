@@ -1,3 +1,6 @@
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
 import { numeric } from "../ai-hooks/bin/cache-metrics.mjs"
 
 export const deepseekTokenRates = {
@@ -33,10 +36,119 @@ export const deepseekPricing = {
   validatedForBilling: true
 }
 
+const billingFile = () =>
+  process.env.HARNESS_BILLING_FILE ||
+  path.join(
+    process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"),
+    "harness/opencode-billing.json"
+  )
+
+const validRate = (rate) =>
+  rate &&
+  ["input", "cacheRead", "output"].every(
+    (key) => Number.isFinite(rate[key]) && rate[key] >= 0
+  )
+
+const validTokenRates = (rates) =>
+  rates &&
+  typeof rates === "object" &&
+  !Array.isArray(rates) &&
+  Object.keys(rates).length > 0 &&
+  Object.values(rates).every(
+    (model) => validRate(model?.peak) && validRate(model?.offPeak)
+  )
+
+const validPeakWindows = (windows) =>
+  Array.isArray(windows) &&
+  windows.length > 0 &&
+  windows.every(
+    ([start, end]) =>
+      Number.isInteger(start) &&
+      Number.isInteger(end) &&
+      start >= 0 &&
+      start < end &&
+      end <= 24
+  )
+
+const validHolidayCalendar = (calendar) =>
+  calendar &&
+  Number.isInteger(calendar.year) &&
+  typeof calendar.timezone === "string" &&
+  Array.isArray(calendar.days) &&
+  calendar.days.every(
+    ([start, end]) =>
+      /^\d{4}-\d{2}-\d{2}$/.test(start) &&
+      /^\d{4}-\d{2}-\d{2}$/.test(end) &&
+      start <= end
+  )
+
+let billingCache
+
+function resolveBillingPolicy(overrides) {
+  return {
+    tokenRates: overrides.tokenRates ?? deepseekTokenRates,
+    pricing: { ...deepseekPricing, ...overrides.pricing }
+  }
+}
+
+function readBillingPolicy() {
+  const file = billingFile()
+  let stamp
+  let present = true
+  try {
+    const stat = fs.statSync(file)
+    stamp = `${file}:${stat.mtimeMs}:${stat.size}`
+  } catch {
+    stamp = `${file}:missing`
+    present = false
+  }
+  if (billingCache?.stamp === stamp) return billingCache.policy
+  const value = {}
+  if (present) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, "utf8"))
+      if (validTokenRates(parsed?.tokenRates))
+        value.tokenRates = parsed.tokenRates
+      if (parsed?.pricing && typeof parsed.pricing === "object") {
+        const pricing = {}
+        if (validPeakWindows(parsed.pricing.peakWindowsUTC))
+          pricing.peakWindowsUTC = parsed.pricing.peakWindowsUTC
+        if (validHolidayCalendar(parsed.pricing.holidayCalendar))
+          pricing.holidayCalendar = parsed.pricing.holidayCalendar
+        if (typeof parsed.pricing.source === "string")
+          pricing.source = parsed.pricing.source
+        if (typeof parsed.pricing.checkedAt === "string")
+          pricing.checkedAt = parsed.pricing.checkedAt
+        if (typeof parsed.pricing.validatedForBilling === "boolean")
+          pricing.validatedForBilling = parsed.pricing.validatedForBilling
+        value.pricing = pricing
+      }
+    } catch {}
+  }
+  const policy = resolveBillingPolicy(value)
+  billingCache = { stamp, policy }
+  return policy
+}
+
+export function billingPolicy() {
+  return readBillingPolicy()
+}
+
+export function billingCalendarAge(now = new Date()) {
+  const { pricing } = billingPolicy()
+  const year = pricing.holidayCalendar?.year
+  const currentYear = now.getUTCFullYear()
+  return {
+    year: Number.isInteger(year) ? year : null,
+    currentYear,
+    stale: Number.isInteger(year) && year < currentYear
+  }
+}
+
 const beijingOffsetMs = 8 * 60 * 60 * 1000
 
 function isHoliday(now) {
-  const calendar = deepseekPricing.holidayCalendar
+  const calendar = billingPolicy().pricing.holidayCalendar
   if (!calendar || !Array.isArray(calendar.days)) return false
   const date = new Date(now.getTime() + beijingOffsetMs).toISOString().slice(0, 10)
   return calendar.days.some(([start, end]) => date >= start && date <= end)
@@ -47,7 +159,7 @@ export function isPeakAt(now = new Date()) {
   if (isHoliday(now)) return false
   if (now.getUTCDay() === 0 || now.getUTCDay() === 6) return false
   const hour = now.getUTCHours()
-  return deepseekPricing.peakWindowsUTC.some(
+  return billingPolicy().pricing.peakWindowsUTC.some(
     ([start, end]) => hour >= start && hour < end
   )
 }
@@ -62,7 +174,7 @@ function breakdownAtRates(tokens, rates) {
 
 function pricedTokens(modelId, tokens, createdAt) {
   const id = typeof modelId === "string" ? modelId.replace(/-(offpeak|peak)$/, "") : ""
-  const model = deepseekTokenRates[id]
+  const model = billingPolicy().tokenRates[id]
   if (!model) return null
   const time = createdAt instanceof Date ? createdAt : new Date(createdAt)
   if (!Number.isFinite(time.getTime())) return null
@@ -107,7 +219,7 @@ export function nextOffPeakAt(now = new Date()) {
   if (isHoliday(now)) return next
   if (now.getUTCDay() === 0 || now.getUTCDay() === 6) return next
   const hour = now.getUTCHours()
-  const window = deepseekPricing.peakWindowsUTC.find(([start, end]) => hour >= start && hour < end)
+  const window = billingPolicy().pricing.peakWindowsUTC.find(([start, end]) => hour >= start && hour < end)
   if (window) next.setUTCHours(window[1], 0, 0, 0)
   return next
 }

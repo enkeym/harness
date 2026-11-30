@@ -3,8 +3,11 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
+import fs from "node:fs"
+import os from "node:os"
 import path from "node:path"
 import {
+  billingCalendarAge,
   nextOffPeakAt,
   isPeakAt,
   deepseekCostAt,
@@ -89,4 +92,34 @@ test("off-peak launcher schedules an off-peak start and keeps the selected model
   assert.equal(isPeakAt(new Date(result.scheduledAt)), false)
   const fallback = await run(process.execPath, [script, "--check", "--", "task"])
   assert.equal(JSON.parse(fallback.stdout).model, "deepseek/deepseek-flash#high")
+})
+
+test("billing overrides reload from a file and flag a stale holiday calendar", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "billing-policy-"))
+  const file = path.join(directory, "billing.json")
+  process.env.HARNESS_BILLING_FILE = file
+  try {
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        pricing: {
+          peakWindowsUTC: [[0, 1]],
+          holidayCalendar: {
+            year: 2025,
+            timezone: "Asia/Shanghai",
+            days: []
+          }
+        }
+      })
+    )
+    assert.equal(isPeakAt(new Date("2026-11-02T00:30:00.000Z")), true)
+    assert.equal(isPeakAt(new Date("2026-11-02T02:00:00.000Z")), false)
+    assert.deepEqual(
+      billingCalendarAge(new Date("2026-11-02T00:00:00.000Z")),
+      { year: 2025, currentYear: 2026, stale: true }
+    )
+  } finally {
+    delete process.env.HARNESS_BILLING_FILE
+    fs.rmSync(directory, { recursive: true, force: true })
+  }
 })

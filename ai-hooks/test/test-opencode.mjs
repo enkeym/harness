@@ -1906,6 +1906,7 @@ function executionSandbox(t) {
     "lifecycle-metrics.mjs",
     "cost-policy.mjs",
     "cost-report.mjs",
+    "endpoints.mjs",
     "local-state.mjs",
     "instructions.mjs",
     "cache-policy.mjs",

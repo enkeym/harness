@@ -1,7 +1,9 @@
-const OAUTH_BASE_URL = "https://auth.qwen.ai/api/oauth"
+import { qwenApiUrl, qwenOAuthUrl } from "../endpoints.mjs"
+
+const OAUTH_BASE_URL = qwenOAuthUrl()
 const OAUTH_DEVICE_URL = `${OAUTH_BASE_URL}/device/code`
 const OAUTH_TOKEN_URL = `${OAUTH_BASE_URL}/token`
-export const API_BASE_URL = "https://api.qwen.ai/compatible-mode/v1"
+export const API_BASE_URL = qwenApiUrl()
 const WEB_ORIGIN = "https://chat.qwen.ai"
 const CLIENT_ID = "qwen-code-cli"
 const SCOPE = "model:invoke profile:read"

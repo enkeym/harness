@@ -1,5 +1,3 @@
-import { deepseekTokenRates } from "./cost-policy.mjs"
-
 const previousBundledInputLimit = 120000
 export const bundledDefaultModel = "opencode-go/deepseek-v4.1-flash"
 const executorModelReference = "{env:OPENCODE_DEFAULT_MODEL}"
