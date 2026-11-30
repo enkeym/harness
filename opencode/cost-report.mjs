@@ -2,7 +2,8 @@ import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { readJSON, writePrivateJSON, writePrivateText } from "./local-state.mjs"
-import { deepseekCostBreakdownAt } from "./cost-policy.mjs"
+import { billingCalendarAge, deepseekCostBreakdownAt } from "./cost-policy.mjs"
+import { deepseekBalanceUrl } from "./endpoints.mjs"
 import { deepseekModels } from "./model-routing.mjs"
 import { requestTypeOf } from "./observations.mjs"
 import { contextPolicy } from "../ai-hooks/bin/context-policy.mjs"
@@ -71,7 +72,7 @@ export async function checkDeepSeekBalance({ stateDirectory, keyFile, fetcher = 
   if (!key) return { status: "key-unavailable" }
   let response
   try {
-    response = await fetcher("https://api.deepseek.com/user/balance", {
+    response = await fetcher(deepseekBalanceUrl(), {
       headers: { Authorization: `Bearer ${key}` },
       signal: AbortSignal.timeout(10000)
     })
@@ -604,6 +605,9 @@ export function buildCostReport(
   const sessions = []
   const warn = (code, sessionID, observed, limit) =>
     warnings.push({ code, sessionID, observed, limit, date })
+  const calendar = billingCalendarAge()
+  if (calendar.stale)
+    warn("billing-calendar-stale", null, calendar.year, calendar.currentYear)
   const assistantCache = totals.cacheByRequestType.assistant
   if (assistantCache && !assistantCache.complete)
     warn("cache-telemetry-incomplete", null, assistantCache.coverage, 1)

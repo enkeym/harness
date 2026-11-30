@@ -1,7 +1,7 @@
 import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
-import { deepseekPricing, deepseekPricingWindowAt } from "./cost-policy.mjs"
+import { billingPolicy, deepseekPricingWindowAt } from "./cost-policy.mjs"
 import { numeric } from "../ai-hooks/bin/cache-metrics.mjs"
 import { hash } from "../ai-hooks/bin/context-state.mjs"
 import { readJSON, writePrivateJSON } from "./local-state.mjs"
@@ -491,17 +491,18 @@ export async function collectObservations(
       const deepseekModels = snapshotModels.filter(
         (model) => model.providerID === "deepseek"
       )
+      const { pricing } = billingPolicy()
       record.priceSnapshot = {
         capturedAt: record.observedAt,
         source: "opencode-model-registry",
         validatedForBilling:
           snapshotModels.length > 0 &&
           deepseekModels.length === snapshotModels.length &&
-          deepseekPricing.validatedForBilling,
+          pricing.validatedForBilling,
         models: snapshotModels
       }
       if (deepseekModels.length > 0) {
-        record.priceSnapshot.timeDependentPricing = deepseekPricing
+        record.priceSnapshot.timeDependentPricing = pricing
       }
     } catch {
       record.priceSnapshot = null

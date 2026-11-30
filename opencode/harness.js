@@ -35,7 +35,7 @@ import {
   sanitizeMessageTexts
 } from "./dsml.mjs"
 import { deepseekModels } from "./model-routing.mjs"
-import { isPeakAt, deepseekTokenRates } from "./cost-policy.mjs"
+import { billingPolicy, isPeakAt } from "./cost-policy.mjs"
 
 export function createAcceptanceNotifier(notify) {
   const seen = new Set()
@@ -405,8 +405,9 @@ export default {
             ? "; сейчас пиковое окно DeepSeek, реальный тариф вдвое выше учтённого"
             : ""
           if (modelId === deepseekModels.pro.id) {
-            const flash = deepseekTokenRates[deepseekModels.flash.id].offPeak
-            const pro = deepseekTokenRates[deepseekModels.pro.id].offPeak
+            const { tokenRates } = billingPolicy()
+            const flash = tokenRates[deepseekModels.flash.id].offPeak
+            const pro = tokenRates[deepseekModels.pro.id].offPeak
             notify(
               "DeepSeek Pro",
               `Pro дороже Flash: вход ×${Math.round(pro.input / flash.input)}, выход ×${Math.round(pro.output / flash.output)}, чтение кеша ×${Math.round(pro.cacheRead / flash.cacheRead)}${peakNote}. Автоматические маршруты harness используют Flash, Pro — ручной выбор.`
