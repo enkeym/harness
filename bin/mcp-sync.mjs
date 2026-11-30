@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { expandHome } from './home-path.mjs';
 import { good, warn, bad } from './report.mjs';
 import { resolveCommand } from './command-path.mjs';
+import { loadEnv } from './env.mjs';
 
 const HARNESS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SERVERS = path.join(HARNESS, 'mcp', 'servers.json');
@@ -20,8 +21,8 @@ let drift = 0;
 
 const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
 
-function readLocalEnv() {
-  if (!fs.existsSync(LOCAL_ENV)) return {};
+function ensureLocalEnvPermissions() {
+  if (!fs.existsSync(LOCAL_ENV)) return;
   const mode = fs.statSync(LOCAL_ENV).mode & 0o777;
   if ((mode & 0o077) !== 0) {
     if (CHECK) {
@@ -32,30 +33,13 @@ function readLocalEnv() {
       warn('.env.local — права доступа ограничены владельцем (600)');
     }
   }
-
-  const env = {};
-  const lines = fs.readFileSync(LOCAL_ENV, 'utf8').split(/\r?\n/);
-  for (const [index, source] of lines.entries()) {
-    const line = source.trim();
-    if (!line || line.startsWith('#')) continue;
-    const match = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line);
-    if (!match) throw new Error(`${LOCAL_ENV}:${index + 1} — ожидается NAME=VALUE`);
-
-    let value = match[2].trim();
-    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
-      value = value.slice(1, -1);
-    } else {
-      value = value.replace(/\s+#.*$/, '');
-    }
-    env[match[1]] = value;
-  }
-  return env;
 }
 
-const localEnv = readLocalEnv();
+ensureLocalEnvPermissions();
+const resolvedEnv = loadEnv({ harnessRoot: HARNESS });
 function serverEnv(name, configuredEnv = {}) {
   const prefix = `${name.toUpperCase().replace(/[^A-Z0-9]/g, '_')}_MCP_`;
-  const local = Object.fromEntries(Object.entries(localEnv).filter(([key]) => key.startsWith(prefix)));
+  const local = Object.fromEntries(Object.entries(resolvedEnv).filter(([key, value]) => value && key.startsWith(prefix)));
   return { ...local, ...configuredEnv };
 }
 
@@ -70,12 +54,17 @@ for (const [name, s] of Object.entries(readJson(SERVERS))) {
   }
   servers[name] = { command, args: (s.args ?? []).map(expandHome), env: serverEnv(name, s.env ?? {}) };
 }
-const sameJson = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const canonicalJson = (value) => JSON.stringify(value, (_key, item) => (
+  item && typeof item === 'object' && !Array.isArray(item)
+    ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b)))
+    : item
+));
+const sameJson = (a, b) => canonicalJson(a) === canonicalJson(b);
 
 const opencodeEnvironment = (name, environment) => {
   const keys = new Set(Object.keys(environment));
-  if (name === 'playwright' && process.env.PLAYWRIGHT_MCP_EXTENSION_TOKEN) keys.add('PLAYWRIGHT_MCP_EXTENSION_TOKEN');
-  return Object.fromEntries([...keys].map((key) => {
+  if (name === 'playwright' && resolvedEnv.PLAYWRIGHT_MCP_EXTENSION_TOKEN) keys.add('PLAYWRIGHT_MCP_EXTENSION_TOKEN');
+  return Object.fromEntries([...keys].sort().map((key) => {
     const value = environment[key];
     return [key, typeof value === 'string' && /^\{env:[A-Za-z_][A-Za-z0-9_]*\}$/.test(value) ? value : `{env:${key}}`];
   }));
