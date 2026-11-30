@@ -1,7 +1,7 @@
 import { deepseekTokenRates } from "./cost-policy.mjs"
 
 const previousBundledInputLimit = 120000
-const formerBundledDefault = "opencode-go/deepseek-v4.1-flash"
+export const bundledDefaultModel = "opencode-go/deepseek-v4.1-flash"
 const executorModelReference = "{env:OPENCODE_DEFAULT_MODEL}"
 
 export const deepseekModels = {
@@ -25,7 +25,7 @@ const trimEffort = (model, source) => {
 }
 
 export function migrateBundledModels(config, defaults) {
-  if (config.model === formerBundledDefault) config.model = executorModelReference
+  if (config.model === bundledDefaultModel) config.model = executorModelReference
   const bundled = defaults?.providers?.deepseek?.models
   if (!bundled) return
   const aliases = new Map()
@@ -83,4 +83,14 @@ export function configureModelRouting(config) {
   }
   const compaction = config.agents?.compaction
   if (compaction) compaction.model = `${executorModelReference}#low`
+}
+
+export function applyDefaultModel(config, configured) {
+  if (configured) return config
+  if (!config.model || config.model === executorModelReference)
+    config.model = bundledDefaultModel
+  const compaction = config.agents?.compaction
+  if (compaction?.model === `${executorModelReference}#low`)
+    compaction.model = `${bundledDefaultModel}#low`
+  return config
 }

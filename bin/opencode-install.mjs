@@ -14,8 +14,13 @@ import {
   writeConfig
 } from "../opencode/config.mjs"
 import { contextPolicy } from "../ai-hooks/bin/context-policy.mjs"
-import { configureModelRouting, migrateBundledModels } from "../opencode/model-routing.mjs"
+import {
+  applyDefaultModel,
+  configureModelRouting,
+  migrateBundledModels
+} from "../opencode/model-routing.mjs"
 import { writePrivateJSON } from "../opencode/local-state.mjs"
+import { resolveEnv } from "./env.mjs"
 
 const root = path.resolve(import.meta.dirname, "..")
 const home = os.homedir()
@@ -76,6 +81,10 @@ const { settings, current } = loadConfig(directory)
 const desired = structuredClone(mergeConfig(defaults, current))
 migrateBundledModels(desired, defaults)
 configureModelRouting(desired)
+applyDefaultModel(
+  desired,
+  resolveEnv("OPENCODE_DEFAULT_MODEL", { harnessRoot: root })
+)
 const harnessInstructions = new Set(
   ["opencode/AGENTS.md", "rules/core.md"].map((file) => path.join(root, file))
 )
