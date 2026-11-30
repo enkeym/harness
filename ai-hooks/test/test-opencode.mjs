@@ -25,7 +25,7 @@ function sandbox(t, beforeCleanup = async () => {}) {
   return directory
 }
 
-function runInstaller(home) {
+function runInstaller(home, extraEnv = {}) {
   return (configDirectory, ...args) =>
     spawnSync(
       "bash",
@@ -35,7 +35,8 @@ function runInstaller(home) {
           ...process.env,
           HOME: home,
           SHELL: "/bin/bash",
-          OPENCODE_CONFIG_DIR: configDirectory
+          OPENCODE_CONFIG_DIR: configDirectory,
+          ...extraEnv
         },
         encoding: "utf8",
         timeout: 10000
@@ -346,6 +347,38 @@ test("OpenCode leaves foreign and dangling CLI links untouched", (t) => {
   assert.equal(run(directory).status, 1)
   assert.equal(fs.readlinkSync(cli), external)
   assert.equal(fs.readFileSync(external, "utf8"), '{ "mouse": true }\n')
+})
+
+test("OpenCode installs a concrete model when the default variable is missing", (t) => {
+  const home = sandbox(t)
+  const fallback = runInstaller(home, { OPENCODE_DEFAULT_MODEL: "" })
+  const configured = runInstaller(home, { OPENCODE_DEFAULT_MODEL: "custom/model" })
+
+  const fallbackDirectory = path.join(home, "fallback")
+  fs.mkdirSync(fallbackDirectory, { recursive: true })
+  const installed = fallback(fallbackDirectory)
+  assert.equal(installed.status, 0, installed.stderr + installed.stdout)
+  const fallbackConfig = readConfig(path.join(fallbackDirectory, "opencode.jsonc"))
+  assert.equal(fallbackConfig.model, "opencode-go/deepseek-v4.1-flash")
+  assert.equal(
+    fallbackConfig.agents.compaction.model,
+    "opencode-go/deepseek-v4.1-flash#low"
+  )
+  const fallbackCheck = fallback(fallbackDirectory, "--check")
+  assert.equal(fallbackCheck.status, 0, fallbackCheck.stderr + fallbackCheck.stdout)
+
+  const configuredDirectory = path.join(home, "configured")
+  fs.mkdirSync(configuredDirectory, { recursive: true })
+  const kept = configured(configuredDirectory)
+  assert.equal(kept.status, 0, kept.stderr + kept.stdout)
+  const configuredConfig = readConfig(path.join(configuredDirectory, "opencode.jsonc"))
+  assert.equal(configuredConfig.model, "{env:OPENCODE_DEFAULT_MODEL}")
+  assert.equal(
+    configuredConfig.agents.compaction.model,
+    "{env:OPENCODE_DEFAULT_MODEL}#low"
+  )
+  const configuredCheck = configured(configuredDirectory, "--check")
+  assert.equal(configuredCheck.status, 0, configuredCheck.stderr + configuredCheck.stdout)
 })
 
 test("model routing removes legacy overrides and preserves user configuration", (t) => {
