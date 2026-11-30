@@ -460,7 +460,7 @@ class Store:
         self,
         query_vector: list[float],
         query_text: str,
-        limit: int = 8,
+        limit: int = config.DEFAULT_SEARCH_LIMIT,
         candidates: int = 40,
         path_include: list[str] | None = None,
         path_exclude: list[str] | None = None,
@@ -485,13 +485,22 @@ class Store:
             return []
 
         ordered = sorted(fused.items(), key=lambda item: item[1], reverse=True)
+        chunk_ids = [chunk_id for chunk_id, _ in ordered]
+        rows: dict[int, sqlite3.Row] = {}
+        for start in range(0, len(chunk_ids), 500):
+            batch = chunk_ids[start:start + 500]
+            placeholders = ",".join("?" for _ in batch)
+            rows.update(
+                (row["id"], row)
+                for row in self.conn.execute(
+                    "SELECT id,path,start_line,end_line,text,in_tokensave "
+                    f"FROM chunks WHERE id IN ({placeholders})",
+                    batch,
+                )
+            )
         hits: list[SearchHit] = []
         for chunk_id, score in ordered:
-            row = self.conn.execute(
-                "SELECT path,start_line,end_line,text,in_tokensave "
-                "FROM chunks WHERE id=?",
-                (chunk_id,),
-            ).fetchone()
+            row = rows.get(chunk_id)
             if row is None:
                 continue
             hits.append(

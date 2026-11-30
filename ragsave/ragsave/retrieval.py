@@ -6,11 +6,42 @@ import hashlib
 from pathlib import Path
 
 from . import config
+from .config import ProjectPaths
+from .embedder import Embedder
 from .store import SearchHit, Store
 
 
+class SearchUnavailable(RuntimeError):
+    """Поиск невозможен: модель индекса не совпадает с моделью эмбеддера."""
+
+
+def search_index(
+    paths: ProjectPaths,
+    embedder: Embedder,
+    query: str,
+    limit: int,
+    path_include: list[str] | None = None,
+    path_exclude: list[str] | None = None,
+    only_outside_tokensave: bool = False,
+) -> tuple[list[SearchHit], list[str]]:
+    with Store(paths.db) as store:
+        mismatch = store.model_mismatch(embedder.model_name, embedder.engine_version)
+        if mismatch:
+            raise SearchUnavailable(mismatch)
+        vector = embedder.embed_query(query)
+        hits = store.search(
+            query_vector=vector,
+            query_text=query,
+            limit=limit,
+            path_include=path_include,
+            path_exclude=path_exclude,
+            only_outside_tokensave=only_outside_tokensave,
+        )
+        return current_hits(paths.root, store, hits)
+
+
 def search_limit(value: object) -> int:
-    limit = int(value if value is not None else 8)
+    limit = int(value if value is not None else config.DEFAULT_SEARCH_LIMIT)
     if not 1 <= limit <= config.SEARCH_MAX_HITS:
         raise ValueError(f"limit должен быть от 1 до {config.SEARCH_MAX_HITS}")
     return limit

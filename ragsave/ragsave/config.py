@@ -124,12 +124,14 @@ DB_BUSY_TIMEOUT = 60.0
 # Чанкинг: мягкий лимит символов на чанк (~400 токенов) и перекрытие строками.
 CHUNK_CHARS = 1600
 CHUNK_OVERLAP_LINES = 3
+DEFAULT_SEARCH_LIMIT = 8
 SEARCH_MAX_HITS = 20
 SEARCH_MAX_CHARS = 24_000
 
 # Файлы крупнее — пропускаем: лок-файлы, дампы, минифицированный js.
 # Для семантического поиска они бесполезны, а индекс раздувают сильно.
 MAX_FILE_BYTES = 1_000_000
+TEXT_PROBE_BYTES = 8192
 
 # Каталоги, которые не обходим в не-git проектах (в git .gitignore решает сам).
 SKIP_DIRS = {
@@ -347,7 +349,7 @@ def is_text_by_content(path: Path, size: int | None = None) -> bool:
         if (size if size is not None else path.stat().st_size) > MAX_FILE_BYTES:
             return False
         with path.open("rb") as fh:
-            return b"\0" not in fh.read(8192)
+            return b"\0" not in fh.read(TEXT_PROBE_BYTES)
     except OSError:
         return False
 

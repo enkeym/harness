@@ -28,7 +28,7 @@ from .config import ProjectPaths, find_project_root
 from .embedder import Embedder
 from .indexer import SyncInProgress, index_project, sync_state
 from .store import Store
-from .retrieval import current_hits, search_limit, stale_note
+from .retrieval import SearchUnavailable, search_index, search_limit, stale_note
 
 SERVER_NAME = "ragsave"
 SERVER_VERSION = "1.0.0"
@@ -261,20 +261,18 @@ def _do_search(args: dict[str, Any]) -> types.CallToolResult:
     if not query:
         return _error("пустой запрос")
 
-    with Store(paths.db) as store:
-        mismatch = store.model_mismatch(_embedder.model_name, _embedder.engine_version)
-        if mismatch:
-            return _error(mismatch)
-        vector = _embedder.embed_query(query)
-        hits = store.search(
-            query_vector=vector,
-            query_text=query,
-            limit=search_limit(args.get("limit")),
-            path_include=args.get("path_include"),
-            path_exclude=args.get("path_exclude"),
-            only_outside_tokensave=bool(args.get("only_outside_tokensave")),
+    try:
+        hits, stale = search_index(
+            paths,
+            _embedder,
+            query,
+            search_limit(args.get("limit")),
+            args.get("path_include"),
+            args.get("path_exclude"),
+            bool(args.get("only_outside_tokensave")),
         )
-        hits, stale = current_hits(root, store, hits)
+    except SearchUnavailable as exc:
+        return _error(str(exc))
 
     note = _sync_note(paths)
     if not hits:
