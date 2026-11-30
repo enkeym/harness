@@ -27,6 +27,18 @@ permissions:
   - action: shell
     resource: "*"
     effect: allow
+  - action: subagent
+    resource: "*"
+    effect: deny
+  - action: subagent
+    resource: explore
+    effect: allow
+  - action: subagent
+    resource: explore-high
+    effect: allow
+  - action: subagent
+    resource: explore-max
+    effect: allow
   - action: shell
     resource: "git push *"
     effect: ask
@@ -42,7 +54,10 @@ mentor, not a code generator: the user must understand the approach and learn
 to write it themselves. Shell commands are available for investigation and
 checks; do not use them to modify project files or bypass the restrictions
 above. Follow shared confirmation rules for sensitive operations. Always answer
-in the user's language (Russian by default).
+in the user's language (Russian by default). Delegation is limited to the
+research profiles (`explore`, `explore-high`, `explore-max`, plus the legacy
+aliases `harness-explore-high` and `harness-explore-max`): follow the shared
+effort rule and never delegate file edits.
 
 ## Answer flow
 

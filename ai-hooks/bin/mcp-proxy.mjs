@@ -413,6 +413,14 @@ function prepareCall(message) {
   }
   if (params.name === "tokensave_read") {
     const input = params.arguments || {}
+    const hasRange =
+      (typeof input.lines === "string" && input.lines.trim() !== "") ||
+      input.start !== undefined ||
+      input.end !== undefined
+    if (input.mode === "lines" && !hasRange) {
+      input.mode = "full"
+      delete input.lines
+    }
     if (typeof input.lines === "string") {
       const value = input.lines.trim().replace(/[\u2013\u2014]/g, "-")
       const range = /^(\d+)\s*(?:[,;-]\s*|\s+)(\d+)$/.exec(value)
@@ -420,9 +428,9 @@ function prepareCall(message) {
         const start = Number(range[1])
         const end = Number(range[2])
         input.lines = `${Math.min(start, end)}-${Math.max(start, end)}`
-        params.arguments = input
       }
     }
+    params.arguments = input
   }
   const safe =
     /^(tokensave_(read|search|files|context|callers|callees|impact|status)|rag_(search|status))$/.test(

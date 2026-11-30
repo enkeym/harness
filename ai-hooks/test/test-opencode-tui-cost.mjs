@@ -6,6 +6,8 @@ import plugin, { costText, isPlanModel } from "../../opencode/tui.js"
 const context = (messages, notifications, sessions = []) => {
   let layer
   const navigations = []
+  const dialogs = []
+  let selection
   let current = { type: "session", sessionID: "ses_test" }
   const value = {
     client: { rpc: () => ({ events: { on: () => () => {} } }) },
@@ -20,6 +22,12 @@ const context = (messages, notifications, sessions = []) => {
     },
     ui: {
       toast: { show: (input) => notifications.push(input) },
+      dialog: {
+        select: async (input) => {
+          dialogs.push(input)
+          return selection
+        }
+      },
       router: {
         current: () => current,
         navigate: (input) => {
@@ -32,6 +40,8 @@ const context = (messages, notifications, sessions = []) => {
   return {
     value,
     navigations,
+    dialogs,
+    setSelection: (value) => { selection = value },
     command: () => layer.commands.find((item) => item.slash?.name === "cost"),
     commands: () => layer.commands
   }
@@ -117,4 +127,78 @@ test("the TUI cycles active subagent tabs", async () => {
   assert.equal(f.navigations.at(-1).sessionID, "ses_one")
   previous.run()
   assert.equal(f.navigations.at(-1).sessionID, "ses_two")
+})
+
+test("the subagent dialog shows each confirmed model and requested effort", async () => {
+  const sessions = [
+    {
+      id: "ses_test",
+      agent: "build",
+      model: { providerID: "provider", id: "parent", variant: "high" },
+      time: { created: 0 }
+    },
+    {
+      id: "ses_one",
+      parentID: "ses_test",
+      agent: "explore-high",
+      model: { providerID: "provider", id: "child", variant: "low" },
+      time: { created: 1 }
+    },
+    {
+      id: "ses_two",
+      parentID: "ses_test",
+      agent: "explore-max",
+      model: { providerID: "provider", id: "child", variant: "max" },
+      time: { created: 2 }
+    },
+    {
+      id: "ses_three",
+      parentID: "ses_test",
+      agent: "general",
+      model: { providerID: "provider", id: "child" },
+      time: { created: 3 }
+    },
+    {
+      id: "ses_four",
+      parentID: "ses_test",
+      agent: "explore-high",
+      time: { created: 4 }
+    },
+    {
+      id: "ses_five",
+      parentID: "ses_test",
+      agent: "harness-explore-high",
+      model: { providerID: "provider", id: "child", variant: "low" },
+      time: { created: 5 }
+    }
+  ]
+  const f = context([], [], sessions)
+  await plugin.setup(f.value)
+  f.setSelection("ses_one")
+  const command = f.commands().find((item) => item.id === "harness.subagents")
+
+  await command.run()
+
+  assert.equal(f.dialogs.length, 1)
+  assert.equal(f.dialogs[0].title, "Subagents")
+  assert.deepEqual(
+    f.dialogs[0].options.map((option) => option.title),
+    [
+      "explore-high: provider/child#low · запрошен high",
+      "explore-max: provider/child#max",
+      "general: provider/child · вариант по умолчанию · запрошен low",
+      "explore-high: модель уточняется · запрошен high",
+      "harness-explore-high: provider/child#low · запрошен high"
+    ]
+  )
+  assert.deepEqual(
+    f.dialogs[0].options.map((option) => option.value),
+    ["ses_one", "ses_two", "ses_three", "ses_four", "ses_five"]
+  )
+  assert.equal(f.navigations.at(-1).sessionID, "ses_one")
+
+  sessions[0].model = { providerID: "provider", id: "other", variant: "max" }
+  await command.run()
+  assert.equal(f.navigations.at(-1).sessionID, "ses_one")
+  assert.equal(f.dialogs[1].options[0].title, "explore-high: provider/child#low · запрошен high")
 })

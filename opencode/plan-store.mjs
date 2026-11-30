@@ -21,8 +21,41 @@ import {
 export const planKey = (sessionID) => `plan:${sessionID}`
 export const planIndexKey = (id) => `plan-index:${id}`
 export const steeringKey = (sessionID) => `plan-steering:${sessionID}`
-export async function recordSteering(context, sessionID, text = "") {
-  await context.storage.set(steeringKey(sessionID), { at: Date.now(), text })
+export async function recordSteering(context, sessionID, text = "", planID = "") {
+  await context.storage.set(steeringKey(sessionID), {
+    at: Date.now(),
+    text,
+    planID: planID || undefined,
+    pending: Boolean(text.trim())
+  })
+}
+
+const harnessPrompts =
+  (globalThis[Symbol.for("harness.prompt.origin")] ??= new Map())
+
+export const markHarnessPrompt = (sessionID, text) =>
+  harnessPrompts.set(sessionID, text)
+
+export const clearHarnessPrompt = (sessionID, text) => {
+  if (harnessPrompts.get(sessionID) === text) harnessPrompts.delete(sessionID)
+}
+
+export const consumeHarnessPrompt = (sessionID, text) => {
+  if (harnessPrompts.get(sessionID) !== text) return false
+  harnessPrompts.delete(sessionID)
+  return true
+}
+
+export async function acknowledgeSteering(context, sessionID, steering) {
+  const current = await context.storage.get(steeringKey(sessionID))
+  if (!current?.pending) return false
+  if (steering?.at !== undefined && current.at !== steering.at) return false
+  if (steering?.text !== undefined && current.text !== steering.text) return false
+  await context.storage.set(steeringKey(sessionID), {
+    ...current,
+    pending: false
+  })
+  return true
 }
 export const checkpointHeading = "## Checkpoint"
 export const remainingHeading = "## Оставшиеся шаги"
@@ -654,15 +687,22 @@ export async function readAcceptance(context, sessionID, { apply = false } = {})
   if (apply && acceptance.changed.length) {
     const baselineAt = Number(plan.acceptanceBaselineAt ?? plan.updatedAt ?? 0)
     const steering = await context.storage.get(steeringKey(sessionID))
-    const steeringAt = Number(
-      typeof steering === "object" && steering ? steering.at : steering
-    ) || 0
-    const steeringText = normalize(
-      typeof steering === "object" && steering && typeof steering.text === "string"
-        ? steering.text
-        : ""
-    )
-    if (!(steeringAt > baselineAt)) {
+    const steeringApplies = !steering?.planID || steering.planID === plan.id
+    const steeringAt = steeringApplies
+      ? Number(
+          typeof steering === "object" && steering ? steering.at : steering
+        ) || 0
+      : 0
+    const steeringText = steeringApplies
+      ? normalize(
+          typeof steering === "object" && steering && typeof steering.text === "string"
+            ? steering.text
+            : ""
+        )
+      : ""
+    const steeringPending =
+      steeringApplies && typeof steering === "object" && steering?.pending === true
+    if (!(steeringAt > baselineAt || steeringPending)) {
       for (const change of acceptance.changed)
         acceptance.issues.push(
           `${change.id} requirement change needs a new user message after the approved baseline`
@@ -755,6 +795,7 @@ export async function readAcceptance(context, sessionID, { apply = false } = {})
     if (!acceptance.ids.has(id.toLowerCase()))
       acceptance.issues.push(`Missing original acceptance criterion ${id}`)
   }
+  acceptance.planDigest = hash(text)
   return acceptance
 }
 

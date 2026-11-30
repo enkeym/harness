@@ -2,7 +2,7 @@ import { spawn } from "node:child_process"
 import { fileURLToPath } from "node:url"
 import {
   contextPolicy,
-  readHandoffPrompt,
+  continuationSummaryPrompt,
   observationTimeoutMs,
   observationWaitMs
 } from "../ai-hooks/bin/context-policy.mjs"
@@ -11,11 +11,23 @@ import {
   awaitBounded,
   serialByKey
 } from "./lifecycle-metrics.mjs"
-import { readInstructions } from "./instructions.mjs"
+import {
+  isHarnessInstructionsBlock,
+  readInstructions
+} from "./instructions.mjs"
 import { deduplicateContext } from "./context-cache.mjs"
-import { registerHandoff } from "./handoff.mjs"
-import { finishCompaction } from "./session-compaction.mjs"
+import { hasRawConfiguration, registerHandoff } from "./handoff.mjs"
+import { cachePolicy } from "./cache-policy.mjs"
+import {
+  compactionEnded,
+  compactionFailed,
+  compactionStarted,
+  cancelCompactions,
+  finishCompaction
+} from "./session-compaction.mjs"
 import { registerBrief } from "./brief.mjs"
+import { taskCheckpoint } from "./task-checkpoint.mjs"
+import { autoContinue, noteInterrupted } from "./auto-continue.mjs"
 import { registerContextCache } from "./evidence-cache.mjs"
 import { acceptanceStatus } from "./plan-store.mjs"
 import { registerLoopGuard } from "./loop-guard.mjs"
@@ -35,6 +47,12 @@ import {
   sanitizeMessageTexts
 } from "./dsml.mjs"
 import { deepseekModels } from "./model-routing.mjs"
+import {
+  applyResearchPermissions,
+  configureSubagentAgents,
+  researchProfiles,
+  subagentModelReference
+} from "./subagent-routing.mjs"
 import { billingPolicy, isPeakAt } from "./cost-policy.mjs"
 
 export function createAcceptanceNotifier(notify) {
@@ -57,23 +75,34 @@ export async function handleSuccessfulTurn({
   questionGuard,
   emptyResponseGuard,
   acceptanceNotifier,
-  settle
+  settle,
+  continueWork
 }) {
+  let question = null
+  let empty = null
   try {
-    await questionGuard.check(sessionID, source)
+    question = await questionGuard.check(sessionID, source)
   } catch (error) {
     process.stderr.write(`Harness question guard failed: ${error.message}\n`)
   }
   try {
-    await emptyResponseGuard.check(sessionID, source)
+    empty = await emptyResponseGuard.check(sessionID, source)
   } catch (error) {
     process.stderr.write(`Harness empty response guard failed: ${error.message}\n`)
   }
-  await settle()
+  const transferred = await settle()
   try {
     await acceptanceNotifier(context, sessionID)
   } catch (error) {
     process.stderr.write(`Harness acceptance notice failed: ${error.message}\n`)
+  }
+  if (question || empty || transferred || source?.parentID) return false
+  if (typeof continueWork !== "function") return false
+  try {
+    return await continueWork()
+  } catch (error) {
+    process.stderr.write(`Harness continuation failed: ${error.message}\n`)
+    return false
   }
 }
 
@@ -142,6 +171,18 @@ export default {
         })
       }
     })
+    if (context.agent?.transform && context.model?.list) {
+      const listed = await context.model.list()
+      const models = Array.isArray(listed) ? listed : (listed?.data ?? [])
+      await context.agent.transform((editor) =>
+        configureSubagentAgents(editor, {
+          reference: subagentModelReference({
+            harnessRoot: fileURLToPath(new URL("..", import.meta.url))
+          }),
+          models
+        })
+      )
+    }
     const refreshBudgetDay = async () => {
       if (budgetDate === null || budgetDate === localDate(Date.now())) return
       budgetDate = null
@@ -298,6 +339,10 @@ export default {
     const loopGuard = await registerLoopGuard(context, contextCache)
     const handoff = await registerHandoff(context, observe)
     const brief = await registerBrief(context, handoff)
+    await context.session.hook("prompt", async (event) => {
+      if (event.agent && !researchProfiles.includes(event.agent)) return
+      await applyResearchPermissions(context, event.sessionID, event.agent)
+    })
     const questionGuard = await registerQuestionGuard(context)
     const emptyResponseGuard = await registerEmptyResponseGuard(context)
     await registerFirstResponse(context, directory)
@@ -323,7 +368,6 @@ export default {
     await context.session.hook("http.response", sanitizeHttpResponse, {
       providerID: deepseekModels.flash.providerID
     })
-    const pluginAgentsInstructions = readInstructions().instructions
     const harnessInstructions = (sessionID) => {
       const layers = readInstructions()
       void recordLifecycle(
@@ -353,15 +397,52 @@ export default {
         },
         { directory }
       )
+      const cacheReference = await contextCache.reference(event.sessionID)
+      const checkpoint = await taskCheckpoint(
+        context,
+        event.sessionID,
+        cacheReference
+      )
+      if (checkpoint) {
+        event.result = { summary: checkpoint.summary }
+        return
+      }
       event.messages = (event.messages ?? []).filter(
         (message) => !isHarnessInstructions(message)
       )
       sanitizeMessageTexts(event.messages)
-      event.messages.unshift(harnessInstructions(event.sessionID))
-      event.messages.push({
-        role: "user",
-        content: [{ type: "text", text: readHandoffPrompt() }]
-      })
+      const cachedContext = cacheReference
+        .split("\n")
+        .filter(
+          (line) =>
+            line.startsWith("Cached context: ") ||
+            line.startsWith("Task plan: ")
+        )
+        .join("\n")
+      let summary = ""
+      try {
+        summary = String(
+          (
+            await context.session.generate({
+              sessionID: event.sessionID,
+              prompt: cachedContext
+                ? `${continuationSummaryPrompt}\n\n${cachedContext}`
+                : continuationSummaryPrompt
+            })
+          ).text ?? ""
+        ).trim()
+      } catch (error) {
+        process.stderr.write(
+          `Harness continuation summary failed: ${error.message}\n`
+        )
+      }
+      if (
+        summary &&
+        summary.length <= cachePolicy.taskCheckpointChars &&
+        !hasRawConfiguration(summary) &&
+        !summary.includes("Harness skill instructions:")
+      )
+        event.result = { summary }
     })
     const abort = new AbortController()
     const events = await context.event.subscribe({
@@ -371,6 +452,8 @@ export default {
         "session.execution.failed",
         "session.execution.interrupted",
         "session.model.selected",
+        "session.deleted",
+        "session.compaction.started",
         "session.compaction.ended",
         "session.compaction.failed"
       ]
@@ -437,20 +520,53 @@ export default {
           }
           continue
         }
+        if (event.type === "session.compaction.started") {
+          compactionStarted(event.data)
+          void recordLifecycle(
+            {
+              sessionID: event.data.sessionID,
+              stage: "compaction-started",
+              inputID: event.data.inputID
+            },
+            { directory }
+          )
+          continue
+        }
         if (
           event.type === "session.compaction.ended" ||
           event.type === "session.compaction.failed"
         ) {
+          const result =
+            event.type === "session.compaction.ended"
+              ? compactionEnded(event.data)
+              : compactionFailed(event.data)
           finishCompaction(event.data.sessionID)
           void recordLifecycle(
             {
               sessionID: event.data.sessionID,
               stage: "compaction-ended",
-              type: event.type
+              type: event.type,
+              operationID: result?.id,
+              status: result?.status
             },
             { directory }
           )
           continue
+        }
+        if (event.type === "session.deleted") {
+          cancelCompactions(
+            event.data.sessionID,
+            "Session was deleted before compaction finished"
+          )
+          finishCompaction(event.data.sessionID)
+          continue
+        }
+        if (event.type === "session.execution.interrupted") {
+          noteInterrupted(event.data.sessionID)
+          cancelCompactions(
+            event.data.sessionID,
+            "Session was interrupted before compaction finished"
+          )
         }
         if (event.type.startsWith("session.execution.")) {
           const sessionID = event.data.sessionID
@@ -491,7 +607,7 @@ export default {
           const settleTurn = async () => {
             const settleStarted = Date.now()
             try {
-              await brief.settle(
+              const settled = await brief.settle(
                 sessionID,
                 event.type === "session.execution.succeeded"
               )
@@ -503,6 +619,7 @@ export default {
                 },
                 { directory }
               )
+              return settled
             } catch (error) {
               void recordLifecycle(
                 {
@@ -517,26 +634,39 @@ export default {
               process.stderr.write(
                 `Harness brief transfer failed: ${error.message}\n`
               )
+              return false
             }
           }
-          if (event.type === "session.execution.succeeded")
-            await handleSuccessfulTurn({
-              context,
-              sessionID,
-              source,
-              questionGuard,
-              emptyResponseGuard,
-              acceptanceNotifier,
-              settle: settleTurn
-            })
-          else await settleTurn()
-          try {
-            await contextCache.prune()
-          } catch (error) {
+          void (async () => {
+            if (event.type === "session.execution.succeeded")
+              await handleSuccessfulTurn({
+                context,
+                sessionID,
+                source,
+                questionGuard,
+                emptyResponseGuard,
+                acceptanceNotifier,
+                settle: settleTurn,
+                continueWork: () =>
+                  autoContinue(
+                    context,
+                    sessionID,
+                    contextCache.reference
+                  )
+              })
+            else await settleTurn()
+            try {
+              await contextCache.prune()
+            } catch (error) {
+              process.stderr.write(
+                `Harness context cache cleanup failed: ${error.message}\n`
+              )
+            }
+          })().catch((error) => {
             process.stderr.write(
-              `Harness context cache cleanup failed: ${error.message}\n`
+              `Harness turn handling failed: ${error.message}\n`
             )
-          }
+          })
         }
       }
     }
@@ -553,8 +683,7 @@ export default {
         if (
           text?.startsWith("Harness skill instructions:\n") ||
           text?.startsWith("DeepSeek model routing:") ||
-          (text?.startsWith("Instructions from: ") &&
-            text.includes(pluginAgentsInstructions))
+          isHarnessInstructionsBlock(text)
         )
           event.system.splice(i, 1)
       }

@@ -6,5 +6,6 @@ export const cachePolicy = Object.freeze({
   taskSourceLines: 160,
   taskSourceBytes: 24000,
   taskContextMs: 24 * 60 * 60 * 1000,
-  taskPruneMs: 10 * 60 * 1000
+  taskPruneMs: 10 * 60 * 1000,
+  compactionWaitMs: 120 * 1000
 })

@@ -339,7 +339,7 @@ test('tokensave symbol tools accept name and id aliases', async (t) => {
   assert.deepEqual(read.result.structuredContent, { distinctMetadata: 42 });
 });
 
-test('tokensave_read accepts comma-separated and spaced line ranges', async (t) => {
+test('tokensave_read normalizes line ranges and reads a whole file without one', async (t) => {
   const c = client(t);
   await c.rpc('initialize', initialize);
   for (const [lines, expected] of [
@@ -358,6 +358,14 @@ test('tokensave_read accepts comma-separated and spaced line ranges', async (t) 
   ]) {
     const response = await c.rpc('tools/call', { name: 'tokensave_read', arguments: { file: 'a.mjs', mode: 'lines', lines } });
     assert.equal(response.result.structuredContent.arguments.lines, expected);
+  }
+  for (const [input, expected] of [
+    [{ file: 'a.mjs', mode: 'lines' }, { file: 'a.mjs', mode: 'full' }],
+    [{ file: 'a.mjs', mode: 'lines', lines: '  ' }, { file: 'a.mjs', mode: 'full' }],
+    [{ file: 'a.mjs', mode: 'lines', start: 10 }, { file: 'a.mjs', mode: 'lines', start: 10 }],
+  ]) {
+    const response = await c.rpc('tools/call', { name: 'tokensave_read', arguments: input });
+    assert.deepEqual(response.result.structuredContent.arguments, expected);
   }
   const untouched = await c.rpc('tools/call', { name: 'tokensave_search', arguments: { query: 'a', lines: '590,615' } });
   assert.equal(untouched.result.structuredContent.arguments.lines, '590,615');

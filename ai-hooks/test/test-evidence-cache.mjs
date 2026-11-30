@@ -5,7 +5,8 @@ import path from "node:path"
 import { execFileSync } from "node:child_process"
 import { test } from "node:test"
 import { contextCacheKey, registerContextCache } from "../../opencode/evidence-cache.mjs"
-import { adoptPlan, createPlan, planIndexKey, planKey } from "../../opencode/plan-store.mjs"
+import { adoptPlan, createPlan, planIndexKey, planKey, replaceSection } from "../../opencode/plan-store.mjs"
+import { testReceiptKey } from "../../opencode/test-receipts.mjs"
 import { observationAPI } from "../../opencode/observations.mjs"
 import { cachePolicy } from "../../opencode/cache-policy.mjs"
 
@@ -799,4 +800,163 @@ test("legacy task-context checkpoint migrates into a managed plan and drops the 
   assert.match(saved.plan, /^\.opencode\/plans\/[a-z0-9-]+\.md$/)
   assert.match(await f.memory.reference("source"), /Task plan: \.opencode\/plans\//)
   assert.doesNotMatch(await f.memory.reference("source"), /Legacy step 2/)
+})
+
+test("A10 the cache stays bound to the current plan across reload and a foreign plan gets nothing", async t => {
+  const f = await fixture(t)
+  const plan = await createPlan(f.context, {
+    sessionID: "source",
+    directory: f.directory,
+    objective: "Keep the same task across two compactions",
+    stage: "implementation"
+  })
+  await f.save()
+  const firstID = f.stored.get(contextCacheKey("source"))
+  await f.save()
+  const secondID = f.stored.get(contextCacheKey("source"))
+  assert.equal(secondID, firstID)
+
+  const cacheDirectory = path.join(f.directory, ".opencode/context-cache")
+  const saved = JSON.parse(fs.readFileSync(path.join(cacheDirectory, `${secondID}.json`), "utf8"))
+  assert.equal(saved.planID, plan.id)
+  assert.equal(saved.plan, path.relative(f.directory, plan.file))
+
+  await registerContextCache(f.context)
+  const restored = await f.run({
+    action: "restore",
+    sources: [{ file: "source.mjs", lines: "2-3" }]
+  })
+  assert.match(restored.content, /2\tsecond\n3\tthird/)
+
+  f.stored.set(planKey("foreign"), { ...plan, id: "foreign-plan", sessionID: "foreign" })
+  f.stored.set(contextCacheKey("foreign"), secondID)
+  const foreign = await f.run({
+    action: "restore",
+    sources: [{ file: "source.mjs", lines: "2-3" }]
+  }, "foreign")
+
+  assert.match(foreign.content, /No saved context cache/)
+  assert.equal(f.stored.has(contextCacheKey("foreign")), false)
+  assert.equal(f.stored.has(contextCacheKey("source")), true)
+})
+
+test("A11 explicit evidence wins while a needed automatic range survives unrelated reads", async t => {
+  const f = await fixture(t)
+  const messages = await f.context.session.context()
+  const text = JSON.parse(messages[0].content[0].state.content[0].text).source
+  const part = content => ({ content: [{ type: "tool", name: "execute", state: { status: "completed", content } }] })
+
+  await f.run({ action: "save", sources: [{ file: "source.mjs", lines: "2" }] })
+  fs.writeFileSync(path.join(f.directory, "other.mjs"), "other\n")
+  await f.memory.prepare("source", [part(`file: other.mjs\nmode: lines\ndigest: ${"d".repeat(64)}\n\n1\tother`)])
+  const directory = path.join(f.directory, ".opencode/context-cache")
+  const explicit = JSON.parse(fs.readFileSync(path.join(directory, fs.readdirSync(directory)[0]), "utf8"))
+  assert.equal(explicit.selection, "explicit")
+  assert.deepEqual(explicit.sources.map(source => [source.file, source.start, source.end]), [["source.mjs", 2, 2]])
+
+  const catalog = await f.run({ action: "restore" })
+  assert.match(catalog.content, /Cached ranges: source\.mjs:2-2/)
+  assert.doesNotMatch(catalog.content, /2\tsecond/)
+  const restored = await f.run({ action: "restore", sources: [{ file: "source.mjs", lines: "2" }] })
+  assert.match(restored.content, /2\tsecond/)
+  fs.writeFileSync(path.join(f.directory, "source.mjs"), "first\nCHANGED\nthird\n")
+  const stale = await f.run({ action: "restore", sources: [{ file: "source.mjs", lines: "2" }] })
+  assert.match(stale.content, /stale: source\.mjs/)
+
+  const automatic = await fixture(t)
+  const source = await automatic.context.session.context()
+  const sourceText = JSON.parse(source[0].content[0].state.content[0].text).source
+  await automatic.memory.prepare("source", [part(sourceText)])
+  fs.writeFileSync(path.join(automatic.directory, "other.mjs"), "other\n")
+  await automatic.memory.prepare("source", [part(`file: other.mjs\nmode: lines\ndigest: ${"e".repeat(64)}\n\n1\tother`)])
+  const kept = await automatic.run({ action: "restore", sources: [{ file: "source.mjs", lines: "1-2" }] })
+  assert.match(kept.content, /1\tfirst\n2\tsecond/)
+  assert.match((await automatic.run({ action: "restore" })).content, /source\.mjs:1-3/)
+})
+
+test("A12 complete, prune, expiry and legacy migration stay scoped to their own task", async t => {
+  const f = await fixture(t)
+  const plan = await createPlan(f.context, {
+    sessionID: "source",
+    directory: f.directory,
+    objective: "Unfinished source task",
+    stage: "implementation"
+  })
+  fs.writeFileSync(plan.file, replaceSection(
+    fs.readFileSync(plan.file, "utf8"),
+    "## Acceptance criteria",
+    "- A12 [not checked] Finish the task | check: source source.mjs:1"
+  ))
+  const other = await createPlan(f.context, {
+    sessionID: "other",
+    directory: f.directory,
+    objective: "Parallel task",
+    stage: "implementation"
+  })
+  await f.save()
+  await f.run({ action: "save", sources: [{ file: "source.mjs", lines: "1" }] }, "other")
+  const sourceID = f.stored.get(contextCacheKey("source"))
+  const otherID = f.stored.get(contextCacheKey("other"))
+  const receipt = testReceiptKey("source", plan.id, "A12")
+  f.stored.set(receipt, { outcome: "passed" })
+
+  await assert.rejects(f.run({ action: "complete" }), /unfinished/)
+  assert.ok(fs.existsSync(path.join(f.directory, ".opencode/context-cache", `${sourceID}.json`)))
+  assert.ok(fs.existsSync(path.join(f.directory, ".opencode/context-cache", `${otherID}.json`)))
+  assert.ok(fs.existsSync(plan.file))
+  assert.ok(fs.existsSync(other.file))
+  assert.equal(f.stored.has(receipt), true)
+
+  const staleID = "e".repeat(64)
+  const cacheDirectory = path.join(f.directory, ".opencode/context-cache")
+  const staleFile = path.join(cacheDirectory, `${staleID}.json`)
+  fs.writeFileSync(staleFile, JSON.stringify({
+    version: 2,
+    root: fs.realpathSync(f.directory),
+    plan: null,
+    planID: null,
+    sources: [],
+    selection: "automatic"
+  }))
+  const old = new Date(Date.now() - cachePolicy.taskContextMs - 1000)
+  fs.utimesSync(staleFile, old, old)
+  f.stored.set(contextCacheKey("stale"), staleID)
+  f.context.session.get = async ({ sessionID }) => {
+    if (sessionID === "stale") throw Object.assign(new Error("Session not found"), { status: 404 })
+    return { id: sessionID }
+  }
+  f.context.storage.scan = f.scan
+
+  await f.memory.prune(true)
+
+  assert.equal(fs.existsSync(staleFile), false)
+  assert.equal(f.stored.has(contextCacheKey("stale")), false)
+  assert.equal(fs.existsSync(path.join(cacheDirectory, `${sourceID}.json`)), true)
+  assert.equal(fs.existsSync(path.join(cacheDirectory, `${otherID}.json`)), true)
+  assert.equal(f.stored.has(contextCacheKey("source")), true)
+  assert.equal(f.stored.has(contextCacheKey("other")), true)
+
+  const legacy = await fixture(t)
+  const root = fs.realpathSync(legacy.directory)
+  const legacyID = "f".repeat(64)
+  const legacyDirectory = path.join(root, ".opencode/task-context")
+  fs.mkdirSync(legacyDirectory, { recursive: true })
+  const legacyFile = path.join(legacyDirectory, `${legacyID}.json`)
+  fs.writeFileSync(legacyFile, JSON.stringify({
+    version: 1,
+    root,
+    checkpoint: "Legacy open result",
+    checkpointSource: "agent",
+    sources: []
+  }))
+  legacy.stored.set("task-context:source", legacyID)
+
+  await legacy.hooks.get("context")({ sessionID: "source", system: [] })
+
+  assert.equal(fs.existsSync(legacyFile), false)
+  assert.equal(legacy.stored.has("task-context:source"), false)
+  assert.ok(legacy.stored.has(contextCacheKey("source")))
+  const migrated = fs.readdirSync(path.join(root, ".opencode/plans"))
+  assert.equal(migrated.length, 1)
+  assert.match(fs.readFileSync(path.join(root, ".opencode/plans", migrated[0]), "utf8"), /Legacy open result/)
 })

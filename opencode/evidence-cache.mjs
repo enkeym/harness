@@ -112,6 +112,7 @@ export async function registerContextCache(context) {
       version: 2,
       root,
       plan: plan && !plan.completedAt ? planTarget(plan, root) : null,
+      planID: plan && !plan.completedAt ? plan.id : null,
       sources,
       selection
     })
@@ -151,6 +152,24 @@ export async function registerContextCache(context) {
           saved.selection !== "automatic")
       )
         throw new Error("Unsupported context cache")
+      let plan = null
+      try {
+        plan = await readPlan(context, sessionID)
+      } catch (error) {
+        if (error.code !== "ERR_MISSING_PLAN") throw error
+      }
+      if (saved.planID) {
+        if (!plan || plan.completedAt || plan.id !== saved.planID) {
+          await context.storage.remove(contextCacheKey(sessionID))
+          return null
+        }
+      } else if (
+        saved.plan &&
+        (!plan || plan.completedAt || planTarget(plan, root) !== saved.plan)
+      ) {
+        await context.storage.remove(contextCacheKey(sessionID))
+        return null
+      }
       return { ...saved, id }
     }
     const legacyID = await context.storage.get(legacyContextCacheKey(sessionID))
@@ -708,9 +727,8 @@ export async function registerContextCache(context) {
               throw error
           }
         }
-        if (sources.length === selectedCount)
-          for (const source of saved?.sources ?? [])
-            if (source.automatic) await retain(source)
+        for (const source of saved?.sources ?? [])
+          if (source.automatic) await retain(source)
       }
       await persist(
         sessionID,

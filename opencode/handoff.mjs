@@ -1,8 +1,24 @@
+import fs from "node:fs/promises"
 import { readHandoffPrompt } from "../ai-hooks/bin/context-policy.mjs"
 import { cachePolicy } from "./cache-policy.mjs"
-import { adoptPlan, ensurePlan, planReference, readPlan } from "./plan-store.mjs"
+import {
+  acknowledgeSteering,
+  adoptPlan,
+  clearHarnessPrompt,
+  ensurePlan,
+  markHarnessPrompt,
+  planReference,
+  readPlan,
+  steeringKey
+} from "./plan-store.mjs"
 import handoffRpc from "./handoff-rpc.mjs"
-import { compactSession } from "./session-compaction.mjs"
+import {
+  beginCompaction,
+  cancelCompactions,
+  compactSession,
+  compactionErrorText,
+  waitForCompaction
+} from "./session-compaction.mjs"
 
 const active =
   (globalThis[Symbol.for("harness.handoff.active")] ??= new Map())
@@ -10,7 +26,19 @@ const active =
 export const hasRawConfiguration = (text) =>
   /^\s*(?:export\s+)?[A-Z][A-Z0-9_]*\s*=\s*\S+/m.test(text)
 
-export async function registerHandoff(context, onTransfer) {
+const samePlan = (before, after, beforeText, afterText) =>
+  Boolean(
+    before &&
+      after &&
+      before.id === after.id &&
+      before.file === after.file &&
+      before.updatedAt === after.updatedAt &&
+      beforeText === afterText &&
+      !after.completedAt
+  )
+
+export async function registerHandoff(context, onTransfer, options = {}) {
+  const waitMs = options.waitMs ?? cachePolicy.compactionWaitMs
   const rpc = await context.rpc.register(handoffRpc, {})
   const notify = (sessionID, status, message) =>
     rpc.events.emit("changed", { sessionID, status, message })
@@ -19,13 +47,22 @@ export async function registerHandoff(context, onTransfer) {
     prompt,
     transfer,
     isCurrent,
-    continueAfterCompaction = true
+    continueAfterCompaction = true,
+    onConfirmed,
+    kind = "handoff"
   }) => {
     if (active.has(sessionID)) {
       if (transfer) {
         await active.get(sessionID)
         if (isCurrent && !await isCurrent()) return false
-        return execute({ sessionID, transfer, isCurrent, continueAfterCompaction })
+        return execute({
+          sessionID,
+          transfer,
+          isCurrent,
+          continueAfterCompaction,
+          onConfirmed,
+          kind
+        })
       }
       await notify(
         sessionID,
@@ -45,6 +82,7 @@ export async function registerHandoff(context, onTransfer) {
       await context.session.wait({ sessionID })
       if (isCurrent && !await isCurrent()) return false
       const source = await context.session.get({ sessionID })
+      const directory = source.location.directory
       const brief = await context.storage.get(`brief:${sessionID}`)
       if (!transfer && brief?.pending) {
         transfer = brief.pending
@@ -54,17 +92,18 @@ export async function registerHandoff(context, onTransfer) {
       }
       const plan = await readPlan(context, sessionID)
       let activePlan = plan?.completedAt ? null : plan
+      const closedPlan = Boolean(plan?.completedAt)
       const request = prompt?.text?.trim() ?? ""
       const explicit = /^[^\s]+\.md$/.test(request) ? request : null
       if (explicit) {
         activePlan = await adoptPlan(context, {
           sessionID,
-          directory: source.location.directory,
+          directory,
           file: explicit,
           stage: transfer?.brief?.stage ?? "handoff"
         })
       }
-      if (!activePlan) {
+      if (!activePlan && !closedPlan) {
         const text = transfer?.summary !== undefined
           ? transfer.summary
           : (await context.session.generate({ sessionID, prompt: readHandoffPrompt() })).text
@@ -78,22 +117,116 @@ export async function registerHandoff(context, onTransfer) {
           )
         activePlan = await ensurePlan(context, {
           sessionID,
-          directory: source.location.directory,
+          directory,
           objective: text,
           stage: transfer?.brief?.stage ?? "handoff"
         })
       }
-      await compactSession(context, sessionID)
-      if (continueAfterCompaction && activePlan)
-        await context.session.prompt({
+      const planText = activePlan ? await fs.readFile(activePlan.file, "utf8") : ""
+      const operation = beginCompaction(sessionID, {
+        planID: activePlan?.id,
+        planPath: activePlan?.file,
+        kind,
+        reason: "manual"
+      })
+      try {
+        await compactSession(context, sessionID, operation)
+      } catch (error) {
+        cancelCompactions(sessionID, error.message)
+        await notify(sessionID, "error", error.message)
+        throw error
+      }
+      const result = await waitForCompaction(operation, waitMs)
+      if (result.status !== "completed") {
+        const message = compactionErrorText(result)
+        await notify(sessionID, "error", message)
+        throw new Error(message)
+      }
+      if (isCurrent && !await isCurrent()) return false
+      const currentSource = await context.session.get({ sessionID })
+      if (currentSource.location?.directory !== directory) {
+        await notify(
           sessionID,
-          text: planReference(activePlan, source.location.directory),
-          delivery: "steer"
+          "error",
+          "Session moved to another directory during compaction; no continuation was sent."
+        )
+        return false
+      }
+      const currentPlan = await readPlan(context, sessionID)
+      const currentPlanText = currentPlan
+        ? await fs.readFile(currentPlan.file, "utf8")
+        : ""
+      if (
+        activePlan &&
+        (!currentPlan || !samePlan(activePlan, currentPlan, planText, currentPlanText))
+      ) {
+        await notify(
+          sessionID,
+          "error",
+          "Task plan changed or disappeared during compaction; the old step was not resumed."
+        )
+        return false
+      }
+      const steering = await context.storage.get(steeringKey(sessionID))
+      const instruction =
+        steering?.pending &&
+        (!steering.planID || steering.planID === activePlan?.id) &&
+        typeof steering.text === "string" &&
+        steering.text.trim()
+          ? steering.text.trim()
+          : ""
+      const continuation = activePlan
+        ? [
+            planReference(activePlan, directory),
+            instruction ? `New user instruction: ${instruction}` : ""
+          ]
+            .filter(Boolean)
+            .join("\n")
+        : ""
+      const pendingState = transfer
+        ? (await context.storage.get(`brief:${sessionID}`))?.pending
+        : null
+      const rest = transfer && pendingState?.id === transfer.id
+        ? (() => {
+            const { pending, submitted, ...value } = pendingState
+            return value
+          })()
+        : null
+      let delivered = false
+      if (continueAfterCompaction && activePlan && continuation) {
+        markHarnessPrompt(sessionID, continuation)
+        try {
+          await context.session.prompt({
+            sessionID,
+            text: continuation,
+            delivery: "steer"
+          })
+          delivered = true
+        } finally {
+          clearHarnessPrompt(sessionID, continuation)
+        }
+      }
+      if (delivered && instruction)
+        await acknowledgeSteering(context, sessionID, steering)
+      if (transfer) {
+        if (rest)
+          await context.storage.set(`brief:${sessionID}`, {
+            ...rest,
+            ...(transfer.brief ?? {})
+          })
+        await context.storage.set(`brief-delivered:${sessionID}`, {
+          transferID: transfer.id,
+          planID: activePlan?.id,
+          at: Date.now()
         })
+      }
+      if (onConfirmed) await onConfirmed()
       await notify(
         sessionID,
         "ready",
-        "Контекст очищается в текущей сессии; план и кеш сохранены."
+        activePlan
+          ? "Контекст очищен; план и кеш сохранены."
+          : "Контекст очищен; задача закрыта, продолжение не требуется."
       )
       await onTransfer?.(sessionID)
       return true

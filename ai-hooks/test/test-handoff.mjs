@@ -6,7 +6,15 @@ import path from "node:path"
 import { registerHandoff } from "../../opencode/handoff.mjs"
 import { registerContextCache } from "../../opencode/evidence-cache.mjs"
 import { completePlan, createPlan, planReference } from "../../opencode/plan-store.mjs"
-import { finishCompaction } from "../../opencode/session-compaction.mjs"
+import {
+  beginCompaction,
+  compactSession,
+  compactionEnded,
+  compactionFailed,
+  compactionStarted,
+  finishCompaction,
+  waitForCompaction
+} from "../../opencode/session-compaction.mjs"
 import { cachePolicy } from "../../opencode/cache-policy.mjs"
 
 function fixture(t) {
@@ -42,7 +50,10 @@ function fixture(t) {
   context.session.compact = async (value) => {
     compacted.push(value)
     await compact(value)
+    compactionStarted({ sessionID: value.sessionID, inputID: value.id, reason: "manual" })
     await sessionHooks.get("compaction")?.({ sessionID: value.sessionID, messages: [], system: [] })
+    compactionEnded({ sessionID: value.sessionID, reason: "manual" })
+    finishCompaction(value.sessionID)
   }
   return {
     context,
@@ -399,4 +410,263 @@ test("finishCompaction releases a completed request", async (t) => {
   await f.run()
 
   assert.equal(f.compacted.length, 2)
+})
+
+test("A3 a planless handoff keeps bounded open results and never revives a closed task", async (t) => {
+  const f = fixture(t)
+  f.context.session.generate = async () => ({ text: "Open result: finish the remaining check. Blocker: none. Permission: local edits only." })
+  await registerHandoff(f.context)
+
+  await f.run()
+
+  assert.equal(f.compacted.length, 1)
+  const plan = f.stored.get("plan:source")
+  assert.ok(plan)
+  assert.equal(plan.stage, "handoff")
+  const body = fs.readFileSync(plan.file, "utf8")
+  assert.match(body, /Open result: finish the remaining check/)
+  assert.match(body, /Blocker: none/)
+  assert.match(body, /Permission: local edits only/)
+  assert.equal(f.prompts.length, 1)
+  assert.match(f.prompts[0].text, /^Task plan: /)
+  assert.doesNotMatch(f.prompts[0].text, /finish the remaining check/)
+
+  const oversized = fixture(t)
+  oversized.context.session.generate = async () => ({ text: "A".repeat(cachePolicy.taskCheckpointChars + 1) })
+  await registerHandoff(oversized.context)
+  await assert.rejects(oversized.run(), /shorten the Handoff/)
+  assert.equal(oversized.compacted.length, 0)
+  assert.equal(oversized.stored.get("plan:source"), undefined)
+  assert.equal(oversized.prompts.length, 0)
+
+  const closed = fixture(t)
+  const existing = await createPlan(closed.context, {
+    sessionID: "source",
+    directory: closed.directory,
+    objective: "Already finished",
+    stage: "implementation"
+  })
+  await completePlan(closed.context, "source")
+  await registerHandoff(closed.context)
+  await closed.run()
+
+  assert.equal(closed.compacted.length, 1)
+  assert.equal(closed.stored.get("plan:source").id, existing.id)
+  assert.ok(closed.stored.get("plan:source").completedAt)
+  assert.equal(closed.prompts.length, 0)
+})
+
+test("A4 admission does not continue work and confirmed success delivers one continuation", async (t) => {
+  const f = fixture(t)
+  const model = { providerID: "deepseek", id: "deepseek-v4-pro", variant: "max" }
+  f.context.session.get = async () => ({ location: { directory: f.directory }, agent: "build", model, title: "Source" })
+  await createPlan(f.context, {
+    sessionID: "source",
+    directory: f.directory,
+    objective: "Continue the managed plan",
+    stage: "implementation"
+  })
+  await registerHandoff(f.context)
+  const admitted = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  f.context.session.compact = async (value) => {
+    f.compacted.push(value)
+    compactionStarted({ sessionID: value.sessionID, inputID: value.id, reason: "manual" })
+    admitted.resolve()
+    await release.promise
+    compactionEnded({ sessionID: value.sessionID, reason: "manual" })
+    finishCompaction(value.sessionID)
+  }
+
+  const run = f.run()
+  await admitted.promise
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(f.prompts.length, 0)
+  assert.equal(f.compacted.length, 1)
+
+  release.resolve()
+  await run
+  assert.equal(f.prompts.length, 1)
+  assert.match(f.prompts[0].text, /^Task plan: /)
+  assert.equal(f.prompts[0].sessionID, "source")
+  assert.deepEqual((await f.context.session.get()).model, model)
+
+  compactionEnded({ sessionID: "source", reason: "manual" })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(f.prompts.length, 1)
+})
+
+test("A5 native events without inputID cannot claim or complete a manual operation", async (t) => {
+  const f = fixture(t)
+  const operation = beginCompaction("source")
+  f.context.session.compact = async () => {
+    compactionStarted({ sessionID: "source", reason: "auto" })
+    compactionEnded({ sessionID: "source", reason: "auto" })
+    return { id: "manual-1" }
+  }
+
+  await compactSession(f.context, "source", operation)
+  assert.equal(operation.started, false)
+  assert.equal(operation.status, "pending")
+
+  compactionStarted({ sessionID: "source", inputID: "manual-1", reason: "manual" })
+  assert.equal(operation.started, true)
+  compactionEnded({ sessionID: "source", reason: "auto" })
+  assert.equal(operation.status, "pending")
+  compactionEnded({ sessionID: "source", reason: "manual" })
+  assert.equal(operation.status, "completed")
+})
+
+test("A5 an inputID that arrives before admission is reconciled with that admission", async (t) => {
+  const f = fixture(t)
+  const operation = beginCompaction("source")
+  f.context.session.compact = async () => {
+    compactionStarted({ sessionID: "source", inputID: "manual-2", reason: "manual" })
+    return { id: "manual-2" }
+  }
+
+  await compactSession(f.context, "source", operation)
+  assert.equal(operation.started, true)
+  assert.equal(operation.inputID, "manual-2")
+
+  compactionFailed({ sessionID: "source", inputID: "foreign", reason: "manual" })
+  assert.equal(operation.status, "pending")
+  compactionEnded({ sessionID: "source", reason: "manual" })
+  assert.equal(operation.status, "completed")
+})
+
+test("A5 a timeout starts a new admission instead of reusing the old one", async (t) => {
+  const f = fixture(t)
+  let admissions = 0
+  f.context.session.compact = async () => ({ id: `manual-${++admissions}` })
+  const first = beginCompaction("source")
+  await compactSession(f.context, "source", first)
+  const timeout = await waitForCompaction(first, 5)
+  assert.equal(timeout.status, "timeout")
+
+  const second = beginCompaction("source")
+  await compactSession(f.context, "source", second)
+  assert.equal(admissions, 2)
+  assert.equal(second.inputID, "manual-2")
+  compactionStarted({ sessionID: "source", inputID: "manual-2", reason: "manual" })
+  compactionEnded({ sessionID: "source", reason: "manual" })
+  assert.equal(second.status, "completed")
+})
+
+test("A5 an ended event before admission is reconciled with that admission", async (t) => {
+  const f = fixture(t)
+  const operation = beginCompaction("source")
+  f.context.session.compact = async () => {
+    compactionEnded({ sessionID: "source", reason: "manual" })
+    return { id: "manual-early" }
+  }
+
+  await compactSession(f.context, "source", operation)
+  const result = await waitForCompaction(operation, 100)
+  assert.equal(result.status, "completed")
+  assert.equal(operation.inputID, "manual-early")
+})
+
+test("A5 a late ended does not complete the next operation after a timeout", async (t) => {
+  const f = fixture(t)
+  let admissions = 0
+  f.context.session.compact = async () => ({ id: `manual-${++admissions}` })
+  const first = beginCompaction("source")
+  await compactSession(f.context, "source", first)
+  compactionStarted({ sessionID: "source", inputID: "manual-1", reason: "manual" })
+  const timeout = await waitForCompaction(first, 5)
+  assert.equal(timeout.status, "timeout")
+
+  const second = beginCompaction("source")
+  await compactSession(f.context, "source", second)
+  compactionStarted({ sessionID: "source", inputID: "manual-2", reason: "manual" })
+
+  compactionEnded({ sessionID: "source", reason: "manual" })
+  assert.equal(second.status, "pending")
+
+  compactionEnded({ sessionID: "source", reason: "manual" })
+  assert.equal(second.status, "completed")
+})
+
+test("A6 a failed compaction keeps the checkpoint and evidence without continuing", async (t) => {
+  const f = fixture(t)
+  await createPlan(f.context, {
+    sessionID: "source",
+    directory: f.directory,
+    objective: "Keep the task after a failed compaction",
+    stage: "implementation"
+  })
+  fs.writeFileSync(path.join(f.directory, "source.mjs"), "first\nsecond\n")
+  f.context.session.context = async () => [{
+    type: "assistant",
+    content: [{
+      type: "tool",
+      name: "execute",
+      state: {
+        status: "completed",
+        content: [{
+          type: "text",
+          text: `file: source.mjs\nmode: lines\ndigest: ${"a".repeat(64)}\n\n1\tfirst\n2\tsecond`
+        }]
+      }
+    }]
+  }]
+  f.context.tool = { transform: async edit => edit({ add: () => {} }) }
+  const memory = await registerContextCache(f.context)
+  const reference = await memory.prepare("source", await f.context.session.context())
+  const cachedPath = reference.split("\n").find(line => line.startsWith("Cached context: ")).slice("Cached context: ".length)
+  assert.ok(fs.existsSync(path.join(f.directory, cachedPath)))
+  await registerHandoff(f.context)
+  f.context.session.compact = async (value) => {
+    f.compacted.push(value)
+    setImmediate(() => {
+      compactionStarted({ sessionID: value.sessionID, inputID: "compaction-1", reason: "manual" })
+      compactionFailed({
+        sessionID: value.sessionID,
+        inputID: "compaction-1",
+        reason: "manual",
+        error: { message: "provider refused the summary" }
+      })
+    })
+    return { id: "compaction-1" }
+  }
+
+  await assert.rejects(f.run(), /provider refused the summary/)
+  assert.equal(f.prompts.length, 0)
+  const plan = f.stored.get("plan:source")
+  assert.ok(plan)
+  assert.ok(fs.existsSync(plan.file))
+  assert.ok(f.stored.get("context-cache:source"))
+  assert.ok(fs.existsSync(path.join(f.directory, cachedPath)))
+  assert.equal(f.events.at(-1).data.status, "error")
+})
+
+test("A7 a compaction deadline stops delivery and a late event cannot revive it", async (t) => {
+  const f = fixture(t)
+  await createPlan(f.context, {
+    sessionID: "source",
+    directory: f.directory,
+    objective: "Wait for a confirmed compaction",
+    stage: "implementation"
+  })
+  const run = await registerHandoff(f.context, undefined, { waitMs: 20 })
+  f.context.session.compact = async (value) => {
+    f.compacted.push(value)
+    setImmediate(() => {
+      compactionStarted({ sessionID: value.sessionID, inputID: "compaction-1", reason: "manual" })
+    })
+    return { id: "compaction-1" }
+  }
+
+  await assert.rejects(
+    run({ sessionID: "source", prompt: { text: "" } }),
+    /did not finish before its deadline/
+  )
+  assert.equal(f.prompts.length, 0)
+  assert.match(f.events.at(-1).data.message, /did not finish before its deadline/)
+
+  compactionEnded({ sessionID: "source", reason: "manual" })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(f.prompts.length, 0)
+  assert.equal(f.events.at(-1).data.status, "error")
 })

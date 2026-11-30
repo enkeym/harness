@@ -19,6 +19,7 @@ import {
   configureModelRouting,
   migrateBundledModels
 } from "../opencode/model-routing.mjs"
+import { removeLegacySubagentTools } from "../opencode/subagent-routing.mjs"
 import { writePrivateJSON } from "../opencode/local-state.mjs"
 import { resolveEnv } from "./env.mjs"
 
@@ -81,6 +82,7 @@ const { settings, current } = loadConfig(directory)
 const desired = structuredClone(mergeConfig(defaults, current))
 migrateBundledModels(desired, defaults)
 configureModelRouting(desired)
+removeLegacySubagentTools(desired)
 applyDefaultModel(
   desired,
   resolveEnv("OPENCODE_DEFAULT_MODEL", { harnessRoot: root })

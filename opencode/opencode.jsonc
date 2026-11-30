@@ -326,7 +326,6 @@
     }
   },
   "model": "{env:OPENCODE_DEFAULT_MODEL}",
-  "tools": { "subagent": false },
   "instructions": [],
   "commands": {},
   "agents": {

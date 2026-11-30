@@ -8,8 +8,10 @@ import path from "node:path"
 import { registerBrief } from "../../opencode/brief.mjs"
 import { registerHandoff } from "../../opencode/handoff.mjs"
 import { registerContextCache } from "../../opencode/evidence-cache.mjs"
-import { checkpointHeading, createPlan, planKey, remainingHeading, replaceSection, updatePlan } from "../../opencode/plan-store.mjs"
-import { finishCompaction } from "../../opencode/session-compaction.mjs"
+import { checkpointHeading, createPlan, planKey, recordSteering, remainingHeading, replaceSection, updatePlan } from "../../opencode/plan-store.mjs"
+import { continuationText, taskCheckpoint } from "../../opencode/task-checkpoint.mjs"
+import { cachePolicy } from "../../opencode/cache-policy.mjs"
+import { finishCompaction, compactionEnded, compactionStarted, cancelCompactions } from "../../opencode/session-compaction.mjs"
 import { readBriefPolicy } from "../bin/brief-policy.mjs"
 import { handleSuccessfulTurn } from "../../opencode/harness.js"
 import {
@@ -48,11 +50,18 @@ function fixture(t) {
       get: async ({ sessionID }) => sessions.get(sessionID),
       context: async () => [],
       generate: async () => { throw new Error("Brief must reuse its explicit Handoff without an extra model request") },
-      prompt: async value => { prompts.push(value) },
+      prompt: async value => {
+        prompts.push(value)
+        await hooks.prompt?.({ sessionID: value.sessionID, prompt: { text: value.text } })
+      },
       compact: async value => {
         compacted.push(value)
+        const admitted = await compact(value)
+        compactionStarted({ sessionID: value.sessionID, inputID: admitted?.id, reason: "manual" })
         await hooks.compaction?.({ sessionID: value.sessionID, messages: [], system: [] })
-        return compact(value)
+        compactionEnded({ sessionID: value.sessionID, reason: "manual" })
+        finishCompaction(value.sessionID)
+        return admitted
       },
       switchModel: async () => { assert.fail("Handoff must not switch models") }
     }
@@ -1646,4 +1655,165 @@ test("brief policy validates configured model identifiers and effort", t => {
   assert.equal(readBriefPolicy("opencode", file).planner.id, "model")
   assert.equal(readBriefPolicy("opencode").enabled, true)
   assert.equal(readBriefPolicy("opencode").planner, undefined)
+})
+
+test("A2 a user instruction after the checkpoint is carried once into the next continuation", async t => {
+  const f = fixture(t)
+  await createPlan(f.context, {
+    sessionID: "source",
+    directory: f.directory,
+    objective: "Checkpoint with steering",
+    stage: "implementation"
+  })
+  f.accept([
+    "- A2 [not checked] Deliver the new instruction | check: source source.mjs:1"
+  ])
+  fs.writeFileSync(path.join(f.directory, "source.mjs"), "first\n")
+
+  const long = `Use the staging configuration; ${"x".repeat(700)} END-OF-LONG-INSTRUCTION`
+  await recordSteering(f.context, "source", long)
+  const first = await taskCheckpoint(f.context, "source")
+  assert.doesNotMatch(first.summary, /New user instruction:/)
+  assert.match(first.summary, /First open criterion: A2/)
+  const continuation = continuationText(first, f.directory)
+  assert.match(continuation, /New user instruction: Use the staging configuration/)
+  assert.match(continuation, /END-OF-LONG-INSTRUCTION/)
+
+  const second = await taskCheckpoint(f.context, "source")
+  assert.doesNotMatch(second.summary, /staging configuration/)
+  assert.equal((second.summary.match(/New user instruction:/g) ?? []).length, 0)
+  assert.equal((continuation.match(/New user instruction:/g) ?? []).length, 1)
+
+  await recordSteering(f.context, "source", "Keep the old constraint from before the checkpoint")
+  const third = await taskCheckpoint(f.context, "source")
+  const replacement = continuationText(third, f.directory)
+  assert.match(replacement, /Keep the old constraint/)
+  assert.doesNotMatch(replacement, /END-OF-LONG-INSTRUCTION/)
+  const fourth = await taskCheckpoint(f.context, "source")
+  assert.doesNotMatch(fourth.summary, /Keep the old constraint/)
+  assert.ok(first.summary.length <= cachePolicy.taskCheckpointChars)
+})
+
+test("A5 a brief and manual Handoff share one transition and ignore foreign or late events", async t => {
+  const f = fixture(t)
+  const handoff = await registerHandoff(f.context)
+  const brief = await registerBrief(f.context, handoff, f.policy)
+  const waiting = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  f.context.session.wait = async () => { waiting.resolve(); await release.promise }
+  let foreign = "not called"
+  f.context.session.compact = async value => {
+    f.compacted.push(value)
+    const admitted = { id: "compaction-1" }
+    setImmediate(async () => {
+      foreign = compactionStarted({ sessionID: value.sessionID, inputID: "foreign-compaction", reason: "manual" })
+      compactionStarted({ sessionID: value.sessionID, inputID: admitted.id, reason: "manual" })
+      await f.hooks.compaction?.({ sessionID: value.sessionID, messages: [], system: [] })
+      compactionEnded({ sessionID: value.sessionID, reason: "manual" })
+      finishCompaction(value.sessionID)
+    })
+    return admitted
+  }
+
+  const manual = handoff({ sessionID: "source" })
+  await waiting.promise
+  await f.call("source", "plan")
+  const automatic = brief.settle("source", true)
+  release.resolve()
+  await Promise.all([manual, automatic])
+
+  assert.equal(foreign, null)
+  assert.equal(f.compacted.length, 1)
+  assert.equal(f.prompts.length, 1)
+  assert.equal(f.stored.get("brief:source").stage, "planning")
+  assert.equal(f.stored.get("brief:source").pending, undefined)
+
+  const state = structuredClone(f.stored.get("brief:source"))
+  const prompts = f.prompts.length
+  compactionEnded({ sessionID: "source", reason: "manual" })
+  compactionEnded({ sessionID: "other", reason: "manual" })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(f.stored.get("brief:source"), state)
+  assert.equal(f.prompts.length, prompts)
+})
+
+test("A8 interruption cancels the pending continuation and later instructions still work", async t => {
+  const f = fixture(t)
+  await createPlan(f.context, {
+    sessionID: "source",
+    directory: f.directory,
+    objective: "Cancelled continuation",
+    stage: "implementation"
+  })
+  const handoff = await registerHandoff(f.context, undefined, { waitMs: 5000 })
+  const started = Promise.withResolvers()
+  f.context.session.compact = async value => {
+    f.compacted.push(value)
+    setImmediate(() => {
+      compactionStarted({ sessionID: value.sessionID, inputID: "compaction-1", reason: "manual" })
+      started.resolve()
+    })
+    return { id: "compaction-1" }
+  }
+
+  const interrupted = handoff({ sessionID: "source", prompt: { text: "" } })
+  await started.promise
+  cancelCompactions("source", "Session was interrupted before compaction finished")
+  await assert.rejects(interrupted, /Session was interrupted/)
+  assert.equal(f.prompts.length, 0)
+  assert.ok(f.stored.get("plan:source"))
+  assert.equal(f.stored.get("plan:source").completedAt, undefined)
+
+  f.context.session.compact = async value => {
+    f.compacted.push(value)
+    const admitted = { id: "compaction-2" }
+    setImmediate(async () => {
+      compactionStarted({ sessionID: value.sessionID, inputID: admitted.id, reason: "manual" })
+      await f.hooks.compaction?.({ sessionID: value.sessionID, messages: [], system: [] })
+      compactionEnded({ sessionID: value.sessionID, reason: "manual" })
+      finishCompaction(value.sessionID)
+    })
+    return admitted
+  }
+  await handoff({ sessionID: "source", prompt: { text: "" } })
+  assert.equal(f.prompts.length, 1)
+  assert.match(f.prompts[0].text, /^Task plan: /)
+  assert.doesNotMatch(f.prompts[0].text, /interrupted/)
+})
+
+test("A9 a plan changed during compaction is not resumed and no neighbour receives a message", async t => {
+  const f = fixture(t)
+  f.sessions.set("other", { location: { directory: f.directory }, model: f.original, agent: "build" })
+  await createPlan(f.context, {
+    sessionID: "source",
+    directory: f.directory,
+    objective: "Generation one",
+    stage: "implementation"
+  })
+  const handoff = await registerHandoff(f.context, undefined, { waitMs: 5000 })
+  const started = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  f.context.session.compact = async value => {
+    f.compacted.push(value)
+    setImmediate(async () => {
+      compactionStarted({ sessionID: value.sessionID, inputID: "compaction-1", reason: "manual" })
+      started.resolve()
+      await release.promise
+      compactionEnded({ sessionID: value.sessionID, reason: "manual" })
+      finishCompaction(value.sessionID)
+    })
+    return { id: "compaction-1" }
+  }
+
+  const run = handoff({ sessionID: "source", prompt: { text: "" } })
+  await started.promise
+  await updatePlan(f.context, {
+    sessionID: "source",
+    remaining: "## Оставшиеся шаги\n\n### 1. New generation\n"
+  })
+  release.resolve()
+
+  assert.equal(await run, false)
+  assert.equal(f.prompts.length, 0)
+  assert.equal(f.prompts.filter(prompt => prompt.sessionID === "other").length, 0)
 })
