@@ -58,11 +58,28 @@ const contextUsage = (context, sessionID) => {
   }
 }
 
+const subagentLabel = (session) =>
+  `subagent ${session.agent ?? "unknown"}${session.title ? `: ${session.title}` : ""}`
+
 const liveCounts = (context, sessionID) => {
+  const session = context.data.session.get(sessionID)
+  const parentID = session?.parentID
+  const count = context.data.session
+    .list()
+    .filter(
+      (item) =>
+        item.parentID === (parentID ?? sessionID) &&
+        context.data.session.status(item.id) === "running"
+    ).length
   const shells = context.data.shell
     .list(context.location)
     .filter((shell) => shell.metadata?.sessionID === sessionID).length
   return [
+    parentID
+      ? subagentLabel(session)
+      : count
+        ? `${count} subagent${count === 1 ? "" : "s"}`
+        : undefined,
     shells ? `${shells} shell${shells === 1 ? "" : "s"}` : undefined
   ].filter(Boolean)
 }
