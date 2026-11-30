@@ -84,7 +84,9 @@ test("OpenCode instructions deliver the skill policy once without the client-spe
 
 test("instruction and handoff readers observe changes without reloading their modules", t => {
   let version = "first"
+  let stamp = 1
   const read = fs.readFileSync
+  const stat = fs.statSync
   t.mock.method(fs, "readFileSync", (file, ...args) => {
     const name = String(file)
     if (name.endsWith("/rules/core.md")) return `# Working rules\n${version}\n## Skills and hooks\nRouting\n`
@@ -92,10 +94,21 @@ test("instruction and handoff readers observe changes without reloading their mo
     if (name.endsWith("/skills/handoff/SKILL.md")) return `---\nname: handoff\n---\nHandoff ${version}`
     return read(file, ...args)
   })
+  t.mock.method(fs, "statSync", (file, ...args) => {
+    const name = String(file)
+    if (
+      name.endsWith("/rules/core.md") ||
+      name.endsWith("/opencode/AGENTS.md") ||
+      name.endsWith("/skills/handoff/SKILL.md")
+    )
+      return { mtimeMs: stamp, size: version.length }
+    return stat(file, ...args)
+  })
 
   const initial = readInstructions()
   const initialHandoff = readHandoffPrompt()
   version = "updated"
+  stamp++
 
   assert.match(readInstructions().core, /updated/)
   assert.match(readInstructions().instructions, /updated/)

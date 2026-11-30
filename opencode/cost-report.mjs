@@ -36,6 +36,23 @@ export const costConfigFile = () =>
     "harness/opencode-costs.json"
   )
 
+let costConfigCache
+
+async function loadCostConfig() {
+  const file = costConfigFile()
+  let stamp
+  try {
+    const stat = await fs.stat(file)
+    stamp = `${stat.ino}:${stat.mtimeMs}:${stat.size}`
+  } catch {
+    return {}
+  }
+  if (costConfigCache?.stamp === stamp) return costConfigCache.value
+  const value = await readJSON(file, {})
+  costConfigCache = { stamp, value }
+  return value
+}
+
 export async function checkDeepSeekBalance({ stateDirectory, keyFile, fetcher = fetch } = {}) {
   const configured = keyFile
     ? `{file:${keyFile}}`
@@ -877,7 +894,7 @@ export async function refreshCostReport(options = {}) {
 
 async function writeCostReport(options) {
   const config = validateCostConfig(
-    options.config ?? (await readJSON(costConfigFile(), {}))
+    options.config ?? (await loadCostConfig())
   )
   const evidence = await readCostEvidence(options)
   const report = buildCostReport(evidence.records, {
