@@ -263,8 +263,6 @@ test('MR sync documents ownership, the shared body, QA and testing rules', () =>
 test('task requirements are checked before quality and security, with evidence per criterion', () => {
   const review = fs.readFileSync(path.join(root, 'skills/review/SKILL.md'), 'utf8');
   const report = fs.readFileSync(path.join(root, 'skills/review/reference/report.md'), 'utf8');
-  const delegation = fs.readFileSync(path.join(root, 'skills/review/reference/mr-delegation.md'), 'utf8');
-
   assertOrder(review, [
     'Then run the task-first map before standards and security',
     'Only then run `review-standards`'
@@ -283,12 +281,6 @@ test('task requirements are checked before quality and security, with evidence p
   assert.match(report, /A\s+confirmed extra is listed separately and never replaces a missed\s+criterion/);
   assert.match(report, /A manual criterion not actually run stays `не проверено`/);
   assert.match(report, /never print a task-level ✅/);
-
-  assert.match(delegation, /Workers do not read the board\nagain/);
-  assert.match(delegation, /merge\s+an MR, move a Gantus card/);
-  assert.match(delegation, /explicit merge-menu consent/);
-  assert.match(delegation, /the task requirement map with evidence/);
-  assert.match(delegation, /do not inherit an earlier Spec ✅/);
 });
 
 test('start, review-merge and post-merge transitions keep their order and safety gates documented', () => {

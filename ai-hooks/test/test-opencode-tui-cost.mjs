@@ -14,7 +14,11 @@ const context = (messages, notifications) => {
       router: { current: () => ({ type: "session", sessionID: "ses_test" }), navigate: () => {} }
     }
   }
-  return { value, command: () => layer.commands.find((item) => item.slash?.name === "cost") }
+  return {
+    value,
+    command: () => layer.commands.find((item) => item.slash?.name === "cost"),
+    commands: () => layer.commands
+  }
 }
 
 test("/cost recomputes the open session from message time and tariffs", async () => {
@@ -68,4 +72,12 @@ test("non-plan models show their session spend instead of the plan meters", () =
   assert.equal(costText(0), "")
   assert.equal(costText(undefined), "")
   assert.equal(costText(Number.NaN), "")
+})
+
+test("the TUI registers no agent cycling commands", async () => {
+  const f = context([], [])
+  await plugin.setup(f.value)
+
+  assert.ok(f.commands().some((item) => item.slash?.name === "cost"))
+  assert.equal(f.commands().some((item) => item.bind?.startsWith("alt+")), false)
 })

@@ -1,6 +1,6 @@
 ---
 name: optimize
-description: "Observe agent costs, context, tool sequences and delegation before proposing optimization. Load when the user asks to reduce token or execution cost or improve agent efficiency."
+description: "Observe agent costs, context and tool sequences before proposing optimization. Load when the user asks to reduce token or execution cost or improve agent efficiency."
 ---
 
 # optimize
@@ -17,9 +17,9 @@ unknown usage/cost remains unknown.
 
 Observe model/provider/variant, ordered tool calls, retrieval and fallback,
 retries, batching, repeated reads, compaction/handoff, task outcome and checks.
-Compare completed, similar tasks with and without subagents only when both
-are observed; include parent, child, planning, review and summary overhead.
-Do not launch subagents or paid benchmark runs merely to fill a comparison.
+Compare completed, similar tasks across observed runs; include planning,
+review and summary overhead. Do not launch paid benchmark runs merely to fill
+a comparison.
 An aggregate tool histogram cannot establish the sequence or routing compliance.
 Missing child exports, redacted execute bodies or unknown prices are gaps,
 not zero usage. Reconcile per-request usage with native totals before summing;
