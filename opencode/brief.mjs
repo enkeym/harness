@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import path from "node:path"
 import { readBriefPolicy, planningInstructions } from "../ai-hooks/bin/brief-policy.mjs"
-import { createPlan, planPath, planReference, readPlan, recordSteering, updatePlan } from "./plan-store.mjs"
+import { createPlan, consumeHarnessPrompt, planPath, planReference, readPlan, recordSteering, updatePlan } from "./plan-store.mjs"
 import { hasRawConfiguration } from "./handoff.mjs"
 import { recordLifecycle } from "./lifecycle-metrics.mjs"
 
@@ -66,8 +66,14 @@ export async function registerBrief(context, handoff, policy = readBriefPolicy("
     }
   }))
   await context.session.hook("prompt", async event => {
-    if (!/^Task plan: /.test(event.prompt?.text ?? ""))
-      await recordSteering(context, event.sessionID, event.prompt?.text ?? "")
+    const promptText = event.prompt?.text ?? ""
+    const activePlan = await readPlan(context, event.sessionID).catch(() => null)
+    if (
+      !consumeHarnessPrompt(event.sessionID, promptText) &&
+      activePlan &&
+      !activePlan.completedAt
+    )
+      await recordSteering(context, event.sessionID, promptText, activePlan.id)
     const state = await context.storage.get(`brief:${event.sessionID}`)
     if (state?.pending || state?.submitted) {
       const { pending, submitted, ...rest } = state
@@ -132,40 +138,26 @@ export async function registerBrief(context, handoff, policy = readBriefPolicy("
         }
         const isCurrent = async () => (await context.storage.get(`brief:${sessionID}`))?.pending?.id === state.pending.id
         const handoffStarted = Date.now()
+        let confirmed = false
         const delivered = await handoff({
           sessionID,
           transfer: state.pending,
           isCurrent,
-          continueAfterCompaction: false
+          kind: "brief",
+          onConfirmed: async () => {
+            const { pending, submitted, ...rest } = state
+            await context.storage.set(`brief:${sessionID}`, { ...rest, ...pending.brief })
+            confirmed = true
+          }
         })
         void recordLifecycle(
           { sessionID, stage: "settle-handoff", durationMs: Date.now() - handoffStarted, delivered: Boolean(delivered) },
           { directory: context.location?.directory }
         )
-        if (!delivered || !await isCurrent()) return
-        const { pending, submitted, ...rest } = state
-        await context.storage.set(`brief:${sessionID}`, { ...rest, ...pending.brief })
-        try {
-          const plan = await readPlan(context, sessionID)
-          if (plan) {
-            const promptStarted = Date.now()
-            const source = await context.session
-              .get({ sessionID })
-              .catch(() => undefined)
-            await context.session.prompt({
-              sessionID,
-              text: planReference(plan, source?.location?.directory),
-              delivery: "steer"
-            })
-            void recordLifecycle(
-              { sessionID, stage: "resumed-prompt", durationMs: Date.now() - promptStarted },
-              { directory: context.location?.directory }
-            )
-          }
-        } catch (error) {
-          await context.storage.set(`brief:${sessionID}`, state)
-          throw error
-        }
+        if (delivered && confirmed) return true
+        const marker = await context.storage.get(`brief-delivered:${sessionID}`)
+        if (marker?.transferID === state.pending.id) return true
+        return false
       } finally {
         settling.delete(sessionID)
       }

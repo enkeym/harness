@@ -5,6 +5,7 @@ import {
   nextOffPeakAt
 } from "./cost-policy.mjs"
 import { OPENCODE_GO_PROVIDER_ID } from "./opencode-go-tuning/tuning.mjs"
+import { requestedEffortFor } from "./subagent-profiles.mjs"
 
 const sessionMessages = (context, sessionID) =>
   context.data?.session?.message?.list?.(sessionID) ??
@@ -113,6 +114,20 @@ const activeSubagents = (context, sessionID) =>
     )
     .sort((a, b) => (a.time?.created ?? 0) - (b.time?.created ?? 0))
 
+export const subagentModelLabel = (session) => {
+  const model = session.model ?? {}
+  const providerID = model.providerID ?? session.providerID
+  const id = model.id ?? model.modelID ?? session.modelID
+  const variant = model.variant
+  const requested = requestedEffortFor(session.agent)
+  const base = providerID && id
+    ? `${providerID}/${id}${variant ? `#${variant}` : " · вариант по умолчанию"}`
+    : "модель уточняется"
+  return requested && variant !== requested
+    ? `${base} · запрошен ${requested}`
+    : base
+}
+
 const cycleSubagent = (context, direction) => {
   const current = context.ui.router.current()
   if (current.type !== "session") return
@@ -160,6 +175,42 @@ export default {
               variant: summary.totals.unpriced ? "warning" : "info",
               duration: 8000
             })
+          }
+        },
+        {
+          id: "harness.subagents",
+          title: "Subagents",
+          group: "Harness",
+          slash: { name: "subagents" },
+          run: async () => {
+            const current = context.ui.router.current()
+            if (current.type !== "session") return
+            const parentID = context.data.session.get(current.sessionID)?.parentID
+            const sessions = activeSubagents(
+              context,
+              parentID ?? current.sessionID
+            )
+            if (!sessions.length) {
+              context.ui.toast.show({
+                title: "Subagents",
+                message: "Нет активных субагентов.",
+                variant: "info"
+              })
+              return
+            }
+            const selected = await context.ui.dialog.select({
+              title: "Subagents",
+              options: sessions.map((session) => ({
+                title: `${session.agent ?? session.id}: ${subagentModelLabel(session)}`,
+                value: session.id,
+                description: session.id
+              }))
+            })
+            if (selected)
+              context.ui.router.navigate({
+                type: "session",
+                sessionID: selected
+              })
           }
         },
         {

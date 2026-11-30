@@ -1,0 +1,241 @@
+import { resolveEnv } from "../bin/env.mjs"
+import { bundledDefaultModel } from "./model-routing.mjs"
+import {
+  canonicalProfile,
+  profileAliases,
+  profileEffort,
+  requestedEffortFor,
+  researchProfiles,
+  subagentProfiles,
+  workerProfiles
+} from "./subagent-profiles.mjs"
+
+export {
+  canonicalProfile,
+  profileAliases,
+  profileEffort,
+  requestedEffortFor,
+  researchProfiles,
+  subagentProfiles,
+  workerProfiles
+} from "./subagent-profiles.mjs"
+
+const profileDefaults = {
+  explore: {
+    name: "Explore",
+    description:
+      "Research subagent: searches and reads code or sources without editing."
+  },
+  general: {
+    name: "General",
+    description: "Worker subagent: researches and executes multi-step work."
+  },
+  "explore-high": {
+    name: "Explore High",
+    description:
+      "High-effort research subagent: path, symbol and documentation lookup."
+  },
+  "explore-max": {
+    name: "Explore Max",
+    description:
+      "Maximum-effort research subagent for ambiguous or consequential investigation."
+  },
+  "general-high": {
+    name: "General High",
+    description:
+      "High-effort worker subagent: nontrivial implementation and multi-component checks."
+  },
+  "general-max": {
+    name: "General Max",
+    description:
+      "Maximum-effort worker subagent for the hardest implementation or verification."
+  }
+}
+
+const effortFallback = {
+  low: ["low"],
+  high: ["high", "low"],
+  max: ["max", "high", "low"]
+}
+
+const researchReadActions = [
+  "read",
+  "grep",
+  "glob",
+  "webfetch",
+  "websearch",
+  "skill",
+  "list_mcp_resources",
+  "read_mcp_resource",
+  "tokensave_tokensave_read",
+  "tokensave_tokensave_search",
+  "tokensave_tokensave_branch_search",
+  "tokensave_tokensave_status",
+  "tokensave_tokensave_context",
+  "tokensave_tokensave_body",
+  "tokensave_tokensave_callers",
+  "tokensave_tokensave_callees",
+  "tokensave_tokensave_impact",
+  "tokensave_tokensave_files",
+  "tokensave_tokensave_more",
+  "tokensave_tokensave_diff",
+  "tokensave_tokensave_branch_diff",
+  "tokensave_tokensave_log",
+  "tokensave_harness_read_result",
+  "ragsave_rag_search",
+  "ragsave_rag_status"
+]
+
+export const researchSessionPermissions = [
+  { action: "*", resource: "*", effect: "deny" },
+  ...researchReadActions.map((action) => ({
+    action,
+    resource: "*",
+    effect: "allow"
+  })),
+  { action: "skill", resource: "browser", effect: "deny" },
+  { action: "read", resource: "*.env*", effect: "ask" }
+]
+
+const samePermission = (left, right) =>
+  left.action === right.action &&
+  left.resource === right.resource &&
+  left.effect === right.effect
+
+export function mergeResearchPermissions(existing = []) {
+  const rules = Array.isArray(existing) ? existing : []
+  const user = rules.filter(
+    (rule) =>
+      !researchSessionPermissions.some((policy) =>
+        samePermission(policy, rule)
+      )
+  )
+  return [
+    ...user.filter((rule) => rule.effect === "allow"),
+    ...researchSessionPermissions,
+    ...user.filter((rule) => rule.effect !== "allow")
+  ]
+}
+
+export async function applyResearchPermissions(context, sessionID, agent) {
+  if (!sessionID) return false
+  const source = await context.session.get({ sessionID })
+  const effective = canonicalProfile(agent ?? source?.agent)
+  if (!researchProfiles.includes(effective)) return false
+  await context.session.update({
+    sessionID,
+    permissions: mergeResearchPermissions(source?.permissions)
+  })
+  return true
+}
+
+export function subagentModelReference(options) {
+  return resolveEnv("OPENCODE_DEFAULT_MODEL", options)
+}
+
+export function trimModelReference(reference) {
+  return (reference || bundledDefaultModel).split("#")[0]
+}
+
+export function parseModelReference(reference) {
+  const [providerID, ...rest] = trimModelReference(reference).split("/")
+  const id = rest.join("/")
+  return providerID && id ? { providerID, id } : null
+}
+
+export function resolveSubagentModel({ reference, models = [], effort }) {
+  const base = parseModelReference(reference)
+  if (!base) return null
+  const model = models.find(
+    (candidate) =>
+      candidate.providerID === base.providerID &&
+      (candidate.id === base.id || candidate.modelID === base.id)
+  )
+  const available = model?.variants?.map((variant) => variant.id) ?? []
+  const order = effortFallback[effort] ?? []
+  const variant = order.find((value) => available.includes(value)) ?? null
+  return {
+    model: variant ? { ...base, variant } : base,
+    variant,
+    requested: effort ?? null,
+    downgraded: effort !== undefined && variant !== effort
+  }
+}
+
+function effortNote(description, resolved) {
+  const actual = resolved.variant ?? "default model settings"
+  const note = resolved.downgraded
+    ? `Effort: ${actual} (requested ${resolved.requested}; fallback).`
+    : `Effort: ${actual}.`
+  return description ? `${description} ${note}` : note
+}
+
+export function parentSubagentPermissions(ids) {
+  return [
+    { action: "subagent", resource: "*", effect: "deny" },
+    ...ids.map((id) => ({ action: "subagent", resource: id, effect: "allow" }))
+  ]
+}
+
+const researchAliases = Object.keys(profileAliases).filter((id) =>
+  researchProfiles.includes(profileAliases[id])
+)
+
+export function configureSubagentAgents(editor, { reference, models = [] }) {
+  const entries = [
+    ...subagentProfiles.map((id) => ({ id, canonical: id, hidden: false })),
+    ...Object.entries(profileAliases).map(([id, canonical]) => ({
+      id,
+      canonical,
+      hidden: true
+    }))
+  ]
+  for (const { id, canonical, hidden } of entries) {
+    const defaults = profileDefaults[canonical]
+    const resolved = resolveSubagentModel({
+      reference,
+      models,
+      effort: profileEffort[canonical]
+    })
+    if (!resolved) continue
+    editor.update(id, (draft) => {
+      draft.name ||= defaults.name
+      draft.mode = "subagent"
+      draft.model = resolved.model
+      draft.description = effortNote(
+        draft.description || defaults.description,
+        resolved
+      )
+      if (hidden) draft.hidden = true
+      if (researchProfiles.includes(canonical))
+        draft.permissions = [
+          ...(draft.permissions ?? [
+            { action: "*", resource: "*", effect: "allow" }
+          ]),
+          ...researchSessionPermissions
+        ]
+    })
+  }
+  const parents = [
+    ["build", [...subagentProfiles, ...Object.keys(profileAliases)]],
+    ["ask", [...researchProfiles, ...researchAliases]]
+  ]
+  for (const [id, allowed] of parents) {
+    if (!editor.get(id)) continue
+    editor.update(id, (draft) => {
+      draft.permissions = [
+        ...(draft.permissions ?? []),
+        ...parentSubagentPermissions(allowed)
+      ]
+    })
+  }
+}
+
+export function removeLegacySubagentTools(config) {
+  const tools = config.tools
+  if (!tools || typeof tools !== "object" || Array.isArray(tools)) return false
+  if (tools.subagent !== false) return false
+  delete tools.subagent
+  if (!Object.keys(tools).length) delete config.tools
+  return true
+}

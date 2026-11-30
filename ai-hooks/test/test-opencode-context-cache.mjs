@@ -3,7 +3,7 @@ import fs from "node:fs"
 import { test } from "node:test"
 import { deduplicateContext } from "../../opencode/context-cache.mjs"
 import { readInstructions } from "../../opencode/instructions.mjs"
-import { readHandoffPrompt } from "../bin/context-policy.mjs"
+import { continuationSummaryPrompt, readHandoffPrompt } from "../bin/context-policy.mjs"
 
 const source = `file: source.mjs\nmode: lines\ndigest: ${"a".repeat(64)}\n\n${"source evidence\n".repeat(60)}`
 const result = (id, value = source, name = "execute") => ({ role: "tool", content: [{ type: "tool-result", id, name, result: { type: "text", value } }] })
@@ -82,7 +82,7 @@ test("OpenCode instructions deliver the skill policy once without the client-spe
   assert.equal(text.includes("## Skill reminder"), false)
 })
 
-test("instruction and handoff readers observe changes without reloading their modules", t => {
+test("instruction readers observe changes and the continuation prompt stays policy owned", t => {
   let version = "first"
   let stamp = 1
   const read = fs.readFileSync
@@ -91,27 +91,28 @@ test("instruction and handoff readers observe changes without reloading their mo
     const name = String(file)
     if (name.endsWith("/rules/core.md")) return `# Working rules\n${version}\n## Skills and hooks\nRouting\n`
     if (name.endsWith("/opencode/AGENTS.md")) return `OpenCode ${version}`
-    if (name.endsWith("/skills/handoff/SKILL.md")) return `---\nname: handoff\n---\nHandoff ${version}`
     return read(file, ...args)
   })
   t.mock.method(fs, "statSync", (file, ...args) => {
     const name = String(file)
     if (
       name.endsWith("/rules/core.md") ||
-      name.endsWith("/opencode/AGENTS.md") ||
-      name.endsWith("/skills/handoff/SKILL.md")
+      name.endsWith("/opencode/AGENTS.md")
     )
       return { mtimeMs: stamp, size: version.length }
     return stat(file, ...args)
   })
 
   const initial = readInstructions()
-  const initialHandoff = readHandoffPrompt()
   version = "updated"
   stamp++
 
   assert.match(readInstructions().core, /updated/)
   assert.match(readInstructions().instructions, /updated/)
   assert.notEqual(readInstructions().text, initial.text)
-  assert.notEqual(readHandoffPrompt(), initialHandoff)
+  assert.equal(readHandoffPrompt(), continuationSummaryPrompt)
+  assert.doesNotMatch(
+    readHandoffPrompt(),
+    /Base directory for this skill|name: handoff/
+  )
 })
