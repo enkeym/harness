@@ -3,19 +3,35 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import plugin, { costText, isPlanModel } from "../../opencode/tui.js"
 
-const context = (messages, notifications) => {
+const context = (messages, notifications, sessions = []) => {
   let layer
+  const navigations = []
+  let current = { type: "session", sessionID: "ses_test" }
   const value = {
     client: { rpc: () => ({ events: { on: () => () => {} } }) },
     keymap: { layer: (factory) => { layer = factory() } },
-    data: { session: { message: { list: () => messages } } },
+    data: {
+      session: {
+        message: { list: () => messages },
+        list: () => sessions,
+        get: (sessionID) => sessions.find((session) => session.id === sessionID),
+        status: () => "running"
+      }
+    },
     ui: {
       toast: { show: (input) => notifications.push(input) },
-      router: { current: () => ({ type: "session", sessionID: "ses_test" }), navigate: () => {} }
+      router: {
+        current: () => current,
+        navigate: (input) => {
+          navigations.push(input)
+          current = input
+        }
+      }
     }
   }
   return {
     value,
+    navigations,
     command: () => layer.commands.find((item) => item.slash?.name === "cost"),
     commands: () => layer.commands
   }
@@ -74,10 +90,31 @@ test("non-plan models show their session spend instead of the plan meters", () =
   assert.equal(costText(Number.NaN), "")
 })
 
-test("the TUI registers no agent cycling commands", async () => {
-  const f = context([], [])
+test("the TUI cycles active subagent tabs", async () => {
+  const sessions = [
+    { id: "ses_test", agent: "build", time: { created: 0 } },
+    { id: "ses_one", parentID: "ses_test", agent: "general", time: { created: 1 } },
+    { id: "ses_two", parentID: "ses_test", agent: "explore", time: { created: 2 } }
+  ]
+  const f = context([], [], sessions)
   await plugin.setup(f.value)
 
   assert.ok(f.commands().some((item) => item.slash?.name === "cost"))
-  assert.equal(f.commands().some((item) => item.bind?.startsWith("alt+")), false)
+  const next = f.commands().find((item) => item.id === "harness.agent.next")
+  const previous = f.commands().find((item) => item.id === "harness.agent.previous")
+  assert.equal(next.bind, "alt+[")
+  assert.equal(previous.bind, "alt+]")
+  assert.deepEqual(
+    f.commands().filter((item) => item.bind?.startsWith("alt+")).map((item) => item.bind),
+    ["alt+[", "alt+]", "alt+х", "alt+ъ", "alt+{", "alt+}"]
+  )
+
+  next.run()
+  assert.equal(f.navigations.at(-1).sessionID, "ses_one")
+  next.run()
+  assert.equal(f.navigations.at(-1).sessionID, "ses_two")
+  next.run()
+  assert.equal(f.navigations.at(-1).sessionID, "ses_one")
+  previous.run()
+  assert.equal(f.navigations.at(-1).sessionID, "ses_two")
 })
