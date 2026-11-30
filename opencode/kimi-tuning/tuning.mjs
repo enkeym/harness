@@ -1,9 +1,9 @@
-import { capModelLimits, envPositiveInt, withMaxTokens } from "../model-tuning.mjs"
+import { DEFAULT_OUTPUT_CAP, capModelLimits, envPositiveInt, withMaxTokens } from "../model-tuning.mjs"
 
 export const KIMI_PROVIDER_ID = "kimi-for-coding-oauth"
 
 export function kimiCaps(env = {}) {
-  const cap = envPositiveInt(env.KIMI_OUTPUT_CAP, 8192)
+  const cap = envPositiveInt(env.KIMI_OUTPUT_CAP, DEFAULT_OUTPUT_CAP)
   const input = envPositiveInt(env.KIMI_INPUT_CAP, 0)
   return { cap, inputCap: input > 0 ? input : undefined }
 }
