@@ -344,7 +344,7 @@ def _scan_one(path: Path, relative: str, previous: FileRecord | None, force: boo
             data = handle.read(config.MAX_FILE_BYTES + 1)
     except (OSError, ValueError):
         return Scanned("error", relative)
-    if len(data) > config.MAX_FILE_BYTES or b"\0" in data[:8192]:
+    if len(data) > config.MAX_FILE_BYTES or b"\0" in data[:config.TEXT_PROBE_BYTES]:
         return Scanned("binary", relative)
 
     record = FileRecord(

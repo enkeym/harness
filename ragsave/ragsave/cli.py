@@ -25,7 +25,7 @@ from .indexer import (
     stderr_progress, sync_state,
 )
 from .store import Store
-from .retrieval import current_hits, search_limit, stale_note
+from .retrieval import SearchUnavailable, search_index, search_limit, stale_note
 
 _BAR_WIDTH = 28
 # Уже не сужаем: в окне, где не влезают и 10 клеток, кадр просто обрезается.
@@ -290,25 +290,19 @@ def _cmd_search(args: argparse.Namespace) -> int:
         return 1
 
     embedder = Embedder()
-    with Store(paths.db) as store:
-        mismatch = store.model_mismatch(embedder.model_name, embedder.engine_version)
-        if mismatch:
-            print(f"ragsave: {mismatch}", file=sys.stderr)
-            return 1
-        try:
-            vector = embedder.embed_query(args.query)
-        except DaemonFailed as exc:
-            print(f"ragsave: {exc}", file=sys.stderr)
-            return 1
-        hits = store.search(
-            query_vector=vector,
-            query_text=args.query,
-            limit=search_limit(args.limit),
-            path_include=args.include,
-            path_exclude=args.exclude,
-            only_outside_tokensave=args.outside,
+    try:
+        hits, stale = search_index(
+            paths,
+            embedder,
+            args.query,
+            search_limit(args.limit),
+            args.include,
+            args.exclude,
+            args.outside,
         )
-        hits, stale = current_hits(root, store, hits)
+    except (SearchUnavailable, DaemonFailed) as exc:
+        print(f"ragsave: {exc}", file=sys.stderr)
+        return 1
 
     if warning := stale_note(stale):
         print(warning, file=sys.stderr)
@@ -400,7 +394,7 @@ def build_parser() -> argparse.ArgumentParser:
     search = sub.add_parser("search", help="найти фрагменты по смыслу")
     search.add_argument("query", help="поисковый запрос")
     search.add_argument("path", nargs="?", help="путь к проекту")
-    search.add_argument("-n", "--limit", type=int, default=8)
+    search.add_argument("-n", "--limit", type=int, default=config.DEFAULT_SEARCH_LIMIT)
     search.add_argument("--include", action="append", help="фильтр пути (подстрока)")
     search.add_argument("--exclude", action="append", help="исключить путь")
     search.add_argument("--outside", action="store_true",

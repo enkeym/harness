@@ -348,14 +348,20 @@ def _take_lock(lock: Any) -> bool:
             time.sleep(0.05)
 
 
+_CODE_CHECK_SECONDS = 5.0
+
+
 def _code_stamp() -> float:
     """Свежайшая правка .py пакета: изменилась — демон держит устаревший код."""
     stamps = [0.0]
-    for path in Path(__file__).resolve().parent.glob("*.py"):
-        try:
-            stamps.append(path.stat().st_mtime)
-        except OSError:
-            pass
+    with os.scandir(Path(__file__).resolve().parent) as entries:
+        for entry in entries:
+            if not entry.name.endswith(".py"):
+                continue
+            try:
+                stamps.append(entry.stat().st_mtime)
+            except OSError:
+                pass
     return max(stamps)
 
 
@@ -388,6 +394,7 @@ def serve(embedder: Any = None, idle: float | None = None, warm: bool = False) -
         _say(f"слушаю {sock}: {embedder.model_name}, простой до выхода {idle or '∞'} с")
         engine: _Engine = server.engine  # type: ignore[attr-defined]
         stamp = _code_stamp()
+        code_checked = time.monotonic()
         if warm:
             begun = time.monotonic()
             try:
@@ -402,9 +409,11 @@ def serve(embedder: Any = None, idle: float | None = None, warm: bool = False) -
             if idle and quiet >= idle:
                 reason = "простой — выход"
                 break
-            if quiet > 0 and _code_stamp() != stamp:
-                reason = "код ragsave обновился — выход, следующий запрос поднимет свежий демон"
-                break
+            if quiet > 0 and time.monotonic() - code_checked >= _CODE_CHECK_SECONDS:
+                code_checked = time.monotonic()
+                if _code_stamp() != stamp:
+                    reason = "код ragsave обновился — выход, следующий запрос поднимет свежий демон"
+                    break
         # Сначала сокет, потом shutdown: новый клиент получает DaemonDown и поднимает
         # свежий демон (тот ждёт замок в _take_lock), а не пустой ответ из backlog.
         # Уже стоящие в backlog получат обрыв и повторят запрос уже без сокета.
