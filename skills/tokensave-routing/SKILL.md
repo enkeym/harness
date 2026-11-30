@@ -21,6 +21,27 @@ examples and retained plans do not override it. `tokensave_context` uses `task`,
 whereas `tokensave_search` uses `query`; `path_include` and `path_exclude` are
 arrays of strings, including for one path. Do not silently invent aliases.
 
+## Exact callable paths
+
+Names in this skill such as `tokensave_read` and `rag_search` are logical names,
+not callable paths. Use the qualified name exactly:
+
+| Logical name | OpenCode `execute` | OpenCode direct tool |
+| --- | --- | --- |
+| `tokensave_status` | `tools.tokensave.tokensave_status` | `tokensave_tokensave_status` |
+| `tokensave_search` | `tools.tokensave.tokensave_search` | `tokensave_tokensave_search` |
+| `tokensave_read` | `tools.tokensave.tokensave_read` | `tokensave_tokensave_read` |
+| `rag_status` | `tools.ragsave.rag_status` | `ragsave_rag_status` |
+| `rag_search` | `tools.ragsave.rag_search` | `ragsave_rag_search` |
+
+The segment after `tools` is the MCP server name from `mcp/servers.json`
+(`tokensave`, `ragsave`); it is never the tool name alone. `tools.rag_search`,
+`tools.tokensave_read` and `tools.tokensave.status` do not exist. If a path is
+missing from this table, run `search({ namespace })` in `execute` and copy the
+returned `path` verbatim; never build a path by joining `tools.` with a bare
+tool name. A failed path reported as `Unknown tool` is an argument error, not a
+missing index: fix the path, do not fall back to shell reads.
+
 On an argument/schema error, refresh only the affected tool's schema and make
 one corrected retry. If it still fails, preserve the error and diagnose that
 boundary with doctor; do not repeat the same payload, restart the plan or ask
@@ -43,9 +64,15 @@ for a new dialogue as a substitute for diagnosis.
   range still held in context. Read a whole small file when its full contract
   is needed; avoid large `full`, `map`, `signatures` or whole-symbol bodies.
 - For TokenSave ranges use `mode: "lines", lines: "A-B"`; unsupported
-  `offset`/`limit` arguments do not bound a read. Never truncate a serialized
-  tool response with `.slice()`: narrow the query before calling it and return
-  complete selected content, preserving its header and real line numbers.
+  `offset`/`limit` arguments do not bound a read. Never truncate a
+  serialized tool response with `.slice()`: narrow the query before calling it
+  and return complete selected content, preserving its header and real line
+  numbers.
+- Pass only a path the user gave or the index returned. `cannot canonicalize
+  ... No such file or directory` means the path is absent from the project: do
+  not retry the same path with another mode and do not substitute a guessed
+  sibling; locate the real path with scoped search, and state the coverage gap
+  only when the search also confirms it.
 - Exact-text lookup: a small `limit` and `exact_total: false` when counting
   every match is unnecessary. Increase limits only to answer a specific gap.
 - Extra commands may be discoverable through `tokensave_more`; obtain their
