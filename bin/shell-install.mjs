@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { writeWithBackup } from './install-files.mjs';
 
 export function installShell(home, check, env = process.env, platform = process.platform) {
   const shell = path.basename(env.SHELL || 'bash');
@@ -32,9 +32,7 @@ function installStartup(target, check) {
     console.error(`✗ ${target} — загрузка harness до выхода из неинтерактивной оболочки`);
     return 1;
   }
-  if (fs.existsSync(target)) fs.copyFileSync(target, `${target}.bak-${Date.now()}-${randomUUID()}`, fs.constants.COPYFILE_EXCL);
-  fs.mkdirSync(path.dirname(target), { recursive: true });
-  fs.writeFileSync(target, desired);
+  writeWithBackup(target, desired);
   console.log(`✓ ${target} — окружение harness`);
   return 0;
 }

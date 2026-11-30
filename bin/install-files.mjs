@@ -11,6 +11,12 @@ function installedLink(target, source) {
   }
 }
 
+export function writeWithBackup(target, text, { mode } = {}) {
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  if (fs.existsSync(target)) fs.copyFileSync(target, `${target}.bak-${Date.now()}-${randomUUID()}`, fs.constants.COPYFILE_EXCL);
+  fs.writeFileSync(target, text, mode ? { mode } : undefined);
+}
+
 function save(target, text, check) {
   const exists = fs.existsSync(target);
   if (!exists) {
@@ -25,9 +31,7 @@ function save(target, text, check) {
     console.error(`✗ ${target} — требуется объединение настроек harness`);
     return 1;
   }
-  fs.mkdirSync(path.dirname(target), { recursive: true });
-  if (exists) fs.copyFileSync(target, `${target}.bak-${Date.now()}-${randomUUID()}`, fs.constants.COPYFILE_EXCL);
-  fs.writeFileSync(target, text, { mode: 0o600 });
+  writeWithBackup(target, text, { mode: 0o600 });
   return 0;
 }
 

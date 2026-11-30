@@ -54,11 +54,11 @@ export function parseMrUrl(value) {
   return { host: url.host, project, iid, webUrl: `${url.origin}/${project}/-/merge_requests/${iid}` };
 }
 
-export function mrEndpoint(project, iid, suffix = '') {
+function mrEndpoint(project, iid, suffix = '') {
   return `projects/${encodeURIComponent(project)}/merge_requests/${iid}${suffix}`;
 }
 
-export function gitlabRequest({ host, method = 'GET', endpoint, json, mutation = false }) {
+function gitlabRequest({ host, method = 'GET', endpoint, json, mutation = false }) {
   const args = [API_CLI, '--hostname', host, '--method', method];
   if (mutation) args.push('--single-attempt');
   let directory = null;
