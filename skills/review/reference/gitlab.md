@@ -182,9 +182,9 @@ wait. Reuse authorization already given.
 
 Delivery always means private draft notes. «Отправь», «отправь в MR»,
 «размести», «оставь комментарии», «да» after a draft offer, or approval of
-findings never authorize publication. This restriction applies to the
-coordinator, workers and follow-up requests, even an explicit request to
-publish: leave drafts and tell the user to submit manually in GitLab.
+findings never authorize publication. This restriction applies to the main
+session and follow-up requests, even an explicit request to publish: leave
+drafts and tell the user to submit manually in GitLab.
 Never call `draft_notes/bulk_publish`, `draft_notes/<id>/publish`, create
 public notes/discussions, submit/approve/request changes through API or CLI,
 or click «Submit review»/«Publish» in a browser. No publication fallback,
@@ -218,13 +218,12 @@ node ~/.config/harness/repo/bin/gitlab-api.mjs --hostname <host> --method POST -
 
 ## Several MRs
 
-The main session coordinates the selected queue; each MR gets a fresh subagent
-under [mr-delegation.md](mr-delegation.md), including a single selected MR.
-Prepare fetches and pinned scopes before dispatch; workers do not fetch or
-switch branches. Report each completed MR separately, preserving authorization.
-Use native compaction with pinned scopes, worker IDs, completed items, unread
-files and findings. Do not reuse a worker for another MR or require a new user
-session because an MR is large. Use handoff only when the user requests it.
+The main session reviews the selected queue one MR at a time. Prepare fetches
+and pinned scopes before each pass; do not fetch or switch branches mid-review.
+Report each completed MR separately, preserving authorization. Use native
+compaction with pinned scopes, completed items, unread files and findings. Do
+not require a new user session because an MR is large. Use handoff only when
+the user requests it.
 
 ## Existing comments
 

@@ -1371,10 +1371,6 @@ export default { id: "harness", setup: async context => {
     nativeTools.find((tool) => tool.name === "skill")?.description ?? "",
     /returned Base directory/
   )
-  assert.match(
-    nativeTools.find((tool) => tool.name === "subagent")?.description ?? "",
-    /^Use only when the user explicitly requests delegation/
-  )
   const briefStart = requests.length
   const briefSource = await api("/session", {
     agent: "build",
@@ -1504,7 +1500,7 @@ export default { id: "harness", setup: async context => {
   )
 })
 
-test("OpenCode discovers ask with shell access and native edit, subagent and MCP mutation restrictions", async (t) => {
+test("OpenCode discovers ask with shell access and native edit and MCP mutation restrictions", async (t) => {
   let server
   let closed
   let eventInput
@@ -1617,7 +1613,6 @@ test("OpenCode discovers ask with shell access and native edit, subagent and MCP
     )?.effect
   for (const action of [
     "edit",
-    "subagent",
     "tokensave_tokensave_str_replace",
     "tokensave_tokensave_multi_str_replace"
   ]) {

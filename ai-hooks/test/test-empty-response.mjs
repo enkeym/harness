@@ -102,7 +102,7 @@ test("a later empty reply is retried once the session answers", async () => {
   assert.equal(f.notices.length, 2)
 })
 
-test("subagent sessions are left alone", async () => {
+test("child sessions are left alone", async () => {
   const f = fixture([user("u1", "x"), reasoning("a1")])
   const guard = await registerEmptyResponseGuard(f.context)
   assert.equal(await guard.check("ses_1", { id: "ses_1", parentID: "ses_0" }), null)

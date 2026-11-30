@@ -151,7 +151,7 @@ test("a turn that asked through the menu is not reported", async () => {
   assert.equal(notices.length, 0)
 })
 
-test("a subagent session is not reported", async () => {
+test("a child session is not reported", async () => {
   const { context, notices } = fixture(turn("Сделал.\n\nПродолжать?"))
   const guard = await registerQuestionGuard(context)
 

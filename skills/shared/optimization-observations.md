@@ -36,7 +36,6 @@ For each observation retain:
 | Sequence | Ordered message/tool IDs and timestamps, tool and nested MCP names, status/duration, batching/overlap, retry and fallback evidence |
 | Retrieval | Index freshness/coverage, scoped MCP calls, exact path/range fingerprints for repeated reads; possible bypasses need manual verification |
 | Output | Emitted bytes/lines separately from full-log bytes and native tokens; unavailable original output remains unknown |
-| Delegation | Actual parent/child IDs, agent/model, handoff/prompt size when measurable, waiting, duplicate work, child outcome and usage; verified absence vs unknown |
 | Result | Native execution outcome separately from task acceptance, focused checks, rework and user corrections; quality unknown without evidence |
 | Coverage | Missing/filtered/truncated records, redactions, unreconciled totals, unobserved task phases and next measurement |
 
@@ -71,7 +70,7 @@ Use the validated collector in [OpenCode integration documentation](../../docs/o
 before comparing sessions. Automatic context snapshots are incomplete history until
 checked through complete native message pages. Pre-compaction snapshots preserve
 observed earlier steps by ID; they cannot recover unseen earlier phases. Inspect
-`messageCoverage`, `delegation.childrenComplete`, `gaps` and `accounting.delta`.
+`messageCoverage`, `gaps` and `accounting.delta`.
 The collector's `readyForOptimization: false` is not a permanent ban: it does not
 evaluate comparable workloads or acceptance. Apply the readiness checklist below,
 retain that assessment and propose only the comparison it supports.
@@ -112,12 +111,9 @@ revision, model/variant, cache state, instruction/config changes and session
 length; report sample count, variation and confounders. No arbitrary number of
 sessions makes unmatched workloads comparable.
 
-For a delegation recommendation, require observed comparable solo and delegated
-work, with child accounting and quality checks. If either is absent, leave that
-comparison pending and collect natural authorized work; an explicit requested
-experiment may supply it. Partial data can support a narrowly scoped finding,
-but not a general model/routing/cost optimization plan. Do not change model,
-compaction or delegation policy merely to make an incomplete table look better.
+Partial data can support a narrowly scoped finding, but not a general
+model/routing/cost optimization plan. Do not change model or compaction policy
+merely to make an incomplete table look better.
 
 After readiness, propose prioritized changes with supporting observation IDs,
 measured baseline, expected effect labeled as a hypothesis, quality/latency

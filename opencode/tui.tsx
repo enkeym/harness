@@ -59,17 +59,10 @@ const contextUsage = (context, sessionID) => {
 }
 
 const liveCounts = (context, sessionID) => {
-  const count = context.data.session
-    .family(sessionID)
-    .filter(
-      (id) =>
-        id !== sessionID && context.data.session.status(id) === "running"
-    ).length
   const shells = context.data.shell
     .list(context.location)
     .filter((shell) => shell.metadata?.sessionID === sessionID).length
   return [
-    count ? `${count} subagent${count === 1 ? "" : "s"}` : undefined,
     shells ? `${shells} shell${shells === 1 ? "" : "s"}` : undefined
   ].filter(Boolean)
 }

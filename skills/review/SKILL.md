@@ -7,8 +7,7 @@ description: "Reviews a change without touching the code — uncommitted changes
 
 Report first, edit never — until the user picks fixes in the closing menu.
 Run only when the user requests a review, on their selected model. Do not
-switch models or launch reviewers automatically; delegation requires an
-explicit user request.
+switch models or launch reviewers automatically.
 Read project files through `tokensave-routing` in an indexed project; without an index use local tools. Resolve every linked
 reference from this skill's installed directory (the skill tool returns its
 base directory), including after continuation. For the report, read
@@ -20,7 +19,7 @@ reload only the one the next step needs.
 
 **MR delivery is draft-only.** «Отправь», «отправь в MR», «размести»,
 «оставь комментарии» and approval of findings authorize draft notes only.
-Never publish comments or submit a review through API, CLI, browser or workers,
+Never publish comments or submit a review through API, CLI or browser,
 including follow-up requests and recovery after a failed submit. Publication
 is a manual user action in GitLab; offer no agent publication option.
 The exact delivery and failure rules are in
@@ -68,10 +67,6 @@ against `main`, `dev` or any other branch unless picked in a scope menu. No
 checkout, stash or switch. A missing ref → name it in one line and stop.
 
 ## 1. Scope
-
-`review_worker: true` with one pinned MR bypasses scope selection, API calls
-and fetch below: use the supplied SHA range and discussions, perform the pass
-and return evidence under [reference/mr-delegation.md](reference/mr-delegation.md).
 
 | Arguments after `/review` | Scope |
 |---|---|
@@ -201,15 +196,10 @@ invalidates the earlier Spec ✅ and blocks the merge. Do not repeat
 `review-lookup` for this check. The full gates are in
 [reference/gitlab.md](reference/gitlab.md#merge-a-clean-mr).
 
-Only when the user explicitly requests delegation, follow
-[reference/mr-delegation.md](reference/mr-delegation.md). A requested worker
-owns the pass; the coordinator reuses its evidence without repeating it.
-A task marked `review_worker: true` reviews only its pinned MR, uses the
-criteria and evidence supplied by the coordinator, and never reads the board
-again or delegates. A new MR revision does not inherit an earlier Spec ✅.
 One MR per pass and per message: pin it, review it, report it, and start the
 next only after the user asks. Never read the diffs of several MRs in one pass,
-whatever the earlier selection mentioned.
+whatever the earlier selection mentioned. A new MR revision does not inherit
+an earlier Spec ✅.
 
 ## 2. Pass
 

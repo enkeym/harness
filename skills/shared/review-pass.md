@@ -3,7 +3,7 @@
 Read by `review`, `commit` and `git-flow`. Use commit mode for ordinary commits;
 full review requires an explicit user request. Both use `review-standards` and
 `review-security` on the selected model. Never switch models or launch a reviewer
-automatically. Delegation requires an explicit user request.
+automatically.
 
 ## Commit mode
 
