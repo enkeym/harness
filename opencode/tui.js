@@ -128,6 +128,28 @@ export const subagentModelLabel = (session) => {
     : base
 }
 
+export const subagentMetadata = (context, sessionID) => {
+  const session = context.data.session.get(sessionID)
+  if (!session?.parentID) return
+  const location = session.location
+  const model = session.model
+  const providerID = model?.providerID ?? session.providerID
+  const id = model?.id ?? model?.modelID ?? session.modelID
+  const models = context.data.location?.model?.list?.(location) ?? []
+  const providers = context.data.location?.provider?.list?.(location) ?? []
+  const modelName = model
+    ? models.find((item) => item.providerID === providerID && item.id === id)?.name ?? id
+    : undefined
+  const providerName = model
+    ? providers.find((item) => item.id === providerID)?.name ?? providerID
+    : undefined
+  return {
+    model: modelName,
+    provider: providerName,
+    variant: model?.variant && model.variant !== "default" ? model.variant : undefined
+  }
+}
+
 const cycleSubagent = (context, direction) => {
   const current = context.ui.router.current()
   if (current.type !== "session") return
