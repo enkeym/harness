@@ -1,7 +1,7 @@
 import "./env-isolate.mjs"
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import plugin, { costText, isPlanModel } from "../../opencode/tui.js"
+import plugin, { costText, isPlanModel, subagentMetadata } from "../../opencode/tui.js"
 
 const context = (messages, notifications, sessions = []) => {
   let layer
@@ -46,6 +46,16 @@ const context = (messages, notifications, sessions = []) => {
     commands: () => layer.commands
   }
 }
+
+const metadataContext = (sessions, models = [], providers = []) => ({
+  data: {
+    session: { get: (sessionID) => sessions.find((session) => session.id === sessionID) },
+    location: {
+      model: { list: () => models },
+      provider: { list: () => providers }
+    }
+  }
+})
 
 test("/cost recomputes the open session from message time and tariffs", async () => {
   const notifications = []
@@ -201,4 +211,50 @@ test("the subagent dialog shows each confirmed model and requested effort", asyn
   await command.run()
   assert.equal(f.navigations.at(-1).sessionID, "ses_one")
   assert.equal(f.dialogs[1].options[0].title, "explore-high: provider/child#low · запрошен high")
+})
+
+test("a subagent session shows its confirmed model, provider and effort", () => {
+  const sessions = [
+    {
+      id: "ses_test",
+      agent: "build",
+      model: { providerID: "opencode-go", id: "deepseek-v4.1-flash", variant: "high" }
+    },
+    {
+      id: "ses_one",
+      parentID: "ses_test",
+      agent: "explore-high",
+      model: { providerID: "opencode-go", id: "deepseek-v4.1-flash", variant: "high" }
+    }
+  ]
+  const value = metadataContext(
+    sessions,
+    [{ providerID: "opencode-go", id: "deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash 1017" }],
+    [{ id: "opencode-go", name: "OpenCode Go" }]
+  )
+
+  assert.deepEqual(subagentMetadata(value, "ses_one"), {
+    model: "DeepSeek V4.1 Flash 1017",
+    provider: "OpenCode Go",
+    variant: "high"
+  })
+  assert.equal(subagentMetadata(value, "ses_test"), undefined)
+})
+
+test("subagent metadata falls back to raw identifiers and hides the default variant", () => {
+  const sessions = [
+    {
+      id: "ses_one",
+      parentID: "ses_test",
+      agent: "general",
+      model: { providerID: "provider", id: "child", variant: "default" }
+    }
+  ]
+  const value = metadataContext(sessions)
+
+  assert.deepEqual(subagentMetadata(value, "ses_one"), {
+    model: "child",
+    provider: "provider",
+    variant: undefined
+  })
 })

@@ -1,4 +1,4 @@
-import plugin, { costText, isPlanModel } from "./tui.js"
+import plugin, { costText, isPlanModel, subagentMetadata } from "./tui.js"
 import { createMemo, createSignal, Show } from "solid-js"
 
 const REFRESH_MS = 60_000
@@ -137,6 +137,38 @@ const PromptFooter = (props) => {
   )
 }
 
+const SubagentMetadata = (props) => {
+  const display = createMemo(() => subagentMetadata(props.context, props.sessionID))
+  return (
+    <Show when={display()}>
+      {(value) => (
+        <box paddingLeft={1} flexDirection="row" flexShrink={0}>
+          <Show when={value().model}>
+            {(model) => (
+              <text fg={props.context.theme.text.base}>{model()}</text>
+            )}
+          </Show>
+          <Show when={value().provider}>
+            {(provider) => (
+              <text fg={props.context.theme.text.muted}>{` · ${provider()}`}</text>
+            )}
+          </Show>
+          <Show when={value().variant}>
+            {(variant) => (
+              <>
+                <text fg={props.context.theme.text.muted}>{" · "}</text>
+                <text fg={props.context.theme.text.feedback.warning.base}>
+                  <b>{variant()}</b>
+                </text>
+              </>
+            )}
+          </Show>
+        </box>
+      )}
+    </Show>
+  )
+}
+
 export default {
   id: plugin.id,
   setup: async (context) => {
@@ -176,6 +208,12 @@ export default {
       )
     })
     if (typeof replace === "function") disposals.push(replace)
+
+    const subagent = context.ui.slot?.({
+      append: "session.composer.top",
+      render: (input) => <SubagentMetadata context={context} sessionID={input.sessionID} />
+    })
+    if (typeof subagent === "function") disposals.push(subagent)
 
     return () => disposals.reverse().forEach((dispose) => dispose())
   }
