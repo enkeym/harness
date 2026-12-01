@@ -8,6 +8,9 @@
     "./rpc": "./handoff-rpc.mjs"
   },
   "dependencies": {
-    "jsonc-parser": "3.3.1"
+    "jsonc-parser": "3.3.1",
+    "remark-parse": "11.0.0",
+    "unified": "11.0.5",
+    "write-file-atomic": "7.0.1"
   }
 }

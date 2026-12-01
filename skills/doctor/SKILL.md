@@ -35,9 +35,8 @@ workflow triggers, relative references and required helpers. Check for missing,
 dangling and stale links. shared/ is reference material.
 Use supported native diagnostics when needed; keep reports local and quote only
 relevant redacted checks. They do not prove skill loading or hook execution.
-Harness uses SessionStart/UserPromptSubmit for shared skill routing context and
-SessionStart/Stop for background index sync and startup RAG warmup. Context
-delivery does not prove the model read a skill. Search routing is guidance.
+OpenCode uses native `instructions` for routing and plugin events for index
+sync and RAG warmup. Context delivery does not prove the model read a skill.
 Audit actual successful skill loads or SKILL.md reads against task intent and
 scope changes, including recovery after compaction. Distinguish a catalog entry,
 an announced skill, a failed load and a completed read. Inspect ordered tool

@@ -67,6 +67,7 @@ const researchReadActions = [
   "skill",
   "list_mcp_resources",
   "read_mcp_resource",
+  "context_cache_restore",
   "tokensave_tokensave_read",
   "tokensave_tokensave_search",
   "tokensave_tokensave_branch_search",

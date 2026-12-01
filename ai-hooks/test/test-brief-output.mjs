@@ -1,6 +1,7 @@
 import './env-isolate.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -52,3 +53,43 @@ for (const status of [0, 7]) {
   assert.equal(result.stdout.includes('�'), false, 'byte limit must preserve valid UTF-8');
   assert.ok(Buffer.byteLength(result.stdout) <= 13000);
 }
+const retentionDir = fs.mkdtempSync(path.join(process.env.TMPDIR, 'brief-output-retention-'));
+const staleLog = path.join(retentionDir, 'harness-output.stale0');
+const freshLog = path.join(retentionDir, 'harness-output.fresh0');
+const foreignFile = path.join(retentionDir, 'harness-view.foreign');
+fs.writeFileSync(staleLog, 'stale', { mode: 0o600 });
+fs.writeFileSync(freshLog, 'fresh', { mode: 0o600 });
+fs.writeFileSync(foreignFile, 'foreign');
+const staleTime = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+fs.utimesSync(staleLog, staleTime, staleTime);
+const retentionResult = spawnSync('bash', [script, process.execPath, '-e', 'process.stdout.write("ok")'], {
+  encoding: 'utf8', env: { ...process.env, TMPDIR: retentionDir },
+});
+assert.equal(retentionResult.status, 0, retentionResult.stderr);
+const retainedLog = retentionResult.stdout.match(/full_log=(.+)/)?.[1];
+assert.ok(retainedLog);
+assert.ok(fs.existsSync(retainedLog));
+assert.equal(fs.existsSync(staleLog), false, 'expired harness logs must be rotated');
+assert.ok(fs.existsSync(freshLog), 'fresh harness logs must be kept');
+assert.ok(fs.existsSync(foreignFile), 'foreign temp files must be kept');
+const bulkDir = fs.mkdtempSync(path.join(process.env.TMPDIR, 'brief-output-bulk-'));
+const bulkTime = new Date(Date.now() - 2 * 60 * 60 * 1000);
+for (let i = 0; i < 505; i++) {
+  const file = path.join(bulkDir, `harness-output.${String(i).padStart(6, '0')}`);
+  fs.writeFileSync(file, 'log', { mode: 0o600 });
+  fs.utimesSync(file, bulkTime, bulkTime);
+}
+const activeLog = path.join(bulkDir, 'harness-output.active');
+fs.writeFileSync(activeLog, 'active', { mode: 0o600 });
+fs.utimesSync(activeLog, staleTime, staleTime);
+const bulkResult = spawnSync('flock', [activeLog, 'bash', script, process.execPath, '-e', 'process.stdout.write("ok")'], {
+  encoding: 'utf8', env: { ...process.env, TMPDIR: bulkDir },
+});
+assert.equal(bulkResult.status, 0, bulkResult.stderr);
+const bulkLog = bulkResult.stdout.match(/full_log=(.+)/)?.[1];
+assert.ok(bulkLog);
+assert.ok(fs.existsSync(bulkLog));
+assert.ok(fs.existsSync(activeLog), 'active harness logs must be kept');
+const completedLogs = fs.readdirSync(bulkDir).filter((name) =>
+  name.startsWith('harness-output.') && name !== path.basename(bulkLog) && name !== 'harness-output.active');
+assert.ok(completedLogs.length <= 500, `completed harness logs must be bounded, got ${completedLogs.length}`);

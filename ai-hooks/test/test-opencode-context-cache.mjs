@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import fs from "node:fs"
 import { test } from "node:test"
 import { deduplicateContext } from "../../opencode/context-cache.mjs"
-import { readInstructions } from "../../opencode/instructions.mjs"
+import { harnessInstructionFiles } from "../../opencode/instructions.mjs"
 import { continuationSummaryPrompt, readHandoffPrompt } from "../bin/context-policy.mjs"
 
 const source = `file: source.mjs\nmode: lines\ndigest: ${"a".repeat(64)}\n\n${"source evidence\n".repeat(60)}`
@@ -75,41 +75,16 @@ test("identical skill text is elided only while its complete version remains in 
   assert.equal(deduplicateContext([messages[0], result("updated", text + "changed", "skill")])[1].content[0].result.value, text + "changed")
 })
 
-test("OpenCode instructions deliver the skill policy once without the client-specific reminder", () => {
-  const { text } = readInstructions()
-  assert.match(text, /## Skills and hooks/)
-  assert.match(text, /Never load the same skill twice in a session/)
-  assert.equal(text.includes("## Skill reminder"), false)
+test("OpenCode native instructions deliver the skill policy once without the client-specific reminder", () => {
+  const core = fs.readFileSync(harnessInstructionFiles[0], "utf8")
+  const agents = fs.readFileSync(harnessInstructionFiles[1], "utf8")
+  assert.match(core, /## Skills and hooks/)
+  assert.match(core, /Never load the same skill twice in a session/)
+  assert.equal(core.includes("## Skill reminder"), false)
+  assert.match(agents, /## Subagent delegation/)
 })
 
-test("instruction readers observe changes and the continuation prompt stays policy owned", t => {
-  let version = "first"
-  let stamp = 1
-  const read = fs.readFileSync
-  const stat = fs.statSync
-  t.mock.method(fs, "readFileSync", (file, ...args) => {
-    const name = String(file)
-    if (name.endsWith("/rules/core.md")) return `# Working rules\n${version}\n## Skills and hooks\nRouting\n`
-    if (name.endsWith("/opencode/AGENTS.md")) return `OpenCode ${version}`
-    return read(file, ...args)
-  })
-  t.mock.method(fs, "statSync", (file, ...args) => {
-    const name = String(file)
-    if (
-      name.endsWith("/rules/core.md") ||
-      name.endsWith("/opencode/AGENTS.md")
-    )
-      return { mtimeMs: stamp, size: version.length }
-    return stat(file, ...args)
-  })
-
-  const initial = readInstructions()
-  version = "updated"
-  stamp++
-
-  assert.match(readInstructions().core, /updated/)
-  assert.match(readInstructions().instructions, /updated/)
-  assert.notEqual(readInstructions().text, initial.text)
+test("the continuation prompt stays policy owned", () => {
   assert.equal(readHandoffPrompt(), continuationSummaryPrompt)
   assert.doesNotMatch(
     readHandoffPrompt(),

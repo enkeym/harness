@@ -221,6 +221,22 @@ class Store:
             for row in rows
         }
 
+    def tokensave_covered_paths(self) -> set[str]:
+        return {
+            row["path"]
+            for row in self.conn.execute("SELECT path FROM files WHERE in_tokensave=1")
+        }
+
+    def update_tokensave_coverage(self, covered: set[str]) -> None:
+        changes = [
+            (int(path in covered), path)
+            for path, flag in self.conn.execute("SELECT path, in_tokensave FROM files")
+            if bool(flag) != (path in covered)
+        ]
+        if changes:
+            self.conn.executemany("UPDATE files SET in_tokensave=? WHERE path=?", changes)
+            self.conn.executemany("UPDATE chunks SET in_tokensave=? WHERE path=?", changes)
+
     def drop_file(self, path: str) -> None:
         """Удалить файл и все его фрагменты из индекса."""
         db = self.conn

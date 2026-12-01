@@ -17,7 +17,7 @@ acted on.
 | Branch prefix | The user's existing branches: `git branch -a --format='%(refname:short)'` |
 | Commit style | `git log --author="$(git config user.name)" --no-merges --format=%s -15`; the dominant form, including scope names |
 | Remote host and path | `git remote get-url origin` |
-| Commit allowed | Memory/rules file; silent → `rules/core.md` commit trigger |
+| Commit allowed | Project rules; otherwise an authorized local commit needs no extra confirmation |
 | Push allowed | User authorization and project restrictions; `/commit` includes push |
 | MR delivery | Explicit user MR request and project restrictions; authorized → GitLab API; restricted → text in chat |
 | Browser QA allowed | Memory/rules file; silent → only on `/test-browser` |

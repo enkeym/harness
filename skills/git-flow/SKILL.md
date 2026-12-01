@@ -5,8 +5,7 @@ description: "Branches, commit messages, push and GitLab merge requests with the
 
 # Git flow
 
-When to commit and push is a `rules/core.md` gate; this is how. Base branch,
-ticket, commit style, remote and project restrictions come from
+Resolve the base branch, ticket, commit style, remote and project restrictions via
 [../shared/project-facts.md](../shared/project-facts.md) — resolve them first.
 
 ## Commit rules

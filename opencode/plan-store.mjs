@@ -3,6 +3,8 @@ import { readFileSync, statSync } from "node:fs"
 import path from "node:path"
 import { execFile } from "node:child_process"
 import { randomUUID } from "node:crypto"
+import remarkParse from "remark-parse"
+import { unified } from "unified"
 import { cachePolicy } from "./cache-policy.mjs"
 import { hash } from "../ai-hooks/bin/context-state.mjs"
 import {
@@ -12,8 +14,11 @@ import {
   testReceiptKey
 } from "./test-receipts.mjs"
 import {
+  atomicWriteSuffix,
   ensureProjectIgnore,
   inside,
+  legacyBriefFile,
+  scanStorage,
   sessionExists,
   writePrivateText
 } from "./local-state.mjs"
@@ -61,6 +66,8 @@ export const checkpointHeading = "## Checkpoint"
 export const remainingHeading = "## Оставшиеся шаги"
 export const acceptanceHeading = "## Acceptance criteria"
 const objectiveHeading = "## Objective"
+const managedPlanName = /^[a-z0-9-]{1,32}-[0-9a-f]{8}\.md$/
+const markdown = unified().use(remarkParse)
 const acceptanceRow = /^- ([a-z0-9][a-z0-9.-]*) \[(closed|defect|not checked)\] (.+)$/i
 const baselineMarker = /^baseline:\s*changed$/i
 const checkField = /^check:\s+(test|source)\s+(.+)$/i
@@ -361,8 +368,16 @@ const slug = (text) =>
     .replace(/^-+|-+$/g, "")
     .slice(0, 32)
 
+const sectionHeadingLines = (lines) =>
+  markdown.parse(lines.join("\n")).children
+    .filter(node => node.type === "heading" && node.depth === 2)
+    .map(node => node.position.start.line - 1)
+    .filter(index => /^##[ \t]/.test(lines[index]))
+
 const objectiveSection = (text) =>
-  /^##\s/m.test(text) ? text.trim() : `${objectiveHeading}\n\n${text.trim()}`
+  sectionHeadingLines(text.split(/\r?\n/)).length
+    ? text.trim()
+    : `${objectiveHeading}\n\n${text.trim()}`
 
 const indexPlan = (context, plan) =>
   context.storage.set(planIndexKey(plan.id), {
@@ -375,12 +390,10 @@ const indexPlan = (context, plan) =>
   })
 
 const sectionRange = (lines, heading) => {
-  const start = lines.findIndex((line) => line.trimEnd() === heading)
-  if (start === -1) return null
-  const next = lines.findIndex(
-    (line, index) => index > start && /^##\s/.test(line)
-  )
-  return { start, end: next === -1 ? lines.length : next }
+  const headings = sectionHeadingLines(lines)
+  const index = headings.findIndex(start => lines[start].trimEnd() === heading)
+  if (index === -1) return null
+  return { start: headings[index], end: headings[index + 1] ?? lines.length }
 }
 
 const sectionContent = (text, heading) => {
@@ -957,28 +970,15 @@ export async function updatePlan(
   return updated
 }
 
-const scanAll = async (context, prefix) => {
-  const entries = []
-  let after
-  do {
-    const page = await context.storage.scan({
-      prefix,
-      limit: cachePolicy.scanEntries,
-      ...(after ? { after } : {})
-    })
-    for (const entry of page.entries) entries.push(entry)
-    after = page.next
-  } while (after)
-  return entries
-}
-
 const trackedPlans = (root, plans) =>
-  new Promise((resolve) => {
+  new Promise((resolve, reject) => {
     execFile(
       "git",
       ["-C", root, "ls-files", "-z", "--", path.relative(root, plans)],
-      (error, stdout) => {
-        if (error) return resolve(new Set())
+      { env: { ...process.env, LC_ALL: "C" } },
+      (error, stdout, stderr) => {
+        if (error)
+          return /not a git repository/.test(stderr) ? resolve(new Set()) : reject(error)
         resolve(
           new Set(
             stdout
@@ -1009,7 +1009,7 @@ export async function prunePlans(context, root) {
     list.push(binding)
     bindings.set(file, list)
   }
-  for (const { key, value } of await scanAll(context, "plan:")) {
+  for await (const { key, value } of scanStorage(context.storage, "plan:")) {
     const sessionID = key.slice("plan:".length)
     if (typeof value?.file === "string" && !planFile(value.file)) continue
     const valid =
@@ -1025,7 +1025,7 @@ export async function prunePlans(context, root) {
     }
     bind(value.file, { key, value, sessionID, ownership: value.ownership })
   }
-  for (const { key, value } of await scanAll(context, "plan-index:")) {
+  for await (const { key, value } of scanStorage(context.storage, "plan-index:")) {
     if (typeof value?.file === "string" && !planFile(value.file)) continue
     const valid =
       value &&
@@ -1047,8 +1047,18 @@ export async function prunePlans(context, root) {
     })
   }
   const drop = async (file) => {
-    for (const { key } of bindings.get(file) ?? [])
+    const list = bindings.get(file) ?? []
+    const owners = new Map(list.filter(({ key, sessionID }) => key === planKey(sessionID))
+      .map(({ sessionID, value }) => [sessionID, value]))
+    const status = new Map()
+    for (const { key, sessionID } of list) {
+      const owner = owners.get(sessionID)
+      if (owner && (!owner.completedAt || key === planKey(sessionID))) {
+        if (!status.has(sessionID)) status.set(sessionID, await sessionExists(context, sessionID))
+        if (status.get(sessionID) !== false) continue
+      }
       await context.storage.remove(key)
+    }
     bindings.delete(file)
   }
   const entries = await fs.readdir(plans).catch((error) => {
@@ -1056,6 +1066,7 @@ export async function prunePlans(context, root) {
     throw error
   })
   const tracked = await trackedPlans(root, plans)
+  const boundFiles = new Set(bindings.keys())
   const seen = new Set()
   for (const entry of entries) {
     const file = path.join(plans, entry)
@@ -1068,14 +1079,27 @@ export async function prunePlans(context, root) {
     if (tracked.has(file)) continue
     const list = bindings.get(file) ?? []
     if (list.some(({ ownership }) => ownership === "user")) continue
+    const original = entry.replace(atomicWriteSuffix, "")
+    const atomicPlan =
+      original !== entry && original.endsWith(".md") &&
+      (entry.endsWith(".tmp") ||
+        managedPlanName.test(original) ||
+        boundFiles.has(path.join(plans, original)))
+    if (!list.length && !legacyBriefFile.test(entry) && !atomicPlan) continue
     if (Date.now() - stat.mtimeMs < cachePolicy.taskContextMs) continue
-    const live = []
-    for (const binding of list)
-      if (await sessionExists(context, binding.sessionID)) live.push(binding)
-    if (live.length) {
-      await fs.utimes(file, new Date(), new Date())
-      for (const { key, value } of live)
-        await context.storage.set(key, { ...value, updatedAt: Date.now() })
+    let keep = false
+    let live = false
+    for (const sessionID of new Set(list.map(binding => binding.sessionID))) {
+      const owner = list.find(binding =>
+        binding.key === planKey(sessionID)
+      )
+      if (owner?.value.completedAt) continue
+      const exists = await sessionExists(context, sessionID)
+      keep ||= exists !== false
+      live ||= exists === true
+    }
+    if (keep) {
+      if (live) await fs.utimes(file, new Date(), new Date())
       bindings.delete(file)
       continue
     }

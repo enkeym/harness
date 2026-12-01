@@ -20,6 +20,10 @@ import {
   migrateBundledModels
 } from "../opencode/model-routing.mjs"
 import { removeLegacySubagentTools } from "../opencode/subagent-routing.mjs"
+import {
+  harnessInstructionEntries,
+  harnessInstructionFiles
+} from "../opencode/instructions.mjs"
 import { writePrivateJSON } from "../opencode/local-state.mjs"
 import { resolveEnv } from "./env.mjs"
 
@@ -87,16 +91,51 @@ applyDefaultModel(
   desired,
   resolveEnv("OPENCODE_DEFAULT_MODEL", { harnessRoot: root })
 )
-const harnessInstructions = new Set(
-  ["opencode/AGENTS.md", "rules/core.md"].map((file) => path.join(root, file))
-)
-desired.instructions = [
-  ...new Set(
-    (current.instructions ?? []).filter(
-      (file) => !harnessInstructions.has(file)
-    )
+const canonicalInstructionPath = (entry) => {
+  if (
+    typeof entry !== "string" ||
+    /^[a-z][a-z0-9+.-]*:\/\//i.test(entry) ||
+    entry.includes("*")
   )
-]
+    return null
+  const expanded = entry.startsWith("~/")
+    ? path.join(home, entry.slice(2))
+    : entry
+  if (!path.isAbsolute(expanded)) return null
+  try {
+    return fs.realpathSync(expanded)
+  } catch {
+    return path.normalize(expanded)
+  }
+}
+const harnessIdentities = new Set(
+  harnessInstructionFiles
+    .map((file) => canonicalInstructionPath(file))
+    .filter(Boolean)
+)
+const isHarnessInstruction = (entry) => {
+  if (harnessInstructionEntries.includes(entry)) return true
+  const identity = canonicalInstructionPath(entry)
+  return identity !== null && harnessIdentities.has(identity)
+}
+const instructions = []
+const seenInstructions = new Set()
+for (const entry of Array.isArray(current.instructions)
+  ? current.instructions
+  : []) {
+  if (isHarnessInstruction(entry)) continue
+  const identity = canonicalInstructionPath(entry) ?? entry
+  if (seenInstructions.has(identity)) continue
+  seenInstructions.add(identity)
+  instructions.push(entry)
+}
+for (const entry of harnessInstructionEntries) {
+  const identity = canonicalInstructionPath(entry) ?? entry
+  if (seenInstructions.has(identity)) continue
+  seenInstructions.add(identity)
+  instructions.push(entry)
+}
+desired.instructions = instructions
 desired.commands = { ...desired.commands }
 desired.compaction = {
   ...current.compaction,

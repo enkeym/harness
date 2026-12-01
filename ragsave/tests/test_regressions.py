@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -64,6 +66,60 @@ class RetrievalRegressions(unittest.TestCase):
         self.assertEqual(config.find_project_root(nested), child)
         self.assertEqual(server._resolve_root(str(child)), child)
         self.assertEqual(config.find_project_root(self.root), self.root)
+
+    def test_tokensave_coverage_changes_without_reembedding(self) -> None:
+        note = self.root / 'note.md'
+        note.write_text('note content', encoding='utf-8')
+        index_project(self.root, embedder=self.encoder)
+        db_file = config.ProjectPaths(self.root).tokensave_db
+        db_file.parent.mkdir()
+        with closing(sqlite3.connect(db_file)) as graph:
+            with graph:
+                graph.execute('CREATE TABLE files(path TEXT PRIMARY KEY)')
+            calls = self.encoder.calls
+            query = self.encoder.embed_query('note')
+            for covered, touched in ((True, False), (False, True), (False, False)):
+                with self.subTest(covered=covered, touched=touched):
+                    with graph:
+                        graph.execute('DELETE FROM files')
+                        if covered:
+                            graph.execute("INSERT INTO files VALUES ('note.md')")
+                    if touched:
+                        os.utime(note, (1_000_000_000, 1_000_000_000))
+                    report = index_project(self.root, embedder=self.encoder)
+                    self.assertEqual((report.added, report.updated), (0, 0))
+                    self.assertEqual(self.encoder.calls, calls)
+                    with Store(self.root / '.ragsave/rag.db') as store:
+                        hits = store.search(query, 'note', only_outside_tokensave=True)
+                        self.assertEqual([hit.path for hit in hits], [] if covered else ['note.md'])
+                        self.assertEqual(store.stats()['files_in_tokensave'], int(covered))
+
+    def test_reindexed_file_keeps_coverage_when_tokensave_cannot_be_read(self) -> None:
+        note = self.root / 'note.md'
+        note.write_text('note content', encoding='utf-8')
+        paths = config.ProjectPaths(self.root)
+        paths.tokensave_db.parent.mkdir()
+        with closing(sqlite3.connect(paths.tokensave_db)) as graph:
+            with graph:
+                graph.execute('CREATE TABLE files(path TEXT PRIMARY KEY)')
+                graph.execute("INSERT INTO files VALUES ('note.md')")
+            index_project(self.root, embedder=self.encoder)
+            with graph:
+                graph.execute('DROP TABLE files')
+
+        note.write_text('updated note content', encoding='utf-8')
+        report = index_project(self.root, embedder=self.encoder)
+
+        self.assertEqual(report.updated, 1)
+        query = self.encoder.embed_query('note')
+        for force in (False, True):
+            with self.subTest(force=force):
+                if force:
+                    index_project(self.root, force=True, embedder=self.encoder)
+                with Store(paths.db) as store:
+                    self.assertEqual([hit.path for hit in store.search(query, 'note')], ['note.md'])
+                    self.assertEqual(store.search(query, 'note', only_outside_tokensave=True), [])
+                    self.assertEqual(store.stats()['files_in_tokensave'], 1)
 
     def test_stale_missing_and_replaced_symlink_hits_never_expose_text(self) -> None:
         path = self.root / 'note.md'
