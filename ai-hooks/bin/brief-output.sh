@@ -3,16 +3,36 @@
 # Аргументы исполняются напрямую; shell-строки и hooks не используются.
 set -u
 MAX_OUTPUT_BYTES=13000
+LOG_RETENTION_DAYS=7
+LOG_KEEP_FILES=500
+LOG_GRACE_MINUTES=60
 if [ "$#" -eq 0 ]; then
   echo 'usage: bash brief-output.sh <command> [args...]' >&2
   exit 2
 fi
-log=$(mktemp "${TMPDIR:-/tmp}/harness-output.XXXXXX") || exit 1
-view=$(mktemp "${TMPDIR:-/tmp}/harness-view.XXXXXX") || exit 1
-excerpt=$(mktemp "${TMPDIR:-/tmp}/harness-excerpt.XXXXXX") || exit 1
-trap 'rm -f "$view" "$excerpt"' EXIT
-"$@" >"$log" 2>&1
+log_dir=${TMPDIR:-/tmp}
+log=$(mktemp "$log_dir/harness-output.XXXXXX") || exit 1
+exec 9>>"$log"
+flock 9 || exit 1
+view=
+excerpt=
+trap 'rm -f -- "$view" "$excerpt"' EXIT
+view=$(mktemp "$log_dir/harness-view.XXXXXX") || exit 1
+excerpt=$(mktemp "$log_dir/harness-excerpt.XXXXXX") || exit 1
+logs=( "$log_dir" -maxdepth 1 -type f -name 'harness-output.??????' -uid "$EUID" -perm 0600 )
+remove_unlocked() (
+  flock -n 8 && rm -f -- "$1"
+) 8<"$1" 2>/dev/null
+while IFS= read -r -d '' old_log; do
+  remove_unlocked "$old_log"
+done < <(find "${logs[@]}" -mmin "+$((LOG_RETENTION_DAYS * 1440))" -print0 2>/dev/null)
+while IFS= read -r -d '' entry; do
+  remove_unlocked "${entry#* }"
+done < <(find "${logs[@]}" -mmin "+$LOG_GRACE_MINUTES" -printf '%T@ %p\0' 2>/dev/null |
+  sort -zrn | tail -zn "+$((LOG_KEEP_FILES + 1))")
+"$@" >&9 2>&1
 status=$?
+touch -- "$log"
 tr '\r' '\n' <"$log" >"$view"
 display_lines=$(wc -l <"$view")
 bytes=$(wc -c <"$log")

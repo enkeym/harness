@@ -61,10 +61,8 @@ const canonicalJson = (value) => JSON.stringify(value, (_key, item) => (
 ));
 const sameJson = (a, b) => canonicalJson(a) === canonicalJson(b);
 
-const opencodeEnvironment = (name, environment) => {
-  const keys = new Set(Object.keys(environment));
-  if (name === 'playwright' && resolvedEnv.PLAYWRIGHT_MCP_EXTENSION_TOKEN) keys.add('PLAYWRIGHT_MCP_EXTENSION_TOKEN');
-  return Object.fromEntries([...keys].sort().map((key) => {
+const opencodeEnvironment = (environment) => {
+  return Object.fromEntries(Object.keys(environment).sort().map((key) => {
     const value = environment[key];
     return [key, typeof value === 'string' && /^\{env:[A-Za-z_][A-Za-z0-9_]*\}$/.test(value) ? value : `{env:${key}}`];
   }));
@@ -78,7 +76,7 @@ async function syncOpenCode() {
   let changed = false;
   for (const [name, server] of Object.entries(servers)) {
     const have = current.mcp.servers[name];
-    const environment = opencodeEnvironment(name, { ...server.env, ...have?.environment });
+    const environment = opencodeEnvironment({ ...server.env, ...have?.environment });
     const command = [server.command, ...server.args];
     const desired = { ...have, type: 'local', command, environment };
     delete desired.url;

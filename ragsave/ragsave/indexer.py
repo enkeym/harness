@@ -244,7 +244,7 @@ def sync_state(paths: ProjectPaths) -> dict[str, object]:
     }
 
 
-def tokensave_files(paths: ProjectPaths) -> set[str]:
+def tokensave_files(paths: ProjectPaths) -> set[str] | None:
     """Пути, уже покрытые структурным индексом tokensave (могут отсутствовать)."""
     if not paths.tokensave_db.exists():
         return set()
@@ -255,7 +255,7 @@ def tokensave_files(paths: ProjectPaths) -> set[str]:
         finally:
             db.close()
     except sqlite3.Error:
-        return set()
+        return None
 
 
 def iter_project_files(root: Path) -> Iterator[Path]:
@@ -451,15 +451,21 @@ def _index_pass(
         mismatch = store.model_mismatch(encoder.model_name, encoder.engine_version)
         if mismatch and not force:
             raise RuntimeError(mismatch)
+
+        covered = tokensave_files(paths)
+        if covered is None:
+            log("покрытие tokensave недоступно")
+            effective_coverage = store.tokensave_covered_paths()
+        else:
+            log(f"tokensave покрывает файлов: {len(covered)}")
+            effective_coverage = covered
+
         if force:
             # Кеш хранит векторы — при смене модели они несовместимы с новыми
             # и должны уйти вместе с индексом. Обычный force модель не меняет,
             # тогда кеш остаётся и переиндексация проходит без обращения к ней.
             _reset(store, drop_cache=mismatch is not None)
         store.stamp(encoder.model_name, config.EMBED_DIM, encoder.engine_version)
-
-        covered = tokensave_files(paths)
-        log(f"tokensave покрывает файлов: {len(covered)}")
 
         all_files, raw_count = list_indexable_files(root)
         total_files = len(all_files)
@@ -484,7 +490,7 @@ def _index_pass(
         for item in _scanned(all_files, scan_known, force):
             seen.add(item.relative)
             is_new = item.relative not in known
-            in_graph = item.relative in covered
+            in_graph = item.relative in effective_coverage
 
             if item.status == "unchanged":
                 report.skipped += 1
@@ -565,6 +571,8 @@ def _index_pass(
                     store.forget_cache(known[stale].hash)
                 store.drop_file(stale)
                 report.removed += 1
+            if covered is not None:
+                store.update_tokensave_coverage(covered)
         # Кеш растёт от каждой уникальной версии файла во всех ветках — без
         # чистки он копил бы историю бесконечно. После удалений: их версии уже
         # мёртвые.

@@ -5,7 +5,7 @@ HARNESS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [ "${1:-}" = "--venv" ]; then
   exec bash "$HARNESS/bin/ragsave-venv.sh"
 fi
-if [ ! -d "$HARNESS/opencode/node_modules/jsonc-parser" ]; then
+if ! npm --prefix "$HARNESS/opencode" ls --all --omit=dev >/dev/null 2>&1; then
   for arg in "$@"; do
     if [ "$arg" = "--check" ]; then
       echo 'Установите зависимости: npm --prefix opencode ci --ignore-scripts' >&2

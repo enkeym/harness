@@ -6,15 +6,7 @@ import {
   observationTimeoutMs,
   observationWaitMs
 } from "../ai-hooks/bin/context-policy.mjs"
-import {
-  recordLifecycle,
-  awaitBounded,
-  serialByKey
-} from "./lifecycle-metrics.mjs"
-import {
-  isHarnessInstructionsBlock,
-  readInstructions
-} from "./instructions.mjs"
+import { awaitBounded, recordLifecycle } from "./lifecycle-metrics.mjs"
 import { deduplicateContext } from "./context-cache.mjs"
 import { hasRawConfiguration, registerHandoff } from "./handoff.mjs"
 import { cachePolicy } from "./cache-policy.mjs"
@@ -27,9 +19,8 @@ import {
 } from "./session-compaction.mjs"
 import { registerBrief } from "./brief.mjs"
 import { taskCheckpoint } from "./task-checkpoint.mjs"
-import { autoContinue, noteInterrupted } from "./auto-continue.mjs"
 import { registerContextCache } from "./evidence-cache.mjs"
-import { acceptanceStatus } from "./plan-store.mjs"
+import { acceptanceStatus, planTarget, readPlan } from "./plan-store.mjs"
 import { registerLoopGuard } from "./loop-guard.mjs"
 import { registerQuestionGuard } from "./question-guard.mjs"
 import { registerEmptyResponseGuard } from "./empty-response.mjs"
@@ -75,38 +66,26 @@ export async function handleSuccessfulTurn({
   questionGuard,
   emptyResponseGuard,
   acceptanceNotifier,
-  settle,
-  continueWork
+  settle
 }) {
-  let question = null
-  let empty = null
   try {
-    question = await questionGuard.check(sessionID, source)
+    await questionGuard.check(sessionID, source)
   } catch (error) {
     process.stderr.write(`Harness question guard failed: ${error.message}\n`)
   }
   try {
-    empty = await emptyResponseGuard.check(sessionID, source)
+    await emptyResponseGuard.check(sessionID, source)
   } catch (error) {
     process.stderr.write(`Harness empty response guard failed: ${error.message}\n`)
   }
-  const transferred = await settle()
+  await settle()
   try {
     await acceptanceNotifier(context, sessionID)
   } catch (error) {
     process.stderr.write(`Harness acceptance notice failed: ${error.message}\n`)
   }
-  if (question || empty || transferred || source?.parentID) return false
-  if (typeof continueWork !== "function") return false
-  try {
-    return await continueWork()
-  } catch (error) {
-    process.stderr.write(`Harness continuation failed: ${error.message}\n`)
-    return false
-  }
 }
 
-const observationTimedOut = Symbol("observation-timed-out")
 const claimed = (globalThis[Symbol.for("harness.events.claimed")] ??= new Set())
 const claim = (event) => {
   if (!event.id) return true
@@ -120,6 +99,7 @@ export default {
   id: "harness",
   setup: async (context) => {
     const directory = context.location.directory
+    const automaticObservations = process.env.HARNESS_AUTO_OBSERVATIONS === "1"
     await registerRetrievalRouting(context)
     const sync = (warm = false, dir = directory) => {
       for (const script of ["tokensave-sync.sh", "ragsave-sync.sh"]) {
@@ -220,32 +200,7 @@ export default {
           )
         }
     }
-    const enqueueObservation = serialByKey()
-    const collectEvidence = async (sessionID, target, stats, started, cancelled) => {
-      try {
-        await refreshBudgetDay()
-        return await collectObservations(observationAPI(context), sessionID, {
-          directory: target,
-          stats,
-          cancelled
-        })
-      } catch (error) {
-        void recordLifecycle(
-          {
-            sessionID,
-            stage: "observe-end",
-            durationMs: Date.now() - started,
-            ok: false,
-            error: error.name
-          },
-          { directory: target }
-        )
-        process.stderr.write(
-          `Harness observation failed (${error.name}); session evidence remains incomplete.\n`
-        )
-        return null
-      }
-    }
+    const pendingObservations = new Map()
     const refreshBudget = async (sessionID) => {
       const { report, newWarnings } = await refreshCostReport()
       for (const warning of newWarnings)
@@ -262,17 +217,22 @@ export default {
         await enforceBudget(sessionID, report.date)
       return newWarnings
     }
-    const observe = (sessionID, target = directory) =>
-      enqueueObservation(sessionID, async () => {
-        const started = Date.now()
-        void recordLifecycle({ sessionID, stage: "observe-start" }, { directory: target })
-        const stats = {}
-        const token = { expired: false }
+    const collectObservation = async (sessionID, target) => {
+      const started = Date.now()
+      void recordLifecycle({ sessionID, stage: "observe-start" }, { directory: target })
+      const stats = {}
+      let expired = false
+      try {
+        await refreshBudgetDay()
         const files = await awaitBounded(
-          collectEvidence(sessionID, target, stats, started, () => token.expired),
+          collectObservations(observationAPI(context), sessionID, {
+            directory: target,
+            stats,
+            cancelled: () => expired
+          }),
           observationTimeoutMs(),
           () => {
-            token.expired = true
+            expired = true
             void recordLifecycle(
               {
                 sessionID,
@@ -283,61 +243,56 @@ export default {
               { directory: target }
             )
             process.stderr.write(
-              "Harness observation exceeded its time limit; the queue continues and the next turn retries.\n"
+              "Harness observation exceeded its time limit; the next turn can retry.\n"
             )
-            return observationTimedOut
+            return []
           }
         )
-        if (files === null) return []
-        try {
-          const newWarnings = await awaitBounded(
-            refreshBudget(sessionID),
-            observationWaitMs(),
-            () => {
-              void recordLifecycle(
-                {
-                  sessionID,
-                  stage: "budget-deferred",
-                  durationMs: Date.now() - started,
-                  waitedMs: observationWaitMs()
-                },
-                { directory: target }
-              )
-              return []
-            }
-          )
-          void recordLifecycle(
-            {
-              sessionID,
-              stage: "observe-end",
-              durationMs: Date.now() - started,
-              files: Array.isArray(files) ? files.length : 0,
-              pages: stats.pages ?? 0,
-              warnings: newWarnings.length
-            },
-            { directory: target }
-          )
-          return newWarnings
-        } catch (error) {
-          void recordLifecycle(
-            {
-              sessionID,
-              stage: "observe-end",
-              durationMs: Date.now() - started,
-              ok: false,
-              error: error.name
-            },
-            { directory: target }
-          )
-          process.stderr.write(
-            `Harness observation failed (${error.name}); session evidence remains incomplete.\n`
-          )
-          return []
-        }
-      })
+        const newWarnings = await awaitBounded(
+          refreshBudget(sessionID),
+          observationWaitMs(),
+          () => {
+            void recordLifecycle(
+              { sessionID, stage: "budget-deferred", durationMs: Date.now() - started },
+              { directory: target }
+            )
+            return []
+          }
+        )
+        void recordLifecycle(
+          {
+            sessionID,
+            stage: "observe-end",
+            durationMs: Date.now() - started,
+            files: files.length,
+            pages: stats.pages ?? 0,
+            warnings: newWarnings.length
+          },
+          { directory: target }
+        )
+        return newWarnings
+      } catch (error) {
+        void recordLifecycle(
+          { sessionID, stage: "observe-end", durationMs: Date.now() - started, error: error.name },
+          { directory: target }
+        )
+        process.stderr.write(
+          `Harness observation failed (${error.name}); session evidence remains incomplete.\n`
+        )
+        return []
+      }
+    }
+    const observe = (sessionID, target = directory) => {
+      if (!automaticObservations) return
+      if (pendingObservations.has(sessionID)) return pendingObservations.get(sessionID)
+      const pending = collectObservation(sessionID, target)
+        .finally(() => pendingObservations.delete(sessionID))
+      pendingObservations.set(sessionID, pending)
+      return pending
+    }
     const contextCache = await registerContextCache(context)
     const loopGuard = await registerLoopGuard(context, contextCache)
-    const handoff = await registerHandoff(context, observe)
+    const handoff = await registerHandoff(context)
     const brief = await registerBrief(context, handoff)
     await context.session.hook("prompt", async (event) => {
       if (event.agent && !researchProfiles.includes(event.agent)) return
@@ -368,35 +323,12 @@ export default {
     await context.session.hook("http.response", sanitizeHttpResponse, {
       providerID: deepseekModels.flash.providerID
     })
-    const harnessInstructions = (sessionID) => {
-      const layers = readInstructions()
-      void recordLifecycle(
-        {
-          sessionID,
-          stage: "instructions",
-          coreBytes: Buffer.byteLength(layers.core),
-          agentsBytes: Buffer.byteLength(layers.instructions),
-          textBytes: Buffer.byteLength(layers.text)
-        },
-        { directory }
-      )
-      return { role: "user", content: [{ type: "text", text: layers.text }] }
-    }
     const isHarnessInstructions = (message) =>
       message.role === "user" &&
       message.content?.[0]?.type === "text" &&
       message.content[0].text?.startsWith("Harness skill instructions:\n")
     await context.session.hook("compaction", async (event) => {
-      const observeStarted = Date.now()
-      await observe(event.sessionID)
-      void recordLifecycle(
-        {
-          sessionID: event.sessionID,
-          stage: "compaction-observe",
-          durationMs: Date.now() - observeStarted
-        },
-        { directory }
-      )
+      void observe(event.sessionID)
       const cacheReference = await contextCache.reference(event.sessionID)
       const checkpoint = await taskCheckpoint(
         context,
@@ -411,22 +343,29 @@ export default {
         (message) => !isHarnessInstructions(message)
       )
       sanitizeMessageTexts(event.messages)
-      const cachedContext = cacheReference
+      const references = cacheReference
         .split("\n")
         .filter(
           (line) =>
             line.startsWith("Cached context: ") ||
             line.startsWith("Task plan: ")
         )
-        .join("\n")
       let summary = ""
       try {
+        if (!references.some((line) => line.startsWith("Task plan: "))) {
+          const plan = await readPlan(context, event.sessionID).catch((error) => {
+            if (error.code !== "ERR_MISSING_PLAN") throw error
+            return null
+          })
+          if (plan && !plan.completedAt)
+            references.push(`Task plan: ${planTarget(plan, directory)}`)
+        }
         summary = String(
           (
             await context.session.generate({
               sessionID: event.sessionID,
-              prompt: cachedContext
-                ? `${continuationSummaryPrompt}\n\n${cachedContext}`
+              prompt: references.length
+                ? `${continuationSummaryPrompt}\n\n${references.join("\n")}`
                 : continuationSummaryPrompt
             })
           ).text ?? ""
@@ -562,7 +501,6 @@ export default {
           continue
         }
         if (event.type === "session.execution.interrupted") {
-          noteInterrupted(event.data.sessionID)
           cancelCompactions(
             event.data.sessionID,
             "Session was interrupted before compaction finished"
@@ -580,30 +518,15 @@ export default {
             .catch(() => undefined)
           const owner = source?.location.directory
           sync(false, owner ?? directory)
-          const waitMs = observationWaitMs()
-          const observed = await awaitBounded(
-            observe(sessionID, owner ?? directory),
-            waitMs,
-            () => {
-              void recordLifecycle(
-                { sessionID, stage: "observe-deferred", waitedMs: waitMs },
-                { directory: owner ?? directory }
+          void observe(sessionID, owner ?? directory)?.then((warnings) => {
+            if (warnings.some(warning =>
+              warning.code === "long-session" && warning.sessionID === sessionID
+            ))
+              notify(
+                "Длинная сессия",
+                "Контекст сессии растёт; запустите /handoff вручную, когда закончите текущий шаг."
               )
-              return null
-            }
-          )
-          const warnings = observed ?? []
-          if (
-            warnings.some(
-              (warning) =>
-                warning.code === "long-session" &&
-                warning.sessionID === sessionID
-            )
-          )
-            notify(
-              "Длинная сессия",
-              "Контекст сессии растёт; запустите /handoff вручную, когда закончите текущий шаг."
-            )
+          })
           const settleTurn = async () => {
             const settleStarted = Date.now()
             try {
@@ -646,13 +569,7 @@ export default {
                 questionGuard,
                 emptyResponseGuard,
                 acceptanceNotifier,
-                settle: settleTurn,
-                continueWork: () =>
-                  autoContinue(
-                    context,
-                    sessionID,
-                    contextCache.reference
-                  )
+                settle: settleTurn
               })
             else await settleTurn()
             try {
@@ -682,15 +599,13 @@ export default {
         const text = event.system[i].text
         if (
           text?.startsWith("Harness skill instructions:\n") ||
-          text?.startsWith("DeepSeek model routing:") ||
-          isHarnessInstructionsBlock(text)
+          text?.startsWith("DeepSeek model routing:")
         )
           event.system.splice(i, 1)
       }
       event.messages = event.messages.filter(
         (message) => !isHarnessInstructions(message)
       )
-      event.messages.unshift(harnessInstructions())
       if (budgetReached()) {
         event.options ??= {}
         event.options.maxTokens = Math.min(
@@ -701,7 +616,7 @@ export default {
     })
     return async () => {
       abort.abort()
-      await enqueueObservation.drain()
+      await Promise.allSettled(pendingObservations.values())
     }
   }
 }

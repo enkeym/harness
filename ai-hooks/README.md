@@ -3,15 +3,10 @@
 Здесь запуск MCP (`bin/mcp-serve.sh`), создание и проверка карты связей,
 ручные задачи индексации (`project-init.sh`, `ragsave-sync.sh`).
 Первичную индексацию запускают только по решению пользователя.
-SessionStart/Stop запускают фоновое обновление существующих
-индексов TokenSave и RAG; SessionStart также прогревает модель RAG.
-SessionStart/UserPromptSubmit вызывают `skill-context.mjs`: он передаёт полный
-раздел Skills and hooks при старте и короткий Skill reminder перед запросом.
-Оба текста берутся из `rules/core.md`; запрос не сохраняется, работа не блокируется.
-Поисковый PreToolUse не устанавливается; MCP выбирается по инструкциям.
-Конфигурацию hooks устанавливает установщик; доверие, разрешения
-и sandbox управляются клиентом. Настройка интеграции: [OpenCode](../docs/opencode.md).
-Успешная установка не доказывает исполнение hooks.
+Плагин OpenCode запускает синхронизацию индексов и прогрев RAG.
+Выбор MCP и skills задают нативные `instructions`, разрешения — клиент.
+`skill-context.mjs` обслуживает протокол SessionStart/UserPromptSubmit для
+клиентов, которые подключают его явно. Настройка: [OpenCode](../docs/opencode.md).
 
 Проверка: node --test --test-concurrency=1 ai-hooks/test/test-*.mjs.
 

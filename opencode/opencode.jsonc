@@ -15,6 +15,7 @@
       },
       "models": {
         "deepseek-v4-pro": {
+          "disabled": true,
           "name": "deepseek-v4-pro",
           "modelID": "deepseek-v4-pro",
           "limit": { "input": 175000, "output": 8192 },
@@ -47,7 +48,19 @@
     "kimi-for-coding-oauth": {
       "settings": { "reasoningEffort": "low" },
       "models": {
-        "k3.1-pro-highspeed": { "disabled": true }
+        "k3": { "disabled": true },
+        "k3-256k": { "disabled": true },
+        "k3.1-pro": { "disabled": true },
+        "k3.1-pro-highspeed": { "disabled": true },
+        "kimi-for-coding": { "disabled": true },
+        "kimi-for-coding-highspeed": { "disabled": true }
+      }
+    },
+    "qwen": {
+      "models": {
+        "qwen3.8-flash": { "disabled": true },
+        "qwen3.8-max": { "disabled": true },
+        "qwen4-max": { "disabled": true }
       }
     },
     "openai": {

@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -1157,12 +1158,19 @@ def test_daemon() -> None:
         def run_daemon(idle: float, kind: type = Counted,
                        warm: bool = False) -> tuple[Counted, threading.Thread]:
             model = kind(use_daemon=False)
+            ready = threading.Event()
+            serve_forever = daemon._Server.serve_forever
+
+            def serve_ready(server: daemon._Server) -> None:
+                ready.set()
+                serve_forever(server)
+
             thread = threading.Thread(target=daemon.serve, daemon=True,
                                       kwargs={"embedder": model, "idle": idle, "warm": warm})
-            thread.start()
-            deadline = time.monotonic() + 3
-            while not sock.exists() and time.monotonic() < deadline:
-                time.sleep(0.02)
+            with patch.object(daemon._Server, "serve_forever", serve_ready):
+                thread.start()
+                if not ready.wait(timeout=5):
+                    raise TimeoutError("Test daemon did not start listening")
             return model, thread
 
         try:
@@ -1289,15 +1297,14 @@ def test_daemon() -> None:
                 started[0][1].join(timeout=5)
 
             # Правка кода пакета: демон выходит при первой паузе, а не держит старый код.
-            real_stamp, stamps = daemon._code_stamp, iter([1.0])
-            daemon._code_stamp = lambda: next(stamps, 2.0)
-            try:
+            stamps = iter([1.0])
+            with patch.object(daemon, "_CODE_CHECK_SECONDS", 0), patch.object(
+                daemon, "_code_stamp", side_effect=lambda: next(stamps, 2.0)
+            ):
                 served, thread = run_daemon(idle=0)
                 thread.join(timeout=5)
                 check_true("код пакета обновился — демон вышел и убрал сокет",
                            not thread.is_alive() and not sock.exists())
-            finally:
-                daemon._code_stamp = real_stamp
 
             # Ротация daemon.log: крупный уходит в .1, мелкий остаётся.
             log = Path(tmp) / "daemon.log"

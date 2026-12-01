@@ -1,6 +1,7 @@
 export function readTexts(value, depth = 0) {
   if (depth > 10 || value == null) return []
   if (typeof value === "string") {
+    value = value.replace(/^⚠️ tokensave v\S+ is installed, but v\S+ is available\. Run `tokensave upgrade` to update\.\r?\n/u, "")
     if (
       /^file: .+\nmode: (?:full|lines|map|signatures)\ndigest: [a-f0-9]{64}\n/.test(value) &&
       (value.match(/^file: /gm)?.length ?? 0) === 1

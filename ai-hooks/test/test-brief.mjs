@@ -266,6 +266,16 @@ test("brief compacts the source session and keeps the plan bound to it", async t
   assert.equal(f.compacted.length, 2)
 })
 
+test("replacing a plan section ignores heading examples in fenced code", () => {
+  const example = ["~~~~markdown", checkpointHeading, "", "example", "~~~~"].join("\n")
+  const other = ["```markdown", "## Example", "```"].join("\n")
+  const objective = "## Objective\n\nKeep this objective.\n"
+  const plan = `${example}\n\n${checkpointHeading}\n\nOld step\n\n${other}\n\n${objective}`
+  const expected = `${example}\n\n${checkpointHeading}\n\nNew step\n\n${objective}`
+
+  assert.equal(replaceSection(plan.replace(/\n/g, "\r\n"), checkpointHeading, "New step"), expected)
+})
+
 test("implementation transition preserves the existing plan checkpoint and remaining steps", async t => {
   const f = fixture(t)
   const brief = await registerBrief(f.context, await registerHandoff(f.context), f.policy)
@@ -556,6 +566,24 @@ test("new steering while waiting cancels delivery without restoring the stale qu
   assert.equal(f.compacted.length, 0)
   assert.equal(f.stored.get("brief:source").submitted, undefined)
   assert.equal(f.stored.get("brief:source").pending, undefined)
+})
+
+test("steering during the final session lookup prevents delivery of a cancelled brief", async t => {
+  const f = fixture(t)
+  const brief = await registerBrief(f.context, await registerHandoff(f.context), f.policy)
+  await f.call("source", "plan")
+  const get = f.context.session.get
+  f.context.session.get = async args => {
+    if (f.compacted.length)
+      await f.hooks.prompt({ sessionID: "source", prompt: { text: "Change the scope" } })
+    return get(args)
+  }
+
+  assert.equal(await brief.settle("source", true), false)
+  assert.equal(f.compacted.length, 1)
+  assert.equal(f.prompts.length, 0)
+  assert.equal(f.stored.get("brief:source").pending, undefined)
+  assert.equal(f.stored.has("brief-delivered:source"), false)
 })
 
 test("a compaction failure is retried without losing the authorized implementation", async t => {

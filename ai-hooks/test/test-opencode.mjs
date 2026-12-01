@@ -21,19 +21,9 @@ import {
   workerProfiles
 } from "../../opencode/subagent-routing.mjs"
 import { observationDirectory } from "../../opencode/observations.mjs"
-import { createPlan, planKey, recordSteering, replaceSection } from "../../opencode/plan-store.mjs"
+import { createPlan, planKey, replaceSection } from "../../opencode/plan-store.mjs"
 import { registerContextCache } from "../../opencode/evidence-cache.mjs"
 import { taskCheckpoint } from "../../opencode/task-checkpoint.mjs"
-import {
-  autoContinue,
-  noteInterrupted,
-  resetAutoContinue
-} from "../../opencode/auto-continue.mjs"
-import {
-  beginCompaction,
-  cancelCompactions
-} from "../../opencode/session-compaction.mjs"
-import { handleSuccessfulTurn } from "../../opencode/harness.js"
 import { cachePolicy } from "../../opencode/cache-policy.mjs"
 
 function sandbox(t, beforeCleanup = async () => {}) {
@@ -164,9 +154,22 @@ test("OpenCode installer preserves both configs and reports conflicting skills",
   const alternative = path.join(directory, "opencode.json")
   const settings = path.join(directory, "opencode.jsonc")
   fs.writeFileSync(alternative, '{"model":"user/model"}')
+  const absoluteHarnessCore = path.resolve(
+    import.meta.dirname,
+    "../../rules/core.md"
+  )
   fs.writeFileSync(
     settings,
-    '{ // user config\n "instructions": ["custom.md"],\n "plugins": ["custom-plugin", "opencode-kimi-v2"],\n "commands": {"handoff": {"template": "Personal handoff"}},\n "agents": {"plan": {"disable": true}},\n}'
+    `{ // user config
+ "instructions": ${JSON.stringify([
+   "custom.md",
+   "~/.config/harness/repo/rules/core.md",
+   absoluteHarnessCore
+ ])},
+ "plugins": ["custom-plugin", "opencode-kimi-v2"],
+ "commands": {"handoff": {"template": "Personal handoff"}},
+ "agents": {"plan": {"disable": true}},
+}`
   )
   const before = fs.readFileSync(settings, "utf8")
   const run = (...args) =>
@@ -222,7 +225,11 @@ test("OpenCode installer preserves both configs and reports conflicting skills",
   assert.equal(installed.status, 0, installed.stderr + installed.stdout)
   assert.equal(loadConfig(directory).current.model, "user/model")
   assert.ok(loadConfig(directory).current.providers.deepseek)
-  assert.ok(loadConfig(directory).current.instructions.includes("custom.md"))
+  assert.deepEqual(loadConfig(directory).current.instructions, [
+    "custom.md",
+    "~/.config/harness/repo/rules/core.md",
+    "~/.config/harness/repo/opencode/AGENTS.md"
+  ])
   assert.deepEqual(loadConfig(directory).current.plugins, [
     "./plugins/harness/qwen-oauth",
     "opencode-kimi-v2",
@@ -230,11 +237,6 @@ test("OpenCode installer preserves both configs and reports conflicting skills",
     "./plugins/harness/opencode-go-tuning",
     "custom-plugin"
   ])
-  assert.ok(
-    !loadConfig(directory).current.instructions.some((value) =>
-      /(?:rules\/core|opencode\/AGENTS)\.md$/.test(value)
-    )
-  )
   assert.equal(
     loadConfig(directory).current.experimental.background_compaction,
     false
@@ -675,12 +677,11 @@ test("OpenCode sends skill and search routing to custom and built-in agents", as
     path.join(fixturePlugin, "server.mjs"),
     `
 import harness from ${JSON.stringify(pathToFileURL(path.resolve(import.meta.dirname, "../../opencode/harness.js")).href)}
-import { instructionsFile } from ${JSON.stringify(pathToFileURL(path.resolve(import.meta.dirname, "../../opencode/instructions.mjs")).href)}
 import fs from "node:fs"
 export default { id: "harness", setup: async context => {
   await context.session.hook("context", event => {
     if (!JSON.stringify(event.messages).includes("CACHE_PROJECTION_FIXTURE")) return
-    event.system.push({ type: "text", text: "Harness skill instructions:\\nSTALE_INSTRUCTION_FIXTURE" }, { type: "text", text: "DeepSeek model routing: STALE_ROUTING_FIXTURE" }, { type: "text", text: "Instructions from: " + instructionsFile + "\\nSTALE_NATIVE_AGENTS_FIXTURE" }, { type: "text", text: "Instructions from: /fixture/AGENTS.md\\nNATIVE_AGENTS_KEEP_FIXTURE" })
+    event.system.push({ type: "text", text: "Harness skill instructions:\\nSTALE_INSTRUCTION_FIXTURE" }, { type: "text", text: "DeepSeek model routing: STALE_ROUTING_FIXTURE" }, { type: "text", text: "Instructions from: /fixture/AGENTS.md\\nNATIVE_AGENTS_KEEP_FIXTURE" })
     const text = ${JSON.stringify(duplicateRead)}
     event.messages.unshift(...["read-first", "read-second"].flatMap(id => [
       { role: "assistant", content: [{ type: "tool-call", id, name: "execute", input: {} }] },
@@ -876,10 +877,18 @@ export default { id: "harness", setup: async context => {
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
   const routing = { model: "deepseek/deepseek-flash" }
   configureModelRouting(routing)
+  const userInstructions = path.join(directory, "user-instructions.md")
+  fs.writeFileSync(userInstructions, "USER_INSTRUCTIONS_FIXTURE")
+  fs.writeFileSync(path.join(directory, "AGENTS.md"), "PROJECT_AGENTS_FIXTURE")
   fs.writeFileSync(
     path.join(config, "opencode.jsonc"),
     JSON.stringify({
       model: "fixture/model",
+      instructions: [
+        path.resolve(import.meta.dirname, "../../rules/core.md"),
+        path.resolve(import.meta.dirname, "../../opencode/AGENTS.md"),
+        userInstructions
+      ],
       agents: routing.agents,
       commands: routing.commands,
       compaction: {
@@ -933,7 +942,8 @@ export default { id: "harness", setup: async context => {
         OPENCODE_CONFIG_DIR: config,
         XDG_CONFIG_HOME: path.join(directory, "xdg"),
         XDG_DATA_HOME: path.join(directory, "data"),
-        XDG_STATE_HOME: path.join(directory, "state")
+        XDG_STATE_HOME: path.join(directory, "state"),
+        HARNESS_AUTO_OBSERVATIONS: "1"
       },
       stdio: ["ignore", "pipe", "pipe"]
     }
@@ -971,7 +981,7 @@ export default { id: "harness", setup: async context => {
     )
     return response.status === 204 ? undefined : response.json()
   }
-  for (const agent of ["ask", "build", "plan"]) {
+  for (const agent of ["ask", "build", "explore"]) {
     const start = requests.length
     const session = await api("/session", {
       agent,
@@ -1020,14 +1030,9 @@ export default { id: "harness", setup: async context => {
       assert.ok(!system.includes("A known path, file extension, handoff, continuation, simple task"), "adapter repeats indexed retrieval policy")
     }
     assert.ok(!system.includes("A test that was already green is compatibility coverage"), `${agent} includes the task-brief body`)
-    assert.match(system, /Harness skill instructions:/, agent)
-    assert.equal(
-      primary.some((value) =>
-        (value.instructions ?? "").includes("Harness skill instructions:")
-      ),
-      false,
-      agent
-    )
+    assert.doesNotMatch(system, /Harness skill instructions:/, agent)
+    assert.match(system, /USER_INSTRUCTIONS_FIXTURE/, agent)
+    assert.match(system, /PROJECT_AGENTS_FIXTURE/, agent)
     assert.equal(
       system.split("# Working rules").length - 1,
       primary.length,
@@ -1052,17 +1057,18 @@ export default { id: "harness", setup: async context => {
     )
     assert.match(
       system,
-      /exact, case-sensitive `id` from the current available-skills catalog/,
+      /exact, case-sensitive `id` from the available-skills catalog/,
       agent
     )
-    assert.match(system, /load it with `\{"id":"opencode"\}`/, agent)
-    assert.match(system, /never repeat an unchanged invalid ID/, agent)
-    assert.match(system, /discover MCP schemas with `search` inside `execute`/, agent)
-    assert.match(system, /without one use local tools and do not load that skill/, agent)
-    assert.match(system, /include MCP discovery and `tokensave_status`/, agent)
-    assert.match(system, /Use MCP for indexed project files, including known paths, documentation and continuation/, agent)
-    assert.match(system, /Before fallback, state the affected scope and the evidence/, agent)
-    assert.match(system, /try a direct indexed read for a known file/, agent)
+    assert.match(system, /OpenCode: `\{"id":"opencode"\}`/, agent)
+    assert.match(system, /repeat an unchanged invalid ID/, agent)
+    assert.match(system, /load `tokensave-routing`/, agent)
+    assert.match(system, /call `tokensave_status\(\{\}\)`/, agent)
+    assert.match(system, /verify the returned `project_root`/, agent)
+    assert.match(system, /omit `graph_root` and `graph_branch`/, agent)
+    assert.match(system, /compare `last_sync_at` with the HEAD commit time/, agent)
+    assert.match(system, /Without an index, use local tools/, agent)
+    assert.match(system, /Use MCP for indexed project files/, agent)
     const summaryStart = requests.length
     await api(`/session/${session.data.id}/compact`, {})
     await wait(() =>
@@ -1081,26 +1087,13 @@ export default { id: "harness", setup: async context => {
           "Summarize this conversation for continuation"
         )
       )
-    assert.match(JSON.stringify(compaction), /Cached context:/, agent)
+    assert.doesNotMatch(JSON.stringify(compaction), /Cached context:/, agent)
     assert.match(JSON.stringify(compaction), /Reply OK without tools\./, agent)
     assert.doesNotMatch(
       JSON.stringify(compaction.input),
-      /Harness automatic Handoff\.|Base directory for this skill/
+      /Harness automatic Handoff\.|Base directory for this skill:/
     )
-    const cached = fs
-      .readdirSync(path.join(directory, ".opencode/context-cache"))
-      .map((file) =>
-        JSON.parse(
-          fs.readFileSync(
-            path.join(directory, ".opencode/context-cache", file),
-            "utf8"
-          )
-        )
-      )
-    assert.ok(
-      cached.some((value) => value.version === 2 && !("checkpoint" in value)),
-      agent
-    )
+    assert.equal(fs.existsSync(path.join(directory, ".opencode/context-cache")), false, agent)
   }
   successful = true
   const session = await api("/session", {
@@ -1159,24 +1152,14 @@ export default { id: "harness", setup: async context => {
   )
   assert.equal(observation.money.validatedUSD, null)
   const summaryStart = requests.length
-  const summaryIndex = (values) =>
-    values.findLastIndex((value) =>
-      JSON.stringify(value).includes(
-        "Summarize this conversation for continuation."
-      )
+  const resumedRequest = (values) =>
+    values.find(
+      (value) =>
+        value.tools?.length &&
+        value.prompt_cache_key === usageSessionID &&
+        JSON.stringify(value.input).includes("Handoff fixture") &&
+        JSON.stringify(value.input).includes("Execute the next authorized step")
     )
-  const resumedRequest = (values) => {
-    const index = summaryIndex(values)
-    return index === -1
-      ? undefined
-      : values
-          .slice(index + 1)
-          .find(
-            (value) =>
-              value.tools?.length &&
-              value.prompt_cache_key === usageSessionID
-          )
-  }
   await api(`/session/${session.data.id}/prompt`, {
     text: "Execute the next authorized step."
   })
@@ -1198,7 +1181,6 @@ export default { id: "harness", setup: async context => {
     )
   }
   const automatic = requests.slice(summaryStart)
-  assert.notEqual(summaryIndex(automatic), -1)
   const resumed = resumedRequest(automatic)
   assert.ok(resumed)
   assert.match(JSON.stringify(resumed.input), /Handoff fixture/)
@@ -1229,11 +1211,6 @@ export default { id: "harness", setup: async context => {
     name: "handoff",
     text: ""
   })
-  await wait(() =>
-    requests
-      .slice(manualStart)
-      .some((value) => JSON.stringify(value).includes("Cached context:"))
-  )
   await wait(() => events.includes('"status":"ready"'))
   assert.match(events, /"status":"preparing"/)
   assert.doesNotMatch(events, /"targetID"/)
@@ -1252,15 +1229,10 @@ export default { id: "harness", setup: async context => {
       .filter(
         (value) =>
           JSON.stringify(value).includes("Summarize this conversation for continuation.") &&
-          !JSON.stringify(value).includes("Cached context:")
+          !JSON.stringify(value).includes("Task plan:")
       ).length,
     1
   )
-  const compaction = requests
-    .slice(manualStart)
-    .find((value) => JSON.stringify(value).includes("Cached context:"))
-  assert.match(JSON.stringify(compaction.input), /Cached context:/)
-  assert.match(JSON.stringify(compaction.input), /Task plan: \.opencode\/plans\//)
   eventsAbort.abort()
   await eventTask
   await wait(() =>
@@ -1282,6 +1254,8 @@ export default { id: "harness", setup: async context => {
         JSON.stringify(value.input).includes("Handoff fixture")
     )
   assert.match(JSON.stringify(continued.input), /Handoff fixture/)
+  assert.match(JSON.stringify(continued.input), /Task plan: \.opencode\/plans\//)
+  assert.doesNotMatch(JSON.stringify(continued.input), /Cached context:/)
   assert.doesNotMatch(
     JSON.stringify(continued.input),
     /Initial context fixture/
@@ -1318,7 +1292,7 @@ export default { id: "harness", setup: async context => {
       .filter(
         (value) =>
           JSON.stringify(value).includes("Summarize this conversation for continuation.") &&
-          !JSON.stringify(value).includes("Cached context:")
+          !JSON.stringify(value).includes("Task plan:")
       ).length,
     1
   )
@@ -1350,7 +1324,7 @@ export default { id: "harness", setup: async context => {
   )
   assert.doesNotMatch(
     JSON.stringify(projection),
-    /STALE_INSTRUCTION_FIXTURE|STALE_ROUTING_FIXTURE|STALE_NATIVE_AGENTS_FIXTURE/
+    /STALE_INSTRUCTION_FIXTURE|STALE_ROUTING_FIXTURE/
   )
   assert.equal(
     JSON.stringify(projection).split("# Working rules").length - 1,
@@ -1400,7 +1374,7 @@ export default { id: "harness", setup: async context => {
   await wait(() =>
     requests
       .slice(handoffStart)
-      .some((value) => JSON.stringify(value).includes("Cached context:"))
+      .some((value) => JSON.stringify(value).includes("Task plan:"))
   )
   const sourceAfter = await api(`/session/${deepseekID}`)
   assert.equal(sourceAfter.data.model.id, "deepseek-flash")
@@ -1589,7 +1563,7 @@ export default { id: "harness", setup: async context => {
       .slice(completionStart)
       .some((value) =>
         JSON.stringify(value).includes(
-          "Context cache cleared. Task acceptance completed for"
+          "Task acceptance completed for"
         )
       )
   )
@@ -1964,7 +1938,6 @@ function executionSandbox(t) {
     "test-receipts.mjs",
     "session-compaction.mjs",
     "task-checkpoint.mjs",
-    "auto-continue.mjs",
     "model-routing.mjs",
     "subagent-routing.mjs",
     "subagent-profiles.mjs",
@@ -1988,7 +1961,7 @@ function executionSandbox(t) {
       path.join(harnessRoot, "opencode", file)
     )
   }
-  for (const folder of ["ai-hooks", "bin", "rules"]) {
+  for (const folder of ["ai-hooks", "bin", "rules", "opencode/node_modules"]) {
     fs.symlinkSync(
       path.resolve(import.meta.dirname, "../..", folder),
       path.join(harnessRoot, folder)
@@ -2106,7 +2079,10 @@ for (const type of [
   })
 }
 
-test("OpenCode refreshes the cost report when observation times out", async (t) => {
+for (const automatic of [false, true]) {
+  test(automatic
+    ? "OpenCode refreshes the cost report when opted-in observation times out"
+    : "OpenCode skips automatic observations by default", async (t) => {
   const { directory, harnessRoot, project, env } = executionSandbox(t)
   const state = path.join(directory, "state")
   const runner = `
@@ -2145,12 +2121,18 @@ test("OpenCode refreshes the cost report when observation times out", async (t) 
         TEST_PROJECT: project,
         XDG_STATE_HOME: state,
         XDG_CONFIG_HOME: path.join(directory, "config"),
+        HARNESS_AUTO_OBSERVATIONS: automatic ? "1" : "0",
         HARNESS_OBSERVATION_TIMEOUT_MS: "1",
         HARNESS_OBSERVATION_WAIT_MS: "5000"
       }
     }
   )
   assert.equal(result.status, 0, result.stderr + result.stdout)
+  if (!automatic) {
+    assert.doesNotMatch(result.stderr, /exceeded its time limit/)
+    assert.equal(fs.existsSync(path.join(state, "harness/optimize/opencode/reports")), false)
+    return
+  }
   assert.match(result.stderr, /exceeded its time limit/)
   const reports = fs.readdirSync(
     path.join(state, "harness/optimize/opencode/reports")
@@ -2160,6 +2142,7 @@ test("OpenCode refreshes the cost report when observation times out", async (t) 
     "the budget report is written even when evidence collection times out"
   )
 })
+}
 
 test("OpenCode falls back to the setup directory when the session API fails", async (t) => {
   const { directory, harnessRoot, project, calls, env } = executionSandbox(t)
@@ -2504,150 +2487,6 @@ test("A1 auto compaction keeps one plan and cache reference and the first open c
   assert.equal(repeated.summary, checkpoint.summary)
 })
 
-test("A13 an intermediate reply resumes the first open criterion and advances after progress", async (t) => {
-  const f = checkpointFixture(t)
-  await f.plan([
-    "- S1 [not checked] First open result | check: source fixture.mjs:1",
-    "- S2 [not checked] Second open result | check: source fixture.mjs:2"
-  ])
-
-  assert.equal(await autoContinue(f.context, "source"), true)
-  assert.match(f.prompts[0].text, /First open criterion: S1/)
-
-  await f.plan([
-    "- S1 [closed] First open result | check: source fixture.mjs:1 | source: fixture.mjs:1 => first",
-    "- S2 [not checked] Second open result | check: source fixture.mjs:2"
-  ])
-  assert.equal(await autoContinue(f.context, "source"), true)
-  assert.match(f.prompts[1].text, /First open criterion: S2/)
-
-  await f.plan([
-    "- S1 [closed] First open result | check: source fixture.mjs:1 | source: fixture.mjs:1 => first",
-    "- S2 [closed] Second open result | check: source fixture.mjs:2 | source: fixture.mjs:2 => second"
-  ])
-  assert.equal(await autoContinue(f.context, "source"), true)
-  assert.match(f.prompts[2].text, /finalize it with context_cache\(action=complete\)/)
-
-  await import("../../opencode/plan-store.mjs").then(({ completePlan }) =>
-    completePlan(f.context, "source")
-  )
-  assert.equal(await autoContinue(f.context, "source"), false)
-  assert.equal(f.prompts.length, 3)
-})
-
-test("A14 duplicate reports do not loop and guards do not compete with continuation", async (t) => {
-  const f = checkpointFixture(t)
-  await f.plan([
-    "- S1 [not checked] Open result | check: source fixture.mjs:1"
-  ])
-
-  assert.equal(await autoContinue(f.context, "source"), true)
-  assert.equal(await autoContinue(f.context, "source"), false)
-  assert.equal(f.prompts.length, 1)
-
-  let continued = 0
-  const guards = {
-    questionGuard: { check: async () => "Which variant?" },
-    emptyResponseGuard: { check: async () => null },
-    acceptanceNotifier: async () => false,
-    settle: async () => false,
-    continueWork: async () => { continued++ }
-  }
-  await handleSuccessfulTurn({ context: f.context, sessionID: "source", source: {}, ...guards })
-  assert.equal(continued, 0)
-
-  await handleSuccessfulTurn({
-    context: f.context,
-    sessionID: "source",
-    source: {},
-    ...guards,
-    questionGuard: { check: async () => null },
-    emptyResponseGuard: { check: async () => "empty-id" }
-  })
-  assert.equal(continued, 0)
-
-  await handleSuccessfulTurn({
-    context: f.context,
-    sessionID: "source",
-    source: {},
-    ...guards,
-    questionGuard: { check: async () => null },
-    emptyResponseGuard: { check: async () => null }
-  })
-  assert.equal(continued, 1)
-
-  f.stored.set("brief:source", { pending: { id: "queued" } })
-  assert.equal(await autoContinue(f.context, "source"), false)
-  assert.equal(f.prompts.length, 1)
-
-  f.stored.delete("brief:source")
-  beginCompaction("source")
-  assert.equal(await autoContinue(f.context, "source"), false)
-  cancelCompactions("source")
-  f.context.permission = { list: async () => [{ id: "permission-1" }] }
-  resetAutoContinue("source")
-  assert.equal(await autoContinue(f.context, "source"), false)
-  f.context.permission = { list: async () => [] }
-  resetAutoContinue("source")
-  assert.equal(await autoContinue(f.context, "source"), true)
-  assert.equal(f.prompts.length, 2)
-})
-
-test("A15 blockers and closed tasks do not start a continuation", async (t) => {
-  const f = checkpointFixture(t)
-  await f.plan(["- B1 [not checked] Needs a decision | no declared check"])
-  assert.equal(await autoContinue(f.context, "source"), false)
-
-  await f.plan([
-    "- B1 [closed] Closed task | check: source fixture.mjs:1 | source: fixture.mjs:1 => first"
-  ], { complete: true })
-  assert.equal(await autoContinue(f.context, "source"), false)
-
-  f.stored.delete(planKey("source"))
-  await createPlan(f.context, {
-    sessionID: "source",
-    directory: f.directory,
-    objective: "Analysis only",
-    stage: "planning"
-  })
-  assert.equal(await autoContinue(f.context, "source"), false)
-
-  f.stored.delete(planKey("source"))
-  assert.equal(await autoContinue(f.context, "source"), false)
-  assert.equal(f.prompts.length, 0)
-})
-
-test("A16 auto continuation rechecks a new instruction after the permission check", async (t) => {
-  const f = checkpointFixture(t)
-  await f.plan(["- S1 [not checked] Open result | check: source fixture.mjs:1"])
-  const planID = f.stored.get(planKey("source")).id
-  f.context.permission = {
-    list: async () => {
-      await recordSteering(f.context, "source", "Stop and do this instead", planID)
-      return []
-    }
-  }
-  assert.equal(await autoContinue(f.context, "source"), false)
-  assert.equal(f.prompts.length, 0)
-
-  f.context.permission = { list: async () => [] }
-  assert.equal(await autoContinue(f.context, "source"), true)
-  assert.match(f.prompts[0].text, /New user instruction: Stop and do this instead/)
-})
-
-test("A16 auto continuation stops when the session is interrupted during the permission check", async (t) => {
-  const f = checkpointFixture(t)
-  await f.plan(["- S1 [not checked] Open result | check: source fixture.mjs:1"])
-  f.context.permission = {
-    list: async () => {
-      noteInterrupted("source")
-      return []
-    }
-  }
-  assert.equal(await autoContinue(f.context, "source"), false)
-  assert.equal(f.prompts.length, 0)
-})
-
 test("A16 A17 installed OpenCode resumes once after auto and manual compaction with usage metadata", async (t) => {
   let child
   let server
@@ -2812,8 +2651,7 @@ export default { id: "harness", setup: async context => harness.setup(context) }
   assert.ok(primary.every((value) => value.model === "model"))
   assert.ok(primary.every((value) => value.usage && value.usage.input_tokens_details))
   assert.ok(primary.every((value) => value.usage.input_tokens_details.cached_tokens === 0))
-  const cacheDirectory = path.join(directory, ".opencode/context-cache")
-  assert.ok(fs.readdirSync(cacheDirectory).length >= 1)
+  assert.equal(fs.existsSync(path.join(directory, ".opencode/context-cache")), false)
 })
 
 function agentEditor(state) {
@@ -3012,7 +2850,8 @@ test("keeps delegated Ask work read only", () => {
       "tokensave_tokensave_str_replace"
     ])
       assert.equal(permissionEffect(agent, action), "deny", `${id} ${action}`)
-    for (const action of ["read", "glob", "grep", "tokensave_tokensave_search"])
+    assert.equal(permissionEffect(agent, "context_cache", "*"), "deny", id)
+    for (const action of ["read", "glob", "grep", "tokensave_tokensave_search", "context_cache_restore"])
       assert.equal(permissionEffect(agent, action), "allow", `${id} ${action}`)
   }
 })

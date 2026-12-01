@@ -186,7 +186,8 @@ export async function registerHandoff(context, onTransfer, options = {}) {
       const pendingState = transfer
         ? (await context.storage.get(`brief:${sessionID}`))?.pending
         : null
-      const rest = transfer && pendingState?.id === transfer.id
+      if (transfer && pendingState?.id !== transfer.id) return false
+      const rest = transfer
         ? (() => {
             const { pending, submitted, ...value } = pendingState
             return value

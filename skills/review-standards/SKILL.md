@@ -27,9 +27,15 @@ a concrete risk; cosmetic suggestions and optional refactors do not block it.
    pagination should reuse established patterns. Parameterize duplicated logic
    when useful; do not introduce a library or public API change silently.
 4. Impact: check every changed behaviour through callers/impact and the
-   [implicit-links map](../shared/impact-map.md). Each consumer is unaffected
-   with a reason, fixed, or covered by a regression test. Add missing map links
-   only when edits are authorized. No current graph → scoped rg fallback.
+   [implicit-links map](../shared/impact-map.md). Work the causal queue from the
+   changed behavior and state owner through callers, consumers, shared state,
+   events, caches, async order and public contracts. Record each branch as
+   unaffected with source evidence, affected and fixed or covered by a
+   regression scenario, or blocked with the missing fact; never stop on graph
+   depth, green tests or an empty stale index. Add missing map links only when
+   edits are authorized. No current graph → scoped rg fallback. Ask whether a
+   counterexample can remove the local symptom while leaving the root cause or
+   the shared invariant intact.
 5. Regression: inspect history of removed or rewritten logic with
    git log -L when it may undo an earlier fix; confirm the replacement retains
    that protection.

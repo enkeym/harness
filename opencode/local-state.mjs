@@ -1,6 +1,23 @@
 import fs from "node:fs/promises"
 import path from "node:path"
-import { randomUUID } from "node:crypto"
+import writeFileAtomic from "write-file-atomic"
+import { cachePolicy } from "./cache-policy.mjs"
+
+export const legacyBriefFile = /^brief-[0-9a-f]{16}\.md$/
+export const atomicWriteSuffix = /\.(?:\d{1,10}|[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp)$/
+
+export async function* scanStorage(storage, prefix) {
+  let after
+  do {
+    const page = await storage.scan({
+      prefix,
+      limit: cachePolicy.scanEntries,
+      ...(after ? { after } : {})
+    })
+    yield* page.entries
+    after = page.next
+  } while (after)
+}
 
 export async function readJSON(file, fallback) {
   try {
@@ -23,20 +40,20 @@ export async function sessionExists(context, sessionID) {
     return true
   } catch (error) {
     if (error?.status === 404 || error?.code === "ENOENT") return false
-    throw error
+    return undefined
   }
 }
 
 export async function writePrivateText(file, text) {
-  await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 })
-  await fs.chmod(path.dirname(file), 0o700)
-  const temporary = `${file}.${randomUUID()}.tmp`
-  try {
-    await fs.writeFile(temporary, text, { mode: 0o600, flag: "wx" })
-    await fs.rename(temporary, file)
-  } finally {
-    await fs.rm(temporary, { force: true })
-  }
+  const directory = path.dirname(file)
+  await fs.mkdir(directory, { recursive: true, mode: 0o700 })
+  await fs.chmod(directory, 0o700)
+  const stat = await fs.lstat(file).catch(error => {
+    if (error.code === "ENOENT") return null
+    throw error
+  })
+  if (stat?.isSymbolicLink()) throw new Error("Private state file must not be a symlink")
+  await writeFileAtomic(file, text, { mode: 0o600, chown: false })
   return file
 }
 

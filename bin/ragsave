@@ -11,7 +11,8 @@ if [ ! -x "$PYTHON" ]; then
   exit 1
 fi
 
-export PYTHONPATH="$RAGSAVE_HOME${PYTHONPATH:+:$PYTHONPATH}"
+wrapper="$(realpath "${BASH_SOURCE[0]}")"
+export PYTHONPATH="$RAGSAVE_HOME:$(dirname "$(dirname "$wrapper")")/ragsave${PYTHONPATH:+:$PYTHONPATH}"
 # Модели — в тот же каталог: config.py по умолчанию смотрит в ~/.rag-mcp/models.
 export RAGSAVE_MODEL_CACHE="${RAGSAVE_MODEL_CACHE:-$RAGSAVE_HOME/models}"
 exec "$PYTHON" -m ragsave.cli "$@"
