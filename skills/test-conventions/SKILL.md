@@ -13,16 +13,16 @@ only where the project uses that tool. pytest: *What to test*, *Running* and
 needs: `test-coverage`.
 
 ## What to test
-- Behaviour through the public interface: input → result, dependency called
-  with the right args, error thrown. Not private methods, not call order.
-- Per function: normal case, a boundary (empty, zero, max), the error. A bug
-  fix starts with the test that reproduces it.
-- For new or changed behaviour, follow Red → Green with the same scenario:
-  run the test against the old behaviour and record the actual failure, change
-  the smallest contract, then rerun that test unchanged before the nearest
-  existing tests. An already-green test is compatibility coverage, not a
-  reproduction; an import error, missing fixture or typo is a setup fault, not
-  Red.
+- Cover normal results, errors and interactions promised by the contract.
+  Derive regression cases from reachable consumers, state transitions and
+  boundaries. If the order of public events matters, drive that order
+  deterministically and assert its observable effect, not private call order.
+- For new or changed behaviour, follow Red → Green → Refactor. Run the
+  reproducer against the old behaviour and observe the expected failure.
+  Make the smallest fix, then rerun the same test unchanged and the nearest
+  existing tests. Refactor if needed and rerun the affected checks. An
+  already-green test is compatibility coverage, not a reproduction; an import
+  error, missing fixture or typo is a setup fault, not Red.
 - Check-only work with no behaviour change runs the named target check on the
   current code; do not invent a Red or edit runtime just to produce one.
 - A test that cannot fail (mock returns exactly what is asserted) is not a
