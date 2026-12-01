@@ -12,9 +12,9 @@ are run, not re-done by hand; a finding is what they cannot see.
 
 Before a commit, use commit mode in the shared review pass: apply this checklist
 to changed logic and direct consumers, reusing evidence from implementation.
-The exhaustive impact inventory, history investigation and full review output
-below belong to explicitly requested reviews. Expand a commit check only for
-a concrete risk; cosmetic suggestions and optional refactors do not block it.
+Use the full procedure for an explicitly requested review. When `task-brief`
+calls for Impact or the read-only counterexample pass, use only that step.
+Expand a commit check only for a concrete risk; style alone does not block it.
 
 1. Establish scope and evidence through [../shared/review-pass.md](../shared/review-pass.md).
    Reuse a diff or file already held in context; refresh only changed paths.
@@ -26,16 +26,15 @@ a concrete risk; cosmetic suggestions and optional refactors do not block it.
    query hooks, UI components, validation, formatting, error handling and
    pagination should reuse established patterns. Parameterize duplicated logic
    when useful; do not introduce a library or public API change silently.
-4. Impact: check every changed behaviour through callers/impact and the
-   [implicit-links map](../shared/impact-map.md). Work the causal queue from the
-   changed behavior and state owner through callers, consumers, shared state,
-   events, caches, async order and public contracts. Record each branch as
-   unaffected with source evidence, affected and fixed or covered by a
-   regression scenario, or blocked with the missing fact; never stop on graph
-   depth, green tests or an empty stale index. Add missing map links only when
-   edits are authorized. No current graph → scoped rg fallback. Ask whether a
-   counterexample can remove the local symptom while leaving the root cause or
-   the shared invariant intact.
+4. Impact: trace each behavior from real entry points and events through its
+   state owner, transitions and boundaries to direct and indirect consumers.
+   Include shared state, caches, async order and public effects. Use callers,
+   impact and the [implicit-links map](../shared/impact-map.md) to find leads;
+   verify each path in source. Record affected branches and their regression
+   scenarios, unaffected branches with evidence, and unresolved branches with
+   the missing fact. Graph depth, green tests and an empty index prove no
+   absence of impact. No current graph → scoped search. Add map links only
+   when edits are authorized.
 5. Regression: inspect history of removed or rewritten logic with
    git log -L when it may undo an earlier fix; confirm the replacement retains
    that protection.
@@ -46,9 +45,19 @@ a concrete risk; cosmetic suggestions and optional refactors do not block it.
    apply certain in-scope corrections; ask only about unresolved choices,
    new dependencies, public contracts or additional scope. Recheck reuse,
    impact and style for fixes. Nothing found → no edit.
-9. Run applicable project typecheck, linter and meaningful focused tests.
+9. Run applicable typecheck, linter and focused tests within the review scope.
    Reuse successful results if relevant inputs have not changed; report what
    did not run. Failed required checks block a commit.
+
+## Read-only counterexample pass
+
+Try to falsify the fix against the contract. Check whether it can hide a local
+symptom while a reachable path still violates the shared invariant. Try an
+affected consumer, boundary or event order that the existing test misses.
+Report a blocking finding only with the reachable path, trigger, expected
+result and source or test evidence of the violation. Label unverified cases
+and style separately. Leave the tree unchanged; if the scope forbids execution,
+give the parent the exact check to run. After a fix, revisit the affected path.
 
 ## Checklist
 
