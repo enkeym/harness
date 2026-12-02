@@ -1,4 +1,5 @@
 const retrieval = "For indexed project files, follow the TokenSave/RAGSave route in the harness instructions."
+const pathGuidance = "Locate unknown file paths before reading. Resolve skill links from the skill's Base directory, not the project root."
 
 const guidance = {
   read: retrieval,
@@ -6,7 +7,8 @@ const guidance = {
   glob: retrieval,
   shell: `${retrieval} A known path or an earlier MCP call does not justify local source retrieval. Resolve skill references against the Base directory returned by skill; never search / or the home tree for an already located skill. Run only a concrete needed command; never create placeholder/background shells.`,
   skill: "Load only a skill whose described scope this task actually touches. Resolve relative links against the returned Base directory.",
-  execute: `${retrieval} Discover MCP schemas with search before calling them. Narrow paths, ranges and limits before the call; do not slice serialized MCP results.`
+  execute: `${retrieval} Discover MCP schemas with search before calling them. ${pathGuidance} Narrow paths, ranges and limits before the call; do not slice serialized MCP results.`,
+  tokensave_tokensave_read: pathGuidance
 }
 
 export async function registerRetrievalRouting(context) {

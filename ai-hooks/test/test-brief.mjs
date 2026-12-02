@@ -8,7 +8,7 @@ import path from "node:path"
 import { registerBrief } from "../../opencode/brief.mjs"
 import { registerHandoff } from "../../opencode/handoff.mjs"
 import { registerContextCache } from "../../opencode/evidence-cache.mjs"
-import { checkpointHeading, createPlan, planKey, readAcceptance, recordSteering, remainingHeading, replaceSection, updatePlan, acceptanceConsentKey } from "../../opencode/plan-store.mjs"
+import { checkpointHeading, createPlan, planKey, planPath, readAcceptance, readPlan, recordSteering, remainingHeading, replaceSection, steeringKey, updatePlan, acceptanceConsentKey } from "../../opencode/plan-store.mjs"
 import { registerAcceptanceConsent } from "../../opencode/acceptance-consent.mjs"
 import { continuationText, taskCheckpoint } from "../../opencode/task-checkpoint.mjs"
 import { cachePolicy } from "../../opencode/cache-policy.mjs"
@@ -740,10 +740,251 @@ test("a continuation cannot restart planning or fork an authorized implementatio
   assert.equal(f.stored.get("brief:source").implemented, true)
   await assert.rejects(f.call("source", "plan"), /Implementation is authorized/)
   await assert.rejects(f.call("source", "implement"), /Implementation is already authorized/)
-  await f.hooks.prompt({ sessionID: "source", prompt: { text: "Continue" } })
+  const plan = await readPlan(f.context, "source")
+  const scopeChange = "Include recovery after cancellation."
+  await f.hooks.prompt({ sessionID: "source", prompt: { text: scopeChange } })
+  const event = { sessionID: "source", system: [] }
+  await f.hooks.context(event)
+
+  const guidance = event.system.map(part => part.text).join("\n")
+  assert.ok(guidance.includes(planPath(plan)))
+  assert.match(guidance, /Do not call brief_transition while implementing this plan/)
+  assert.match(guidance, /Record authorized scope changes in the same plan/)
+  assert.equal(f.stored.get(steeringKey("source")).planID, plan.id)
+  const steered = await updatePlan(f.context, { sessionID: "source", checkpoint: scopeChange })
+  assert.equal(steered.id, plan.id)
+  assert.equal(steered.stage, "implementation")
+  assert.match(fs.readFileSync(steered.file, "utf8"), /Include recovery after cancellation/)
+  const state = structuredClone(f.stored.get("brief:source"))
   await assert.rejects(f.call("source", "plan"), /Implementation is authorized/)
+  assert.deepEqual(f.stored.get("brief:source"), state)
+  assert.equal((await readPlan(f.context, "source")).stage, "implementation")
   assert.equal(f.sessions.size, 1)
   assert.equal(f.compacted.length, 2)
+})
+
+test("Build requires an explicit route before project edits", async t => {
+  const f = fixture(t)
+  await registerBrief(f.context, await registerHandoff(f.context), f.policy)
+  const event = { sessionID: "source", system: [], tools: { execute: {} } }
+  await f.hooks.context(event)
+
+  assert.match(event.system.map(part => part.text).join("\n"), /build_route/)
+  assert.ok(event.tools.execute)
+  const before = f.toolHooks["execute.before"]
+  const target = { path: path.join(f.directory, "module.mjs") }
+  await before({ sessionID: "source", tool: "read", input: target })
+  for (const [tool, input] of [
+    ["edit", target],
+    ["write", target],
+    ["patch", { patchText: "*** Begin Patch\n*** Update File: module.mjs\n*** End Patch" }]
+  ]) {
+    await assert.rejects(before({ sessionID: "source", tool, input }), /Choose a Build route/)
+  }
+
+  const route = f.tools.get("build_route")
+  assert.match((await route.execute({ mode: "local" }, { sessionID: "source" })).content, /Local route/)
+  await before({ sessionID: "source", tool: "edit", input: target })
+  assert.equal(f.compacted.length, 0)
+  assert.equal(f.sessions.size, 1)
+  assert.equal(f.stored.get(planKey("source")), undefined)
+})
+
+test("Build route stays scoped to the task and directory", async t => {
+  const f = fixture(t)
+  await registerBrief(f.context, await registerHandoff(f.context), f.policy)
+  const route = f.tools.get("build_route")
+  assert.ok(route, "Build route tool must be registered")
+  const declare = (mode, sessionID = "source") => route.execute({ mode }, { sessionID })
+  const before = f.toolHooks["execute.before"]
+  const checkEdit = (sessionID, directory = f.directory) =>
+    before({ sessionID, tool: "edit", input: { path: path.join(directory, "module.mjs") } })
+  const source = f.sessions.get("source")
+  f.sessions.set("ask", { ...source, agent: "ask" })
+  f.sessions.set("child", { ...source, parentID: "source" })
+
+  for (const sessionID of ["ask", "child"]) {
+    const event = { sessionID, system: [], tools: { build_route: {}, read: {} } }
+    await f.hooks.context(event)
+    assert.deepEqual(event.tools, { read: {} })
+    await assert.rejects(declare("local", sessionID), /top-level Build/)
+    await checkEdit(sessionID)
+  }
+
+  await declare("local")
+  await f.hooks.prompt({ sessionID: "source", prompt: { text: "A new request" } })
+  await assert.rejects(checkEdit("source"), /Choose a Build route/)
+  const investigation = await declare("investigation")
+  assert.match(investigation.content, /Save the full suite for after independent review/)
+  assert.match(investigation.content, /A plan-only edit does not invalidate a test result/)
+  await assert.rejects(declare("local"), /cannot switch to the local route/)
+
+  const otherDirectory = path.join(f.directory, "other")
+  fs.mkdirSync(otherDirectory)
+  f.sessions.set("source", { ...source, location: { directory: otherDirectory } })
+  await assert.rejects(checkEdit("source", otherDirectory), /Choose a Build route/)
+  f.sessions.set("source", source)
+  await f.hooks.prompt({ sessionID: "source", prompt: { text: "A separate request" } })
+  await assert.rejects(checkEdit("source"), /Choose a Build route/)
+})
+
+test("verified research on an existing plan survives compaction", async t => {
+  const f = fixture(t)
+  await registerContextCache(f.context)
+  const brief = await registerBrief(f.context, await registerHandoff(f.context), f.policy)
+  await f.call("source", "plan")
+  await brief.settle("source", true)
+  f.finish()
+  f.accept()
+  await f.call("source", "implement")
+  await brief.settle("source", true)
+  await f.tools.get("build_route").execute({ mode: "investigation" }, { sessionID: "source" })
+
+  const parent = []
+  const children = new Map()
+  f.context.session.context = async ({ sessionID }) => sessionID === "source" ? parent : children.get(sessionID)
+  const edit = file => f.toolHooks["execute.before"]({
+    sessionID: "source", tool: "edit", input: { path: path.join(f.directory, file) }
+  })
+  await assert.rejects(edit("module.test.mjs"), /overlapping read-only investigations/)
+
+  const first = Date.now() + 10
+  for (const [index, prompt] of ["Trace the entry points", "Find missing assertions"].entries()) {
+    const childID = `research-${index}`
+    f.sessions.set(childID, { parentID: "source", agent: "explore" })
+    children.set(childID, [
+      { type: "user", text: prompt },
+      { type: "assistant", time: { created: first + index } },
+      { type: "idle", outcome: "succeeded", time: { created: first + index + 3 } }
+    ])
+    parent.push({
+      type: "synthetic", metadata: { source: "subagent", childID, state: "completed" },
+      text: prompt, time: { created: first + index + 4 }
+    })
+  }
+  parent.push({
+    type: "assistant", time: { created: first + 6 },
+    content: [{ type: "text", text: "Both callers need the same missing assertion." }]
+  })
+  await edit("module.test.mjs")
+  await f.hooks.compaction({ sessionID: "source", messages: [] })
+  parent.length = 0
+
+  await edit("module.test.mjs")
+  await assert.rejects(edit("module.mjs"), /observed failing regression test/)
+})
+
+test("investigation gates edits on research and Red and reuses Green for review", async t => {
+  const f = fixture(t)
+  await registerContextCache(f.context)
+  const brief = await registerBrief(f.context, await registerHandoff(f.context), f.policy)
+  await f.tools.get("build_route").execute({ mode: "investigation" }, { sessionID: "source" })
+  const first = Date.now() + 100
+  const parent = []
+  const children = new Map()
+  f.context.session.context = async ({ sessionID }) => sessionID === "source" ? parent : children.get(sessionID)
+  const record = (part, at) => parent.push({ type: "assistant", time: { created: at }, content: [part] })
+  const tool = (name, input, at, metadata = {}, text = "") => record({
+    type: "tool", name, time: { ran: at, completed: at + 1 },
+    state: { status: "completed", input, metadata, content: [{ type: "text", text }] }
+  }, at)
+  const edit = file => ({ sessionID: "source", tool: "edit", input: { path: path.join(f.directory, file) } })
+  const before = f.toolHooks["execute.before"]
+
+  await assert.rejects(before(edit("module.mjs")), /task-brief/)
+  const report = (id, prompt, started, finished) => {
+    f.sessions.set(id, { parentID: "source", agent: "explore-high" })
+    children.set(id, [
+      { type: "user", text: prompt },
+      { type: "assistant", time: { created: started } },
+      { type: "idle", outcome: "succeeded", time: { created: finished } }
+    ])
+    parent.push({
+      type: "synthetic", metadata: { source: "subagent", childID: id, state: "completed" },
+      text: `Evidence from ${id}`, time: { created: finished + 1 }
+    })
+  }
+  report("research-one", "Trace the entry points", first, first + 4)
+  report("research-two", "Find missing assertions", first + 1, first + 5)
+  record({ type: "text", text: "The callers share the same contract; the missing assertion covers it." }, first + 7)
+  await f.call("source", "plan")
+  parent.length = 0
+  await brief.settle("source", true)
+  const planning = { sessionID: "source", system: [], tools: {} }
+  await f.hooks.context(planning)
+  const planningGuidance = planning.system.map(part => part.text).join("\n")
+  assert.match(planningGuidance, /--test-name-pattern "scenario" path\/to\/file\.test\.mjs/)
+  assert.match(planningGuidance, /before running the check/)
+  f.finish()
+  f.accept()
+  await f.call("source", "implement")
+  await brief.settle("source", true)
+
+  const complete = () => f.tools.get("context_cache").execute({ action: "complete" }, { sessionID: "source" })
+  tool("edit", edit("README.md").input, first + 8)
+  report("extra-research", "Review the callers", first + 10, first + 11)
+  await assert.rejects(complete(), /independent review of the diff/)
+  const contextGuidance = async () => {
+    const event = { sessionID: "source", system: [], tools: {} }
+    await f.hooks.context(event)
+    return event.system.map(part => part.text).join("\n")
+  }
+  assert.doesNotMatch(await contextGuidance(), /observed failing regression test/)
+  await before(edit("module.test.mjs"))
+  await before(edit("ai-hooks/test/test-module.mjs"))
+  await assert.rejects(before(edit("opencode/test-receipts.mjs")), /observed failing regression test/)
+  tool("edit", edit("module.test.mjs").input, first + 13)
+  tool("shell", { command: "node --test unrelated.test.mjs" }, first + 15, { exit: 0 }, "ℹ pass 1\nℹ fail 0")
+  await assert.rejects(complete(), /passing test after the test edit/)
+  assert.doesNotMatch(await contextGuidance(), /observed failing regression test/)
+  await assert.rejects(before(edit("module.mjs")), /observed failing regression test/)
+  const production = first + 20
+  const command = 'node --test --test-name-pattern "manual sync|reconnect" module.test.mjs'
+  tool("shell", { command: `${command} | tail -60` }, production - 2, { exit: 1 }, "AssertionError [ERR_ASSERTION]\nℹ fail 1")
+  await assert.rejects(before(edit("module.mjs")), /observed failing regression test/)
+  tool("shell", { command }, production, { exit: 1 }, "AssertionError [ERR_ASSERTION]\nℹ fail 1")
+  await before(edit("module.mjs"))
+  tool("edit", edit("module.mjs").input, production + 2)
+  tool("edit", edit("module.test.mjs").input, production + 4)
+  tool("shell", { command }, production + 6, { exit: 0 }, "ℹ pass 1\nℹ fail 0")
+  await assert.rejects(complete(), /same focused test/)
+
+  const retry = production + 10
+  const retryCommand = 'node --test --test-name-pattern "reconnect" module.test.mjs'
+  tool("shell", { command: retryCommand }, retry, { exit: 1 }, "AssertionError [ERR_ASSERTION]\nℹ fail 1")
+  tool("shell", { command: retryCommand }, retry + 2, { exit: 0 }, "ℹ pass 1\nℹ fail 0")
+  await assert.rejects(complete(), /same focused test/)
+  tool("edit", edit("module.mjs").input, retry + 4)
+  tool("shell", { command }, retry + 6, { exit: 0 }, "ℹ pass 1\nℹ fail 0")
+  tool("shell", { command: retryCommand, workdir: "subdirectory" }, retry + 8, { exit: 0 }, "ℹ pass 1\nℹ fail 0")
+  await assert.rejects(complete(), /same focused test/)
+  const green = retry + 10
+  tool("shell", { command: retryCommand }, green, { exit: 0 }, "ℹ pass 1\nℹ fail 0")
+  await f.hooks.compaction({ sessionID: "source", messages: [] })
+  parent.length = 0
+
+  const guidance = await contextGuidance()
+  assert.ok(guidance.includes(retryCommand))
+  assert.ok(guidance.includes(f.directory))
+  assert.match(guidance, /Do not rerun/)
+  await assert.rejects(complete(), /independent post-Green review/)
+  report("review", `Review the diff. ${retryCommand} passed in ${f.directory}.`, green + 2, green + 3)
+  await assert.rejects(complete(), /full suite after the review/)
+  tool("shell", { command: retryCommand }, green + 5, { exit: 0 }, "ℹ pass 1\nℹ fail 0")
+  await assert.rejects(complete(), /full suite after the review/)
+  tool("edit", edit("supplemental.test.mjs").input, green + 7)
+  await assert.rejects(complete(), /same focused test/)
+  tool("shell", { command: retryCommand }, green + 9, { exit: 0 }, "ℹ pass 1\nℹ fail 0")
+  await assert.rejects(complete(), /independent post-Green review/)
+  report("review-followup", `Review the revised diff. ${retryCommand} passed in ${f.directory}.`, green + 12, green + 13)
+  const truncatedSuite = "\x1b[32m✔ manual sync and reconnect agree \x1b[90m(1.2ms)\x1b[39m\x1b[39m\n[full_result=/tmp/suite.json]"
+  tool("shell", { command: "node --test" }, green + 15, { exit: 1 }, truncatedSuite)
+  await assert.rejects(complete(), /full suite after the review/)
+  tool("shell", { command: "node --test" }, green + 17, { exit: 0 }, truncatedSuite)
+  f.accept([
+    "- A1 [closed] Deliver the requested change | check: test node --test ai-hooks/test/test-brief.mjs -t \"deliver the requested change\" | test: node --test ai-hooks/test/test-brief.mjs -t \"deliver the requested change\" => 1 passed"
+  ])
+  assert.match((await complete()).content, /Task acceptance completed/)
 })
 
 test("a repeated check result does not transfer, compact or call the model again", async t => {
@@ -858,7 +1099,10 @@ test("planning keeps production edits behind the implementation transition", asy
   await assert.rejects(before(production), /planning phase/i)
   await brief.settle("source", true)
   assert.equal(f.stored.get("brief:source").stage, "implementation")
-  await assert.doesNotReject(before(production))
+  await assert.doesNotReject(before(plan.file))
+  await assert.rejects(before(production), /Choose a Build route/)
+  await f.tools.get("build_route").execute({ mode: "investigation" }, { sessionID: "source" })
+  await assert.rejects(before(production), /overlapping read-only investigations/)
 })
 
 test("planning blocks native patch writes outside the managed plan", async t => {
@@ -893,7 +1137,8 @@ test("planning blocks native patch writes outside the managed plan", async t => 
   f.accept()
   await f.call("source", "implement")
   await brief.settle("source", true)
-  await assert.doesNotReject(patch(update("limit.mjs")))
+  await assert.doesNotReject(patch(update(planTarget)))
+  await assert.rejects(patch(update("limit.mjs")), /Choose a Build route/)
 })
 
 test("rewriting a criterion under its original ID is rejected", async t => {
@@ -1534,15 +1779,22 @@ test("bare evidence is rejected while formatted test and source evidence are acc
 test("a missing managed plan keeps the open task binding", async t => {
   const f = fixture(t)
   await registerContextCache(f.context)
-  const plan = await createPlan(f.context, {
-    sessionID: "source",
-    directory: f.directory,
-    objective: "Keep the task open",
-    stage: "implementation"
-  })
-  f.accept(["- A1 [not checked] Still open"])
+  const brief = await registerBrief(f.context, await registerHandoff(f.context), f.policy)
+  await f.call("source", "plan")
+  await brief.settle("source", true)
+  f.finish()
+  f.accept()
+  await f.call("source", "implement")
+  await brief.settle("source", true)
+  const plan = await readPlan(f.context, "source")
   fs.unlinkSync(plan.file)
 
+  const event = { sessionID: "source", system: [] }
+  await f.hooks.context(event)
+
+  const guidance = event.system.map(part => part.text).join("\n")
+  assert.match(guidance, /Do not call brief_transition while implementing this plan/)
+  assert.ok(guidance.includes(plan.file))
   await assert.rejects(
     f.tools.get("context_cache").execute({ action: "complete" }, { sessionID: "source" }),
     /plan file is missing.*\.opencode\/plans/i

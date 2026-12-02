@@ -68,11 +68,12 @@ for a new dialogue as a substitute for diagnosis.
   serialized tool response with `.slice()`: narrow the query before calling it
   and return complete selected content, preserving its header and real line
   numbers.
-- Pass only a path the user gave or the index returned. `cannot canonicalize
-  ... No such file or directory` means the path is absent from the project: do
-  not retry the same path with another mode and do not substitute a guessed
-  sibling; locate the real path with scoped search, and state the coverage gap
-  only when the search also confirms it.
+- Locate unknown paths with scoped search before reading. Resolve skill links
+  from the Base directory returned by `skill`; use the project-relative path
+  for indexed files and the client's read tool for external skill references.
+  `cannot canonicalize ... No such file or directory` means the supplied path
+  could not be resolved. Check the base or locate the real path with search;
+  changing read mode does not fix a path error.
 - Exact-text lookup: a small `limit` and `exact_total: false` when counting
   every match is unnecessary. Increase limits only to answer a specific gap.
 - Extra commands may be discoverable through `tokensave_more`; obtain their

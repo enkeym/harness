@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto"
 import { cachePolicy } from "./cache-policy.mjs"
 import { hash } from "../ai-hooks/bin/context-state.mjs"
 import { readTexts } from "./read-results.mjs"
+import { requireInvestigationCompletion, saveInvestigationProgress } from "./build-investigation.mjs"
 import {
   atomicWriteSuffix,
   ensureProjectIgnore,
@@ -356,6 +357,7 @@ export async function registerContextCache(context) {
         if (action === "complete") {
           const plan = await readPlan(context, sessionID)
           if (!plan?.completedAt && plan?.stage === "implementation") {
+            await requireInvestigationCompletion(context, sessionID, plan)
             const acceptance = await readAcceptance(context, sessionID, {
               apply: true
             })
@@ -779,6 +781,9 @@ export async function registerContextCache(context) {
   }
   await context.session.hook("compaction", async event => {
     const messages = await context.session.context({ sessionID: event.sessionID })
+    const plan = await readPlan(context, event.sessionID).catch(() => null)
+    if (plan?.stage === "implementation" && !plan.completedAt)
+      await saveInvestigationProgress(context, event.sessionID, plan, messages)
     const text = await memory.prepare(event.sessionID, messages)
     if (!text) return
     event.messages ??= []

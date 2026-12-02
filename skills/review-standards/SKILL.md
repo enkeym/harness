@@ -54,8 +54,9 @@ Expand a commit check only for a concrete risk; style alone does not block it.
 Try to falsify the fix against the original requirement. Trace alternate
 entries through the shared owner to direct and indirect consumers. Check
 observable intermediate effects and whether assertions would catch a partial
-fix. Reuse current check results. If a necessary check is missing and cannot
-be run within scope, give the owner its exact command or procedure. A blocking finding needs a
+fix. Cite the supplied result for the same command, directory and unchanged
+inputs. For a specific evidence gap, use a focused check within scope or give
+the owner its exact command or procedure. A blocking finding needs a
 reachable path, trigger, expected and actual effects, and source or test
 evidence. Label unverified cases and style separately. Leave the tree
 unchanged and revisit affected paths after corrections.

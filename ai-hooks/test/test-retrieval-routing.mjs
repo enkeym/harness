@@ -4,7 +4,7 @@ import { registerRetrievalRouting } from "../../opencode/retrieval-routing.mjs"
 
 test("retrieval guidance reaches native tools without changing execution or schemas", async () => {
   const execute = async () => ({ content: "original result" })
-  const tools = new Map(["read", "grep", "glob", "shell", "skill", "execute", "edit"].map(name => [name, { name, description: `Original ${name}`, input: { type: "object" }, execute }]))
+  const tools = new Map(["read", "grep", "glob", "shell", "skill", "execute", "tokensave_tokensave_read", "edit"].map(name => [name, { name, description: `Original ${name}`, input: { type: "object" }, execute }]))
   const context = { tool: { transform: async transform => transform({ get: name => tools.get(name), update: (name, update) => update(tools.get(name)) }) } }
 
   await registerRetrievalRouting(context)
@@ -23,6 +23,10 @@ test("retrieval guidance reaches native tools without changing execution or sche
   assert.match(tools.get("skill").description, /returned Base directory/)
   assert.match(tools.get("execute").description, /Discover MCP schemas with search before calling them/)
   assert.match(tools.get("execute").description, /Narrow paths, ranges and limits before the call; do not slice serialized MCP results/)
+  for (const name of ["execute", "tokensave_tokensave_read"]) {
+    assert.match(tools.get(name).description, /Locate unknown file paths before reading/)
+    assert.match(tools.get(name).description, /Resolve skill links from the skill's Base directory, not the project root/)
+  }
   assert.equal(tools.get("edit").description, "Original edit")
   for (const tool of tools.values()) {
     assert.equal(tool.execute, execute)
