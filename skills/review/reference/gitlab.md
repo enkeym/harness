@@ -4,8 +4,9 @@ GitLab API for MR mode: list, pick, scope, merge, drafts. Use
 `node ~/.config/harness/repo/bin/gitlab-api.mjs --hostname <host>`;
 host and encoded project: [../../git-flow/reference/mr.md](../../git-flow/reference/mr.md).
 The endpoint replaces `<api>` with `projects/<encoded-project>`.
-Store responses in a private temporary JSON file and check the client's exit
-status before parsing with jq; do not mask failed requests in a pipe.
+Store responses in a private temporary JSON file inside a `mktemp -d`
+directory outside the working tree, and check the client's exit status before
+parsing with jq; do not mask failed requests in a pipe.
 Paginate list endpoints when all MRs/comments are requested.
 
 ## Unavailable
@@ -30,8 +31,8 @@ node ~/.config/harness/repo/bin/gitlab-api.mjs --hostname <host> 'projects/<enco
 - None left → `Открытых MR коллег нет`, stop. Otherwise use the requested MR
   or queue; ask for a selection only if it cannot be inferred. Ask through the
   client's interactive question tool whenever it offers one — one question,
-  `!<iid>` labels, `multiple` only when a queue is allowed; OpenCode calls it
-  `question`. A numbered list in chat alone is not a question: it is the
+  `!<iid>` labels, `multiple` only when a queue is allowed. A numbered list in
+  chat alone is not a question: it is the
   fallback only without such a tool, and then say so and accept bare numbers.
   Do not require multiple-selection controls.
 - A selected queue is walked in the picked order, one MR at a time; the pass
@@ -41,7 +42,9 @@ node ~/.config/harness/repo/bin/gitlab-api.mjs --hostname <host> 'projects/<enco
 
 1. GET `projects/<encoded-project>/merge_requests/<iid>` → `diff_refs` (`base_sha`,
    `start_sha`, `head_sha`), `source_branch`, `target_branch`, `web_url`, and the
-   numeric `source_project_id`, `target_project_id`.
+   numeric `source_project_id`, `target_project_id`. Also GET `user` for the
+   numeric `id` passed as `--gitlab-user-id`, and `projects/<encoded-project>`
+   for the numeric `project.id` passed as `--project-id`.
 2. Require the MR's numeric `source_project_id` and `target_project_id` to equal
    the numeric `project.id` of the configured origin, resolved once through the
    client. A fork, a foreign project, a missing or non-numeric id, or an
@@ -194,6 +197,9 @@ One request per finding, in number order; body = the MR comment of
 [report.md](report.md). Write a JSON body file with `note` and, where valid,
 a `position` object containing position_type, base_sha, start_sha, head_sha,
 old_path, new_path and new_line. Keep actual newlines in JSON strings.
+Write that file inside the `mktemp -d` directory, never in the repository, and
+delete it when the run ends. A secret's value never enters a draft or a note
+body — name the file, the variable and the exposure instead.
 
 ```bash
 node ~/.config/harness/repo/bin/gitlab-api.mjs --hostname <host> --method POST --input <note.json> projects/<encoded-project>/merge_requests/<iid>/draft_notes
@@ -202,8 +208,8 @@ node ~/.config/harness/repo/bin/gitlab-api.mjs --hostname <host> --method POST -
 - Position only on an added line: `new_line` from a `+` row of
   `git diff -U0 <base_sha> <head_sha> -- <path>`, never counted by eye; no
   `old_line`. Any other line → no `position[...]` fields, first line
-  `` `<path>:<line>` `` — GitLab stores such a draft, then «Submit review»
-  fails on it with 500.
+  `` `<path>:<line>` `` — GitLab stores that as a general draft note with no
+  line anchor, which the user can still submit.
 - `400` on a positioned note → resend those without position, same first line.
 - Any other code (`401`, `403`, `000` …) → that note's MR comment in chat
   with its code.

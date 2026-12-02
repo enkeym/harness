@@ -133,4 +133,5 @@ Checked, no issues: <categories>
 ```
 
 Empty section = "нет". Outside competence (cryptography, protocol specifics) →
-say so, don't guess.
+say so, don't guess. In a `review` run these map to the report's
+Critical/Important/Minor/Info blocks, and `Info` is reported, never dropped.

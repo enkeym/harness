@@ -14,8 +14,8 @@ base directory), including after continuation. For the report, read
 `reference/report.md` there directly; never search `/` or the home tree.
 The checks are `review-standards` and `review-security`; this skill replaces
 their step 1 (scope), their triage step (edits) and their Output sections.
-Load a check or `reference/` file at most once per review; after compaction
-reload only the one the next step needs.
+Never load the same check or `reference/` file twice in a session; after
+compaction reload only the one the next step needs.
 
 **MR delivery is draft-only.** «Отправь», «отправь в MR», «размести»,
 «оставь комментарии» and approval of findings authorize draft notes only.
@@ -60,7 +60,7 @@ pinned MR and the review→testing move it performs; an ambiguous merge outcome
 is reconciled only by the read-only `post-merge`, and a recovery move only by a
 separate explicit `move-to-testing` request.
 
-**Start at once: the first commands are `git status --short` and
+**Start at once: the first commands are `git status --short -uall` and
 `git branch --show-current`.** No `git fetch`, `pull` or `remote update` —
 the user fetches before calling /review, the MR mode (1.2) aside; no diff
 against `main`, `dev` or any other branch unless picked in a scope menu. No
@@ -77,7 +77,10 @@ checkout, stash or switch. A missing ref → name it in one line and stop.
 | `!<iid>` or an MR URL | that MR — section 1.2 |
 | `audit <area>` | the area's current code — section 1.1 |
 
-1. **Uncommitted.** `git status --short` not empty → the scope is
+Detached `HEAD` (`git branch --show-current` empty) with no branch argument →
+step 1 on `HEAD`. An explicit branch argument always uses that branch.
+
+1. **Uncommitted.** `git status --short -uall` not empty → the scope is
    `git diff HEAD` (staged and unstaged at once) plus every untracked file read
    whole; commits are not reviewed. This is the `git reset --soft <base>` flow:
    the whole branch sits staged on top of its base.
@@ -91,27 +94,30 @@ checkout, stash or switch. A missing ref → name it in one line and stop.
 2. **Ticket commits.** Clean tree → the ticket key: the branch name first
    (`feature/ABC-123-login` → `ABC-123`; format from project memory, else
    `[A-Z][A-Z0-9]+-[0-9]+`), then the top commit's subject. Walk
-   `git log --first-parent --format='%h %p %s' -100 <ref>` down from the top:
-   the run stops at the first commit carrying another key; its bottom is the
-   oldest commit with the key. Keyless commits above the bottom belong to the
+   `git log --first-parent --format='%h %p %s' -100 <ref>` down from the top
+   until the first commit carrying another key — `-100` is a safety stop, not
+   the boundary; its bottom is the oldest commit with the key. Keyless commits above the bottom belong to the
    run (review fixes).
    - No merge commit in the run → `git diff <bottom>^ <ref>`.
    - A merge in the run (the base merged in) → `git show <sha>` per non-merge
-     commit of the run; judge each hunk against the file at `<ref>`, drop what
-     a later commit already fixed.
+     commit of the run, plus the merge commit itself for its conflict
+     resolution (`git diff <sha>^1 <sha>` and `git diff <sha>^2 <sha>`); judge
+     each hunk against the file at `<ref>`, drop what a later commit already
+     fixed.
 3. **Base branch** — `<ref>` is `main`, `master`, `dev`, `develop` or the
    base from project memory: commits of many tasks sit there, so one
    scope question before the pass. Key found → `Коммиты <KEY> (<n>:
-   <oldest>..<newest>)` (Recommended), `Последний коммит <sha> <subject>`,
-   `Аудит`, `Открытые MR (<n>)`. No key → the menu of step 4.
+   <oldest>..<newest>)` (Recommended, вся задача), `Последний коммит <sha>
+   <subject>` (только верхний слой), `Аудит` (текущий код без диффа),
+   `Открытые MR (<n>)` (чужая работа). No key → the menu of step 4.
 4. **Nothing** — clean tree, no commit with the key → one scope question:
 
 ```
 <Ключа задачи нет>. До какого коммита смотреть? В «Other» — sha, число коммитов или ветка.
-- Последний коммит <sha> <subject> (Recommended)
-- Коммиты от <base> (<n>)
-- Аудит
-- Открытые MR (<n>)
+- Последний коммит <sha> <subject> (Recommended) — самый узкий обзор
+- Коммиты от <base> (<n>) — вся работа на ветке
+- Аудит — текущий код без диффа
+- Открытые MR (<n>) — чужие MR
 ```
 
 - Use the client's interactive question tool whenever it offers one, within its
@@ -123,7 +129,9 @@ checkout, stash or switch. A missing ref → name it in one line and stop.
   [../shared/project-facts.md](../shared/project-facts.md) over local refs,
   `git diff <base>...<ref>`.
 - «Other»: a sha → `git diff <sha>^ <ref>`, that commit included; a number N →
-  the last N commits; a branch → the `<branch>` row. A merge inside → the
+  the last N commits; a branch → the `<branch>` row. A root commit has no
+  `^`: diff it against the empty tree
+  (`git diff $(git hash-object -t tree /dev/null) <ref>`). A merge inside → the
   per-commit rule of step 2.
 - Header line before the pass, so a wrong pick is caught at once: mode
   (`незакоммиченные` / `мерж <sha>` / `коммиты <KEY>` / `последние <n>` /
@@ -133,9 +141,10 @@ checkout, stash or switch. A missing ref → name it in one line and stop.
   `git branch -vv`, `git log` walk or MR-list call. Only a failing range
   command (`fatal: bad revision`) corrects it, and then the header line is
   updated.
-- A request to review the current branch (no branch argument) with a dirty tree
-  keeps step 1: the uncommitted scope is the answer, the header line names the
-  unreviewed commits, and the pass does not widen to the branch.
+- A request to review the current branch — no branch argument, or an explicit
+  argument naming the checked-out branch — with a dirty tree keeps step 1: the
+  uncommitted scope is the answer, the header line names the unreviewed
+  commits, and the pass does not widen to the branch.
 - Ref other than `HEAD`: `git show <ref>:<path>`, `git grep -n <name> <ref>`,
   the ref a literal sha or branch, never `$var`. The graph holds the working
   tree; use its graph only when the target matches `HEAD` and the index is current.
@@ -156,11 +165,15 @@ section including the user's own MR. Review it on the pinned MR diff, never on
 local `HEAD` or unrelated working-tree changes. List, pick, scope and drafts
 through the GitLab API: [reference/gitlab.md](reference/gitlab.md), read before
 the first call. Scope: the MR's diff after `git fetch` — the only fetch /review
-runs; no checkout, typecheck or tests (not-checked line). Review each pinned MR
-directly on the selected model.
+runs; no checkout, typecheck or tests (not-checked line), so a criterion that
+needs a green test is `не проверено` unless the MR pipeline or a discussion
+supplies the result. Review each pinned MR directly on the selected model.
 
 After exactly one MR is selected, read its authoritative metadata and pin
-`source_branch`, `base_sha`, `start_sha` and `head_sha`. Require the MR's
+`source_branch`, `target_branch`, `base_sha`, `start_sha` and `head_sha`, the
+origin's numeric `project.id` (`GET projects/<encoded>`) and the authenticated
+user's numeric `id` (`GET user`, the `--gitlab-user-id` of `review-merge`).
+Require the MR's
 numeric `source_project_id` and `target_project_id` to equal the numeric
 `project.id` of the configured origin. A fork, a foreign project or an unknown
 link skips the lookup: report `соответствие задаче не проверено` with that
@@ -215,28 +228,26 @@ The pass is bounded: one scope decision, one inventory, one pass over it. It
 ends when every inventory file is covered; the not-checked line names the rest.
 Do not re-read a file, diff, search result or successful check whose content is
 already in this session, and do not run a second impact or regression pass.
-The inventory is read in batches, never file by file: the read budget counts
-tool calls, and every tool result is capped at 6 KB with a `full_result=`
-marker, so a batch is packed by bytes, not by file count — add paths to one
-`git diff <range> -- <path1> <path2> …` while its output stays under the cap.
-A batch over the cap costs the preview plus a read of every artifact range, so
-it saves no calls and pays for the diff twice. A single diff over the cap is
-read from its artifact by byte range, never re-run. Order the groups by
-subsystem, contract or layer.
-Tokens are the scarce resource: the call counter resets on the next message,
+The inventory is read in batches, never file by file: pack a batch by output
+size, not by file count — add paths to one `git diff <range> -- <path1>
+<path2> …` while its output stays below the client's tool-result cap. A batch
+over the cap costs the preview plus a read of every artifact range, so it saves
+no calls and pays for the diff twice. A single diff over the cap is read from
+its artifact range by range, never re-run. Order the groups by subsystem,
+contract or layer.
+Tokens are the scarce resource: a message boundary may reset a call budget,
 while compaction folds away findings. So the pass covers what one message
 holds, reports, and continues in the next — never trade context for call count.
 A large MR is therefore covered inside one message, and the pass pauses on the
 MR boundary — the end of the report — not in the middle of its inventory.
-A harness progress-guard notice about the read budget is not a finding, not a
-blocker and not a reason to stop reviewing: report what is already read with its
-findings and coverage, name the files left for the next batch, and stop that
-message. Such a partial pass ends with the verdict `частично — батч <k> из <n>`,
-never `не досмотрено`, which stays for the last batch with files left unread by
-a concrete obstacle; do not ask for a new session while files of the inventory
-remain — a new message resets the allowance, so «продолжи» continues from the
-named batch. Context compaction, not the read budget, is what really splits a
-very large MR: report the findings of the covered groups before it happens.
+A client read-budget or output-cap notice is not a finding and not a blocker:
+report what is already read with its findings and coverage, name the files left
+for the next batch, and continue there. Such a partial pass ends with the
+verdict `частично — батч <k> из <n>`, never `не досмотрено`, which stays for
+the last batch with files left unread by a concrete obstacle; do not ask for a
+new session while files of the inventory remain. Context compaction, not the
+read budget, is what really splits a very large MR: report the findings of the
+covered groups before it happens.
 
 - Inventory first: `git diff --stat <range>` minus review-pass step 5 files,
   `*.scss`, `*.css`, `*.svg`. Each tracked file is read in its diff before the
@@ -249,19 +260,23 @@ very large MR: report the findings of the covered groups before it happens.
 - Review within the current session; report evidence and actionable findings.
 
 No edits of any kind — not even a certain one-line fix or an impact-map line —
-and no files written, `/tmp` included: a large diff is read as `--stat`, then as
+and no files written inside the project: a large diff is read as `--stat`, then as
 `git diff <range> -- <paths…>` in byte-sized batches under the output cap, one
-file alone only when a finding needs its isolated context. Target `HEAD`: the project's typecheck and linter — a
-script that writes (`--fix`, `--write`) runs as its bare tool without the
-flag — then only the test files the scope adds or changes. Another ref: list
-them in the not-checked line.
+file alone only when a finding needs its isolated context. Target `HEAD`: the
+project's typecheck and linter scripts from
+[../shared/project-facts.md](../shared/project-facts.md) — a script that writes
+(`--fix`, `--write`) runs as its bare tool without the flag — then only the test
+files the scope adds or changes; never a bare `tsc`, which emits files. Another
+ref: list them in the not-checked line. Private temporary files for MR bodies
+and API responses go into a `mktemp -d` directory outside the working tree, so
+`git status` stays clean.
 
 ## 3. Report and menu
 
 The report goes to chat as plain markdown: findings numbered, Critical →
-Important → Minor, merged across both skills (one finding per defect, not per
-skill), each with problem, manual check steps, current code and fix; then the
-summary and the closing menu. Shapes, MR comments and menu:
+Important → Minor → Info, merged across both skills (one finding per defect,
+not per skill), each with problem, manual check steps, current code and fix;
+an Info finding stays one line. Then the summary and the closing menu. Shapes, MR comments and menu:
 [reference/report.md](reference/report.md); read it before the first finding.
 A batch report keeps that shape for the files read so far: the summary's
 coverage line names the rest, plus one line with the next group instead of the
