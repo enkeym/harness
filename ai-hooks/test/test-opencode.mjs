@@ -1926,6 +1926,7 @@ function executionSandbox(t) {
   for (const file of [
     "harness.js",
     "brief.mjs",
+    "build-investigation.mjs",
     "evidence-cache.mjs",
     "loop-guard.mjs",
     "question-guard.mjs",
