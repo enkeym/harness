@@ -14,9 +14,9 @@ needs: `test-coverage`.
 
 ## What to test
 - Cover normal results, errors and interactions promised by the contract.
-  Derive regression cases from reachable consumers, state transitions and
-  boundaries. If the order of public events matters, drive that order
-  deterministically and assert its observable effect, not private call order.
+  Derive regression cases from reachable entry points, consumers and state
+  transitions. When event order matters, control it deterministically and
+  assert observable state both between transitions and after completion.
 - For new or changed behaviour, follow Red → Green → Refactor. Run the
   reproducer against the old behaviour and observe the expected failure.
   Make the smallest fix, then rerun the same test unchanged and the nearest
@@ -71,7 +71,9 @@ needs: `test-coverage`.
 - While writing: only the touched file with the package's runner (Jest:
   `path -t 'name'`, Vitest: `run path`, Playwright: `path -g 'name'
   --project=<one>`). Broaden only when project rules, failures or impact require it.
-  Run necessary checks autonomously; do not ask permission to test.
+  Run necessary checks autonomously. Reuse the result for the same command,
+  directory and unchanged inputs; rerun only for changed inputs, a specific
+  gap in the previous evidence, or an explicit stability check.
 - Clean output: no `console.error`, no `act` warnings, no open handles.
 - Flakiness fixed with determinism (fake timers, explicit `await`), never retries.
 

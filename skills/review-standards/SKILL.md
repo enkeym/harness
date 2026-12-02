@@ -51,13 +51,14 @@ Expand a commit check only for a concrete risk; style alone does not block it.
 
 ## Read-only counterexample pass
 
-Try to falsify the fix against the contract. Check whether it can hide a local
-symptom while a reachable path still violates the shared invariant. Try an
-affected consumer, boundary or event order that the existing test misses.
-Report a blocking finding only with the reachable path, trigger, expected
-result and source or test evidence of the violation. Label unverified cases
-and style separately. Leave the tree unchanged; if the scope forbids execution,
-give the parent the exact check to run. After a fix, revisit the affected path.
+Try to falsify the fix against the original requirement. Trace alternate
+entries through the shared owner to direct and indirect consumers. Check
+observable intermediate effects and whether assertions would catch a partial
+fix. Reuse current check results. If a necessary check is missing and cannot
+be run within scope, give the owner its exact command or procedure. A blocking finding needs a
+reachable path, trigger, expected and actual effects, and source or test
+evidence. Label unverified cases and style separately. Leave the tree
+unchanged and revisit affected paths after corrections.
 
 ## Checklist
 

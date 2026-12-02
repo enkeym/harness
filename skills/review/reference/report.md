@@ -22,6 +22,10 @@ the menu. No preamble on what was run — that goes to the summary.
 
 <список>
 
+🔵 **Info**
+
+<список, одна строка на находку>
+
 **Итог**
 
 <сводка>
@@ -127,13 +131,15 @@ One block per finding, Critical and Important:
 - The fix covers every line it changes; multi-file or a design choice → the
   key part plus one line on the rest.
 - The MR comment is not repeated here.
+- Never paste a secret's value into the report, a draft or an MR comment; name
+  the file, the variable and the exposure, and keep the value out.
 - Minor: one list item each, no code blocks, the path in backticks —
   `- <N>. <path>:<line> — проблема — проверка`.
 
 ## Summary
 
 ~~~
-- **Итог:** approved | changes requested | не досмотрено — Critical <n>, Important <n>, Minor <n>
+- **Итог:** approved | changes requested | частично — батч <k> из <n> | не досмотрено — Critical <n>, Important <n>, Minor <n>, Info <n>
 - **Проверено без замечаний:** <категории>
 - **Стиль проекта:** <файл стиля> | файла стиля нет
 - **Покрытие:** прочитано <n> из <m> файлов описи | не читал: <файлы>
@@ -143,7 +149,8 @@ One block per finding, Critical and Important:
 
 Empty section = "нет". Nothing found → the summary, then no menu and no drafts
 for a local review; an MR review continues with the merge menu below. An unread
-file on the coverage line → never `approved` and no merge offer.
+file on the coverage line → never `approved` and no merge offer. A partial
+batch is `частично` and gets no fix or merge menu.
 
 ## Menu
 
@@ -155,19 +162,21 @@ The user's branch:
 
 ```
 Исправить находки?
-- Исправить все (Recommended)
-- Исправить выбранные
-- Не исправлять
+- Исправить все (Recommended) — закроет весь отчёт в этой ветке
+- Исправить выбранные — только отмеченные номера
+- Не исправлять — отчёт остаётся справкой
 ```
 
 A colleague's:
 
 ```
 Что делаем с находками?
-- Только ревью — черновики в MR (Recommended)
-- Исправить выбранные
-- Исправить все
+- Только ревью — черновики в MR (Recommended) — ветка не наша, код не трогаем
+- Не исправлять — отчёт остаётся справкой
 ```
+
+- Fixes on a colleague's branch need an explicit checkout consent first;
+  without it there are no fix options.
 
 - Target is another ref → no fix options, no menu: a colleague's branch goes
   straight to Only review. MR mode (1.2) has no findings/fix menu; findings
@@ -175,8 +184,8 @@ A colleague's:
 
 ```
 MR !<iid> готов к merge?
-- Merge (Recommended)
-- Оставить без действий
+- Merge (Recommended) — MR чистый, задача подтверждена
+- Оставить без действий — ничего не пишем в GitLab
 ```
 
 - The merge menu appears only after the full report and every gate of
@@ -193,6 +202,7 @@ MR !<iid> готов к merge?
   require a multiple-selection control.
 - Chosen fixes: exactly the fix shown, nothing more; never `git add` — in the
   soft-reset flow the colleague's change stays staged and the fix unstaged,
-  so VS Code shows them apart. Then `tsc`, linter without fix flags, tests of
-  the touched module, real output. No commit or push — `/commit` is the
-  user's call.
+  so VS Code shows them apart. Then the project typecheck script from
+  [../../shared/project-facts.md](../../shared/project-facts.md), linter without fix
+  flags, tests of the touched module, real output. No commit or push —
+  `/commit` is the user's call.
