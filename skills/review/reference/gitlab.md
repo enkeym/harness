@@ -119,11 +119,14 @@ because findings were approved, drafts were authorized, or the review is clean.
    mismatched one blocks even when the other matches. Do not infer resolved
    discussions from `blocking_discussions_resolved` alone. Required approvals
    and pipelines are covered by `mergeable`; any other status blocks. Never
-   approve or request changes to make it mergeable.
+   approve or request changes to make it mergeable. The MR object names this
+   setting `force_remove_source_branch`; `remove_source_branch` is the update
+   parameter of a separate `PUT .../merge_requests/<iid>` and is not accepted
+   by the merge endpoint.
 3. The command sends one `PUT .../merge_requests/<iid>/merge` with exactly
    `{"sha":"<reviewed head_sha>","should_remove_source_branch":false}` through
    the strict single-attempt transport. Never add `auto_merge`,
-   `merge_when_pipeline_succeeds`, `squash`, `force_remove_source_branch`,
+   `merge_when_pipeline_succeeds`, `squash`, `remove_source_branch`,
    labels or a branch deletion, and never repeat the write yourself. `sha` is a
    compare-and-swap for the source HEAD only, not for `target_branch` or its
    base; a concurrent target move is not excluded, so the fresh GET and the

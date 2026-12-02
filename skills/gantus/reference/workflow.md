@@ -363,7 +363,10 @@ Before any merge request `review-merge` proves, in this order:
   `blocking_discussions_resolved:true`, `has_conflicts:false`,
   `force_remove_source_branch:false`; every present source-head field
   (`diff_refs.head_sha`, `sha`) equals the reviewed pin — one stale or
-  mismatched field blocks even when the other matches.
+  mismatched field blocks even when the other matches. The MR object names
+  this setting `force_remove_source_branch`; `remove_source_branch` is the
+  update parameter of a separate `PUT .../merge_requests/:iid` and is not
+  accepted by the merge endpoint.
 
 Only then is one `PUT .../merge` sent with
 `{sha:<head_sha>,should_remove_source_branch:false}` through the strict
