@@ -4,8 +4,12 @@ const state = (globalThis[Symbol.for("harness.session.compaction")] ??= {
   active: new Map(),
   queues: new Map(),
   sequences: new Map(),
-  orphans: new Map()
+  orphans: new Map(),
+  tracked: new Map(),
+  owners: new Map()
 })
+state.tracked ??= new Map()
+state.owners ??= new Map()
 
 const queueFor = (sessionID) => {
   const queue = state.queues.get(sessionID) ?? []
@@ -34,6 +38,10 @@ const remove = (operation) => {
 const settle = (operation, status, data = {}) => {
   if (!operation || operation.status !== "pending") return null
   operation.status = status
+  if (state.tracked.get(operation.sessionID) === operation)
+    state.tracked.delete(operation.sessionID)
+  if (state.owners.get(operation.sessionID) === operation)
+    state.owners.delete(operation.sessionID)
   remove(operation)
   operation.resolve({
     status,
@@ -73,6 +81,8 @@ export function beginCompaction(sessionID, info = {}) {
     operation.resolve = resolve
   })
   queueFor(sessionID).push(operation)
+  const owner = state.owners.get(sessionID)
+  if (owner) settle(operation, "superseded")
   return operation
 }
 
@@ -86,7 +96,19 @@ export async function compactSession(context, sessionID, operation) {
       "Installed OpenCode does not expose same-session compaction; Handoff stopped before creating another session"
     )
   const target = operation ?? activeCompaction(sessionID)
-  if (target) target.starting = true
+  if (target && target.status !== "pending") return null
+  const owner = state.owners.get(sessionID)
+  if (owner && owner !== target) {
+    if (target) settle(target, "superseded")
+    return null
+  }
+  if (target) {
+    target.starting = true
+    state.owners.set(sessionID, target)
+    for (const item of state.queues.get(sessionID) ?? [])
+      if (item !== target && item.status === "pending")
+        settle(item, "superseded")
+  }
   let current = state.active.get(sessionID)
   if (current && target && current.operation && current.operation !== target)
     current = null
@@ -100,6 +122,8 @@ export async function compactSession(context, sessionID, operation) {
     admitted = await current.promise
   } catch (error) {
     if (state.active.get(sessionID) === current) state.active.delete(sessionID)
+    if (target && state.owners.get(sessionID) === target)
+      state.owners.delete(sessionID)
     throw error
   }
   if (target && target.status === "pending") {
@@ -116,6 +140,8 @@ export async function compactSession(context, sessionID, operation) {
       target.startSequence = matched.sequence
       target.inputID = matched.inputID ?? target.inputID
       target.reason = matched.reason ?? target.reason
+      state.tracked.set(sessionID, target)
+      state.orphans.delete(sessionID)
     }
     for (const entry of starts) {
       if (entry === matched) continue
@@ -129,6 +155,8 @@ export async function compactSession(context, sessionID, operation) {
     )
     if (ended && (!starts.length || matched))
       settle(target, ended.status, ended.data)
+  } else if (target && target.status === "completed" && !target.inputID) {
+    target.inputID = admitted?.id ?? admitted?.data?.id
   }
   return admitted
 }
@@ -142,6 +170,8 @@ const startOperation = (operation, data, sequence) => {
   operation.startSequence = sequence
   operation.inputID = data.inputID ?? operation.inputID
   operation.reason = data.reason ?? operation.reason
+  state.tracked.set(operation.sessionID, operation)
+  state.orphans.delete(operation.sessionID)
   return operation
 }
 
@@ -172,6 +202,7 @@ export function compactionStarted(data = {}) {
           inputID: data.inputID,
           reason: data.reason
         })
+      state.orphans.delete(data.sessionID)
       return candidate
     }
   } else {
@@ -184,98 +215,162 @@ export function compactionStarted(data = {}) {
   }
   if (!operation) {
     sequenceFor(data.sessionID).foreign = sequence
+    state.tracked.delete(data.sessionID)
+    state.orphans.delete(data.sessionID)
+    const owner = state.owners.get(data.sessionID)
+    if (owner && owner.status !== "pending")
+      state.owners.delete(data.sessionID)
     return null
   }
   return startOperation(operation, data, sequence)
 }
 
+const pendingStartCandidate = (queue, inputID) =>
+  queue.find((item) =>
+    item.pendingStarts.some((entry) => entry.inputID === inputID)
+  )
+
+const bufferTaggedTerminal = (candidate, data, sequence, status) => {
+  if (!candidate) return false
+  if (
+    !candidate.pendingEnds.some((entry) => entry.inputID === data.inputID)
+  )
+    candidate.pendingEnds.push({
+      sequence: sequence.value,
+      inputID: data.inputID,
+      status,
+      data: { ...data }
+    })
+  return true
+}
+
+const finishRetainedOwner = (data, tracked) => {
+  const owner = state.owners.get(data.sessionID)
+  if (!owner || owner.status === "pending" || owner.inputID !== data.inputID)
+    return false
+  if (tracked === owner) state.tracked.delete(data.sessionID)
+  state.owners.delete(data.sessionID)
+  state.orphans.delete(data.sessionID)
+  return true
+}
+
 export function compactionEnded(data = {}) {
   const queue = state.queues.get(data.sessionID) ?? []
   const sequence = sequenceFor(data.sessionID)
-  if (!data.inputID) {
-    const orphan = state.orphans.get(data.sessionID)
-    if (orphan && reasonMatches(orphan, data)) {
+  const tracked = state.tracked.get(data.sessionID)
+  if (data.inputID) {
+    const operation = queue.find(
+      (item) =>
+        item.inputID === data.inputID &&
+        reasonMatches(item, data)
+    )
+    if (operation) {
       state.orphans.delete(data.sessionID)
+      return settle(operation, "completed", data)
+    }
+    if (
+      bufferTaggedTerminal(
+        pendingStartCandidate(queue, data.inputID),
+        data,
+        sequence,
+        "completed"
+      )
+    )
       return null
-    }
-  }
-  const operation = data.inputID
-    ? queue.find(
-        (item) =>
-          item.inputID === data.inputID &&
-          reasonMatches(item, data)
-      )
-    : queue.find(
-        (item) =>
-          item.started &&
-          reasonMatches(item, data) &&
-          item.startSequence > sequence.foreign
-      )
-  if (!operation) {
-    if (!data.inputID) {
-      const candidate = queue.find(
-        (item) =>
-          item.starting &&
-          !item.started &&
-          reasonMatches(item, data) &&
-          !item.pendingEnds.length
-      )
-      if (candidate)
-        candidate.pendingEnds.push({
-          sequence: sequence.value,
-          status: "completed",
-          data: { ...data }
-        })
-    }
+    finishRetainedOwner(data, tracked)
     return null
   }
-  return settle(operation, "completed", data)
+  if (tracked && reasonMatches(tracked, data)) {
+    if (tracked.status === "pending") {
+      state.orphans.delete(data.sessionID)
+      return settle(tracked, "completed", data)
+    }
+    state.tracked.delete(data.sessionID)
+    state.orphans.delete(data.sessionID)
+    if (state.owners.get(data.sessionID) === tracked)
+      state.owners.delete(data.sessionID)
+    return null
+  }
+  const orphan = state.orphans.get(data.sessionID)
+  if (orphan && reasonMatches(orphan, data)) {
+    state.orphans.delete(data.sessionID)
+    return null
+  }
+  const candidate = queue.find(
+    (item) =>
+      item.starting &&
+      !item.started &&
+      reasonMatches(item, data) &&
+      !item.pendingEnds.length
+  )
+  if (candidate)
+    candidate.pendingEnds.push({
+      sequence: sequence.value,
+      status: "completed",
+      data: { ...data }
+    })
+  return null
 }
 
 export function compactionFailed(data = {}) {
   const queue = state.queues.get(data.sessionID) ?? []
   const sequence = sequenceFor(data.sessionID)
-  if (!data.inputID) {
-    const orphan = state.orphans.get(data.sessionID)
-    if (orphan && reasonMatches(orphan, data)) {
+  const tracked = state.tracked.get(data.sessionID)
+  if (data.inputID) {
+    const operation = queue.find(
+      (item) =>
+        item.inputID === data.inputID &&
+        reasonMatches(item, data)
+    )
+    if (operation) {
       state.orphans.delete(data.sessionID)
+      return settle(operation, "failed", data)
+    }
+    if (
+      bufferTaggedTerminal(
+        pendingStartCandidate(queue, data.inputID),
+        data,
+        sequence,
+        "failed"
+      )
+    )
       return null
-    }
-  }
-  const operation = data.inputID
-    ? queue.find(
-        (item) =>
-          item.inputID === data.inputID &&
-          reasonMatches(item, data)
-      )
-    : queue.find(
-        (item) =>
-          item.started &&
-          item.startSequence > sequence.foreign &&
-          reasonMatches(item, data)
-      )
-  if (!operation) {
-    if (!data.inputID) {
-      const candidate = queue.find(
-        (item) =>
-          item.starting &&
-          !item.started &&
-          reasonMatches(item, data) &&
-          !item.pendingEnds.length
-      )
-      if (candidate) {
-        candidate.pendingEnds.push({
-          sequence: sequence.value,
-          status: "failed",
-          data: { ...data }
-        })
-        return null
-      }
-      sequence.foreign = nextSequence(data.sessionID)
-    }
+    finishRetainedOwner(data, tracked)
     return null
   }
-  return settle(operation, "failed", data)
+  if (tracked && reasonMatches(tracked, data)) {
+    if (tracked.status === "pending") {
+      state.orphans.delete(data.sessionID)
+      return settle(tracked, "failed", data)
+    }
+    state.tracked.delete(data.sessionID)
+    state.orphans.delete(data.sessionID)
+    if (state.owners.get(data.sessionID) === tracked)
+      state.owners.delete(data.sessionID)
+    return null
+  }
+  const orphan = state.orphans.get(data.sessionID)
+  if (orphan && reasonMatches(orphan, data)) {
+    state.orphans.delete(data.sessionID)
+    return null
+  }
+  const candidate = queue.find(
+    (item) =>
+      item.starting &&
+      !item.started &&
+      reasonMatches(item, data) &&
+      !item.pendingEnds.length
+  )
+  if (candidate) {
+    candidate.pendingEnds.push({
+      sequence: sequence.value,
+      status: "failed",
+      data: { ...data }
+    })
+    return null
+  }
+  sequence.foreign = nextSequence(data.sessionID)
+  return null
 }
 
 export function cancelCompactions(sessionID, error = "Compaction cancelled") {
@@ -284,6 +379,8 @@ export function cancelCompactions(sessionID, error = "Compaction cancelled") {
     settle(operation, "failed", { error: { message: error } })
   state.active.delete(sessionID)
   state.orphans.delete(sessionID)
+  state.tracked.delete(sessionID)
+  state.owners.delete(sessionID)
 }
 
 export function finishCompaction(sessionID) {
@@ -306,6 +403,11 @@ export async function waitForCompaction(operation, timeoutMs) {
       if (wasPending) {
         operation.status = "expired"
         remove(operation)
+        if (
+          !operation.started &&
+          state.owners.get(operation.sessionID) === operation
+        )
+          state.owners.delete(operation.sessionID)
         const active = state.active.get(operation.sessionID)
         if (active?.operation === operation)
           state.active.delete(operation.sessionID)
@@ -333,6 +435,8 @@ export async function waitForCompaction(operation, timeoutMs) {
 export function compactionErrorText(result) {
   if (result.status === "timeout")
     return `Compaction ${result.operationID} did not finish before its deadline; no continuation was sent`
+  if (result.status === "superseded")
+    return `Compaction ${result.operationID} was superseded by a compaction already running in this session; no second compaction or continuation was started`
   if (result.status === "failed")
     return `Compaction ${result.operationID} failed: ${
       result.error?.message ?? result.error?.type ?? "unknown error"

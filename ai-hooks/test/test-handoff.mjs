@@ -8,6 +8,7 @@ import { registerContextCache } from "../../opencode/evidence-cache.mjs"
 import { completePlan, createPlan, planReference } from "../../opencode/plan-store.mjs"
 import {
   beginCompaction,
+  cancelCompactions,
   compactSession,
   compactionEnded,
   compactionFailed,
@@ -20,7 +21,7 @@ import { cachePolicy } from "../../opencode/cache-policy.mjs"
 function fixture(t) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "harness-handoff-"))
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }))
-  t.after(() => finishCompaction("source"))
+  t.after(() => { cancelCompactions("source"); finishCompaction("source") })
   const stored = new Map()
   const events = []
   const compacted = []
@@ -567,7 +568,7 @@ test("A5 an ended event before admission is reconciled with that admission", asy
   assert.equal(operation.inputID, "manual-early")
 })
 
-test("A5 a late ended does not complete the next operation after a timeout", async (t) => {
+test("B6 a native start timeout retains the owner until its native end and supersedes a second target", async (t) => {
   const f = fixture(t)
   let admissions = 0
   f.context.session.compact = async () => ({ id: `manual-${++admissions}` })
@@ -578,14 +579,142 @@ test("A5 a late ended does not complete the next operation after a timeout", asy
   assert.equal(timeout.status, "timeout")
 
   const second = beginCompaction("source")
+  assert.equal(second.status, "superseded")
   await compactSession(f.context, "source", second)
-  compactionStarted({ sessionID: "source", inputID: "manual-2", reason: "manual" })
+  assert.equal(admissions, 1)
+  assert.equal((await waitForCompaction(second, 100)).status, "superseded")
 
   compactionEnded({ sessionID: "source", reason: "manual" })
-  assert.equal(second.status, "pending")
+  assert.equal(second.status, "superseded")
+  assert.equal(first.status, "expired")
 
+  const retry = beginCompaction("source")
+  assert.equal(retry.status, "pending")
+  await compactSession(f.context, "source", retry)
+  assert.equal(admissions, 2)
+  compactionStarted({ sessionID: "source", inputID: "manual-2", reason: "manual" })
+  compactionEnded({ sessionID: "source", reason: "manual" })
+  assert.equal(retry.status, "completed")
+})
+
+test("B6 a timed out operation without a native start releases the owner for retry", async (t) => {
+  const f = fixture(t)
+  let admissions = 0
+  f.context.session.compact = async () => ({ id: `manual-${++admissions}` })
+  const first = beginCompaction("source")
+  await compactSession(f.context, "source", first)
+  assert.equal((await waitForCompaction(first, 5)).status, "timeout")
+
+  const second = beginCompaction("source")
+  assert.equal(second.status, "pending")
+  await compactSession(f.context, "source", second)
+  assert.equal(admissions, 2)
+  compactionStarted({ sessionID: "source", inputID: "manual-2", reason: "manual" })
   compactionEnded({ sessionID: "source", reason: "manual" })
   assert.equal(second.status, "completed")
+})
+
+test("B6 a tagged end before admission is buffered by its exact ID", async (t) => {
+  const f = fixture(t)
+  const operation = beginCompaction("source")
+  f.context.session.compact = async () => {
+    compactionStarted({ sessionID: "source", inputID: "manual-x", reason: "manual" })
+    compactionEnded({ sessionID: "source", inputID: "manual-x", reason: "manual" })
+    return { id: "manual-x" }
+  }
+
+  await compactSession(f.context, "source", operation)
+  assert.equal(operation.status, "completed")
+  assert.equal(operation.inputID, "manual-x")
+})
+
+test("B6 a tagged failure before admission is buffered by its exact ID", async (t) => {
+  const f = fixture(t)
+  const operation = beginCompaction("source")
+  f.context.session.compact = async () => {
+    compactionStarted({ sessionID: "source", inputID: "manual-x", reason: "manual" })
+    compactionFailed({
+      sessionID: "source",
+      inputID: "manual-x",
+      reason: "manual",
+      error: { message: "provider refused the summary" }
+    })
+    return { id: "manual-x" }
+  }
+
+  await compactSession(f.context, "source", operation)
+  const result = await waitForCompaction(operation, 100)
+  assert.equal(result.status, "failed")
+  assert.equal(result.error.message, "provider refused the summary")
+})
+
+test("B7 a second target is superseded and one shared end completes the owner", async (t) => {
+  const f = fixture(t)
+  let admissions = 0
+  f.context.session.compact = async () => ({ id: `shared-${++admissions}` })
+  const first = beginCompaction("source")
+  await compactSession(f.context, "source", first)
+  await compactSession(f.context, "source", first)
+  assert.equal(admissions, 1)
+  const second = beginCompaction("source")
+  assert.equal(second.status, "superseded")
+  await compactSession(f.context, "source", second)
+  assert.equal(admissions, 1)
+  assert.equal((await waitForCompaction(second, 100)).status, "superseded")
+
+  compactionStarted({ sessionID: "source", inputID: "shared-1", reason: "manual" })
+  assert.equal(first.inputID, "shared-1")
+  compactionEnded({ sessionID: "source", reason: "manual" })
+  assert.equal(first.status, "completed")
+  assert.equal((await waitForCompaction(first, 100)).status, "completed")
+  assert.equal(admissions, 1)
+})
+
+test("B7 targets created before the first admission leave one owner and one superseded", async (t) => {
+  const f = fixture(t)
+  let admissions = 0
+  f.context.session.compact = async () => ({ id: `shared-${++admissions}` })
+  const first = beginCompaction("source")
+  const second = beginCompaction("source")
+  await compactSession(f.context, "source", first)
+  assert.equal(second.status, "superseded")
+  await compactSession(f.context, "source", second)
+  assert.equal(admissions, 1)
+
+  compactionStarted({ sessionID: "source", inputID: "shared-1", reason: "manual" })
+  compactionEnded({ sessionID: "source", reason: "manual" })
+  assert.equal(first.status, "completed")
+  assert.equal((await waitForCompaction(first, 100)).status, "completed")
+  assert.equal((await waitForCompaction(second, 100)).status, "superseded")
+  assert.equal(admissions, 1)
+})
+
+test("B7 started and ended without inputID before admission settle the owner once", async (t) => {
+  const f = fixture(t)
+  const operation = beginCompaction("source")
+  f.context.session.compact = async () => {
+    compactionStarted({ sessionID: "source", reason: "manual" })
+    compactionEnded({ sessionID: "source", reason: "manual" })
+    return { id: "manual-early" }
+  }
+
+  await compactSession(f.context, "source", operation)
+  assert.equal(operation.status, "completed")
+  assert.equal(operation.inputID, "manual-early")
+  assert.equal((await waitForCompaction(operation, 100)).status, "completed")
+})
+
+test("B7 a tagged foreign start preserves the current owner for its untagged end", async (t) => {
+  const f = fixture(t)
+  f.context.session.compact = async () => ({ id: "shared-1" })
+  const operation = beginCompaction("source")
+  await compactSession(f.context, "source", operation)
+  compactionStarted({ sessionID: "source", inputID: "shared-1", reason: "manual" })
+
+  compactionStarted({ sessionID: "source", inputID: "foreign", reason: "manual" })
+  compactionEnded({ sessionID: "source", reason: "manual" })
+  assert.equal(operation.status, "completed")
+  assert.equal((await waitForCompaction(operation, 100)).status, "completed")
 })
 
 test("A6 a failed compaction keeps the checkpoint and evidence without continuing", async (t) => {

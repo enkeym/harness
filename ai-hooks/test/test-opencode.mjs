@@ -1929,6 +1929,7 @@ function executionSandbox(t) {
     "evidence-cache.mjs",
     "loop-guard.mjs",
     "question-guard.mjs",
+    "acceptance-consent.mjs",
     "empty-response.mjs",
     "first-response.mjs",
     "output-bounds.mjs",
@@ -2206,11 +2207,9 @@ test("OpenCode never injects a handoff instruction into model messages", async (
     import assert from 'node:assert/strict';
     import plugin from ${JSON.stringify(pathToFileURL(path.join(harnessRoot, "opencode/harness.js")).href)};
     const handlers = { context: [], compaction: [] };
-    let generated = "A compact continuation summary.";
     const session = {
       hook: async (name, handler) => { (handlers[name] ??= []).push(handler); },
       get: async () => ({ location: { directory: process.env.TEST_PROJECT } }),
-      generate: async () => ({ text: generated }),
       context: async () => []
     };
     await plugin.setup({
@@ -2240,21 +2239,104 @@ test("OpenCode never injects a handoff instruction into model messages", async (
       for (const handler of handlers.context) await handler(event);
       return injected(event);
     };
-    const compact = async (text) => {
-      generated = text;
-      const compaction = { sessionID, messages: [], system: [] };
+    const compact = async () => {
+      const compaction = {
+        sessionID,
+        messages: [
+          { role: "assistant", content: [{ type: "text", text: "TRANSCRIPT EVIDENCE" }] },
+          { role: "user", content: [{ type: "text", text: "Harness skill instructions:\\nleaked" }] }
+        ],
+        system: [
+          { type: "text", text: "COMPACTION SYSTEM" },
+          { type: "text", text: "Harness skill instructions:\\nleaked" }
+        ]
+      };
       for (const handler of handlers.compaction) await handler(compaction);
-      return compaction.result;
+      return compaction;
     };
     assert.equal(await run(80), 0);
-    assert.equal((await compact("A compact continuation summary."))?.summary, "A compact continuation summary.");
-    assert.equal(await compact("A".repeat(3001)), undefined);
-    assert.equal(await compact("PRIVATE_TOKEN=example-value"), undefined);
-    assert.equal(await compact("Harness skill instructions:\\nReply in Russian."), undefined);
+    const native = await compact();
+    assert.equal(native.result, undefined);
+    assert.match(native.system.at(-1).text, /Summarize this conversation for continuation/);
+    assert.doesNotMatch(JSON.stringify(native.messages), /Harness skill instructions|handoff instruction/);
+    assert.doesNotMatch(JSON.stringify(native.system), /Harness skill instructions/);
+    assert.equal(handlers.generate, undefined);
+    assert.equal(handlers["model.request"], undefined);
     assert.equal(await run(5), 0);
     assert.equal(await run(44), 0);
     assert.equal(await run(45), 0);
     assert.equal(await run(80), 0);
+  `
+  const result = spawnSync(
+    process.execPath,
+    ["--input-type=module", "-e", runner],
+    {
+      cwd: directory,
+      encoding: "utf8",
+      timeout: 10000,
+      env: { ...process.env, ...env, TEST_PROJECT: project }
+    }
+  )
+  assert.equal(result.status, 0, result.stderr + result.stdout)
+})
+
+test("compaction injects the continuation prompt into the native request without generate overrides", async (t) => {
+  const { directory, harnessRoot, project, env } = executionSandbox(t)
+  const runner = `
+    import assert from 'node:assert/strict';
+    import plugin from ${JSON.stringify(pathToFileURL(path.join(harnessRoot, "opencode/harness.js")).href)};
+    const handlers = {};
+    const session = {
+      hook: async (name, handler) => { (handlers[name] ??= []).push(handler); },
+      get: async () => ({ location: { directory: process.env.TEST_PROJECT } }),
+      context: async () => [],
+      generate: async () => { throw new Error("compaction must use the native request"); }
+    };
+    await plugin.setup({
+      location: { directory: process.env.TEST_PROJECT },
+      app: { version: "2.2.5" },
+      command: { transform: async () => {} },
+      tool: { transform: async () => {}, hook: async () => {}, list: async () => [] },
+      rpc: { register: async () => ({}) },
+      storage: {
+        scan: async () => ({ entries: [] }),
+        get: async () => undefined,
+        set: async () => {},
+        remove: async () => {}
+      },
+      model: { transform: async callback => callback({ list: () => [] }) },
+      event: { subscribe: async () => (async function* () {})() },
+      session
+    });
+    const compact = async (sessionID) => {
+      const event = {
+        sessionID,
+        agent: "build",
+        model: { providerID: "fixture", id: "model" },
+        system: [
+          { type: "text", text: "COMPACTION SYSTEM PREFIX" },
+          { type: "text", text: "Harness skill instructions:\\nleaked" }
+        ],
+        messages: [
+          { role: "assistant", content: [{ type: "text", text: "PREPARED TRANSCRIPT EVIDENCE" }] },
+          { role: "user", content: [{ type: "text", text: "Harness skill instructions:\\nleaked" }] }
+        ],
+        tools: { compaction_tool: { description: "compaction tool" } },
+        options: {}
+      };
+      for (const handler of handlers.compaction) await handler(event);
+      return event;
+    };
+    const [first, second] = await Promise.all([compact("ses_first"), compact("ses_second")]);
+    for (const event of [first, second]) {
+      assert.equal(event.result, undefined);
+      assert.deepEqual(event.system.slice(0, -1), [{ type: "text", text: "COMPACTION SYSTEM PREFIX" }]);
+      assert.match(event.system.at(-1).text, /Summarize this conversation for continuation/);
+      assert.match(JSON.stringify(event.messages), /PREPARED TRANSCRIPT EVIDENCE/);
+      assert.doesNotMatch(JSON.stringify(event.messages), /Harness skill instructions/);
+    }
+    assert.equal(handlers.generate, undefined);
+    assert.equal(handlers["model.request"], undefined);
   `
   const result = spawnSync(
     process.execPath,
@@ -2487,7 +2569,7 @@ test("A1 auto compaction keeps one plan and cache reference and the first open c
   assert.equal(repeated.summary, checkpoint.summary)
 })
 
-test("A16 A17 installed OpenCode resumes once after auto and manual compaction with usage metadata", async (t) => {
+async function installedOpenCodeFixture(t, { respond, pluginSource, compaction } = {}) {
   let child
   let server
   const directory = sandbox(t, async () => {
@@ -2508,7 +2590,7 @@ test("A16 A17 installed OpenCode resumes once after auto and manual compaction w
     type: "module",
     exports: { "./server": "./server.mjs" }
   }))
-  fs.writeFileSync(path.join(plugin, "server.mjs"), `
+  fs.writeFileSync(path.join(plugin, "server.mjs"), pluginSource ?? `
 import harness from ${JSON.stringify(pathToFileURL(path.resolve(import.meta.dirname, "../../opencode/harness.js")).href)}
 export default { id: "harness", setup: async context => harness.setup(context) }
 `)
@@ -2518,6 +2600,7 @@ export default { id: "harness", setup: async context => harness.setup(context) }
     let body = ""
     for await (const chunk of request) body += chunk
     const input = JSON.parse(body)
+    if (respond) return respond(input, response)
     const handoff = JSON.stringify(input).includes("Summarize this conversation for continuation.")
     const primary = Boolean(input.tools?.length) && !handoff
     const auto = JSON.stringify(input).includes("A16_AUTO")
@@ -2556,7 +2639,7 @@ export default { id: "harness", setup: async context => harness.setup(context) }
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
   fs.writeFileSync(path.join(config, "opencode.jsonc"), JSON.stringify({
     model: "fixture/model",
-    compaction: {
+    compaction: compaction ?? {
       auto: true,
       buffer: contextPolicy.opencode.maxTokens - contextPolicy.opencode.startTokens,
       keep: { tokens: 0 }
@@ -2573,10 +2656,12 @@ export default { id: "harness", setup: async context => harness.setup(context) }
   await new Promise((resolve) => reservation.listen(0, "127.0.0.1", resolve))
   const port = reservation.address().port
   await new Promise((resolve) => reservation.close(resolve))
+  const env = { ...process.env }
+  delete env.NODE_TEST_CONTEXT
   child = spawn("opencode", ["serve", "--hostname", "127.0.0.1", "--port", String(port)], {
     cwd: directory,
     env: {
-      ...process.env,
+      ...env,
       OPENCODE_CONFIG_DIR: config,
       XDG_CONFIG_HOME: path.join(directory, "xdg"),
       XDG_DATA_HOME: path.join(directory, "data"),
@@ -2588,8 +2673,11 @@ export default { id: "harness", setup: async context => harness.setup(context) }
   for (const stream of [child.stdout, child.stderr]) stream.on("data", (chunk) => { log += chunk })
   const wait = async (predicate, timeout = 20000) => {
     const deadline = Date.now() + timeout
-    while (!predicate() && child.exitCode === null && Date.now() < deadline) await setTimeout(25)
-    assert.ok(predicate(), log.replace(/server password \S+/g, "server password [redacted]"))
+    while (child.exitCode === null && Date.now() < deadline) {
+      if (await predicate()) return
+      await setTimeout(25)
+    }
+    assert.fail(log.replace(/server password \S+/g, "server password [redacted]"))
   }
   await wait(() => /server password \S+/.test(log), 15000)
   const authorization = `Basic ${Buffer.from(`opencode:${log.match(/server password (\S+)/)[1]}`).toString("base64")}`
@@ -2603,16 +2691,162 @@ export default { id: "harness", setup: async context => harness.setup(context) }
     assert.ok(response.ok, response.ok ? url : `${url}: ${response.status}: ${await response.text()}`)
     return response.status === 204 ? undefined : response.json()
   }
-  const session = async (title) => (await api("/session", {
+  const session = async (title, permissions) => (await api("/session", {
     agent: "build",
     title,
     location: { directory },
-    model: { providerID: "fixture", id: "model" }
+    model: { providerID: "fixture", id: "model" },
+    permissions
   })).data.id
+  return { directory, api, session, wait, requests }
+}
+
+test("installed OpenCode blocks concurrent duplicate managed tests", async (t) => {
+  const command = 'node --test --test-name-pattern "^managed overlap$" managed.test.mjs'
+  const fromRepo = (name) =>
+    JSON.stringify(pathToFileURL(path.resolve(import.meta.dirname, `../../opencode/${name}`)).href)
+  const pluginSource = `
+import fs from "node:fs/promises"
+import path from "node:path"
+import harness from ${fromRepo("harness.js")}
+import { createPlan, readPlan, replaceSection, updatePlan } from ${fromRepo("plan-store.mjs")}
+import { testReceiptKey } from ${fromRepo("test-receipts.mjs")}
+export default { id: "harness", setup: async context => {
+  const teardown = await harness.setup(context)
+  await context.session.hook("prompt", async ({ sessionID, prompt }) => {
+    if (!prompt.text?.startsWith("A8_")) return
+    const directory = context.location.directory
+    let plan = await readPlan(context, sessionID)
+    if (!plan) {
+      plan = await createPlan(context, { sessionID, directory, objective: "Check overlap", stage: "planning" })
+      const row = "- A1 [not checked] Check overlap | check: test " + ${JSON.stringify(command)} + " | inputs: managed.test.mjs"
+      const text = await fs.readFile(plan.file, "utf8")
+      await fs.writeFile(plan.file, replaceSection(text, "## Acceptance criteria", row))
+      await updatePlan(context, { sessionID, stage: "implementation", remaining: "Run the managed test" })
+    }
+    if (prompt.text === "A8_AUDIT") {
+      const receipt = await context.storage.get(testReceiptKey(sessionID, plan.id, "A1"))
+      await fs.writeFile(path.join(directory, sessionID + ".receipt"), String(Boolean(receipt)))
+    }
+  })
+  return teardown
+} }`
+  const dispatched = new Set()
+  const offered = new Set()
+  const { directory, api, session, wait } = await installedOpenCodeFixture(t, {
+    pluginSource,
+    compaction: { auto: false },
+    respond(input, response) {
+      for (const tool of input.tools ?? []) offered.add(tool.name)
+      const marker = [...JSON.stringify(input).matchAll(/A8_(?:START|DUPLICATE|DENY|RETRY|AUDIT)/g)].at(-1)?.[0]
+      const shell = marker && marker !== "A8_AUDIT" && !dispatched.has(marker)
+      const item = shell
+        ? {
+            id: `fc_${marker}`, type: "function_call", call_id: `call_${marker}`,
+            name: "shell", status: "completed",
+            arguments: JSON.stringify({ command, background: marker === "A8_START" })
+          }
+        : {
+            id: `msg_${marker ?? "fixture"}`, type: "message", role: "assistant", status: "completed",
+            content: [{ type: "output_text", text: "Fixture step finished.", annotations: [] }]
+          }
+      if (shell) dispatched.add(marker)
+      const result = {
+        id: "resp_a8", object: "response", created_at: 1, status: "completed", model: "model",
+        output: [item],
+        usage: { input_tokens: 1000, output_tokens: 20, total_tokens: 1020 }
+      }
+      const events = [
+        { type: "response.created", response: { ...result, status: "in_progress", output: [] } },
+        { type: "response.output_item.added", output_index: 0, item: shell
+          ? { ...item, arguments: "", status: "in_progress" }
+          : { ...item, content: [] } }
+      ]
+      if (shell)
+        events.push({
+          type: "response.function_call_arguments.delta", output_index: 0, item_id: item.id, delta: item.arguments
+        })
+      events.push(
+        { type: "response.output_item.done", output_index: 0, item },
+        { type: "response.completed", response: result }
+      )
+      response.writeHead(200, { "content-type": "text/event-stream" })
+      response.end(events.map((event, sequence_number) =>
+        `event: ${event.type}\ndata: ${JSON.stringify({ ...event, sequence_number })}\n\n`).join(""))
+    }
+  })
+  const first = await session("First managed check")
+  const second = await session("Second managed check")
+  const denied = await session("Permission prompt", [{ action: "shell", resource: "*", effect: "ask" }])
+  const marker = name => path.join(directory, name)
+  fs.writeFileSync(marker("managed.test.mjs"), `
+import fs from "node:fs"
+import { test } from "node:test"
+import { setTimeout } from "node:timers/promises"
+test("managed overlap", async () => {
+  fs.appendFileSync("started", process.env.OPENCODE_SESSION_ID + "\\n")
+  if (process.env.OPENCODE_SESSION_ID === ${JSON.stringify(first)}) {
+    for (let attempt = 0; attempt < 400 && !fs.existsSync("release"); attempt++) await setTimeout(25)
+    if (!fs.existsSync("release")) throw new Error("Missing test release")
+  }
+  fs.appendFileSync("finished", process.env.OPENCODE_SESSION_ID + "\\n")
+})
+`)
+  t.after(() => { if (fs.existsSync(directory)) fs.writeFileSync(marker("release"), "") })
+  const starts = () => fs.readFileSync(marker("started"), "utf8").trim().split("\n")
+  const prompt = (id, text) => api(`/session/${id}/prompt`, { text })
+  const attempt = async (id, name) => {
+    const { data } = await api(`/session/${id}/message`)
+    const part = data.flatMap(message => message.content ?? []).find(value => value.id === `call_${name}`)
+    return part?.state && ["completed", "error"].includes(part.state.status) ? part.state : undefined
+  }
+  await prompt(first, "A8_START")
+  try {
+    await wait(async () => fs.existsSync(marker("started")) && await attempt(first, "A8_START"), 5000)
+  } catch (error) {
+    const { data } = await api(`/session/${first}/message`)
+    assert.fail(`${error.message}\nTools: ${[...offered]}\n${JSON.stringify(data.map(({ content, error }) => ({ content, error })))}`)
+  }
+  await prompt(second, "A8_DUPLICATE")
+  await wait(() => attempt(second, "A8_DUPLICATE"))
+  assert.deepEqual(starts(), [first], "overlapping managed calls spawned a second test process")
+  assert.match(JSON.stringify(await attempt(second, "A8_DUPLICATE")), /managed test is already running/i)
+  await prompt(second, "A8_AUDIT")
+  await wait(() => fs.existsSync(marker(`${second}.receipt`)))
+  assert.equal(fs.readFileSync(marker(`${second}.receipt`), "utf8"), "false")
+
+  fs.writeFileSync(marker("release"), "")
+  const { shellID } = (await attempt(first, "A8_START")).metadata
+  await wait(async () => (await api(`/shell/${shellID}`)).data.status === "exited")
+  assert.ok(fs.existsSync(marker("finished")))
+  await prompt(denied, "A8_DENY")
+  let permission
+  await wait(async () => {
+    ;[permission] = (await api(`/session/${denied}/permission`)).data
+    return permission
+  })
+  await api(`/session/${denied}/permission/${permission.id}/reply`, { decision: "reject" })
+  await wait(() => attempt(denied, "A8_DENY"))
+  await prompt(second, "A8_RETRY")
+  await wait(() => attempt(second, "A8_RETRY"))
+  assert.deepEqual(starts(), [first, second])
+  assert.equal((await attempt(second, "A8_RETRY")).metadata.exit, 0)
+  await prompt(second, "A8_AUDIT")
+  await wait(() => fs.readFileSync(marker(`${second}.receipt`), "utf8") === "true")
+})
+
+test("A16 A17 installed OpenCode resumes once after auto and manual compaction with usage metadata", async (t) => {
+  const { directory, api, session, wait, requests } = await installedOpenCodeFixture(t)
   const resumedAfter = (start) => {
     const slice = requests.slice(start)
     const index = slice.findIndex((value) => value.handoff)
     return index === -1 ? null : slice.slice(index + 1).find((value) => value.primary) ?? null
+  }
+  const compactionMessage = async (sessionID) => {
+    const messages = (await api(`/session/${sessionID}/message`)).data
+    return messages.find(
+      (value) => value.type === "compaction" && value.status === "completed"
+    )
   }
 
   const autoSession = await session("A16 auto")
@@ -2629,6 +2863,15 @@ export default { id: "harness", setup: async context => harness.setup(context) }
   const autoResume = resumedAfter(autoCompactionStart)
   assert.doesNotMatch(JSON.stringify(autoResume.input), /A16_AUTO_STAGE_ONE/)
   assert.match(JSON.stringify(autoResume.input), /A16_SUMMARY|A16_AUTO_OPEN_CHECK/)
+  const autoMessage = await compactionMessage(autoSession)
+  assert.ok(autoMessage)
+  assert.deepEqual(autoMessage.tokens, {
+    input: 1000,
+    output: 20,
+    reasoning: 0,
+    cache: { read: 0, write: 0 }
+  })
+  assert.equal(autoMessage.cost, 0)
 
   const manualSession = await session("A16 manual")
   const manualPrompt = requests.length
@@ -2645,6 +2888,29 @@ export default { id: "harness", setup: async context => harness.setup(context) }
   const manualSlice = requests.slice(manualStart)
   const firstHandoff = manualSlice.findIndex((value) => value.handoff)
   assert.equal(manualSlice.slice(firstHandoff + 1).filter((value) => value.primary).length, 1)
+  const manualMessage = await compactionMessage(manualSession)
+  assert.ok(manualMessage)
+  assert.deepEqual(manualMessage.tokens, {
+    input: 1000,
+    output: 20,
+    reasoning: 0,
+    cache: { read: 0, write: 0 }
+  })
+  assert.equal(manualMessage.cost, 0)
+
+  const compactions = requests.filter((value) => value.handoff)
+  assert.ok(compactions.length >= 2)
+  assert.ok(compactions.every((value) => value.model === "model"))
+  assert.ok(
+    compactions.every((value) =>
+      JSON.stringify(value.input).includes("Summarize this conversation for continuation.")
+    )
+  )
+  assert.ok(
+    compactions.every(
+      (value) => !JSON.stringify(value.input).includes("Harness skill instructions")
+    )
+  )
 
   const primary = requests.filter((value) => value.primary)
   assert.ok(primary.length >= 3)

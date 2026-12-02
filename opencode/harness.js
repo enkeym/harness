@@ -8,8 +8,7 @@ import {
 } from "../ai-hooks/bin/context-policy.mjs"
 import { awaitBounded, recordLifecycle } from "./lifecycle-metrics.mjs"
 import { deduplicateContext } from "./context-cache.mjs"
-import { hasRawConfiguration, registerHandoff } from "./handoff.mjs"
-import { cachePolicy } from "./cache-policy.mjs"
+import { registerHandoff } from "./handoff.mjs"
 import {
   compactionEnded,
   compactionFailed,
@@ -23,6 +22,7 @@ import { registerContextCache } from "./evidence-cache.mjs"
 import { acceptanceStatus, planTarget, readPlan } from "./plan-store.mjs"
 import { registerLoopGuard } from "./loop-guard.mjs"
 import { registerQuestionGuard } from "./question-guard.mjs"
+import { registerAcceptanceConsent } from "./acceptance-consent.mjs"
 import { registerEmptyResponseGuard } from "./empty-response.mjs"
 import { registerFirstResponse } from "./first-response.mjs"
 import { collectObservations, observationAPI } from "./observations.mjs"
@@ -299,6 +299,7 @@ export default {
       await applyResearchPermissions(context, event.sessionID, event.agent)
     })
     const questionGuard = await registerQuestionGuard(context)
+    const acceptanceConsent = await registerAcceptanceConsent(context)
     const emptyResponseGuard = await registerEmptyResponseGuard(context)
     await registerFirstResponse(context, directory)
     const sanitizeHttpResponse = (event) => {
@@ -327,6 +328,9 @@ export default {
       message.role === "user" &&
       message.content?.[0]?.type === "text" &&
       message.content[0].text?.startsWith("Harness skill instructions:\n")
+    const isHarnessSystemPart = (part) =>
+      part?.text?.startsWith("Harness skill instructions:\n") ||
+      part?.text?.startsWith("DeepSeek model routing:")
     await context.session.hook("compaction", async (event) => {
       void observe(event.sessionID)
       const cacheReference = await contextCache.reference(event.sessionID)
@@ -339,10 +343,13 @@ export default {
         event.result = { summary: checkpoint.summary }
         return
       }
-      event.messages = (event.messages ?? []).filter(
-        (message) => !isHarnessInstructions(message)
-      )
-      sanitizeMessageTexts(event.messages)
+      if (event.result) return
+      if (Array.isArray(event.messages)) {
+        event.messages = event.messages.filter(
+          (message) => !isHarnessInstructions(message)
+        )
+        sanitizeMessageTexts(event.messages)
+      }
       const references = cacheReference
         .split("\n")
         .filter(
@@ -350,38 +357,24 @@ export default {
             line.startsWith("Cached context: ") ||
             line.startsWith("Task plan: ")
         )
-      let summary = ""
-      try {
-        if (!references.some((line) => line.startsWith("Task plan: "))) {
-          const plan = await readPlan(context, event.sessionID).catch((error) => {
-            if (error.code !== "ERR_MISSING_PLAN") throw error
-            return null
-          })
-          if (plan && !plan.completedAt)
-            references.push(`Task plan: ${planTarget(plan, directory)}`)
-        }
-        summary = String(
-          (
-            await context.session.generate({
-              sessionID: event.sessionID,
-              prompt: references.length
-                ? `${continuationSummaryPrompt}\n\n${references.join("\n")}`
-                : continuationSummaryPrompt
-            })
-          ).text ?? ""
-        ).trim()
-      } catch (error) {
-        process.stderr.write(
-          `Harness continuation summary failed: ${error.message}\n`
-        )
+      if (!references.some((line) => line.startsWith("Task plan: "))) {
+        const plan = await readPlan(context, event.sessionID).catch((error) => {
+          if (error.code !== "ERR_MISSING_PLAN") throw error
+          return null
+        })
+        if (plan && !plan.completedAt)
+          references.push(`Task plan: ${planTarget(plan, directory)}`)
       }
-      if (
-        summary &&
-        summary.length <= cachePolicy.taskCheckpointChars &&
-        !hasRawConfiguration(summary) &&
-        !summary.includes("Harness skill instructions:")
+      if (!Array.isArray(event.system)) return
+      event.system = event.system.filter(
+        (part) => !isHarnessSystemPart(part)
       )
-        event.result = { summary }
+      event.system.push({
+        type: "text",
+        text: references.length
+          ? `${continuationSummaryPrompt}\n\n${references.join("\n")}`
+          : continuationSummaryPrompt
+      })
     })
     const abort = new AbortController()
     const events = await context.event.subscribe({
@@ -390,6 +383,9 @@ export default {
         "session.execution.succeeded",
         "session.execution.failed",
         "session.execution.interrupted",
+        "session.tool.failed",
+        "shell.created",
+        "shell.exited",
         "session.model.selected",
         "session.deleted",
         "session.compaction.started",
@@ -399,6 +395,7 @@ export default {
     })
     const consume = async () => {
       for await (const event of events) {
+        contextCache.observeTestEvent(event)
         if (!claim(event)) continue
         if (event.type === "session.model.selected") {
           const model = event.data.model
