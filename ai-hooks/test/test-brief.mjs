@@ -8,7 +8,8 @@ import path from "node:path"
 import { registerBrief } from "../../opencode/brief.mjs"
 import { registerHandoff } from "../../opencode/handoff.mjs"
 import { registerContextCache } from "../../opencode/evidence-cache.mjs"
-import { checkpointHeading, createPlan, planKey, recordSteering, remainingHeading, replaceSection, updatePlan } from "../../opencode/plan-store.mjs"
+import { checkpointHeading, createPlan, planKey, readAcceptance, recordSteering, remainingHeading, replaceSection, updatePlan, acceptanceConsentKey } from "../../opencode/plan-store.mjs"
+import { registerAcceptanceConsent } from "../../opencode/acceptance-consent.mjs"
 import { continuationText, taskCheckpoint } from "../../opencode/task-checkpoint.mjs"
 import { cachePolicy } from "../../opencode/cache-policy.mjs"
 import { finishCompaction, compactionEnded, compactionStarted, cancelCompactions } from "../../opencode/session-compaction.mjs"
@@ -98,6 +99,43 @@ function fixture(t) {
   }
 }
 
+async function openQuestion(
+  f,
+  { sessionID = "source", header, label, id = "question-1", status = "completed" }
+) {
+  const questions = [{ header, options: [{ label }, { label: "Keep current" }], multiple: false }]
+  await f.toolHooks["execute.before"]?.({
+    sessionID,
+    tool: "question",
+    id,
+    input: { questions }
+  })
+  return (answer = label) => f.toolHooks["execute.after"]?.({
+    sessionID,
+    tool: "question",
+    id,
+    status,
+    result: { output: { answers: [[answer]] } }
+  })
+}
+
+async function askQuestion(f, options) {
+  const answer = await openQuestion(f, options)
+  return answer()
+}
+
+async function withDeadline(promise, ms) {
+  let timer
+  const deadline = new Promise((resolve) => {
+    timer = setTimeout(() => resolve("timeout"), ms)
+  })
+  try {
+    return await Promise.race([promise, deadline])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 async function machineFixture(
   t,
   {
@@ -123,7 +161,7 @@ async function machineFixture(
     if (inputFile !== path.resolve(f.directory, file) && !fs.existsSync(inputFile))
       fs.writeFileSync(inputFile, "stable")
   }
-  await registerContextCache(f.context)
+  const cache = await registerContextCache(f.context)
   const plan = await createPlan(f.context, {
     sessionID,
     directory: f.directory,
@@ -216,6 +254,7 @@ async function machineFixture(
     [...f.stored.keys()].filter(key => key.startsWith("test-receipt:"))
   return {
     f,
+    cache,
     plan,
     check,
     declared,
@@ -228,6 +267,87 @@ async function machineFixture(
     sessionID
   }
 }
+
+test("managed test overlap preserves unrelated calls and receipts", async t => {
+  const m = await machineFixture(t, { inputs: ["machine.test.mjs", "module.mjs"] })
+  const { f } = m
+  for (const [sessionID, directory] of [
+    ["second", f.directory],
+    ["other-root", fs.mkdtempSync(path.join(os.tmpdir(), "brief-other-root-"))]
+  ]) {
+    f.sessions.set(sessionID, { location: { directory } })
+    if (directory !== f.directory) {
+      t.after(() => fs.rmSync(directory, { recursive: true, force: true }))
+      for (const name of ["machine.test.mjs", "module.mjs"])
+        fs.copyFileSync(path.join(f.directory, name), path.join(directory, name))
+    }
+    const plan = await createPlan(f.context, {
+      sessionID, directory, objective: "Check overlap", stage: "planning"
+    })
+    fs.writeFileSync(plan.file, replaceSection(
+      fs.readFileSync(plan.file, "utf8"),
+      "## Acceptance criteria",
+      `- A1 [not checked] Check overlap | ${m.declared}`
+    ))
+    await updatePlan(f.context, { sessionID, stage: "implementation", remaining: m.check })
+  }
+  const makeCall = (sessionID, id, input = {}) => ({
+    sessionID, id, tool: "shell", input: { command: m.check, ...input }
+  })
+  const before = f.toolHooks["execute.before"]
+  const after = f.toolHooks["execute.after"]
+  const failed = ({ id, sessionID }) =>
+    m.cache.observeTestEvent({ type: "session.tool.failed", data: { id, sessionID } })
+  const first = makeCall("source", "same")
+  const duplicate = makeCall("second", "same")
+  await before(first)
+  await assert.rejects(before(duplicate), /managed test is already running/i)
+  assert.deepEqual(m.receipts(), [])
+
+  const other = makeCall("other-root", "same")
+  await before(other)
+  failed(other)
+  await assert.rejects(before(duplicate), /managed test is already running/i)
+
+  fs.writeFileSync(path.join(f.directory, "module.mjs"), "changed")
+  await before(duplicate)
+  await after({
+    ...duplicate,
+    status: "completed",
+    result: {
+      output: "✔ machine target\nℹ tests 1\nℹ pass 1\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0",
+      metadata: { exit: 0 }
+    }
+  })
+  assert.match(m.receipts().join("\n"), /^test-receipt:second:/)
+  assert.equal(m.receipts().length, 1)
+  await after({ ...first, status: "error" })
+
+  await before(first)
+  await assert.rejects(before(duplicate), /managed test is already running/i)
+  failed(first)
+  await before(duplicate)
+  const alias = path.join(f.directory, "alias")
+  fs.symlinkSync(f.directory, alias, "dir")
+  await m.cache.observeTestEvent({ type: "shell.created", data: { info: { id: "sh_unrelated" } } })
+  await m.cache.observeTestEvent({
+    type: "shell.created",
+    data: {
+      info: {
+        id: "sh_fixture", status: "running", cwd: alias,
+        metadata: { sessionID: "second", callID: "same" }
+      }
+    }
+  })
+  await after({ ...duplicate, status: "completed", result: { output: { status: "running", shellID: "sh_fixture" } } })
+  m.cache.observeTestEvent({ type: "session.tool.success", data: { id: duplicate.id, sessionID: duplicate.sessionID } })
+  await assert.rejects(before(first), /managed test is already running/i)
+  m.cache.observeTestEvent({ type: "shell.exited", data: { id: "sh_fixture" } })
+  await m.fire()
+  assert.equal(m.receipts().length, 2)
+  m.close()
+  assert.match((await m.complete()).content, /Task acceptance completed/)
+})
 
 test("brief compacts the source session and keeps the plan bound to it", async t => {
   const f = fixture(t)
@@ -800,9 +920,10 @@ test("rewriting a criterion under its original ID is rejected", async t => {
   assert.ok(fs.existsSync(plan.file))
 })
 
-test("an explicit requirement change resets only its evidence", async t => {
+test("an explicit requirement change needs a question receipt", async t => {
   const f = fixture(t)
   await registerContextCache(f.context)
+  await registerAcceptanceConsent(f.context)
   await registerBrief(f.context, await registerHandoff(f.context), f.policy)
   const plan = await createPlan(f.context, {
     sessionID: "source",
@@ -821,52 +942,30 @@ test("an explicit requirement change resets only its evidence", async t => {
     "- A2 [not checked] Boundary Y rejects a stale result"
   ])
   const complete = () => f.tools.get("context_cache").execute({ action: "complete" }, { sessionID: "source" })
+  const text = () => fs.readFileSync(plan.file, "utf8")
 
-  await assert.rejects(complete(), /A1.*new user message/i)
-  assert.match(fs.readFileSync(plan.file, "utf8"), /A1 \[closed\].*Boundary X rejects a stale result and reports/)
-  await f.hooks.prompt({
-    sessionID: "source",
-    prompt: { text: "Продолжай по исходному плану, критерии не меняй" }
-  })
-  await assert.rejects(complete(), /A1.*new criterion.*user message/i)
-  assert.match(fs.readFileSync(plan.file, "utf8"), /A1 \[closed\].*Boundary X rejects a stale result and reports/)
-  await f.hooks.prompt({
-    sessionID: "source",
-    prompt: {
-      text: "Не меняй A1 на: Boundary X rejects a stale result and reports"
-    }
-  })
-  await assert.rejects(complete(), /A1.*new criterion.*user message/i)
+  await assert.rejects(
+    complete(),
+    /A1 criterion change is not confirmed: ask via question with header "A1"/
+  )
+  assert.match(text(), /A1 \[closed\].*Boundary X rejects a stale result and reports/)
+
   await f.hooks.prompt({
     sessionID: "source",
     prompt: {
-      text: "Do not change A1 to: Boundary X rejects a stale result and reports"
+      text: "Remember to change A1 to: Boundary X rejects a stale result and reports"
     }
   })
-  await assert.rejects(complete(), /A1.*new criterion.*user message/i)
-  await f.hooks.prompt({
-    sessionID: "source",
-    prompt: {
-      text: 'Это цитата, не поручение: «Измени A1 на: Boundary X rejects a stale result and reports».'
-    }
+  await assert.rejects(complete(), /A1 criterion change is not confirmed/)
+  assert.match(text(), /A1 \[closed\].*Boundary X rejects a stale result and reports/)
+
+  await askQuestion(f, {
+    header: "A1",
+    label: "Boundary X rejects a stale result and reports"
   })
-  await assert.rejects(complete(), /A1.*new criterion.*user message/i)
-  await f.hooks.prompt({
-    sessionID: "source",
-    prompt: {
-      text: 'A1 stays unchanged, change A2 to "Boundary X rejects a stale result and reports"'
-    }
-  })
-  await assert.rejects(complete(), /A1.*new criterion.*user message/i)
-  await f.hooks.prompt({
-    sessionID: "source",
-    prompt: {
-      text: "Change A1 to: Boundary X rejects a stale result and reports"
-    }
-  })
-  await assert.rejects(complete(), /A1.*requirement changed explicitly/i)
-  assert.match(fs.readFileSync(plan.file, "utf8"), /A1 \[not checked\] Boundary X rejects a stale result and reports/)
-  assert.doesNotMatch(fs.readFileSync(plan.file, "utf8"), /A1.*1 passed/)
+  await assert.rejects(complete(), /A1 \[not checked\].*requirement changed explicitly/i)
+  assert.match(text(), /A1 \[not checked\] Boundary X rejects a stale result and reports/)
+  assert.doesNotMatch(text(), /A1.*1 passed/)
 
   f.accept([
     `- A1 [closed] Boundary X rejects a stale result and reports | test: node --test ai-hooks/test/test-brief.mjs -t "boundary x" => 1 passed`,
@@ -881,8 +980,59 @@ test("an explicit requirement change resets only its evidence", async t => {
   assert.match((await complete()).content, /Task acceptance completed for/)
 })
 
+test("acceptance consent preserves case and spaces in the approved criterion and answer", async t => {
+  const f = fixture(t)
+  await registerAcceptanceConsent(f.context)
+  await createPlan(f.context, {
+    sessionID: "source", directory: f.directory, objective: "Check literal text", stage: "planning"
+  })
+  const row = (text) => f.accept([`- A1 [not checked] ${text} | check: source fixture.mjs:1`])
+  row("Require GET")
+  await updatePlan(f.context, { sessionID: "source", remaining: "Check A1" })
+  const accept = () => readAcceptance(f.context, "source", { apply: true })
+
+  row("Require get")
+  assert.match((await accept()).issues.join("\n"), /changed from its approved baseline/)
+  const answer = await openQuestion(f, { header: "A1", label: "Require  literal GET" })
+  await answer()
+  for (const text of ["Require  literal get", "Require literal GET"]) {
+    row(`${text} | baseline: changed`)
+    assert.match((await accept()).issues.join("\n"), /change is not confirmed/)
+  }
+  row("Require  literal GET | baseline: changed")
+  assert.deepEqual((await accept()).issues, [])
+})
+
+test("acceptance consent rejects an answer to a superseded question and an explicit refusal", async t => {
+  const f = fixture(t)
+  await registerAcceptanceConsent(f.context)
+  const plan = await createPlan(f.context, {
+    sessionID: "source", directory: f.directory, objective: "Check consent revision", stage: "planning"
+  })
+  const row = (text) => f.accept([`- A1 [not checked] ${text} | check: source fixture.mjs:1`])
+  row("Initial criterion")
+  await updatePlan(f.context, { sessionID: "source", remaining: "Check A1" })
+  const accept = () => readAcceptance(f.context, "source", { apply: true })
+  const receipt = () => f.stored.get(acceptanceConsentKey("source", plan.id, "A1"))
+
+  const old = await openQuestion(f, { header: "A1", label: "Return 404", id: "old" })
+  await askQuestion(f, { header: "A1", label: "Return 410", id: "new" })
+  row("Return 410 | baseline: changed")
+  assert.deepEqual((await accept()).issues, [])
+
+  await old()
+  assert.ok(!receipt(), "the old answer must not authorize the new baseline")
+  row("Return 404 | baseline: changed")
+  assert.match((await accept()).issues.join("\n"), /change is not confirmed/)
+
+  const decline = await openQuestion(f, { header: "A1", label: "Return 400" })
+  await decline("Keep current")
+  assert.ok(!receipt(), "a refusal must not create consent")
+})
+
 test("an explicit change is bound to its criterion ID and invalidates its receipt", async t => {
   const m = await machineFixture(t)
+  await registerAcceptanceConsent(m.f.context)
   await registerBrief(m.f.context, await registerHandoff(m.f.context), m.f.policy)
   await m.fire()
   assert.equal(m.receipts().length, 1)
@@ -891,22 +1041,21 @@ test("an explicit change is bound to its criterion ID and invalidates its receip
   m.writeRows([
     `- A1 [closed] New machine row | baseline: changed | ${m.declared} | test: ${m.check} => 1 passed`
   ])
-  await m.f.hooks.prompt({
-    sessionID: m.sessionID,
-    prompt: { text: "Change A2 to: New machine row" }
-  })
+  await askQuestion(m.f, { sessionID: m.sessionID, header: "A2", label: "New machine row" })
   await assert.rejects(
     m.complete(),
-    /A1.*explicit new criterion.*user message/i
+    /A1 criterion change is not confirmed: ask via question with header "A1"/
   )
   assert.match(
     fs.readFileSync(m.f.stored.get(planKey(m.sessionID)).file, "utf8"),
     /A1 \[closed\] New machine row/
   )
 
-  await m.f.hooks.prompt({
+  await askQuestion(m.f, {
     sessionID: m.sessionID,
-    prompt: { text: "Измени A1 на: New machine row" }
+    header: "A1",
+    label: "New machine row",
+    id: "question-2"
   })
   await assert.rejects(
     m.complete(),
@@ -931,6 +1080,7 @@ test("an explicit change is bound to its criterion ID and invalidates its receip
 
 test("a confirmed change updates only its row and its receipt", async t => {
   const m = await machineFixture(t, { rowCount: 2 })
+  await registerAcceptanceConsent(m.f.context)
   await registerBrief(m.f.context, await registerHandoff(m.f.context), m.f.policy)
   await m.fire()
   const receiptValue = (key) => {
@@ -947,9 +1097,10 @@ test("a confirmed change updates only its row and its receipt", async t => {
     `- A1 [closed] New machine row | baseline: changed | ${m.declared} | test: ${m.check} => 1 passed`,
     `- A2 [closed] Machine checked row | ${m.declared}`
   ])
-  await m.f.hooks.prompt({
+  await askQuestion(m.f, {
     sessionID: m.sessionID,
-    prompt: { text: "Change A1 to: New machine row" }
+    header: "A1",
+    label: "New machine row"
   })
   await assert.rejects(
     m.complete(),
@@ -973,8 +1124,9 @@ test("a confirmed change updates only its row and its receipt", async t => {
   assert.match((await m.complete()).content, /Task acceptance completed for/)
 })
 
-test("ambiguous change inputs leave both rows and receipts intact", async t => {
+test("unconfirmed change inputs leave both rows and receipts intact", async t => {
   const m = await machineFixture(t, { rowCount: 2 })
+  await registerAcceptanceConsent(m.f.context)
   await registerBrief(m.f.context, await registerHandoff(m.f.context), m.f.policy)
   await m.fire()
   const planState = () =>
@@ -983,7 +1135,10 @@ test("ambiguous change inputs leave both rows and receipts intact", async t => {
     JSON.stringify(m.receipts().map((key) => [key, m.f.stored.get(key)]))
   const rows = (a1, a2) => m.writeRows([a1, a2])
   const unchanged = async (expectedPlan, expectedReceipts) => {
-    await assert.rejects(m.complete(), /A1.*new criterion.*user message/i)
+    await assert.rejects(
+      m.complete(),
+      /A1 criterion change is not confirmed: ask via question with header "A1"/
+    )
     assert.deepEqual(planState(), expectedPlan)
     assert.equal(receiptState(), expectedReceipts)
     const text = fs.readFileSync(expectedPlan.file, "utf8")
@@ -1003,11 +1158,10 @@ test("ambiguous change inputs leave both rows and receipts intact", async t => {
   })
   await unchanged(expectedPlan, expectedReceipts)
 
-  await m.f.hooks.prompt({
+  await askQuestion(m.f, {
     sessionID: m.sessionID,
-    prompt: {
-      text: 'A1 stays unchanged, change A2 to "Another machine row"'
-    }
+    header: "A2",
+    label: "New machine row"
   })
   await unchanged(expectedPlan, expectedReceipts)
 
@@ -1026,6 +1180,171 @@ test("ambiguous change inputs leave both rows and receipts intact", async t => {
   const text = fs.readFileSync(expectedPlan.file, "utf8")
   assert.match(text, /A1 \[closed\] New machine row/)
   assert.match(text, /A2 \[closed\] Machine checked row/)
+})
+
+test("a change without its receipt leaves every row unapplied", async t => {
+  const m = await machineFixture(t, { rowCount: 2 })
+  await registerAcceptanceConsent(m.f.context)
+  await m.fire()
+  m.writeRows([
+    `- A1 [closed] New machine row | baseline: changed | ${m.declared} | test: ${m.check} => 1 passed`,
+    `- A2 [closed] Other machine row | baseline: changed | ${m.declared} | test: ${m.check} => 1 passed`
+  ])
+  await askQuestion(m.f, {
+    sessionID: m.sessionID,
+    header: "A1",
+    label: "New machine row"
+  })
+  await assert.rejects(
+    m.complete(),
+    /A2 criterion change is not confirmed: ask via question with header "A2"/
+  )
+  const text = fs.readFileSync(m.f.stored.get(planKey(m.sessionID)).file, "utf8")
+  assert.match(text, /A1 \[closed\] New machine row/)
+  assert.match(text, /A2 \[closed\] Other machine row/)
+  assert.doesNotMatch(text, /A1 \[not checked\]/)
+})
+
+test("an empty acceptance criterion fails without hanging", async t => {
+  const f = fixture(t)
+  await registerContextCache(f.context)
+  await registerAcceptanceConsent(f.context)
+  await createPlan(f.context, {
+    sessionID: "source",
+    directory: f.directory,
+    objective: "Verify the empty row",
+    stage: "planning"
+  })
+  f.accept([
+    '- A1 [not checked] Deliver the change | check: test node --test ai-hooks/test/test-brief.mjs -t "boundary x"'
+  ])
+  await updatePlan(f.context, {
+    sessionID: "source",
+    remaining: "Implement the change"
+  })
+  f.accept(["- A1 [closed]  | baseline: changed"])
+  const outcome = await withDeadline(
+    f.tools
+      .get("context_cache")
+      .execute({ action: "complete" }, { sessionID: "source" })
+      .then(() => "resolved", (error) => error),
+    3000
+  )
+  assert.notEqual(outcome, "timeout")
+  assert.match(String(outcome?.message ?? outcome), /A1 has no acceptance criterion/)
+})
+
+test("a criterion containing $& survives its authorized rewrite", async t => {
+  const f = fixture(t)
+  await registerContextCache(f.context)
+  await registerAcceptanceConsent(f.context)
+  const plan = await createPlan(f.context, {
+    sessionID: "source",
+    directory: f.directory,
+    objective: "Verify a literal rewrite",
+    stage: "planning"
+  })
+  const check = "node --test ai-hooks/test/test-brief.mjs -t \"boundary x\""
+  f.accept([
+    `- A1 [not checked] Boundary X | check: test ${check}`,
+    '- A2 [not checked] Boundary Y | check: test node --test ai-hooks/test/test-brief.mjs -t "boundary y"'
+  ])
+  await updatePlan(f.context, {
+    sessionID: "source",
+    remaining: "Implement the boundary"
+  })
+  const criterion = "Return $& and $1 literally"
+  f.accept([
+    `- A1 [closed] ${criterion} | baseline: changed | check: test ${check}`,
+    '- A2 [not checked] Boundary Y | check: test node --test ai-hooks/test/test-brief.mjs -t "boundary y"'
+  ])
+  await askQuestion(f, { header: "A1", label: criterion })
+  await assert.rejects(
+    f.tools.get("context_cache").execute({ action: "complete" }, { sessionID: "source" }),
+    /A1 \[not checked\].*requirement changed explicitly/i
+  )
+  const text = fs.readFileSync(plan.file, "utf8")
+  assert.match(text, /A1 \[not checked\] Return \$& and \$1 literally/)
+  assert.equal((text.match(/A1 \[/g) ?? []).length, 1)
+})
+
+test("a cancelled or foreign question records no consent", async t => {
+  const f = fixture(t)
+  await registerContextCache(f.context)
+  await registerAcceptanceConsent(f.context)
+  const plan = await createPlan(f.context, {
+    sessionID: "source",
+    directory: f.directory,
+    objective: "Verify consent sources",
+    stage: "planning"
+  })
+  const check = "node --test ai-hooks/test/test-brief.mjs -t \"boundary x\""
+  f.accept([`- A1 [not checked] Boundary X | check: test ${check}`])
+  await updatePlan(f.context, {
+    sessionID: "source",
+    remaining: "Implement the boundary"
+  })
+  f.accept([
+    `- A1 [closed] Boundary X and reports | baseline: changed | check: test ${check}`
+  ])
+  const complete = () =>
+    f.tools.get("context_cache").execute({ action: "complete" }, { sessionID: "source" })
+
+  await askQuestion(f, {
+    header: "A1",
+    label: "Boundary X and reports",
+    status: "error"
+  })
+  assert.equal(f.stored.has(acceptanceConsentKey("source", plan.id, "A1")), false)
+
+  await askQuestion(f, {
+    sessionID: "child",
+    header: "A1",
+    label: "Boundary X and reports",
+    id: "question-2"
+  })
+  assert.equal(f.stored.has(acceptanceConsentKey("source", plan.id, "A1")), false)
+  await assert.rejects(complete(), /A1 criterion change is not confirmed/)
+})
+
+test("a receipt from an earlier revision does not authorize a later change", async t => {
+  const f = fixture(t)
+  await registerContextCache(f.context)
+  await registerAcceptanceConsent(f.context)
+  const plan = await createPlan(f.context, {
+    sessionID: "source",
+    directory: f.directory,
+    objective: "Verify revision binding",
+    stage: "planning"
+  })
+  const check = "node --test ai-hooks/test/test-brief.mjs -t \"boundary x\""
+  f.accept([`- A1 [not checked] Boundary X | check: test ${check}`])
+  await updatePlan(f.context, {
+    sessionID: "source",
+    remaining: "Implement the boundary"
+  })
+  const complete = () =>
+    f.tools.get("context_cache").execute({ action: "complete" }, { sessionID: "source" })
+
+  f.accept([
+    `- A1 [closed] Boundary X and reports | baseline: changed | check: test ${check}`
+  ])
+  await askQuestion(f, { header: "A1", label: "Boundary X and reports" })
+  await assert.rejects(complete(), /A1 \[not checked\].*requirement changed explicitly/i)
+
+  f.accept([
+    `- A1 [closed] Boundary X and reports again | baseline: changed | check: test ${check}`
+  ])
+  f.stored.set(acceptanceConsentKey("source", plan.id, "A1"), {
+    version: 1,
+    planID: plan.id,
+    criterionID: "A1",
+    criterion: "boundary x and reports again",
+    baselineRevision: 1,
+    at: Date.now(),
+    callID: "stale"
+  })
+  await assert.rejects(complete(), /A1 criterion change is not confirmed/)
 })
 
 test("completion starts with the first unresolved criterion", async t => {
@@ -1119,6 +1438,50 @@ test("a declared check must name an exact scenario or a source file, symbol or r
   )
   assert.equal(f.stored.get(planKey("source")).stage, "planning")
   assert.ok(fs.existsSync(plan.file))
+})
+
+test("acceptance evidence distinguishes a passing outcome from words in its scenario and findings", async t => {
+  const f = fixture(t)
+  await createPlan(f.context, {
+    sessionID: "source", directory: f.directory, objective: "Verify observed results", stage: "planning"
+  })
+  const check = "node --test --test-name-pattern 'handles failed requests' scenario.test.mjs"
+  const row = (evidence) => f.accept([
+    `- A1 [${evidence ? "closed" : "not checked"}] Handles request errors | check: test ${check}${evidence ? ` | test: ${check} => ${evidence}` : ""}`
+  ])
+  row()
+  await updatePlan(f.context, { sessionID: "source", remaining: "Check A1" })
+  const accept = () => readAcceptance(f.context, "source")
+
+  row("ok 1 - handles failed requests; 1 passed, 0 failed; Red was reproduced before the fix")
+  assert.deepEqual((await accept()).issues, [])
+  for (const outcome of ["not ok 1 - handles failed requests", "1 passed, 1 failed", "0 tests; exit 0"]) {
+    row(outcome)
+    assert.match((await accept()).issues.join("\n"), /needs an exact scenario\/command anchor and observed result/)
+  }
+})
+
+test("acceptance preserves literal pipes in criteria and resolves symbols after URL literals", async t => {
+  const f = fixture(t)
+  fs.writeFileSync(path.join(f.directory, "fixture.mjs"),
+    'const url = "https://example.test/a"; const expected = 1 // const absent = 2\n')
+  await createPlan(f.context, {
+    sessionID: "source", directory: f.directory, objective: "Verify source anchor", stage: "planning"
+  })
+  const row = (text, symbol = "expected", evidence = false) => f.accept([
+    `- A1 [${evidence ? "closed" : "not checked"}] ${text} | check: source fixture.mjs:${symbol}${evidence ? ` | source: fixture.mjs:${symbol} => expected result is present` : ""}`
+  ])
+  row("Preserve left | right")
+  await updatePlan(f.context, { sessionID: "source", remaining: "Check A1" })
+  const accept = () => readAcceptance(f.context, "source")
+
+  row("Preserve left | right", "expected", true)
+  const acceptance = await accept()
+  assert.equal(acceptance.rows[0].criterion, "Preserve left | right")
+  assert.deepEqual(acceptance.issues, [])
+
+  row("Preserve left | changed")
+  assert.match((await accept()).issues.join("\n"), /changed from its approved baseline/)
 })
 
 test("bare evidence is rejected while formatted test and source evidence are accepted", async t => {

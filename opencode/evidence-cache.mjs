@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs"
 import fs from "node:fs/promises"
 import path from "node:path"
 import { randomUUID } from "node:crypto"
@@ -520,15 +521,50 @@ export async function registerContextCache(context) {
       execute: ({ sources }, invocation) => cacheTool.execute({ action: "restore", sources }, invocation)
     })
   })
-  if (typeof context.tool?.hook === "function") {
-    const pendingTests = new Map()
-    await context.tool.hook("execute.before", async (event) => {
+  const pendingTests = new Map()
+  const testCallKey = (sessionID, callID) => `${sessionID}\0${callID}`
+  const observeTestEvent = ({ type, data }) => {
+    if (type === "shell.created") {
+      const { id, status, cwd, metadata } = data.info
+      if (!metadata?.sessionID || !metadata?.callID) return
+      const pending = pendingTests.get(testCallKey(metadata.sessionID, metadata.callID))
+      if (!pending) return
+      if (status === "running") pending.shellID = id
+      else pending.exited = true
+      let realCwd = cwd
       try {
-        if (event.tool !== "shell" && event.tool !== "bash") return
-        const command = event.input?.command
-        if (typeof command !== "string" || !command.includes("--test")) return
-        const callID = event.id
-        if (typeof callID !== "string" || !callID) return
+        if (cwd) realCwd = realpathSync(cwd)
+      } catch {}
+      if (pending.exited || (cwd && realCwd !== pending.plan.root)) pending.fingerprint = null
+    } else if (type === "shell.exited") {
+      for (const [key, pending] of pendingTests) {
+        if (pending.shellID !== data.id) continue
+        pending.exited = true
+        pending.fingerprint = null
+        if (pending.settled) pendingTests.delete(key)
+        break
+      }
+    } else if (type === "session.tool.failed") {
+      const key = testCallKey(data.sessionID, data.id)
+      const pending = pendingTests.get(key)
+      if (!pending) return
+      if (pending.messageID !== data.assistantMessageID) return
+      if (pending.shellID && !pending.exited) pending.settled = true
+      else pendingTests.delete(key)
+    }
+  }
+  if (typeof context.tool?.hook === "function") {
+    await context.tool.hook("execute.before", async (event) => {
+      if (event.tool !== "shell" && event.tool !== "bash") return
+      const command = event.input?.command
+      if (typeof command !== "string" || !command.includes("--test")) return
+      const callID = event.id
+      if (typeof callID !== "string" || !callID) return
+      const key = testCallKey(event.sessionID, callID)
+      const pending = { messageID: event.messageID }
+      pendingTests.set(key, pending)
+      let fingerprint
+      try {
         const workdir = event.input?.workdir
         const plan = await readPlan(context, event.sessionID)
         if (!plan || plan.stage !== "implementation" || plan.completedAt) return
@@ -553,23 +589,43 @@ export async function registerContextCache(context) {
             })
           } catch {}
         }
-        if (snapshots.length)
-          pendingTests.set(`${event.sessionID}\0${callID}`, { plan, snapshots })
+        if (!snapshots.length || pendingTests.get(key) !== pending) return
+        const inputs = new Map(snapshots.flatMap(({ before }) => before.map(({ file, hash }) => [file, hash])))
+        fingerprint = JSON.stringify([plan.root, command, [...inputs].sort()])
+        pending.plan = plan
+        pending.snapshots = snapshots
       } catch (error) {
         process.stderr.write(
           `Harness test receipt failed: ${error.message}\n`
         )
+      } finally {
+        if (!fingerprint && pendingTests.get(key) === pending) pendingTests.delete(key)
       }
+      if (!fingerprint) return
+      if ([...pendingTests.values()].some(active => active.fingerprint === fingerprint)) {
+        pendingTests.delete(key)
+        throw new Error("A managed test is already running with the same command, directory and inputs.")
+      }
+      pending.fingerprint = fingerprint
     })
     await context.tool.hook("execute.after", async (event) => {
       try {
         if (event.tool !== "shell" && event.tool !== "bash") return
         const callID = event.id
         if (typeof callID !== "string" || !callID) return
-        const key = `${event.sessionID}\0${callID}`
+        const key = testCallKey(event.sessionID, callID)
         const pending = pendingTests.get(key)
+        if (!pending?.snapshots || pending.messageID !== event.messageID) return
+        pending.settled = true
+        const running = event.result?.metadata?.status === "running" ? event.result.metadata :
+          event.result?.output?.status === "running" ? event.result.output : null
+        if (running) {
+          if (pending.exited) pendingTests.delete(key)
+          else pending.shellID = running.shellID
+          return
+        }
+        if (event.status === "error" && pending.shellID && !pending.exited) return
         pendingTests.delete(key)
-        if (!pending) return
         if (event.status !== "completed") return
         const { exitCode, text } = shellResult(event.result)
         if (exitCode !== 0) return
@@ -613,6 +669,7 @@ export async function registerContextCache(context) {
   const memory = {
     reference,
     prune,
+    observeTestEvent,
     async prepare(sessionID, messages) {
       const saved = await load(sessionID)
       const sources = []
