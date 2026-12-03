@@ -1,5 +1,4 @@
 import fs from "node:fs/promises"
-import { readHandoffPrompt } from "../ai-hooks/bin/context-policy.mjs"
 import { cachePolicy } from "./cache-policy.mjs"
 import {
   acknowledgeSteering,
@@ -7,7 +6,6 @@ import {
   briefDeliveredKey,
   briefKey,
   clearHarnessPrompt,
-  ensurePlan,
   markHarnessPrompt,
   planReference,
   readPlan,
@@ -51,7 +49,6 @@ export async function registerHandoff(context, onTransfer, options = {}) {
     transfer,
     isCurrent,
     continueAfterCompaction = true,
-    onConfirmed,
     kind = "handoff"
   }) => {
     if (active.has(sessionID)) {
@@ -63,7 +60,6 @@ export async function registerHandoff(context, onTransfer, options = {}) {
           transfer,
           isCurrent,
           continueAfterCompaction,
-          onConfirmed,
           kind
         })
       }
@@ -95,37 +91,19 @@ export async function registerHandoff(context, onTransfer, options = {}) {
       }
       const plan = await readPlan(context, sessionID)
       let activePlan = plan?.completedAt ? null : plan
-      const closedPlan = Boolean(plan?.completedAt)
-      const stage = activePlan?.stage ?? transfer?.brief?.stage ?? "handoff"
       const request = prompt?.text?.trim() ?? ""
-      const explicit = /^[^\s]+\.md$/.test(request) ? request : null
-      if (explicit) {
+      if (request) {
+        if (!request.endsWith(".md")) throw new Error("Handoff expects an existing .md plan path")
         activePlan = await adoptPlan(context, {
           sessionID,
           directory,
-          file: explicit,
-          stage
+          file: request,
+          stage: activePlan?.stage
         })
+        if (activePlan.completedAt) activePlan = null
       }
-      if (!activePlan && !closedPlan) {
-        const text = transfer?.summary !== undefined
-          ? transfer.summary
-          : (await context.session.generate({ sessionID, prompt: readHandoffPrompt() })).text
-        if (!text.trim()) throw new Error("Empty Handoff; transfer stopped")
-        if (
-          text.length > cachePolicy.taskCheckpointChars ||
-          hasRawConfiguration(text)
-        )
-          throw new Error(
-            "Handoff contains oversized or raw configuration content; shorten the Handoff and retry"
-          )
-        activePlan = await ensurePlan(context, {
-          sessionID,
-          directory,
-          objective: text,
-          stage
-        })
-      }
+      if (transfer && (!activePlan || activePlan.id !== transfer.plan?.id))
+        throw new Error("Brief transfer requires its active task plan")
       const planText = activePlan ? await fs.readFile(activePlan.file, "utf8") : ""
       const reference = activePlan ? planReference(activePlan, directory) : ""
       const manualResume = reference && continueAfterCompaction && !transfer
@@ -211,12 +189,6 @@ export async function registerHandoff(context, onTransfer, options = {}) {
         ? (await context.storage.get(briefKey(sessionID)))?.pending
         : null
       if (transfer && pendingState?.id !== transfer.id) return false
-      const rest = transfer
-        ? (() => {
-            const { pending, submitted, ...value } = pendingState
-            return value
-          })()
-        : null
       let delivered = false
       if (continueAfterCompaction && activePlan && continuation) {
         markHarnessPrompt(sessionID, continuation)
@@ -234,24 +206,20 @@ export async function registerHandoff(context, onTransfer, options = {}) {
       if (delivered && savedInstruction)
         await acknowledgeSteering(context, sessionID, steering)
       if (transfer) {
-        if (rest)
-          await context.storage.set(briefKey(sessionID), {
-            ...rest,
-            ...(transfer.brief ?? {})
-          })
+        if ((await context.storage.get(briefKey(sessionID)))?.pending?.id === transfer.id)
+          await context.storage.set(briefKey(sessionID), {})
         await context.storage.set(briefDeliveredKey(sessionID), {
           transferID: transfer.id,
           planID: activePlan?.id,
           at: Date.now()
         })
       }
-      if (onConfirmed) await onConfirmed()
       await notify(
         sessionID,
         "ready",
         activePlan
           ? "Контекст очищен; план и кеш сохранены."
-          : "Контекст очищен; задача закрыта, продолжение не требуется."
+          : "Контекст очищен; открытого плана нет."
       )
       await onTransfer?.(sessionID)
       return true
@@ -271,7 +239,7 @@ export async function registerHandoff(context, onTransfer, options = {}) {
     editor.add({
       name: "handoff",
       description:
-        "Compact this session and continue from the managed task plan",
+        "Compact this session and resume the open task plan, if there is one",
       execute
     })
   })

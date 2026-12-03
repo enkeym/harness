@@ -59,6 +59,7 @@ export async function acknowledgeSteering(context, sessionID, steering) {
 export const checkpointHeading = "## Checkpoint"
 export const remainingHeading = "## Оставшиеся шаги"
 const objectiveHeading = "## Objective"
+const stageHeading = "## Стадия"
 const managedPlanName = /^[a-z0-9-]{1,32}-[0-9a-f]{8}\.md$/
 const markdown = unified().use(remarkParse)
 export const planPath = (plan) => path.relative(plan.root, plan.file)
@@ -69,7 +70,7 @@ export const planTarget = (plan, directory) => {
 }
 
 export const planReference = (plan, directory) =>
-  `Task plan: ${planTarget(plan, directory)}\nThe plan file is the single source of the objective, decisions, checkpoint and remaining steps. Read it and continue the first unfinished step there. Do not restate its content in this message.`
+  `Task plan: ${planTarget(plan, directory)}\nThe plan file is the single source of the objective, decisions, checkpoint and remaining steps. ${plan.stage === "planning" ? "Read it and continue planning without implementing code." : "Read it and continue the first unfinished step there."} Do not restate its content in this message.`
 
 const firstLine = (text) =>
   text
@@ -110,8 +111,15 @@ const indexPlan = (context, plan) =>
     file: plan.file,
     root: plan.root,
     sessionID: plan.sessionID,
+    ownership: plan.ownership,
+    ...(plan.completedAt ? { completedAt: plan.completedAt } : {}),
     updatedAt: plan.updatedAt
   })
+
+const bindPlan = async (context, plan, previous) => {
+  if (previous?.completedAt) await indexPlan(context, previous)
+  await context.storage.set(planKey(plan.sessionID), plan)
+}
 
 const sectionRange = (lines, heading) => {
   const headings = sectionHeadingLines(lines)
@@ -190,7 +198,7 @@ export async function readPlan(context, sessionID) {
 
 export async function completePlan(context, sessionID) {
   const plan = await readPlan(context, sessionID)
-  if (!plan || plan.completedAt || plan.stage === "planning") return plan
+  if (!plan || plan.completedAt) return plan
   const completedAt = Date.now()
   const completed = { ...plan, completedAt, updatedAt: completedAt }
   await context.storage.set(planKey(sessionID), completed)
@@ -211,10 +219,8 @@ export async function createPlan(
   const text = objective.trim()
   const id = `${slug(text) || "task"}-${randomUUID().slice(0, 8)}`
   const file = path.join(plans, `${id}.md`)
-  await writePrivateText(
-    file,
-    `${checkpointHeading}\n\n${checkpointFor(text)}\n\n${objectiveSection(text)}\n`
-  )
+  const document = `${checkpointHeading}\n\n${checkpointFor(text)}\n\n${objectiveSection(text)}\n`
+  await writePrivateText(file, stage ? replaceSection(document, stageHeading, stage) : document)
   const plan = {
     version: 1,
     id,
@@ -225,14 +231,10 @@ export async function createPlan(
     stage,
     updatedAt: Date.now()
   }
-  await context.storage.set(planKey(sessionID), plan)
+  const previous = await context.storage.get(planKey(sessionID))
+  await bindPlan(context, plan, previous)
   await indexPlan(context, plan)
   return plan
-}
-
-export async function ensurePlan(context, options) {
-  const plan = await readPlan(context, options.sessionID)
-  return plan && !plan.completedAt ? plan : createPlan(context, options)
 }
 
 export async function adoptPlan(
@@ -254,7 +256,8 @@ export async function adoptPlan(
   if (indexed?.sessionID && indexed.sessionID !== sessionID)
     throw new Error("Plan is bound to another session")
   const bound = await context.storage.get(planKey(sessionID))
-  if (bound?.file === target && !bound.completedAt) return bound
+  if (bound?.file === target) return bound
+  if (indexed?.file === target && indexed.completedAt) return indexed
   await ensureProjectIgnore(root, ["/plans/"])
   const plan = {
     version: 1,
@@ -266,7 +269,7 @@ export async function adoptPlan(
     stage,
     updatedAt: Date.now()
   }
-  await context.storage.set(planKey(sessionID), plan)
+  await bindPlan(context, plan, bound)
   return plan
 }
 
@@ -276,7 +279,8 @@ export async function updatePlan(
 ) {
   const plan = await readPlan(context, sessionID)
   if (!plan || plan.completedAt) return null
-  if (remaining?.trim() || checkpoint?.trim()) {
+  const hasProgress = Boolean(remaining?.trim() || checkpoint?.trim())
+  if (hasProgress || plan.ownership === "managed") {
     const original = await fs.readFile(plan.file, "utf8")
     const current = sectionContent(original, checkpointHeading)
     const fillsRemaining = remaining?.trim() && !sectionContent(original, remainingHeading)
@@ -285,8 +289,10 @@ export async function updatePlan(
       text = replaceSection(text, remainingHeading, remaining)
     if (checkpoint?.trim())
       text = replaceSection(text, checkpointHeading, checkpointFor(checkpoint))
-    else if (!current || (fillsRemaining && plan.ownership === "managed" && current === initialCheckpoint(original)))
+    else if (hasProgress && (!current || (fillsRemaining && plan.ownership === "managed" && current === initialCheckpoint(original))))
       text = replaceSection(text, checkpointHeading, checkpointFor(remaining ?? ""))
+    if (plan.ownership === "managed")
+      text = replaceSection(text, stageHeading, stage)
     if (text !== original) await writePrivateText(plan.file, text)
   }
   const updated = {
@@ -372,7 +378,7 @@ export async function prunePlans(context, root) {
       key,
       value,
       sessionID: value.sessionID,
-      ownership: "managed"
+      ownership: value.ownership ?? "managed"
     })
   }
   const drop = async (file) => {
@@ -419,10 +425,8 @@ export async function prunePlans(context, root) {
     let keep = false
     let live = false
     for (const sessionID of new Set(list.map(binding => binding.sessionID))) {
-      const owner = list.find(binding =>
-        binding.key === planKey(sessionID)
-      )
-      if (owner?.value.completedAt) continue
+      if (list.some(binding => binding.sessionID === sessionID && binding.value.completedAt))
+        continue
       const exists = await sessionExists(context, sessionID)
       keep ||= exists !== false
       live ||= exists === true

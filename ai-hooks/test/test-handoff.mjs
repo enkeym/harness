@@ -5,7 +5,7 @@ import os from "node:os"
 import path from "node:path"
 import { registerHandoff } from "../../opencode/handoff.mjs"
 import { registerContextCache } from "../../opencode/evidence-cache.mjs"
-import { completePlan, createPlan, planReference, recordSteering, steeringKey } from "../../opencode/plan-store.mjs"
+import { completePlan, createPlan, planIndexKey, planReference, recordSteering, steeringKey } from "../../opencode/plan-store.mjs"
 import {
   beginCompaction,
   cancelCompactions,
@@ -16,7 +16,6 @@ import {
   finishCompaction,
   waitForCompaction
 } from "../../opencode/session-compaction.mjs"
-import { cachePolicy } from "../../opencode/cache-policy.mjs"
 
 function fixture(t) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "harness-handoff-"))
@@ -122,30 +121,15 @@ test("Handoff reuses the managed plan after the session moved to another directo
   assert.match(fs.readFileSync(plan.file, "utf8"), /keep one source of state/i)
 })
 
-test("Handoff rejects raw configuration and oversized generated summaries", async (t) => {
-  for (const summary of ["PRIVATE_TOKEN=example-value", "A".repeat(cachePolicy.taskCheckpointChars + 1)]) {
-    const f = fixture(t)
-    f.context.session.generate = async () => ({ text: summary })
-    await registerHandoff(f.context)
-
-    await assert.rejects(f.run(), /shorten the Handoff/)
-
-    assert.equal(f.compacted.length, 0)
-    assert.equal(fs.existsSync(path.join(f.directory, ".opencode/HANDOFF.md")), false)
-  }
-})
-
 test("Handoff caches observed ranges and keeps them bound to the same session", async (t) => {
   const f = fixture(t)
   let run
-  let generations = 0
   fs.writeFileSync(path.join(f.directory, "source.mjs"), "first\nsecond\n")
   const text = `file: source.mjs\nmode: lines\ndigest: ${"a".repeat(64)}\n\n     2\tsecond`
   f.context.tool = { transform: async edit => edit({ add: tool => { run = tool.execute } }) }
   f.context.session.context = async ({ sessionID }) => sessionID === "source"
     ? [{ type: "assistant", content: [{ type: "tool", name: "execute", state: { status: "completed", content: [{ type: "text", text }] } }] }]
     : []
-  f.context.session.generate = async () => { generations++; return { text: "Next edit source.mjs:2" } }
   await registerContextCache(f.context)
   await registerHandoff(f.context)
   let snapshots = 0
@@ -160,7 +144,6 @@ test("Handoff caches observed ranges and keeps them bound to the same session", 
 
   await f.run()
 
-  assert.equal(generations, 1)
   assert.equal(f.compacted.length, 1)
   assert.equal(snapshots, 1, "one compaction takes one session snapshot")
   assert.equal(cacheWrites, 1, "one compaction writes one cache binding")
@@ -173,26 +156,22 @@ test("Handoff caches observed ranges and keeps them bound to the same session", 
   assert.match(restored.content, /2\tsecond/)
 })
 
-test("Handoff creates a managed plan when the session has none", async (t) => {
+test("Handoff compacts a session without creating or resuming a plan", async (t) => {
   const f = fixture(t)
+  let generated = 0
+  f.context.session.generate = async () => {
+    generated++
+    return { text: "Continue the remaining plan" }
+  }
   await registerHandoff(f.context)
 
   await f.run()
 
-  const plans = fs.readdirSync(path.join(f.directory, ".opencode/plans"))
-  assert.equal(plans.length, 1)
-  assert.match(fs.readFileSync(path.join(f.directory, ".opencode/plans", plans[0]), "utf8"), /Continue the remaining plan/)
+  assert.equal(f.compacted.length, 1)
+  assert.equal(generated, 0)
+  assert.equal(f.prompts.length, 0)
+  assert.equal(fs.existsSync(path.join(f.directory, ".opencode/plans")), false)
   assert.equal(fs.existsSync(path.join(f.directory, ".opencode/HANDOFF.md")), false)
-})
-
-test("Handoff reports an empty summary without compacting", async (t) => {
-  const f = fixture(t)
-  f.context.session.generate = async () => ({ text: " " })
-  await registerHandoff(f.context)
-
-  await assert.rejects(f.run(), /Empty Handoff/)
-  assert.equal(f.compacted.length, 0)
-  assert.equal(f.events.at(-1).data.status, "error")
 })
 
 test("the plan reference carries the path without the plan body", () => {
@@ -246,15 +225,15 @@ test("the generated checkpoint marks a truncated objective line", async (t) => {
 test("Handoff adopts an explicit user plan path and keeps it unmanaged", async (t) => {
   const f = fixture(t)
   fs.mkdirSync(path.join(f.directory, ".opencode/plans"), { recursive: true })
-  const file = path.join(f.directory, ".opencode/plans/user-plan.md")
+  const file = path.join(f.directory, ".opencode/plans/user plan.md")
   fs.writeFileSync(file, "## Checkpoint\n\n- Next step\n\n## Оставшиеся шаги\n\n### 1. Keep working\n")
   f.context.session.generate = async () => { assert.fail("An explicit plan must bypass summary generation") }
   await registerHandoff(f.context)
 
-  await f.run(".opencode/plans/user-plan.md")
+  await f.run(".opencode/plans/user plan.md")
 
   assert.equal(f.compacted.length, 1)
-  assert.match(f.prompts[0].text, /Task plan: \.opencode\/plans\/user-plan\.md/)
+  assert.match(f.prompts[0].text, /Task plan: \.opencode\/plans\/user plan\.md/)
   assert.doesNotMatch(f.prompts[0].text, /Keep working/)
   assert.equal((await f.context.storage.get("plan:source")).ownership, "user")
   assert.equal(fs.readFileSync(file, "utf8").includes("Keep working"), true)
@@ -413,33 +392,7 @@ test("finishCompaction releases a completed request", async (t) => {
   assert.equal(f.compacted.length, 2)
 })
 
-test("A3 a planless handoff keeps bounded open results and never revives a closed task", async (t) => {
-  const f = fixture(t)
-  f.context.session.generate = async () => ({ text: "Open result: finish the remaining check. Blocker: none. Permission: local edits only." })
-  await registerHandoff(f.context)
-
-  await f.run()
-
-  assert.equal(f.compacted.length, 1)
-  const plan = f.stored.get("plan:source")
-  assert.ok(plan)
-  assert.equal(plan.stage, "handoff")
-  const body = fs.readFileSync(plan.file, "utf8")
-  assert.match(body, /Open result: finish the remaining check/)
-  assert.match(body, /Blocker: none/)
-  assert.match(body, /Permission: local edits only/)
-  assert.equal(f.prompts.length, 1)
-  assert.match(f.prompts[0].text, /^Task plan: /)
-  assert.doesNotMatch(f.prompts[0].text, /finish the remaining check/)
-
-  const oversized = fixture(t)
-  oversized.context.session.generate = async () => ({ text: "A".repeat(cachePolicy.taskCheckpointChars + 1) })
-  await registerHandoff(oversized.context)
-  await assert.rejects(oversized.run(), /shorten the Handoff/)
-  assert.equal(oversized.compacted.length, 0)
-  assert.equal(oversized.stored.get("plan:source"), undefined)
-  assert.equal(oversized.prompts.length, 0)
-
+test("A3 a handoff never revives a closed task", async (t) => {
   const closed = fixture(t)
   const existing = await createPlan(closed.context, {
     sessionID: "source",
@@ -450,11 +403,36 @@ test("A3 a planless handoff keeps bounded open results and never revives a close
   await completePlan(closed.context, "source")
   await registerHandoff(closed.context)
   await closed.run()
+  await closed.run(path.relative(closed.directory, existing.file))
 
-  assert.equal(closed.compacted.length, 1)
+  assert.equal(closed.compacted.length, 2)
   assert.equal(closed.stored.get("plan:source").id, existing.id)
   assert.ok(closed.stored.get("plan:source").completedAt)
   assert.equal(closed.prompts.length, 0)
+})
+
+test("handoff to a closed plan leaves a newer plan bound", async (t) => {
+  const f = fixture(t)
+  const newPlan = (objective) => createPlan(f.context, {
+    sessionID: "source",
+    directory: f.directory,
+    objective,
+    stage: "implementation"
+  })
+  const closed = await newPlan("Finished task")
+  const completed = await completePlan(f.context, "source")
+  const indexKey = planIndexKey(closed.id)
+  const { completedAt, ...legacyIndex } = f.stored.get(indexKey)
+  assert.equal(completedAt, completed.completedAt)
+  f.stored.set(indexKey, legacyIndex)
+  const active = await newPlan("Active task")
+  await registerHandoff(f.context)
+
+  await f.run(path.relative(f.directory, closed.file))
+
+  assert.equal(f.compacted.length, 1)
+  assert.equal(f.stored.get("plan:source").id, active.id)
+  assert.equal(f.prompts.length, 0)
 })
 
 test("A4 admission does not continue work and confirmed success delivers one continuation", async (t) => {

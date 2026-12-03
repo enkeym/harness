@@ -3,7 +3,7 @@ import fs from "node:fs/promises"
 import path from "node:path"
 import { createInterface } from "node:readline"
 import { contextPolicy } from "../ai-hooks/bin/context-policy.mjs"
-import { isBuildEdit } from "./build-investigation.mjs"
+import { isFileEdit } from "./brief-edits.mjs"
 import { deduplicateContext } from "./context-cache.mjs"
 import { boundToolResult } from "./output-bounds.mjs"
 import { sanitizeMessageTexts } from "./dsml.mjs"
@@ -21,7 +21,7 @@ const repeatTools = new Set([
   "websearch"
 ])
 const isEdit = (tool, input) =>
-  isBuildEdit(tool) ||
+  isFileEdit(tool) ||
   (tool === "execute" && typeof input?.code === "string" &&
     input.code.includes("tokensave_multi_str_replace"))
 

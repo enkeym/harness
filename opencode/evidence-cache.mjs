@@ -14,7 +14,7 @@ import {
   sessionExists,
   writePrivateJSON
 } from "./local-state.mjs"
-import { completePlan, ensurePlan, planTarget, prunePlans, readPlan } from "./plan-store.mjs"
+import { completePlan, planTarget, prunePlans, readPlan } from "./plan-store.mjs"
 
 export const contextCacheKey = (sessionID) => `context-cache:${sessionID}`
 export const legacyContextCacheKey = (sessionID) => `task-context:${sessionID}`
@@ -165,16 +165,7 @@ export async function registerContextCache(context) {
     return id
   }
   const migrate = async (sessionID, id, legacy) => {
-    await ensurePlan(context, {
-      sessionID,
-      directory: root,
-      objective: legacy.checkpoint,
-      stage: "implementation"
-    })
     await persist(sessionID, { id }, legacy.sources, "explicit")
-    await fs.unlink(fileFor(id, legacyDirectory)).catch((error) => {
-      if (error.code !== "ENOENT") throw error
-    })
     await context.storage.remove(legacyContextCacheKey(sessionID))
     return load(sessionID)
   }
