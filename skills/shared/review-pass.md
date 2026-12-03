@@ -2,8 +2,9 @@
 
 Read by `review`, `commit` and `git-flow`. Use commit mode for ordinary commits;
 full review requires an explicit user request. Both use `review-standards` and
-`review-security` on the selected model. Never switch models or launch a reviewer
-automatically.
+`review-security`. The main session keeps its selected model. Commit mode
+does not launch reviewers; `/review` delegates through
+[its independent pass](../review/reference/pass.md).
 
 ## Commit mode
 

@@ -76,7 +76,7 @@ test('the CLI runs through an installed skill symlink', () => {
 
 test('both entry points gate on the catalog, exact id and installed base path', () => {
   const mr = fs.readFileSync(path.join(root, 'skills/git-flow/reference/mr.md'), 'utf8');
-  const review = fs.readFileSync(path.join(root, 'skills/review/SKILL.md'), 'utf8');
+  const review = fs.readFileSync(path.join(root, 'skills/review/reference/mr-scope.md'), 'utf8');
   for (const text of [mr, review]) {
     assert.match(text, /active\s+skill catalog/);
     assert.match(text, /load\s+(?:it|`gantus`)\s+by exact id/);
@@ -97,25 +97,21 @@ test('both entry points gate on the catalog, exact id and installed base path', 
 });
 
 test('selected MR pins metadata and a read-only task lookup before fetch, diff or pass', () => {
-  const review = fs.readFileSync(path.join(root, 'skills/review/SKILL.md'), 'utf8');
+  const review = fs.readFileSync(path.join(root, 'skills/review/reference/mr-scope.md'), 'utf8');
   const gitlab = fs.readFileSync(path.join(root, 'skills/review/reference/gitlab.md'), 'utf8');
-  const section = review.slice(
-    review.indexOf('### 1.2 Selected MRs'),
-    review.indexOf('## 2. Pass')
-  );
-  assertOrder(section, [
+  assertOrder(review, [
     'read its authoritative metadata',
     'source_project_id',
     'target_project_id',
-    'project.id',
+    'origin `project.id`',
     'review-lookup --branch',
     'Then run the task-first map',
     'Only then run `review-standards`',
     'review-security'
   ]);
-  assert.match(section, /A queue listing\ndoes not look up any card; only the selected MR does/);
-  assert.match(section, /Never guess a key from the\ntitle or local branch/);
-  assert.match(section, /A fork, a foreign project or an unknown\s+link skips the lookup/);
+  assert.match(review, /Listing MRs never\s+looks up a card/);
+  assert.match(review, /Never infer the key from the title or local branch/);
+  assert.match(review, /A fork, a foreign project or an unknown\s+link skips the\s+lookup/);
 
   const scope = gitlab.slice(
     gitlab.indexOf('## Scope of one MR'),
@@ -256,12 +252,12 @@ test('MR sync documents ownership, the shared body, QA and testing rules', () =>
   assert.match(mr, /Branch-only work/);
   assert.match(review, /explicit publish.*git-flow/s);
   assert.match(review, /read-only Gantus preflight/);
-  assert.match(review, /standalone `\/review`\s+keeps its draft-only/s);
-  assert.match(review, /never writes MR notes/);
+  assert.match(review, /standalone `\/review` keeps its draft-only/);
+  assert.match(review, /never\s+writes MR notes/);
 });
 
 test('task requirements are checked before quality and security, with evidence per criterion', () => {
-  const review = fs.readFileSync(path.join(root, 'skills/review/SKILL.md'), 'utf8');
+  const review = fs.readFileSync(path.join(root, 'skills/review/reference/mr-scope.md'), 'utf8');
   const report = fs.readFileSync(path.join(root, 'skills/review/reference/report.md'), 'utf8');
   assertOrder(review, [
     'Then run the task-first map before standards and security',
@@ -329,6 +325,7 @@ test('start, review-merge and post-merge transitions keep their order and safety
 
 test('a clean MR merge is consented, pinned and rechecked before one conditional PUT', () => {
   const review = fs.readFileSync(path.join(root, 'skills/review/SKILL.md'), 'utf8');
+  const scope = fs.readFileSync(path.join(root, 'skills/review/reference/mr-scope.md'), 'utf8');
   const gitlab = fs.readFileSync(path.join(root, 'skills/review/reference/gitlab.md'), 'utf8');
   const report = fs.readFileSync(path.join(root, 'skills/review/reference/report.md'), 'utf8');
   const merge = gitlab.slice(
@@ -354,17 +351,18 @@ test('a clean MR merge is consented, pinned and rechecked before one conditional
   assert.match(merge, /open resolvable thread blocks/);
   assert.match(merge, /not for `target_branch`/);
   assert.match(review, /Selecting the MR\s+is not merge authorization/);
-  assert.match(review, /`nameSha256`\/`descSha256`/);
+  assert.match(scope, /`nameSha256`\/`descSha256`/);
   assert.match(report, /Merge \(Recommended\)/);
   assert.match(report, /Оставить без действий/);
   assert.match(report, /A later\s+card `name`\/`desc` edit invalidates that ✅/);
 });
 
 test('selected MR review stays read-only even after a separate draft authorization', () => {
-  const review = fs.readFileSync(path.join(root, 'skills/review/SKILL.md'), 'utf8');
+  const review = fs.readFileSync(path.join(root, 'skills/review/reference/mr-scope.md'), 'utf8');
+  const local = fs.readFileSync(path.join(root, 'skills/review/reference/local-scope.md'), 'utf8');
   const gitlab = fs.readFileSync(path.join(root, 'skills/review/reference/gitlab.md'), 'utf8');
   assert.match(review, /It is read-only/);
-  assert.match(review, /ordinary local review never\nfetches a card automatically/);
+  assert.match(local, /ordinary local review never\s+fetches a card automatically/);
   assert.match(review, /including the user's own MR/);
   assert.match(gitlab, /may point to the user's own MR/);
   assert.match(gitlab, /never redirect it to the local branch/);
