@@ -3,6 +3,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { test } from "node:test"
+import { contextPolicy } from "../bin/context-policy.mjs"
 import { registerLoopGuard } from "../../opencode/loop-guard.mjs"
 import { createPlan } from "../../opencode/plan-store.mjs"
 import { nativeReadContinuation } from "../../opencode/read-results.mjs"
@@ -467,6 +468,21 @@ test("large repeated tool results keep a bounded prefix, an artifact and the rep
   }
   await f.after("execute", { code: "return rows" }, json)
   assert.match(f.notice(json), /full_result=.*harness_read_result/)
+})
+
+test("the installed review skill body fits the normal OpenCode tool budget", async (t) => {
+  const outputDir = fs.mkdtempSync(path.join(os.tmpdir(), "harness-review-output-"))
+  t.after(() => fs.rmSync(outputDir, { recursive: true, force: true }))
+  const f = await fixture(t, undefined, { outputDir })
+  const text = fs.readFileSync(new URL("../../skills/review/SKILL.md", import.meta.url), "utf8")
+  const bytes = Buffer.byteLength(text)
+  const { toolOutputBytes } = contextPolicy.opencode
+  assert.ok(bytes < toolOutputBytes, `review/SKILL.md is ${bytes} bytes; tool budget is ${toolOutputBytes}`)
+
+  const skill = { content: [{ type: "text", text }] }
+  await f.after("skill", { id: "review" }, skill)
+  assert.deepEqual(skill.content, [{ type: "text", text }])
+  assert.deepEqual(fs.readdirSync(outputDir), [])
 })
 
 test("simplification regression: skills fit the existing full-output ceiling", async (t) => {

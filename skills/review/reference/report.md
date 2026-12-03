@@ -149,14 +149,21 @@ One block per finding, Critical and Important:
 
 Empty section = "нет". Nothing found → the summary, then no menu and no drafts
 for a local review; an MR review continues with the merge menu below. An unread
-file on the coverage line → never `approved` and no merge offer. A partial
-batch is `частично` and gets no fix or merge menu.
+file on the coverage line or missing required review evidence → never
+`approved` and no merge offer. Name any gap in independent coverage under
+`Не проверено`. A partial batch is `частично`, names the next group in place
+of the menu, and gets no fix, drafts or merge action.
 
 ## Menu
 
 Ask once after the summary, recommended option first. Use the client's
 interactive question tool whenever it offers one, within its schema; a numbered
 chat list alone is not a question and is the fallback only without such a tool.
+
+For local scope, the branch is the user's when every reviewed commit is
+authored by `git config user.email`. For uncommitted changes use the commits
+of `git log HEAD..@{u}` (the soft-reset flow); no commits or no upstream →
+the user's. Audit → the user's. Anything else is a colleague's.
 
 The user's branch:
 
@@ -179,7 +186,7 @@ A colleague's:
   without it there are no fix options.
 
 - Target is another ref → no fix options, no menu: a colleague's branch goes
-  straight to Only review. MR mode (1.2) has no findings/fix menu; findings
+  straight to Only review. [MR mode](mr-scope.md) has no findings/fix menu; findings
   offer drafts, and only a clean MR gets the merge menu:
 
 ```

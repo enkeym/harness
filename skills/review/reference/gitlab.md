@@ -23,7 +23,7 @@ node ~/.config/harness/repo/bin/gitlab-api.mjs --hostname <host> 'projects/<enco
 ```
 
 - An explicit `!<iid>` or URL may point to the user's own MR: review it on the
-  pinned MR diff and keep the fix menu, never redirect it to the local branch.
+  pinned MR diff, never redirect it to the local branch.
   A generic queue lists the colleagues' MRs; do not drop an explicitly named
   own MR.
 - Option label `!<iid> <title, ≤40 chars>`, description
@@ -31,12 +31,11 @@ node ~/.config/harness/repo/bin/gitlab-api.mjs --hostname <host> 'projects/<enco
 - None left → `Открытых MR коллег нет`, stop. Otherwise use the requested MR
   or queue; ask for a selection only if it cannot be inferred. Ask through the
   client's interactive question tool whenever it offers one — one question,
-  `!<iid>` labels, `multiple` only when a queue is allowed. A numbered list in
+  `!<iid>` labels and a single selection. A numbered list in
   chat alone is not a question: it is the
   fallback only without such a tool, and then say so and accept bare numbers.
-  Do not require multiple-selection controls.
-- A selected queue is walked in the picked order, one MR at a time; the pass
-  and reporting rules are in `SKILL.md` 1.2 and 2.
+- Pin and review only that MR using [MR scope](mr-scope.md). Do not start
+  the next MR until the user asks again.
 
 ## Scope of one MR
 
@@ -71,7 +70,8 @@ a confirmed task-level ✅ when a card applies, no unresolved resolvable
 discussion and no uncovered required manual check. Findings, `changes
 requested`, `соответствие задаче не проверено`, a partial batch, an unread file,
 a stale approval or CI state, or any unknown field → no merge; report the
-reason and stop.
+reason and stop. Missing independent reviewer coverage blocks merge even
+if the coordinator filled the gap with direct inspection.
 
 Selecting the MR in `mr` mode, including a queue pick, is not authorization.
 After the full report, ask through the client's interactive question tool:
