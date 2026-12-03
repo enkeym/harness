@@ -23,7 +23,13 @@ With an open brief, read the plan before editing, reviewing or transferring. Lis
 
 For new or changed behavior, follow Red → Green → Refactor in [test-conventions](../test-conventions/SKILL.md). Identify the expected and actual failure before editing production code. With an open brief, keep the test command, scope and observed phase in its checkpoint while continuation needs them. Static work uses targeted structural checks.
 
-For complex debugging, substantial cross-module impact or contract changes, after focused Green give a fresh read-only researcher (OpenCode: `explore` family) the original request, relevant requirements, actual diff and observed checks. Ask for the [counterexample pass](../review-standards/SKILL.md#read-only-counterexample-pass). Fix confirmed violations and repeat only affected checks. If the user or project rules explicitly require a full suite, wait for all reviews and resulting fixes before running it once on the final inputs.
+For complex debugging, substantial cross-module impact or contract changes,
+after focused Green use the [Independent review section](../review/reference/pass.md#independent-review).
+Assign the [counterexample pass](../review-standards/SKILL.md#read-only-counterexample-pass)
+for each group against the original requirements. Reconcile coverage, fix
+confirmed violations and repeat only affected checks. If the user or project
+rules explicitly require a full suite, wait for all reviews and resulting
+fixes before running it once on the final inputs.
 
 Before reporting completion, compare the result with the user's requirements and report remaining blockers. Close a finished analysis-only brief from planning, or close an explicitly cancelled brief, using the same completion action as for implementation.
 
