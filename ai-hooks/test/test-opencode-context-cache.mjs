@@ -3,7 +3,7 @@ import fs from "node:fs"
 import { test } from "node:test"
 import { deduplicateContext } from "../../opencode/context-cache.mjs"
 import { harnessInstructionFiles } from "../../opencode/instructions.mjs"
-import { continuationSummaryPrompt, readHandoffPrompt } from "../bin/context-policy.mjs"
+import { continuationSummaryPrompt } from "../bin/context-policy.mjs"
 
 const source = `file: source.mjs\nmode: lines\ndigest: ${"a".repeat(64)}\n\n${"source evidence\n".repeat(60)}`
 const result = (id, value = source, name = "execute") => ({ role: "tool", content: [{ type: "tool-result", id, name, result: { type: "text", value } }] })
@@ -94,9 +94,8 @@ test("OpenCode native instructions deliver the skill policy once without the cli
 })
 
 test("the continuation prompt stays policy owned", () => {
-  assert.equal(readHandoffPrompt(), continuationSummaryPrompt)
   assert.doesNotMatch(
-    readHandoffPrompt(),
+    continuationSummaryPrompt,
     /Base directory for this skill|name: handoff/
   )
 })

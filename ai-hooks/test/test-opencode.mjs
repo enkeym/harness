@@ -1259,6 +1259,7 @@ export default { id: "harness", setup: async context => {
     /Execute the next authorized step/
   )
   assert.doesNotMatch(JSON.stringify(resumed.input), /Initial context fixture/)
+  await api(`/experimental/session/${session.data.id}/wait`, {})
   const manualStart = requests.length
   const eventsAbort = new AbortController()
   t.after(() => eventsAbort.abort())
@@ -1306,15 +1307,25 @@ export default { id: "harness", setup: async context => {
   )
   eventsAbort.abort()
   await eventTask
+  const manualRequests = requests.slice(manualStart)
+  assert.equal(
+    manualRequests.some((value) => value.tools?.length &&
+      value.prompt_cache_key === usageSessionID &&
+      !JSON.stringify(value).includes("Summarize this conversation for continuation.")),
+    false
+  )
+  assert.equal(fs.existsSync(path.join(directory, ".opencode/plans")), false)
+
+  const nextRequest = "Continue the Handoff fixture after manual compaction."
+  await api(`/session/${session.data.id}/prompt`, { text: nextRequest })
   const manualContinuation = () =>
     requests.slice(manualStart).find(
       (value) =>
-        value.tools?.length &&
-        JSON.stringify(value.input).includes("Task plan: .opencode/plans/")
+        value.tools?.length && JSON.stringify(value.input).includes(nextRequest)
     )
   await wait(() => Boolean(manualContinuation()))
   const continued = manualContinuation()
-  assert.match(
+  assert.doesNotMatch(
     JSON.stringify(continued.input),
     /Task plan: \.opencode\/plans\//
   )
@@ -1334,36 +1345,6 @@ export default { id: "harness", setup: async context => {
   assert.ok(
     (JSON.stringify(continued.input).match(/Saved task context:/g) ?? [])
       .length <= 1
-  )
-  const handoffPlans = fs.readdirSync(
-    path.join(directory, ".opencode", "plans")
-  )
-  assert.equal(handoffPlans.length, 1)
-  assert.match(
-    fs.readFileSync(
-      path.join(directory, ".opencode", "plans", handoffPlans[0]),
-      "utf8"
-    ),
-    /Handoff fixture/
-  )
-  await api(`/session/${session.data.id}/command`, {
-    name: "handoff",
-    text: ""
-  })
-  assert.equal(
-    fs.readdirSync(path.join(directory, ".opencode", "plans")).length,
-    1
-  )
-  assert.equal(
-    requests
-      .slice(manualStart)
-      .filter(
-        (value) =>
-          JSON.stringify(value).includes(
-            "Summarize this conversation for continuation."
-          ) && !JSON.stringify(value).includes("Task plan:")
-      ).length,
-    1
   )
   const projectionSession = await api("/session", {
     agent: "build",
@@ -1439,10 +1420,9 @@ export default { id: "harness", setup: async context => {
       )
     )
   assert.equal(flashHandoff?.model, "deepseek-flash")
-  await wait(() =>
-    requests
-      .slice(handoffStart)
-      .some((value) => JSON.stringify(value).includes("Task plan:"))
+  assert.equal(
+    requests.slice(handoffStart).some((value) => JSON.stringify(value).includes("Task plan:")),
+    false
   )
   const sourceAfter = await api(`/session/${deepseekID}`)
   assert.equal(sourceAfter.data.model.id, "deepseek-flash")
@@ -1971,7 +1951,7 @@ function executionSandbox(t) {
   for (const file of [
     "harness.js",
     "brief.mjs",
-    "build-investigation.mjs",
+    "brief-edits.mjs",
     "evidence-cache.mjs",
     "loop-guard.mjs",
     "question-guard.mjs",
@@ -3082,26 +3062,8 @@ test("installed OpenCode research action prompt points to an observed result and
   const readsBeforePrompt = 8
   const source = "evidence.mjs"
   const command = 'node --test --test-name-pattern "reproduces stale label" research.test.mjs'
-  const moduleUrl = (file) =>
-    JSON.stringify(pathToFileURL(path.resolve(import.meta.dirname, `../../opencode/${file}`)).href)
-  const pluginSource = `
-import harness from ${moduleUrl("harness.js")}
-import { createPlan } from ${moduleUrl("plan-store.mjs")}
-export default { id: "harness", setup: async context => {
-  const teardown = await harness.setup(context)
-  await context.session.hook("prompt", async ({ sessionID, prompt }) => {
-    if (prompt.text !== "RESEARCH_ACTION:build") return
-    const directory = context.location.directory
-    await createPlan(context, { sessionID, directory, objective: "Fix the shared label key", stage: "implementation" })
-    await context.storage.set("brief:" + sessionID, {
-      route: { mode: "investigation", directory }
-    })
-  })
-  return teardown
-} }`
   const steps = new Map()
   const { directory, api, session } = await installedOpenCodeFixture(t, {
-    pluginSource,
     compaction: { auto: false },
     answer(input) {
       const request = input.input.findLast((item) => item.role === "user")
@@ -3178,6 +3140,7 @@ test("reproduces stale label", () => assert.notEqual(key("a"), key("b")))
       assert.equal(edit?.name, "edit")
       assert.equal(edit.state.status, "completed", JSON.stringify(edit.state))
       assert.match(fs.readFileSync(path.join(directory, source), "utf8"), /key = \(label\) => label/)
+      assert.equal(fs.existsSync(path.join(directory, ".opencode/plans")), false)
     } else {
       assert.ok(guidance.slice(readsBeforePrompt + 1).every((text) => text === undefined), role)
       assert.match(guidance[readsBeforePrompt], /answer/)
@@ -3537,9 +3500,13 @@ export default { id: "harness", setup: async context => {
   assert.doesNotMatch(continuation.text, /MANUAL_STEERING/)
 })
 
-test("A16 A17 installed OpenCode resumes once after auto and manual compaction with usage metadata", async (t) => {
+test("A16 A17 installed OpenCode retains usage metadata and resumes planless work on the next prompt", async (t) => {
   const { directory, api, session, wait, requests } =
-    await installedOpenCodeFixture(t)
+    await installedOpenCodeFixture(t, {
+      summarize: (input) => JSON.stringify(input).includes("A16_MANUAL")
+        ? "## Objective\n- A16_MANUAL_OPEN_CHECK remains open."
+        : "## Objective\n- A16_SUMMARY: finish A16_AUTO_OPEN_CHECK."
+    })
   const resumedAfter = (start) => {
     const slice = requests.slice(start)
     const index = slice.findIndex((value) => value.handoff)
@@ -3589,27 +3556,34 @@ test("A16 A17 installed OpenCode resumes once after auto and manual compaction w
   await wait(() => requests.slice(manualPrompt).some((value) => value.primary))
   const manualStart = requests.length
   await api(`/session/${manualSession}/command`, { name: "handoff", text: "" })
+  await api(`/experimental/session/${manualSession}/wait`, {})
+  const manualMessage = await compactionMessage(manualSession)
+  assert.ok(manualMessage)
+  assert.match(manualMessage.summary, /A16_MANUAL_OPEN_CHECK/)
+  assert.doesNotMatch(manualMessage.summary, /Task plan:/)
+  assert.deepEqual(manualMessage.tokens, autoMessage.tokens)
+  assert.equal(manualMessage.cost, autoMessage.cost)
+  assert.equal(resumedAfter(manualStart), null)
+  assert.equal(fs.existsSync(path.join(directory, ".opencode/plans")), false)
+
+  await api(`/session/${manualSession}/prompt`, { text: "Continue the remaining manual check." })
   await wait(() => Boolean(resumedAfter(manualStart)))
   const manualResume = resumedAfter(manualStart)
   assert.doesNotMatch(
     JSON.stringify(manualResume.input),
     /A16_MANUAL_STAGE_ONE/
   )
-  assert.match(
+  assert.doesNotMatch(
     JSON.stringify(manualResume.input),
     /Task plan: \.opencode\/plans\//
   )
+  assert.match(JSON.stringify(manualResume.input), /A16_MANUAL_OPEN_CHECK/)
   const manualSlice = requests.slice(manualStart)
   const firstHandoff = manualSlice.findIndex((value) => value.handoff)
   assert.equal(
     manualSlice.slice(firstHandoff + 1).filter((value) => value.primary).length,
     1
   )
-  const manualMessage = await compactionMessage(manualSession)
-  assert.ok(manualMessage)
-  assert.match(manualMessage.summary, /Task plan: \.opencode\/plans\//)
-  assert.equal(manualMessage.tokens, undefined)
-  assert.equal(manualMessage.cost, undefined)
 
   const compactions = requests.filter((value) => value.handoff)
   assert.ok(compactions.length >= 2)

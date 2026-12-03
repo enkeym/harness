@@ -811,6 +811,29 @@ test("a completed managed plan expires even when its session remains open", asyn
   assert.match((await f.run({ action: "complete" })).content, /Plan marked complete:/)
 })
 
+test("pruning a completed plan leaves its newer live binding in place", async t => {
+  const f = await fixture(t)
+  const newPlan = (objective) => createPlan(f.context, {
+    sessionID: "source",
+    directory: f.directory,
+    objective,
+    stage: "implementation"
+  })
+  const completed = await newPlan("Finished task")
+  await f.run({ action: "complete" })
+  const active = await newPlan("Active task")
+  const old = new Date(Date.now() - cachePolicy.taskContextMs - 1000)
+  fs.utimesSync(completed.file, old, old)
+  f.context.storage.scan = f.scan
+
+  await f.memory.prune(true)
+
+  assert.equal(fs.existsSync(completed.file), false)
+  assert.equal(f.stored.has(planIndexKey(completed.id)), false)
+  assert.equal(fs.existsSync(active.file), true)
+  assert.equal(f.stored.get(planKey("source"))?.id, active.id)
+})
+
 test("pruning one project does not invalidate the evidence binding of another", async t => {
   const first = await fixture(t)
   const second = await fixture(t)
@@ -1006,7 +1029,7 @@ test("plugin startup never prunes through a symlinked cache directory", async t 
   assert.equal(fs.existsSync(file), true)
 })
 
-test("legacy task-context checkpoint migrates into a managed plan and drops the checkpoint", async t => {
+test("legacy task context migrates evidence without creating a plan", async t => {
   const f = await fixture(t)
   const root = fs.realpathSync(f.directory)
   const id = "f".repeat(64)
@@ -1024,18 +1047,15 @@ test("legacy task-context checkpoint migrates into a managed plan and drops the 
 
   await f.run({ action: "restore" })
 
-  assert.equal(fs.existsSync(legacyFile), false)
+  assert.equal(fs.existsSync(legacyFile), true)
   assert.equal(f.stored.has("task-context:source"), false)
   assert.ok(f.stored.has(contextCacheKey("source")))
-  const plans = fs.readdirSync(path.join(root, ".opencode/plans"))
-  assert.equal(plans.length, 1)
-  assert.match(fs.readFileSync(path.join(root, ".opencode/plans", plans[0]), "utf8"), /Legacy step 2; continue the migration/)
+  assert.equal(fs.existsSync(path.join(root, ".opencode/plans")), false)
   const cacheDirectory = path.join(root, ".opencode/context-cache")
   const saved = JSON.parse(fs.readFileSync(path.join(cacheDirectory, fs.readdirSync(cacheDirectory)[0]), "utf8"))
   assert.equal(saved.version, 2)
   assert.equal(Object.hasOwn(saved, "checkpoint"), false)
-  assert.match(saved.plan, /^\.opencode\/plans\/[a-z0-9-]+\.md$/)
-  assert.match(await f.memory.reference("source"), /Task plan: \.opencode\/plans\//)
+  assert.equal(saved.plan, null)
   assert.doesNotMatch(await f.memory.reference("source"), /Legacy step 2/)
 })
 
@@ -1189,10 +1209,8 @@ test("A12 complete, prune, expiry and legacy migration stay scoped to their own 
 
   await legacy.run({ action: "restore" })
 
-  assert.equal(fs.existsSync(legacyFile), false)
+  assert.equal(fs.existsSync(legacyFile), true)
   assert.equal(legacy.stored.has("task-context:source"), false)
   assert.ok(legacy.stored.has(contextCacheKey("source")))
-  const migrated = fs.readdirSync(path.join(root, ".opencode/plans"))
-  assert.equal(migrated.length, 1)
-  assert.match(fs.readFileSync(path.join(root, ".opencode/plans", migrated[0]), "utf8"), /Legacy open result/)
+  assert.equal(fs.existsSync(path.join(root, ".opencode/plans")), false)
 })

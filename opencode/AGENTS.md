@@ -4,7 +4,7 @@ Load a skill by its exact, case-sensitive `id` from the available-skills catalog
 Resolve skill-relative links against the `Base directory for this skill` returned by `skill`, including after compaction; never scan the home tree for a located skill. A shell must run a concrete needed command, never a placeholder.
 Follow `rules/core.md` for indexed retrieval and `tokensave-routing` for callable paths, argument formats and read sizing. In OpenCode discover MCP schemas with `search` inside `execute`, then call the returned `tools.<server>.<tool>` path with one input object; do not guess tool names or dump catalogs.
 Browser work follows `rules/core.md`'s Browser and internet section; load `test-browser` for browser QA. For public research without a search tool use supported page retrieval or report the limitation.
-Use `context_cache` only for the observed TokenSave ranges the next step needs; the plan owns the checkpoint, so the cache never copies it. On restore omit `sources` to keep the selection and request only needed ranges. Follow `task-brief` for completion and approved criterion changes.
+Use `context_cache` only for observed TokenSave ranges the next step needs. On restore omit `sources` to keep the selection. Only an open managed brief needs explicit completion; follow `task-brief` for that brief.
 
 ## Subagent delegation
 

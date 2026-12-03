@@ -164,6 +164,7 @@ test("brief compacts the source session and keeps the plan bound to it", async (
     fs.readFileSync(planFile, "utf8"),
     /Goal: fix module\. No push\./
   )
+  assert.match(fs.readFileSync(planFile, "utf8"), /^## Стадия\n\nplanning$/m)
   f.finish()
   await f.call(
     "source",
@@ -183,6 +184,7 @@ test("brief compacts the source session and keeps the plan bound to it", async (
     /Goal: fix module\. No push\./
   )
   assert.equal((await readPlan(f.context, "source")).stage, "implementation")
+  assert.match(fs.readFileSync(planFile, "utf8"), /^## Стадия\n\nimplementation$/m)
   assert.equal(f.stored.get("brief:source").pending, undefined)
   await brief.settle("source", true)
   assert.equal(f.compacted.length, 2)
@@ -241,7 +243,7 @@ test("implementation transition preserves the existing plan checkpoint and remai
   await brief.settle("source", true)
 
   const after = fs.readFileSync(planFile, "utf8")
-  assert.equal(after, before)
+  assert.equal(after, replaceSection(before, "## Стадия", "implementation"))
   assert.equal(f.prompts.at(-1).sessionID, "source")
   assert.match(f.prompts.at(-1).text, /Task plan: \.opencode\/plans\//)
   assert.doesNotMatch(
@@ -250,6 +252,21 @@ test("implementation transition preserves the existing plan checkpoint and remai
   )
   assert.doesNotMatch(f.prompts.at(-1).text, /a different handoff summary/)
   assert.equal((await readPlan(f.context, "source")).stage, "implementation")
+})
+
+test("a path-only implementation handoff preserves the next step", async (t) => {
+  const f = fixture(t)
+  const brief = await registerBrief(f.context, await registerHandoff(f.context), f.policy)
+  await f.call("source", "plan", "Fix the module after checking both callers.")
+  await brief.settle("source", true)
+  const { file } = await readPlan(f.context, "source")
+  const before = fs.readFileSync(file, "utf8")
+  f.finish()
+
+  await f.call("source", "implement", path.relative(f.directory, file))
+  await brief.settle("source", true)
+
+  assert.equal(fs.readFileSync(file, "utf8"), replaceSection(before, "## Стадия", "implementation"))
 })
 
 test("planning instructions keep handoff path only", async (t) => {
@@ -350,7 +367,11 @@ test("fallback preserves an authored first checkpoint", async (t) => {
 
   assert.equal(
     fs.readFileSync(file, "utf8"),
-    replaceSection(authored, remainingHeading, remaining)
+    replaceSection(
+      replaceSection(authored, remainingHeading, remaining),
+      "## Стадия",
+      "implementation"
+    )
   )
 })
 
@@ -526,7 +547,7 @@ test("brief waits for a manual Handoff and compacts once", async (t) => {
   assert.equal(f.prompts.length, prompts)
 })
 
-test("manual Handoff during planning keeps the session model", async (t) => {
+test("manual Handoff keeps planning instructions and the session model", async (t) => {
   const f = fixture(t)
   const handoff = await registerHandoff(f.context)
   const brief = await registerBrief(f.context, handoff, f.policy)
@@ -535,6 +556,7 @@ test("manual Handoff during planning keeps the session model", async (t) => {
   f.finish()
 
   await handoff({ sessionID: "source" })
+  assert.match(f.prompts.at(-1).text, /continue planning without implementing code/i)
   f.finish()
   await f.call("source", "implement")
   await brief.settle("source", true)
@@ -671,13 +693,12 @@ test("a continuation cannot restart planning or fork an authorized implementatio
   assert.equal(f.compacted.length, 2)
 })
 
-test("Build requires an explicit route before project edits", async (t) => {
+test("ordinary Build edits need no route or plan", async (t) => {
   const f = fixture(t)
   await registerBrief(f.context, await registerHandoff(f.context), f.policy)
   const event = { sessionID: "source", system: [], tools: { execute: {} } }
   await f.hooks.context(event)
 
-  assert.match(event.system.map((part) => part.text).join("\n"), /build_route/)
   assert.ok(event.tools.execute)
   const before = f.toolHooks["execute.before"]
   const target = { path: path.join(f.directory, "module.mjs") }
@@ -692,202 +713,39 @@ test("Build requires an explicit route before project edits", async (t) => {
       }
     ]
   ]) {
-    await assert.rejects(
-      before({ sessionID: "source", tool, input }),
-      /Choose a Build route/
-    )
+    await before({ sessionID: "source", tool, input })
   }
 
-  const route = f.tools.get("build_route")
-  assert.match(
-    (await route.execute({ mode: "local" }, { sessionID: "source" })).content,
-    /Local route/
-  )
-  await before({ sessionID: "source", tool: "edit", input: target })
+  assert.equal(f.tools.has("build_route"), false)
+  assert.deepEqual(event.system, [])
   assert.equal(f.compacted.length, 0)
   assert.equal(f.sessions.size, 1)
   assert.equal(f.stored.get(planKey("source")), undefined)
 })
 
-test("Build route stays scoped to the task and directory", async (t) => {
+test("a completed brief does not constrain the next Build edit", async (t) => {
   const f = fixture(t)
-  await registerBrief(f.context, await registerHandoff(f.context), f.policy)
-  const route = f.tools.get("build_route")
-  assert.ok(route, "Build route tool must be registered")
-  const declare = (mode, sessionID = "source") =>
-    route.execute({ mode }, { sessionID })
-  const before = f.toolHooks["execute.before"]
-  const checkEdit = (sessionID, directory = f.directory) =>
-    before({
-      sessionID,
-      tool: "edit",
-      input: { path: path.join(directory, "module.mjs") }
-    })
-  const source = f.sessions.get("source")
-  f.sessions.set("ask", { ...source, agent: "ask" })
-  f.sessions.set("child", { ...source, parentID: "source" })
-
-  for (const sessionID of ["ask", "child"]) {
-    const event = {
-      sessionID,
-      system: [],
-      tools: { build_route: {}, read: {} }
-    }
-    await f.hooks.context(event)
-    assert.deepEqual(event.tools, { read: {} })
-    await assert.rejects(declare("local", sessionID), /top-level Build/)
-    await checkEdit(sessionID)
-  }
-
-  await declare("local")
+  await registerContextCache(f.context)
+  const brief = await registerBrief(f.context, await registerHandoff(f.context), f.policy)
+  await f.call("source", "plan", "Analyze the approach without implementing it")
+  await brief.settle("source", true)
+  await f.tools.get("context_cache").execute({ action: "complete" }, { sessionID: "source" })
   await f.hooks.prompt({
     sessionID: "source",
-    prompt: { text: "A new request" }
+    prompt: { text: "Make the next change" }
   })
-  await assert.rejects(checkEdit("source"), /Choose a Build route/)
-  await declare("investigation")
-  const downgraded = await declare("local")
-  assert.match(downgraded.content, /Local route/)
-
-  const otherDirectory = path.join(f.directory, "other")
-  fs.mkdirSync(otherDirectory)
-  f.sessions.set("source", {
-    ...source,
-    location: { directory: otherDirectory }
-  })
-  await assert.rejects(
-    checkEdit("source", otherDirectory),
-    /Choose a Build route/
-  )
-  f.sessions.set("source", source)
-  await f.hooks.prompt({
+  const event = { sessionID: "source", system: [] }
+  await f.hooks.context(event)
+  await f.toolHooks["execute.before"]({
     sessionID: "source",
-    prompt: { text: "A separate request" }
+    tool: "edit",
+    input: { path: path.join(f.directory, "module.mjs") }
   })
-  await assert.rejects(checkEdit("source"), /Choose a Build route/)
-})
-
-test("Build route downgrades to local without an active plan", async (t) => {
-  const f = fixture(t)
-  await registerBrief(f.context, await registerHandoff(f.context), f.policy)
-  const route = f.tools.get("build_route")
-  const declare = (mode) => route.execute({ mode }, { sessionID: "source" })
-
-  const investigation = await declare("investigation")
-  assert.match(investigation.content, /brief_transition\(stage="plan"\)/)
-  assert.doesNotMatch(investigation.content, /allows only documentation edits/)
-  assert.match((await declare("local")).content, /Local route/)
-
-  await declare("investigation")
-  await createPlan(f.context, {
-    sessionID: "source",
-    directory: f.directory,
-    objective: "Finish the completed task",
-    stage: "implementation"
-  })
-  await completePlan(f.context, "source")
+  assert.deepEqual(event.system, [])
   assert.ok(f.stored.get(planKey("source")).completedAt)
-  assert.match((await declare("local")).content, /Local route/)
 })
 
-test("Build route keeps an active plan on the investigation route", async (t) => {
-  const f = fixture(t)
-  await registerBrief(f.context, await registerHandoff(f.context), f.policy)
-  const route = f.tools.get("build_route")
-  const declare = (mode) => route.execute({ mode }, { sessionID: "source" })
-  const edit = (file) =>
-    f.toolHooks["execute.before"]({
-      sessionID: "source",
-      tool: "edit",
-      input: { path: path.join(f.directory, file) }
-    })
-
-  for (const stage of ["planning", "implementation"]) {
-    await createPlan(f.context, {
-      sessionID: "source",
-      directory: f.directory,
-      objective: `An active ${stage} task`,
-      stage
-    })
-    await declare("investigation")
-    await assert.rejects(declare("local"), /local route/)
-    if (stage === "planning")
-      await assert.rejects(edit("module.mjs"), /planning phase/i)
-    else
-      await assert.doesNotReject(edit("module.mjs"))
-  }
-})
-
-test("Investigation route allows documentation-only edits before a plan", async (t) => {
-  const f = fixture(t)
-  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "brief-outside-"))
-  t.after(() => fs.rmSync(outside, { recursive: true, force: true }))
-  await registerBrief(f.context, await registerHandoff(f.context), f.policy)
-  await f.tools
-    .get("build_route")
-    .execute({ mode: "investigation" }, { sessionID: "source" })
-  const before = (tool, input) =>
-    f.toolHooks["execute.before"]({ sessionID: "source", tool, input })
-  const edit = (file) => before("edit", { path: path.join(f.directory, file) })
-  const write = (file) => before("write", { path: path.join(f.directory, file) })
-  const patch = (...headers) =>
-    before("patch", {
-      patchText: `*** Begin Patch\n${headers.join("\n")}\n*** End Patch\n`
-    })
-  const update = (file) => `*** Update File: ${file}\n@@\n-old\n+new`
-  const refusal = (error) => {
-    assert.match(error.message, /brief_transition\(stage="plan"\)/)
-    assert.doesNotMatch(error.message, /For production changes/)
-    return true
-  }
-
-  for (const file of [
-    "README.md",
-    "docs/guide.mdx",
-    "docs/notes.rst",
-    "CHANGELOG.txt"
-  ])
-    await assert.doesNotReject(edit(file))
-  await assert.doesNotReject(write("docs/new.md"))
-  await assert.doesNotReject(patch(update("README.md")))
-
-  for (const file of [
-    ".opencode/plans/task.md",
-    ".OpenCode/plan.md",
-    "AGENTS.md",
-    "Agents.MD",
-    "skills/demo/SKILL.md",
-    "rules/core.md",
-    "requirements.txt",
-    "constraints-dev.txt"
-  ])
-    await assert.rejects(edit(file), refusal)
-
-  await assert.rejects(edit("module.mjs"), refusal)
-  await assert.rejects(patch(update("README.md"), update("module.mjs")), refusal)
-
-  fs.writeFileSync(path.join(f.directory, "module.mjs"), "export {}\n")
-  fs.symlinkSync("module.mjs", path.join(f.directory, "linked.md"))
-  await assert.rejects(edit("linked.md"), refusal)
-  fs.symlinkSync("../src/new.mjs", path.join(f.directory, "dangling.md"))
-  await assert.rejects(edit("dangling.md"), refusal)
-  fs.symlinkSync(path.join(outside, "evil.mjs"), path.join(f.directory, "escape.md"))
-  await assert.rejects(edit("escape.md"), refusal)
-  fs.symlinkSync(outside, path.join(f.directory, "linked-dir"))
-  await assert.rejects(edit("linked-dir/guide.md"), refusal)
-
-  await createPlan(f.context, {
-    sessionID: "source",
-    directory: f.directory,
-    objective: "A completed task",
-    stage: "implementation"
-  })
-  await completePlan(f.context, "source")
-  await assert.doesNotReject(edit("docs/after.md"))
-  await assert.rejects(edit("module.mjs"), refusal)
-})
-
-test("investigation implements a plan based on inline findings without subagent reports", async (t) => {
+test("an explicit brief implements a plan based on inline findings without subagent reports", async (t) => {
   const f = fixture(t)
   await registerContextCache(f.context)
   const brief = await registerBrief(
@@ -899,9 +757,6 @@ test("investigation implements a plan based on inline findings without subagent 
     sessionID: "source",
     prompt: { text: "Fix both entry points" }
   })
-  await f.tools
-    .get("build_route")
-    .execute({ mode: "investigation" }, { sessionID: "source" })
   await f.call("source", "plan", "Both entry points call the same formatter.")
   await brief.settle("source", true)
   f.finish()
@@ -1060,15 +915,14 @@ test("planning keeps production edits behind the implementation transition", asy
   assert.equal(typeof f.toolHooks["execute.before"], "function")
   await assert.rejects(before(production), /planning phase/i)
   await assert.doesNotReject(before(plan.file))
+  const original = fs.readFileSync(plan.file, "utf8")
+  fs.writeFileSync(plan.file, replaceSection(original, "## Стадия", "implementation"))
+  await assert.rejects(before(production), /planning phase/i)
   await f.call("source", "implement")
   await assert.rejects(before(production), /planning phase/i)
   await brief.settle("source", true)
   assert.equal((await readPlan(f.context, "source")).stage, "implementation")
   await assert.doesNotReject(before(plan.file))
-  await assert.rejects(before(production), /Choose a Build route/)
-  await f.tools
-    .get("build_route")
-    .execute({ mode: "investigation" }, { sessionID: "source" })
   await assert.doesNotReject(before(production))
 })
 
@@ -1116,10 +970,21 @@ test("planning blocks native patch writes outside the managed plan", async (t) =
   )
   await assert.rejects(write("limit.mjs"), /planning phase/i)
 
+  const source = f.sessions.get("source")
+  const moved = path.join(f.directory, "other")
+  fs.mkdirSync(moved)
+  f.sessions.set("source", { ...source, location: { directory: moved } })
+  const event = { sessionID: "source", system: [] }
+  await f.hooks.context(event)
+  assert.ok(event.system.some(({ text }) => text.includes(`Task plan: ${plan.file}`)))
+  await assert.rejects(patch(update(planTarget)), /planning phase/i)
+  await assert.doesNotReject(patch(update(plan.file)))
+  f.sessions.set("source", source)
+
   await f.call("source", "implement")
   await brief.settle("source", true)
   await assert.doesNotReject(patch(update(planTarget)))
-  await assert.rejects(patch(update("limit.mjs")), /Choose a Build route/)
+  await assert.doesNotReject(patch(update("limit.mjs")))
 })
 
 test("a missing managed plan keeps the open task binding", async (t) => {
@@ -1154,6 +1019,11 @@ test("a missing managed plan keeps the open task binding", async (t) => {
     /plan file is missing.*\.opencode\/plans/i
   )
   assert.equal(f.stored.get(planKey("source")).file, plan.file)
+  await assert.doesNotReject(f.toolHooks["execute.before"]({
+    sessionID: "source",
+    tool: "write",
+    input: { path: plan.file }
+  }))
 })
 
 test("a completed brief authorizes a new independent task in the same session", async (t) => {
@@ -1189,21 +1059,20 @@ test("a completed brief authorizes a new independent task in the same session", 
   assert.doesNotMatch(instructions, /Before editing/)
 })
 
-test("brief policy validates configured model identifiers and effort", (t) => {
+test("brief policy uses only the enabled switch", (t) => {
   const f = fixture(t)
   const file = path.join(f.directory, "policy.json")
   fs.writeFileSync(
     file,
     JSON.stringify({
       opencode: {
-        enabled: true,
-        planner: { providerID: "provider", id: "model" }
+        enabled: false,
+        planner: "unused legacy setting"
       }
     })
   )
-  assert.equal(readBriefPolicy("opencode", file).planner.id, "model")
+  assert.deepEqual(readBriefPolicy("opencode", file), { enabled: false })
   assert.equal(readBriefPolicy("opencode").enabled, true)
-  assert.equal(readBriefPolicy("opencode").planner, undefined)
 })
 
 test("A5 a brief and manual Handoff share one transition and ignore foreign or late events", async (t) => {
