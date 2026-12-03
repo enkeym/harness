@@ -46,8 +46,9 @@ Expand a commit check only for a concrete risk; style alone does not block it.
    new dependencies, public contracts or additional scope. Recheck reuse,
    impact and style for fixes. Nothing found → no edit.
 9. Run applicable typecheck, linter and focused tests within the review scope.
-   Reuse successful results if relevant inputs have not changed; report what
-   did not run. Failed required checks block a commit.
+   In a delegated pass the main session runs checks. Reuse successful results
+   if relevant inputs have not changed; report what did not run. Failed
+   required checks block a commit.
 
 ## Read-only counterexample pass
 
@@ -55,11 +56,11 @@ Try to falsify the fix against the original requirement. Trace alternate
 entries through the shared owner to direct and indirect consumers. Check
 observable intermediate effects and whether assertions would catch a partial
 fix. Cite the supplied result for the same command, directory and unchanged
-inputs. For a specific evidence gap, use a focused check within scope or give
-the owner its exact command or procedure. A blocking finding needs a
-reachable path, trigger, expected and actual effects, and source or test
-evidence. Label unverified cases and style separately. Leave the tree
-unchanged and revisit affected paths after corrections.
+inputs. For a specific evidence gap in a delegated pass, give the main session
+the exact focused check to run; otherwise use a focused check within scope.
+A blocking finding needs a reachable path, trigger, expected and actual
+effects, and source or test evidence. Label unverified cases and style
+separately. Leave the tree unchanged and revisit affected paths after corrections.
 
 ## Checklist
 
