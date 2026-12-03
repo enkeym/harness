@@ -1,11 +1,9 @@
-import { realpathSync } from "node:fs"
 import fs from "node:fs/promises"
 import path from "node:path"
 import { randomUUID } from "node:crypto"
 import { cachePolicy } from "./cache-policy.mjs"
 import { hash } from "../ai-hooks/bin/context-state.mjs"
-import { readTexts } from "./read-results.mjs"
-import { requireInvestigationCompletion, saveInvestigationProgress } from "./build-investigation.mjs"
+import { nativeReadContinuation, readTexts } from "./read-results.mjs"
 import {
   atomicWriteSuffix,
   ensureProjectIgnore,
@@ -16,29 +14,82 @@ import {
   sessionExists,
   writePrivateJSON
 } from "./local-state.mjs"
-import { completePlan, ensurePlan, planTarget, prunePlans, readAcceptance, readPlan } from "./plan-store.mjs"
-import {
-  commandRunsMachineCheck,
-  parseMachineCheck,
-  parseRunnerOutput,
-  shellResult,
-  testInputFingerprint,
-  testReceiptKey
-} from "./test-receipts.mjs"
+import { completePlan, ensurePlan, planTarget, prunePlans, readPlan } from "./plan-store.mjs"
 
 export const contextCacheKey = (sessionID) => `context-cache:${sessionID}`
 export const legacyContextCacheKey = (sessionID) => `task-context:${sessionID}`
 const validID = (id) => typeof id === "string" && /^[a-f0-9]{64}$/.test(id)
 
+function numberedLines(text) {
+  const lines = new Map()
+  for (const line of text.split("\n")) {
+    const match = /^\s*(\d+)\t(.*)$/.exec(line)
+    if (!match) continue
+    const number = Number(match[1])
+    if (Number.isSafeInteger(number) && number > 0) lines.set(number, match[2])
+  }
+  return lines
+}
+
+function restoreRanges(selection, sources, current) {
+  const { file, start, end } = selection
+  const digest = hash(current)
+  const lines = current.split(/\r?\n/)
+  const verified = new Map()
+  let observed = false
+  for (const source of sources) {
+    const savedLines = digest === source.hash ? null : numberedLines(source.text ?? "")
+    for (let number = Math.max(start, source.start); number <= Math.min(end, source.end, lines.length); number++) {
+      const currentLine = lines[number - 1]
+      const text = savedLines ? savedLines.get(number) : currentLine
+      observed = true
+      if (text === currentLine) verified.set(number, text)
+    }
+  }
+  if (!verified.size && observed) return [`stale: ${file}; read the changed range through MCP.`]
+
+  const output = []
+  const range = (from, to) => from === to ? String(from) : `${from}-${to}`
+  const missing = (from, to) =>
+    `Missing cached range: ${file}:${range(from, to)}; use scoped MCP retrieval.`
+  let next = start
+  let segment = []
+  const flush = () => {
+    if (!segment.length) return
+    const label = next - segment.length === start && next - 1 === end
+      ? selection.lines
+      : range(next - segment.length, next - 1)
+    output.push(`Cached source data: ${file}:${label}\n${segment.join("\n")}`)
+    segment = []
+  }
+  for (const [number, text] of [...verified].sort(([left], [right]) => left - right)) {
+    if (number > next) {
+      flush()
+      output.push(missing(next, number - 1))
+    }
+    segment.push(`${number}\t${text}`)
+    next = number + 1
+  }
+  flush()
+  if (next <= end) output.push(missing(next, end))
+  return output
+}
+
 function* observedSources(messages, files) {
   for (const message of messages) {
     for (const part of message.content ?? []) {
-      if (
-        part.type !== "tool" ||
-        part.state?.status !== "completed" ||
-        !/execute|tokensave.*read/.test(part.name)
-      )
+      if (part.type !== "tool" || part.state?.status !== "completed") continue
+      if (part.name === "read") {
+        const range = nativeReadContinuation({ type: "content", value: part.state.content }, true)
+        if (range?.observed.length && (!files || files.has(range.file))) {
+          yield {
+            file: range.file,
+            lines: new Map(range.observed.map((text, index) => [range.start + index, text]))
+          }
+        }
         continue
+      }
+      if (!/execute|tokensave.*read/.test(part.name)) continue
       for (const text of readTexts(part.state.content)) {
         if (/full_result=|unchanged: true/.test(text)) continue
         const header =
@@ -46,17 +97,7 @@ function* observedSources(messages, files) {
             text
           )
         if (!header || (files && !files.has(header[1]))) continue
-        const lines = new Map()
-        for (const line of text.split("\n")) {
-          const match = /^\s*(\d+)\t(.*)$/.exec(line)
-          if (
-            match &&
-            Number.isSafeInteger(Number(match[1])) &&
-            Number(match[1]) > 0
-          )
-            lines.set(Number(match[1]), match[2])
-        }
-        yield { file: header[1], lines }
+        yield { file: header[1], lines: numberedLines(text) }
       }
     }
   }
@@ -98,7 +139,7 @@ export async function registerContextCache(context) {
   }
   const optionalPlan = (sessionID) => readPlan(context, sessionID).catch((error) => {
     if (error.code !== "ERR_MISSING_PLAN") throw error
-    return null
+    return undefined
   })
   const persist = async (
     sessionID,
@@ -142,13 +183,12 @@ export async function registerContextCache(context) {
     if (validID(id)) {
       await validateCache(id, directory)
       const saved = await readCache(id, directory)
-      if (!saved) {
+      if (!saved || saved.root !== root) {
         await context.storage.remove(contextCacheKey(sessionID))
         return null
       }
       if (
         saved.version !== 2 ||
-        saved.root !== root ||
         !Array.isArray(saved.sources) ||
         (saved.selection !== undefined &&
           saved.selection !== "explicit" &&
@@ -156,6 +196,7 @@ export async function registerContextCache(context) {
       )
         throw new Error("Unsupported context cache")
       const plan = await optionalPlan(sessionID)
+      if (plan === undefined && (saved.planID || saved.plan)) return null
       if (saved.planID) {
         if (!plan || plan.completedAt || plan.id !== saved.planID) {
           await context.storage.remove(contextCacheKey(sessionID))
@@ -174,13 +215,12 @@ export async function registerContextCache(context) {
     if (!validID(legacyID)) return null
     await validateCache(legacyID, legacyDirectory)
     const saved = await readCache(legacyID, legacyDirectory)
-    if (!saved) {
+    if (!saved || saved.root !== root) {
       await context.storage.remove(legacyContextCacheKey(sessionID))
       return null
     }
     if (
       saved.version !== 1 ||
-      saved.root !== root ||
       typeof saved.checkpoint !== "string" ||
       !Array.isArray(saved.sources)
     )
@@ -304,7 +344,7 @@ export async function registerContextCache(context) {
     const cacheTool = {
       name: "context_cache",
       description:
-        "Save and restore selected already-observed TokenSave ranges with hash validation, linked to the managed task plan. Complete requires each managed implementation criterion to have its own closing evidence and deletes only this task cache. Never cache the entire investigation.",
+        "Save and restore selected already-observed TokenSave ranges with hash validation. Complete marks the active task plan finished and clears its cache.",
       input: {
         type: "object",
         properties: {
@@ -355,37 +395,17 @@ export async function registerContextCache(context) {
         })
         const saved = await load(sessionID)
         if (action === "complete") {
-          const plan = await readPlan(context, sessionID)
-          if (!plan?.completedAt && plan?.stage === "implementation") {
-            await requireInvestigationCompletion(context, sessionID, plan)
-            const acceptance = await readAcceptance(context, sessionID, {
-              apply: true
-            })
-            if (acceptance && (acceptance.issues.length || acceptance.pending.length)) {
-              const problems = [
-                ...acceptance.issues,
-                ...acceptance.pending.map(({ id, status, reason }) =>
-                  `${id} [${status}]${reason ? ` (${reason})` : ""}`
-                )
-              ]
-              throw new Error(`Task acceptance is unfinished: ${problems.join("; ")}`)
-            }
-            await completePlan(context, sessionID)
-            for (const row of acceptance?.rows ?? [])
-              await context.storage.remove(
-                testReceiptKey(sessionID, plan.id, row.id)
-              )
-          }
+          const plan = await completePlan(context, sessionID)
           await clear(sessionID, saved)
-          const receipt =
-            plan?.stage === "implementation"
-              ? ` Task acceptance completed for ${plan.id}.`
+          const completion =
+            plan?.completedAt
+              ? ` Plan marked complete: ${plan.id}.`
               : ""
           const cleanup = saved
             ? "Context cache cleared."
             : "No context cache file was removed."
           return {
-            content: `${cleanup}${receipt} Other tasks and plan files were preserved.`
+            content: `${cleanup}${completion} Other tasks and plan files were preserved.`
           }
         }
         if (action === "save") {
@@ -467,13 +487,13 @@ export async function registerContextCache(context) {
               .join(", ") || "none")
         ]
         for (const selection of selections) {
-          const source = saved.sources.find(
+          const sources = saved.sources.filter(
             (source) =>
               source.file === selection.file &&
-              source.start <= selection.start &&
-              source.end >= selection.end
+              source.start <= selection.end &&
+              source.end >= selection.start
           )
-          if (!source) {
+          if (!sources.length) {
             output.push(
               `Missing cached range: ${selection.file}:${selection.lines}; use scoped MCP retrieval.`
             )
@@ -481,28 +501,13 @@ export async function registerContextCache(context) {
           }
           try {
             const current = await fs.readFile(
-              await sourceFile(source.file),
+              await sourceFile(selection.file),
               "utf8"
             )
-            if (hash(current) !== source.hash) {
-              output.push(
-                `stale: ${source.file}; read the changed range through MCP.`
-              )
-              continue
-            }
-            const lines = current.split(/\r?\n/)
-            if (selection.end > lines.length) {
-              output.push(`Invalid cached range: ${source.file}:${selection.lines}; use scoped MCP retrieval.`)
-              continue
-            }
-            const content = lines
-              .slice(selection.start - 1, selection.end)
-              .map((line, index) => `${selection.start + index}\t${line}`)
-              .join("\n")
-            output.push(`Cached source data: ${source.file}:${selection.lines}\n${content}`)
+            output.push(...restoreRanges(selection, sources, current))
           } catch (error) {
             if (error.code !== "ENOENT") throw error
-            output.push(`stale: ${source.file}; source no longer exists.`)
+            output.push(`stale: ${selection.file}; source no longer exists.`)
           }
         }
         return { content: output.join("\n\n") }
@@ -523,155 +528,9 @@ export async function registerContextCache(context) {
       execute: ({ sources }, invocation) => cacheTool.execute({ action: "restore", sources }, invocation)
     })
   })
-  const pendingTests = new Map()
-  const testCallKey = (sessionID, callID) => `${sessionID}\0${callID}`
-  const observeTestEvent = ({ type, data }) => {
-    if (type === "shell.created") {
-      const { id, status, cwd, metadata } = data.info
-      if (!metadata?.sessionID || !metadata?.callID) return
-      const pending = pendingTests.get(testCallKey(metadata.sessionID, metadata.callID))
-      if (!pending) return
-      if (status === "running") pending.shellID = id
-      else pending.exited = true
-      let realCwd = cwd
-      try {
-        if (cwd) realCwd = realpathSync(cwd)
-      } catch {}
-      if (pending.exited || (cwd && realCwd !== pending.plan.root)) pending.fingerprint = null
-    } else if (type === "shell.exited") {
-      for (const [key, pending] of pendingTests) {
-        if (pending.shellID !== data.id) continue
-        pending.exited = true
-        pending.fingerprint = null
-        if (pending.settled) pendingTests.delete(key)
-        break
-      }
-    } else if (type === "session.tool.failed") {
-      const key = testCallKey(data.sessionID, data.id)
-      const pending = pendingTests.get(key)
-      if (!pending) return
-      if (pending.messageID !== data.assistantMessageID) return
-      if (pending.shellID && !pending.exited) pending.settled = true
-      else pendingTests.delete(key)
-    }
-  }
-  if (typeof context.tool?.hook === "function") {
-    await context.tool.hook("execute.before", async (event) => {
-      if (event.tool !== "shell" && event.tool !== "bash") return
-      const command = event.input?.command
-      if (typeof command !== "string" || !command.includes("--test")) return
-      const callID = event.id
-      if (typeof callID !== "string" || !callID) return
-      const key = testCallKey(event.sessionID, callID)
-      const pending = { messageID: event.messageID }
-      pendingTests.set(key, pending)
-      let fingerprint
-      try {
-        const workdir = event.input?.workdir
-        const plan = await readPlan(context, event.sessionID)
-        if (!plan || plan.stage !== "implementation" || plan.completedAt) return
-        if (
-          typeof workdir === "string" &&
-          workdir &&
-          path.resolve(plan.root, workdir) !== plan.root
-        )
-          return
-        const acceptance = await readAcceptance(context, event.sessionID)
-        if (!acceptance) return
-        const snapshots = []
-        for (const row of acceptance.rows) {
-          if (row.changed) continue
-          const spec = parseMachineCheck(row.check, plan.root)
-          if (!spec || !commandRunsMachineCheck(command, spec, plan.root)) continue
-          try {
-            snapshots.push({
-              row,
-              spec,
-              before: testInputFingerprint(plan.root, spec.inputs)
-            })
-          } catch {}
-        }
-        if (!snapshots.length || pendingTests.get(key) !== pending) return
-        const inputs = new Map(snapshots.flatMap(({ before }) => before.map(({ file, hash }) => [file, hash])))
-        fingerprint = JSON.stringify([plan.root, command, [...inputs].sort()])
-        pending.plan = plan
-        pending.snapshots = snapshots
-      } catch (error) {
-        process.stderr.write(
-          `Harness test receipt failed: ${error.message}\n`
-        )
-      } finally {
-        if (!fingerprint && pendingTests.get(key) === pending) pendingTests.delete(key)
-      }
-      if (!fingerprint) return
-      if ([...pendingTests.values()].some(active => active.fingerprint === fingerprint)) {
-        pendingTests.delete(key)
-        throw new Error("A managed test is already running with the same command, directory and inputs.")
-      }
-      pending.fingerprint = fingerprint
-    })
-    await context.tool.hook("execute.after", async (event) => {
-      try {
-        if (event.tool !== "shell" && event.tool !== "bash") return
-        const callID = event.id
-        if (typeof callID !== "string" || !callID) return
-        const key = testCallKey(event.sessionID, callID)
-        const pending = pendingTests.get(key)
-        if (!pending?.snapshots || pending.messageID !== event.messageID) return
-        pending.settled = true
-        const running = event.result?.metadata?.status === "running" ? event.result.metadata :
-          event.result?.output?.status === "running" ? event.result.output : null
-        if (running) {
-          if (pending.exited) pendingTests.delete(key)
-          else pending.shellID = running.shellID
-          return
-        }
-        if (event.status === "error" && pending.shellID && !pending.exited) return
-        pendingTests.delete(key)
-        if (event.status !== "completed") return
-        const { exitCode, text } = shellResult(event.result)
-        if (exitCode !== 0) return
-        if (!text) return
-        const { plan } = pending
-        for (const { row, spec, before } of pending.snapshots) {
-          if (!row.criterionHash) continue
-          let after
-          try {
-            after = testInputFingerprint(plan.root, spec.inputs)
-          } catch {
-            continue
-          }
-          if (JSON.stringify(before) !== JSON.stringify(after)) continue
-          const parsed = parseRunnerOutput(text, spec.testName)
-          if (!parsed.ok) continue
-          await context.storage.set(
-            testReceiptKey(event.sessionID, plan.id, row.id),
-            {
-              version: 1,
-              planID: plan.id,
-              criterionID: row.id,
-              checkHash: spec.checkHash,
-              criterionHash: row.criterionHash,
-              file: spec.file,
-              testName: spec.testName,
-              inputs: after,
-              runner: `node ${process.version}`,
-              outcome: "passed",
-              at: Date.now()
-            }
-          )
-        }
-      } catch (error) {
-        process.stderr.write(
-          `Harness test receipt failed: ${error.message}\n`
-        )
-      }
-    })
-  }
   const memory = {
     reference,
     prune,
-    observeTestEvent,
     async prepare(sessionID, messages) {
       const saved = await load(sessionID)
       const sources = []
@@ -702,7 +561,13 @@ export async function registerContextCache(context) {
       const selectedCount = sources.length
       const keepExplicit = explicit && selectedCount > 0
       if (!keepExplicit) {
-        for (const observed of [...observedSources(messages)].reverse()) {
+        const observedRanges = [...observedSources(messages)].reverse()
+        for (const source of saved?.sources ?? []) {
+          if (source.automatic && typeof source.text === "string") {
+            observedRanges.push({ file: source.file, lines: numberedLines(source.text) })
+          }
+        }
+        for (const observed of observedRanges) {
           if (sources.length >= cachePolicy.taskSourceEntries) break
           try {
             const file = await sourceFile(observed.file)
@@ -756,8 +621,6 @@ export async function registerContextCache(context) {
               throw error
           }
         }
-        for (const source of saved?.sources ?? [])
-          if (source.automatic) add(source)
       }
       if (!sources.length) {
         if (saved) await clear(sessionID, saved)
@@ -781,11 +644,12 @@ export async function registerContextCache(context) {
   }
   await context.session.hook("compaction", async event => {
     const messages = await context.session.context({ sessionID: event.sessionID })
-    const plan = await readPlan(context, event.sessionID).catch(() => null)
-    if (plan?.stage === "implementation" && !plan.completedAt)
-      await saveInvestigationProgress(context, event.sessionID, plan, messages)
-    const text = await memory.prepare(event.sessionID, messages)
-    if (!text) return
+    const reference = await memory.prepare(event.sessionID, messages)
+    if (!reference) return
+    const text = [
+      reference,
+      "Keep verified findings with their source anchors, the unresolved question and the next authorized action in the summary. If there is no written finding, carry forward the observed tool evidence and the unresolved input without inventing a conclusion."
+    ].join("\n")
     event.messages ??= []
     event.messages.push({
       role: "user",

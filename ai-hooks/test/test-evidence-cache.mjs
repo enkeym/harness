@@ -5,8 +5,7 @@ import path from "node:path"
 import { execFileSync } from "node:child_process"
 import { test } from "node:test"
 import { contextCacheKey, registerContextCache } from "../../opencode/evidence-cache.mjs"
-import { adoptPlan, createPlan, planIndexKey, planKey, replaceSection } from "../../opencode/plan-store.mjs"
-import { testReceiptKey } from "../../opencode/test-receipts.mjs"
+import { adoptPlan, createPlan, planIndexKey, planKey } from "../../opencode/plan-store.mjs"
 import { observationAPI } from "../../opencode/observations.mjs"
 import { cachePolicy } from "../../opencode/cache-policy.mjs"
 import { writePrivateText } from "../../opencode/local-state.mjs"
@@ -123,13 +122,19 @@ test("context cache written after a move references the plan by an absolute path
   const moved = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "harness-evidence-moved-")))
   t.after(() => fs.rmSync(moved, { recursive: true, force: true }))
   fs.writeFileSync(path.join(moved, "source.mjs"), "first\nsecond\nthird\n")
+  fs.mkdirSync(path.join(moved, ".opencode"))
+  fs.renameSync(original, path.join(moved, ".opencode/context-cache"))
   f.context.location.directory = moved
   await registerContextCache(f.context)
 
+  const restored = await f.run({ action: "restore", sources: [{ file: "source.mjs", lines: "2-3" }] })
+  assert.match(restored.content, /No saved context cache/)
+  assert.equal(f.stored.has(contextCacheKey("source")), false)
+
   await f.save()
 
-  const directory = path.join(moved, ".opencode/context-cache")
-  const saved = JSON.parse(fs.readFileSync(path.join(directory, fs.readdirSync(directory)[0]), "utf8"))
+  const cacheID = f.stored.get(contextCacheKey("source"))
+  const saved = JSON.parse(fs.readFileSync(path.join(moved, ".opencode/context-cache", `${cacheID}.json`), "utf8"))
   assert.equal(saved.root, moved)
   assert.equal(saved.plan, plan.file)
 })
@@ -262,15 +267,15 @@ test("context cache keeps conversation text out of evidence and references", asy
   assert.match(restored.content, /No saved context cache/)
 })
 
-test("context cache rejects changed files and never fabricates unobserved ranges", async t => {
+test("context cache restores unchanged ranges and never fabricates unobserved ranges", async t => {
   const f = await fixture(t)
   await f.save()
   fs.writeFileSync(path.join(f.directory, "source.mjs"), "changed\nsecond\nthird\n")
 
   const restored = await f.run({ action: "restore", sources: [{ file: "source.mjs", lines: "2-3" }] })
 
-  assert.match(restored.content, /stale/)
-  assert.doesNotMatch(restored.content, /2\tsecond/)
+  assert.match(restored.content, /2\tsecond\n3\tthird/)
+  assert.doesNotMatch(restored.content, /1\tchanged/)
   await assert.rejects(f.run({ action: "save", sources: [{ file: "source.mjs", lines: "1-3" }] }), /observed/)
 })
 
@@ -285,7 +290,6 @@ test("context cache completes through the native storage removal API and can be 
     },
     remove: async key => stored.delete(key)
   }
-  await f.save()
   await f.run(
     { action: "save", sources: [{ file: "source.mjs", lines: "2" }] },
     "other"
@@ -294,22 +298,27 @@ test("context cache completes through the native storage removal API and can be 
   fs.mkdirSync(plans, { recursive: true })
   fs.writeFileSync(
     path.join(plans, "user-plan.md"),
-    "## Checkpoint\n\n- Keep the user plan\n\n## Acceptance criteria\n\n" +
-      '- A1 [closed] Keep the user plan | check: test node --test ai-hooks/test/test-evidence-cache.mjs -t "context cache completes" | test: node --test ai-hooks/test/test-evidence-cache.mjs -t "context cache completes" => 1 passed\n'
+    "## Checkpoint\n\n- Keep the user plan\n"
   )
-  await adoptPlan(f.context, {
+  const plan = await adoptPlan(f.context, {
     sessionID: "source",
     directory: f.directory,
     file: ".opencode/plans/user-plan.md",
     stage: "implementation"
   })
+  await f.save()
+  const content = fs.readFileSync(plan.file, "utf8")
+  fs.unlinkSync(plan.file)
+  await assert.rejects(f.run({ action: "complete" }), /plan file is missing/i)
+  fs.writeFileSync(plan.file, content)
 
   const first = await f.run({ action: "complete" })
   const second = await f.run({ action: "complete" })
 
-  assert.match(first.content, /Task acceptance completed for/)
+  assert.match(first.content, /Plan marked complete:/)
+  assert.match(first.content, /Context cache cleared/)
   assert.match(second.content, /No context cache file was removed/)
-  assert.match(second.content, /Task acceptance completed for/)
+  assert.match(second.content, /Plan marked complete:/)
   assert.equal(stored.has(contextCacheKey("source")), false)
   assert.match((await f.run({ action: "restore" })).content, /No saved/)
   assert.match(
@@ -391,10 +400,10 @@ test("an explicit scope change replaces finished evidence with the active range"
   )
   assert.deepEqual(afterEdit.sources.map(source => source.file), ["active.mjs"])
   assert.doesNotMatch(afterEdit.sources[0].text, /open one changed/)
-  assert.match(
-    (await f.run({ action: "restore", sources: [{ file: "active.mjs", lines: "1-2" }] })).content,
-    /stale: active\.mjs/
-  )
+  const restored = await f.run({ action: "restore", sources: [{ file: "active.mjs", lines: "1-2" }] })
+  assert.match(restored.content, /Missing cached range: active\.mjs:1;/)
+  assert.match(restored.content, /Cached source data: active\.mjs:2\n2\topen two/)
+  assert.doesNotMatch(restored.content, /1\topen one/)
   assert.match(
     (await f.run({ action: "restore", sources: [{ file: "finished.mjs", lines: "1-2" }] })).content,
     /Missing cached range/
@@ -517,6 +526,16 @@ test("automatic preparation bounds recent evidence and refreshes automatic range
   const refreshed = JSON.parse(fs.readFileSync(path.join(directory, fs.readdirSync(directory)[0]), "utf8"))
   assert.equal(refreshed.sources[0].file, "source.mjs")
   assert.match((await f.run({ action: "restore", sources: [{ file: "source.mjs", lines: "2" }] })).content, /2\tsecond/)
+
+  fs.writeFileSync(path.join(f.directory, "source.mjs"), "changed elsewhere\nsecond\nthird\n")
+  const restored = await f.run({ action: "restore", sources: [{ file: "source.mjs", lines: "2" }] })
+  assert.match(restored.content, /Cached source data: source\.mjs:2\n2\tsecond/)
+  fs.writeFileSync(path.join(f.directory, "source-9.mjs"), "changed inside the retained range\n")
+  const carried = await f.memory.prepare("source", [])
+  assert.match(carried, /source\.mjs:2-2/)
+  assert.doesNotMatch(carried, /source-9\.mjs/)
+  assert.match((await f.run({ action: "restore", sources: [{ file: "source.mjs", lines: "2" }] })).content, /2\tsecond/)
+
   await f.run({ action: "complete" })
   assert.equal(fs.readdirSync(directory).length, 0)
 })
@@ -687,7 +706,11 @@ test("compaction rebuilds truncated evidence without restoring a missing plan", 
   const compaction = { sessionID: "source", system: [] }
   await f.hooks.get("compaction")(compaction)
 
-  assert.match(compaction.messages[0].content[0].text, /Cached ranges: source\.mjs:1-3/)
+  const reference = compaction.messages?.[0].content[0].text ?? ""
+  assert.match(reference, /Cached ranges: source\.mjs:1-3/)
+  assert.doesNotMatch(reference, /Task plan:/)
+  const restored = await f.run({ action: "restore", sources: [{ file: "source.mjs", lines: "1-3" }] })
+  assert.match(restored.content, /1\tfirst\n2\tsecond\n3\tthird/)
   assert.equal(fs.existsSync(file), false)
   f.context.storage.scan = f.scan
   await f.memory.prune(true)
@@ -772,11 +795,6 @@ test("a completed managed plan expires even when its session remains open", asyn
     objective: "Finish the active task",
     stage: "implementation"
   })
-  fs.writeFileSync(plan.file, replaceSection(
-    fs.readFileSync(plan.file, "utf8"),
-    "## Acceptance criteria",
-    "- A1 [closed] Source fixture exists | check: source source.mjs:1 | source: source.mjs:1 => first line"
-  ))
   await f.save()
   const directory = path.join(f.directory, ".opencode/context-cache")
   const file = path.join(directory, `${f.stored.get(contextCacheKey("source"))}.json`)
@@ -790,7 +808,7 @@ test("a completed managed plan expires even when its session remains open", asyn
 
   assert.equal(fs.existsSync(plan.file), false)
   assert.equal(f.stored.has(planIndexKey(plan.id)), false)
-  assert.match((await f.run({ action: "complete" })).content, /Task acceptance completed for/)
+  assert.match((await f.run({ action: "complete" })).content, /Plan marked complete:/)
 })
 
 test("pruning one project does not invalidate the evidence binding of another", async t => {
@@ -1091,6 +1109,14 @@ test("A11 explicit evidence wins while a needed automatic range survives unrelat
   const kept = await automatic.run({ action: "restore", sources: [{ file: "source.mjs", lines: "1-2" }] })
   assert.match(kept.content, /1\tfirst\n2\tsecond/)
   assert.match((await automatic.run({ action: "restore" })).content, /source\.mjs:1-3/)
+
+  fs.writeFileSync(path.join(automatic.directory, "source.mjs"), "first\nCHANGED\nthird\n")
+  await automatic.memory.prepare("source", [])
+  const partial = await automatic.run({ action: "restore", sources: [{ file: "source.mjs", lines: "1-3" }] })
+  assert.match(partial.content, /Cached source data: source\.mjs:1\n1\tfirst/)
+  assert.match(partial.content, /Missing cached range: source\.mjs:2;/)
+  assert.match(partial.content, /Cached source data: source\.mjs:3\n3\tthird/)
+  assert.doesNotMatch(partial.content, /2\t(second|CHANGED)/)
 })
 
 test("A12 complete, prune, expiry and legacy migration stay scoped to their own task", async t => {
@@ -1101,11 +1127,6 @@ test("A12 complete, prune, expiry and legacy migration stay scoped to their own 
     objective: "Unfinished source task",
     stage: "implementation"
   })
-  fs.writeFileSync(plan.file, replaceSection(
-    fs.readFileSync(plan.file, "utf8"),
-    "## Acceptance criteria",
-    "- A12 [not checked] Finish the task | check: source source.mjs:1"
-  ))
   const other = await createPlan(f.context, {
     sessionID: "other",
     directory: f.directory,
@@ -1116,15 +1137,11 @@ test("A12 complete, prune, expiry and legacy migration stay scoped to their own 
   await f.run({ action: "save", sources: [{ file: "source.mjs", lines: "1" }] }, "other")
   const sourceID = f.stored.get(contextCacheKey("source"))
   const otherID = f.stored.get(contextCacheKey("other"))
-  const receipt = testReceiptKey("source", plan.id, "A12")
-  f.stored.set(receipt, { outcome: "passed" })
-
-  await assert.rejects(f.run({ action: "complete" }), /unfinished/)
-  assert.ok(fs.existsSync(path.join(f.directory, ".opencode/context-cache", `${sourceID}.json`)))
+  await f.run({ action: "complete" })
+  assert.equal(fs.existsSync(path.join(f.directory, ".opencode/context-cache", `${sourceID}.json`)), false)
   assert.ok(fs.existsSync(path.join(f.directory, ".opencode/context-cache", `${otherID}.json`)))
   assert.ok(fs.existsSync(plan.file))
   assert.ok(fs.existsSync(other.file))
-  assert.equal(f.stored.has(receipt), true)
 
   const staleID = "e".repeat(64)
   const cacheDirectory = path.join(f.directory, ".opencode/context-cache")
@@ -1150,9 +1167,9 @@ test("A12 complete, prune, expiry and legacy migration stay scoped to their own 
 
   assert.equal(fs.existsSync(staleFile), false)
   assert.equal(f.stored.has(contextCacheKey("stale")), false)
-  assert.equal(fs.existsSync(path.join(cacheDirectory, `${sourceID}.json`)), true)
+  assert.equal(fs.existsSync(path.join(cacheDirectory, `${sourceID}.json`)), false)
   assert.equal(fs.existsSync(path.join(cacheDirectory, `${otherID}.json`)), true)
-  assert.equal(f.stored.has(contextCacheKey("source")), true)
+  assert.equal(f.stored.has(contextCacheKey("source")), false)
   assert.equal(f.stored.has(contextCacheKey("other")), true)
 
   const legacy = await fixture(t)

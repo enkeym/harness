@@ -1,11 +1,15 @@
+import { constants } from "node:fs"
+import fs from "node:fs/promises"
+import path from "node:path"
+import { createInterface } from "node:readline"
 import { contextPolicy } from "../ai-hooks/bin/context-policy.mjs"
+import { isBuildEdit } from "./build-investigation.mjs"
+import { deduplicateContext } from "./context-cache.mjs"
 import { boundToolResult } from "./output-bounds.mjs"
 import { sanitizeMessageTexts } from "./dsml.mjs"
-import { readAcceptance } from "./plan-store.mjs"
+import { inside } from "./local-state.mjs"
+import { isUnchangedRead, nativeReadContinuation, readTexts, repeatNoticePrefix, tokenSaveReadRange } from "./read-results.mjs"
 
-const policy = contextPolicy.opencode
-const readTools = new Set(["read", "grep", "glob", "skill", "execute", "shell"])
-const editTools = new Set(["edit", "write", "apply_patch", "patch"])
 const repeatTools = new Set([
   "read",
   "grep",
@@ -16,46 +20,10 @@ const repeatTools = new Set([
   "webfetch",
   "websearch"
 ])
-const softNotice = (reads, implementation) =>
-  implementation
-    ? `Harness progress guard: ${reads} read calls since the last file change. Stop gathering. Make the first edit named in the plan, or report a concrete blocker.`
-    : `Harness progress guard: ${reads} read calls without a file change in this session. Stop gathering and reuse confirmed results. For an analysis-only task answer with the verified result or a concrete blocker; move to an edit only when the plan authorizes implementation.`
-const hardNotice = (implementation) =>
-  implementation
-    ? "Harness progress guard: the read budget is exhausted. Do not start another read or shell command. Make the edit named in the plan now, or answer with the verified result or the exact blocker. Any read after this point is a repeated operation the user pays for."
-    : "Harness progress guard: the read budget is exhausted without a file change in this session. Do not start another read or shell command for new material; reuse confirmed results and answer with the verified result or the exact blocker. Any further read is a repeated operation the user pays for."
-const stopNotice = (implementation) =>
-  implementation
-    ? "Harness progress guard: the read checkpoint is reached without a file change. Name the current result, the exact remaining check and the gap; tools stay available, but do not repeat a lookup."
-    : "Harness progress guard: the read checkpoint is reached without a file change. Verification tools stay available, but do not gather new material: answer with the verified result, or name the exact blocker and the next step."
-
-const verificationRun =
-  /(?:^|[\s;&|(`])(?:npm (?:run )?(?:test|check)|pnpm (?:run )?(?:test|check)|yarn (?:test|check)|node --test|pytest|cargo test|go test|make (?:test|check)|install\.sh --check)\b/
-const gathersSources =
-  /tokensave_read|tokensave_search|rag_search|harness_read_result|\bread\s*\(|\bgrep\s*\(|\bglob\s*\(/
-const planningCall = /\btools\.brief_transition\b/
-const discoveryCall = /\bsearch\s*\(\s*\{/
-
-const editSucceeded = (event, code) =>
-  event.status === "completed" &&
-  !event.error &&
-  (editTools.has(event.tool) ||
-    (event.tool === "execute" && code.includes("tokensave_multi_str_replace")))
-
-const verificationCall = (tool, input) => {
-  const text =
-    tool === "shell"
-      ? typeof input?.command === "string"
-        ? input.command
-        : ""
-      : tool === "execute" && typeof input?.code === "string"
-        ? input.code
-        : ""
-  if (!text) return false
-  if (planningCall.test(text)) return true
-  if (gathersSources.test(text)) return false
-  return verificationRun.test(text) || discoveryCall.test(text)
-}
+const isEdit = (tool, input) =>
+  isBuildEdit(tool) ||
+  (tool === "execute" && typeof input?.code === "string" &&
+    input.code.includes("tokensave_multi_str_replace"))
 
 const stableKey = (value) => {
   if (Array.isArray(value)) return `[${value.map(stableKey).join(",")}]`
@@ -81,6 +49,171 @@ const appendNotice = (event, text) => {
   else result.content = [{ type: "text", text }]
 }
 
+const researchTools = new Set(["read", "grep", "glob", "ragsave_rag_search"])
+const tokenSaveResearch = /^tokensave_tokensave_(?:read|search|context|body|callers|callees|files|impact)$/
+const isResearchResult = (part) => {
+  if (part.type !== "tool-result" || part.providerExecuted || !part.id)
+    return false
+  const { type, value } = part.result ?? {}
+  const hasText = type === "text"
+    ? typeof value === "string" && Boolean(value.trim())
+    : type === "content" && Array.isArray(value) &&
+      value.some((entry) => entry.type === "text" &&
+        typeof entry.text === "string" && entry.text.trim())
+  if (!hasText) return false
+  if (part.name === "tokensave_tokensave_read" && isUnchangedRead(part.result)) return false
+  if (part.name === "execute") return readTexts(value).length > 0 || Boolean(tokenSaveReadRange(part.result))
+  return researchTools.has(part.name) || tokenSaveResearch.test(part.name)
+}
+
+const isResearchAction = (part) =>
+  part.type === "tool-call" &&
+  (isEdit(part.name, part.input) || part.name === "shell" || part.name === "bash")
+
+function researchRange(part, includeComplete) {
+  if (part.name === "read") return nativeReadContinuation(part.result, includeComplete)
+  if (part.name === "execute" || part.name === "tokensave_tokensave_read")
+    return tokenSaveReadRange(part.result)
+  return null
+}
+
+async function sourcePath(root, name) {
+  if (!root) return null
+  try {
+    const resolved = path.resolve(root, name)
+    if (!inside(root, resolved)) return null
+    const file = await fs.realpath(resolved)
+    return inside(root, file) ? file : null
+  } catch {
+    return null
+  }
+}
+
+async function stillMatchesSource(file, range) {
+  try {
+    const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    try {
+      if (!(await handle.stat()).isFile()) return null
+      const stream = handle.createReadStream({ autoClose: false })
+      const lines = createInterface({ input: stream, crlfDelay: Infinity })
+      try {
+        let line = 0
+        for await (const text of lines) {
+          line++
+          if (line < range.start) continue
+          if (range.observed[line - range.start] !== text) return false
+          if (line === range.end) return true
+        }
+      } finally {
+        lines.close()
+        stream.destroy()
+      }
+    } finally {
+      await handle.close()
+    }
+  } catch {
+    return null
+  }
+  return false
+}
+
+async function extendCoverage(root, file, range, earlierReads) {
+  const { next } = range
+  if (!next) return []
+  const candidates = earlierReads.flatMap((read) => {
+    const earlier = researchRange(read, true)
+    return earlier?.observed.length && earlier.end >= next ? [{ read, range: earlier }] : []
+  })
+  candidates.sort((left, right) => left.range.start - right.range.start || right.range.end - left.range.end)
+  if (!candidates.length || candidates[0].range.start >= next) return []
+
+  const extensions = []
+  let frontier = range
+  for (const candidate of candidates) {
+    const earlier = candidate.range
+    if (earlier.start > frontier.end) break
+    if (earlier.end <= frontier.end ||
+        earlier.observed[frontier.end - earlier.start] !== frontier.observed.at(-1))
+      continue
+    if (await sourcePath(root, earlier.file) !== file || !await stillMatchesSource(file, earlier)) continue
+    extensions.push(candidate)
+    frontier = earlier
+  }
+  return extensions
+}
+
+async function researchActionPrompt(event, messages, retainedCalls, directory) {
+  if (!Array.isArray(event.system) || messages?.at(-1)?.role !== "tool") return
+
+  const threshold = contextPolicy.opencode.researchActionAfter
+  let latestBatch = true
+  let previousReads = 0
+  const latestReads = []
+  const earlierReads = []
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const { role, content } = messages[index]
+    if (role === "user") break
+    if (!Array.isArray(content)) continue
+    if (role === "assistant") {
+      latestBatch = false
+      if (!latestReads.length) return
+      if (content.some(isResearchAction)) break
+    }
+    if (role !== "tool") continue
+    const reads = content.filter(isResearchResult)
+    if (latestBatch) latestReads.unshift(...reads)
+    else {
+      previousReads += reads.length
+      earlierReads.push(...reads)
+    }
+    if (previousReads >= threshold) return
+  }
+  if (!latestReads.length || previousReads + latestReads.length < threshold) return
+
+  let evidence = latestReads.at(-1)
+  let range
+  for (let index = latestReads.length - 1; index >= 0; index--) {
+    const read = latestReads[index]
+    range = researchRange(read)
+    if (range) {
+      evidence = read
+      break
+    }
+  }
+  const action = event.agent === "build"
+    ? "Take the next authorized action for the current Build step."
+    : "Take the next authorized action, or answer if the task is read-only and the evidence suffices."
+  let instruction = `Use the available ${evidence.name} result (tool call ${retainedCalls.get(evidence.id) ?? evidence.id}) and prior findings.`
+  if (range) {
+    const root = directory ? await fs.realpath(directory).catch(() => null) : null
+    const file = await sourcePath(root, range.file)
+    const matches = file && range.observed.length ? await stillMatchesSource(file, range) : null
+    if (matches === false) {
+      instruction = `The result for ${JSON.stringify(range.file)} no longer matches the current file. If it is needed, read the changed source again.`
+    } else if (!file || (matches === null && range.observed.length)) {
+      instruction = `The earlier result for ${JSON.stringify(range.file)} could not be verified against the current file. If it is needed, verify the current source before continuing.`
+    } else {
+      const formatRange = ({ start, end }) => start === end ? `line ${end}` : `lines ${start}–${end}`
+      instruction += range.observed.length
+        ? ` ${JSON.stringify(range.file)} already shows ${formatRange(range)}.`
+        : ` ${JSON.stringify(range.file)} is only partially shown.`
+      const candidates = [...earlierReads, ...latestReads.filter(read => read.id !== evidence.id)]
+      const extensions = matches ? await extendCoverage(root, file, range, candidates) : []
+      for (const { read, range: earlier } of extensions) {
+        instruction += ` The tool call ${retainedCalls.get(read.id) ?? read.id} also shows ${formatRange(earlier)}.`
+      }
+      const next = extensions.length ? extensions.at(-1).range.end + 1 : range.next
+      if (next) instruction += ` If you need its tail, continue at line ${next}.`
+      if (range.hasArtifact)
+        instruction += " The tool result also explains how to continue with harness_read_result if available."
+    }
+  }
+  event.system.push({
+    type: "text",
+    text: `Harness research: ${instruction} ${action} Search again only for a specific missing fact that could change the next action.`
+  })
+}
+
 export async function registerLoopGuard(
   context,
   contextCache,
@@ -91,12 +224,8 @@ export async function registerLoopGuard(
   const state = (sessionID) => {
     if (!sessions.has(sessionID))
       sessions.set(sessionID, {
-        reads: 0,
-        level: 0,
-        edited: false,
         skills: new Set(),
         repeats: new Map(),
-        verification: null,
         resume: false,
         dsmlLoopWarned: false
       })
@@ -107,10 +236,6 @@ export async function registerLoopGuard(
   await context.session.hook("compaction", async (event) => {
     const s = state(sessionOf(event))
     s.resume = true
-    s.reads = 0
-    s.level = 0
-    s.edited = false
-    s.verification = null
     s.repeats.clear()
   })
 
@@ -124,6 +249,10 @@ export async function registerLoopGuard(
           `Harness DSML guard: stripped leaked DSML markup from ${changed} outgoing message part(s).\n`
         )
       }
+      const { messages } = event
+      const retainedCalls = new Map()
+      event.messages = deduplicateContext(messages, retainedCalls)
+      await researchActionPrompt(event, messages, retainedCalls, context.location?.directory)
       if (repeated.length && !s.dsmlLoopWarned) {
         s.dsmlLoopWarned = true
         event.messages.push({
@@ -142,29 +271,33 @@ export async function registerLoopGuard(
       const reference = await contextCache.reference(sessionOf(event))
       event.messages.push({
         role: "user",
-        content: [{ type: "text", text: [
-          "Harness resume after compaction:",
-          reference ||
-            "No cached ranges. Do not rebuild the plan; use the compaction summary and the plan file.",
-          s.skills.size
-            ? `Active skills before compaction: ${[...s.skills].join(", ")}. Reload only a skill whose text is missing from the current context or has changed; a name alone does not prove its text is loaded.`
-            : "",
-          s.edited
-            ? `Resume protocol: make the first source edit within ${policy.resumeEditBudget} tool calls. Do not call tokensave_read with mode="full". Read only named ranges you still need.`
-            : `Resume protocol: continue the next unfinished step of the plan within ${policy.resumeEditBudget} tool calls; for analysis-only work that is the next research or verification step, not an edit the plan does not authorize. Do not call tokensave_read with mode="full". Read only named ranges you still need.`
+        content: [
+          {
+            type: "text",
+            text: [
+              "Harness resume after compaction:",
+              reference ||
+                "No cached ranges. Do not rebuild the plan; use the compaction summary and the plan file.",
+              s.skills.size
+                ? `Active skills before compaction: ${[...s.skills].join(", ")}. Reload only a skill whose text is missing from the current context or has changed; a name alone does not prove its text is loaded.`
+                : "",
+              'Resume protocol: continue the next unfinished step authorized by the plan or user request. Do not call tokensave_read with mode="full". Read only named ranges you still need.'
+            ]
+              .filter(Boolean)
+              .join("\n")
+          }
         ]
-          .filter(Boolean)
-          .join("\n")
-        }]
       })
     }
   })
 
   await context.tool.hook("execute.after", async (event) => {
     if (event.status === "completed")
-      boundToolResult(event, outputDir === undefined ? undefined : { dir: outputDir })
+      boundToolResult(
+        event,
+        outputDir === undefined ? undefined : { dir: outputDir }
+      )
     const s = state(sessionOf(event))
-    const code = typeof event.input?.code === "string" ? event.input.code : ""
     if (
       event.tool === "skill" &&
       event.status === "completed" &&
@@ -182,68 +315,17 @@ export async function registerLoopGuard(
       if (previous && previous !== event.id)
         appendNotice(
           event,
-          `Harness repeat guard: this exact ${event.tool} call already ran as tool call ${previous} since the last file change. Reuse that result instead of repeating it.`
+          `${repeatNoticePrefix}${event.tool} call already ran as tool call ${previous}. Use the current result. Reuse earlier findings only where the evidence still matches.`
         )
       else if (!previous) s.repeats.set(key, event.id ?? key)
     }
-    if (editSucceeded(event, code)) {
-      s.edited = true
-      s.reads = 0
-      s.level = 0
-      s.verification = null
+    if (event.status === "completed" && !event.error && isEdit(event.tool, event.input))
       s.repeats.clear()
-    } else if (
-      readTools.has(event.tool) &&
-      !verificationCall(event.tool, event.input)
-    )
-      s.reads++
-    const level =
-      s.reads >= policy.stopReads
-        ? 3
-        : s.reads >= policy.hardReads
-          ? 2
-          : s.reads >= policy.softReads
-            ? 1
-            : 0
-    if (event.status === "completed" && level > s.level) {
-      s.level = level
-      const acceptance = level >= 2 && event.agent !== "plan"
-        ? await readAcceptance(context, sessionOf(event)).catch(() => null)
-        : null
-      const criterion = acceptance?.pending[0]
-      if (acceptance) {
-        if (level === 3) s.verification = { warned: false }
-        const next = criterion
-          ? `Verify acceptance criterion ${criterion.id} with its specific source and check.`
-          : acceptance.issues.length
-            ? "Resolve the acceptance list issues in the task plan."
-            : "Reconcile the plan and run the completion check."
-        const reserve = level === 3
-          ? ` The next ${policy.verificationReads} reads are a checkpoint, not a tool limit.`
-          : ""
-        appendNotice(event, `Harness progress guard: stop broad exploration. ${next}${reserve}`)
-      } else {
-        appendNotice(event, level === 3 ? stopNotice(s.edited) : level === 2 ? hardNotice(s.edited) : softNotice(s.reads, s.edited))
-      }
-    } else if (event.status === "completed" && s.verification && !s.verification.warned && s.reads >= policy.stopReads + policy.verificationReads) {
-      s.verification.warned = true
-      const acceptance = await readAcceptance(context, sessionOf(event)).catch(() => null)
-      const criterion = acceptance?.pending[0]
-      const next = criterion
-        ? `Continue ${criterion.id} [${criterion.status}] with its exact check, or report the concrete blocker.`
-        : "Follow the remaining acceptance work in the plan or run the completion check."
-      appendNotice(event, `Harness progress guard: verification reserve exhausted; tools remain available. ${next} Reuse earlier results instead of repeating a lookup.`)
-    }
   })
 
   return {
     finishTurn(sessionID) {
-      const s = state(sessionID ?? currentSession)
-      s.reads = 0
-      s.level = 0
-      s.edited = false
-      s.verification = null
-      s.repeats.clear()
+      state(sessionID ?? currentSession).repeats.clear()
     }
   }
 }

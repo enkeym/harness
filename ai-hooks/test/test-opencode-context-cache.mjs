@@ -20,6 +20,15 @@ test("context keeps one complete identical MCP read without mutating stored hist
   assert.deepEqual(messages, before)
 })
 
+test("read reuse ignores changing TokenSave metrics and keeps a resolvable original", () => {
+  const first = `${source}\n\ntokensave_metrics: before=10 after=20 result=15 saved=0`
+  const second = `${source}\n\ntokensave_metrics: before=20 after=20 result=15 saved=0`
+  const projected = deduplicateContext([result(undefined, first), result("first", first), result("second", second)])
+  assert.equal(projected[0].content[0].result.value, first)
+  assert.equal(projected[1].content[0].result.value, first)
+  assert.match(projected[2].content[0].result.value, /retained in tool call first/)
+})
+
 test("JSON MCP reads with native metrics deduplicate only complete identical results", () => {
   const body = Array.from({ length: 60 }, (_, index) => `${index + 1}\tsource evidence`).join("\n")
   const value = { file: "source.mjs", mode: "lines", digest: "a".repeat(64), body }

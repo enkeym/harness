@@ -286,23 +286,33 @@ function gitHeadIdentity(project) {
   }
 }
 
-const indexFiles = new Map()
-const indexKey = (root, database) => `${path.resolve(root)}\0${database}`
-
-function indexFile(root, database) {
-  const key = indexKey(root, database)
-  const cached = indexFiles.get(key)
-  if (cached) return cached
+function indexFingerprint(root, database, branch) {
   for (let dir = path.resolve(root); ; dir = path.dirname(dir)) {
-    const file = path.join(dir, database)
-    if (fs.existsSync(file)) {
-      indexFiles.set(key, file)
-      return file
+    let file = path.join(dir, database)
+    if (branch) {
+      try {
+        const indexDir = path.dirname(file)
+        const meta = JSON.parse(fs.readFileSync(path.join(indexDir, "branch-meta.json"), "utf8"))
+        const name = meta.branches?.[branch]?.db_file
+        if (typeof name === "string" && name && !path.isAbsolute(name)) {
+          const candidate = fs.realpathSync(path.resolve(indexDir, name))
+          const base = fs.realpathSync(indexDir)
+          if (candidate.startsWith(`${base}${path.sep}`)) file = candidate
+        }
+      } catch {}
+    }
+    try {
+      const stat = fs.statSync(file)
+      const wal = fs.statSync(`${file}-wal`, { throwIfNoEntry: false })
+      const identity = info => info && [info.dev, info.ino, info.size, info.mtimeMs, info.ctimeMs]
+      return [file, identity(stat), identity(wal)]
+    } catch (error) {
+      if (error.code !== "ENOENT" && error.code !== "ENOTDIR") return null
     }
     if (dir === path.dirname(dir)) return null
   }
 }
-function readKey(params) {
+function readKey(params, indexState) {
   const project =
     typeof params.graph_root === "string"
       ? params.graph_root
@@ -319,7 +329,8 @@ function readKey(params) {
       args.slice(split + 2),
       params.graph_root,
       params.graph_branch,
-      branch
+      branch,
+      indexState
     ])
   )
 }
@@ -454,23 +465,11 @@ function prepareCall(message) {
   const indexState = safe
     ? [roots].flat().map((root) => {
         if (typeof root !== "string") return null
-        const database = params.name?.startsWith("rag_")
-          ? ".ragsave/rag.db"
-          : ".tokensave/tokensave.db"
-        const file = indexFile(root, database)
-        if (!file) return null
-        try {
-          const stat = fs.statSync(file)
-          let wal
-          try {
-            const info = fs.statSync(`${file}-wal`)
-            wal = [info.ino, info.size, info.mtimeMs]
-          } catch {}
-          return [file, stat.ino, stat.size, stat.mtimeMs, wal]
-        } catch {
-          indexFiles.delete(indexKey(root, database))
-          return null
-        }
+        if (params.name?.startsWith("rag_")) return indexFingerprint(root, ".ragsave/rag.db")
+        const head = gitHeadIdentity(root)
+        const branch = params.arguments?.graph_branch ||
+          (head.startsWith("refs/heads/") ? head.slice("refs/heads/".length) : "")
+        return indexFingerprint(root, ".tokensave/tokensave.db", branch)
       })
     : null
   const key = hash(
@@ -506,7 +505,7 @@ function prepareCall(message) {
   const heldGeneration = currentGeneration()
   const rangeKey =
     policy.digestsEnabled && heldGeneration && params.name === "tokensave_read"
-      ? readKey(params.arguments || {})
+      ? readKey(params.arguments || {}, indexState)
       : null
   const held = rangeKey && reads.get(rangeKey)
   const autoDigest = Boolean(

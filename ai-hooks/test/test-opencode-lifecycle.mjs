@@ -12,7 +12,7 @@ import {
   lifecycleJournalFile
 } from "../../opencode/lifecycle-metrics.mjs"
 import { observationTimeoutMs, observationWaitMs } from "../bin/context-policy.mjs"
-import { createAcceptanceNotifier, handleSuccessfulTurn } from "../../opencode/harness.js"
+import { handleSuccessfulTurn } from "../../opencode/harness.js"
 import { planKey } from "../../opencode/plan-store.mjs"
 import { registerQuestionGuard } from "../../opencode/question-guard.mjs"
 import { registerEmptyResponseGuard } from "../../opencode/empty-response.mjs"
@@ -172,15 +172,13 @@ test("collectObservations counts pages and saved files into stats", async (t) =>
   assert.equal(stats.pages, 2)
 })
 
-function acceptanceFixture(t, first = "First open criterion") {
-  const directory = sandbox(t, "harness-acceptance-")
+function turnFixture(t, first) {
+  const directory = sandbox(t, "harness-turn-")
   fs.mkdirSync(path.join(directory, ".opencode", "plans"), { recursive: true })
   const file = path.join(directory, ".opencode", "plans", "audit-task.md")
   fs.writeFileSync(
     file,
-    "## Checkpoint\n\n- Текущий шаг: 1\n\n## Acceptance criteria\n\n" +
-      `- A1 [not checked] ${first}\n` +
-      "- A2 [not checked] Second open criterion\n"
+    `## Checkpoint\n\n- ${first}\n`
   )
   const stored = new Map([
     [
@@ -226,15 +224,9 @@ function acceptanceFixture(t, first = "First open criterion") {
           : []
     }
   }
-  const notices = []
-  const notify = createAcceptanceNotifier((title, message) =>
-    notices.push({ title, message })
-  )
   return {
     context,
     file,
-    notices,
-    notify,
     stored,
     calls,
     setTurn: value => {
@@ -242,60 +234,6 @@ function acceptanceFixture(t, first = "First open criterion") {
     }
   }
 }
-
-test("a successful turn reports open acceptance once without a receipt or a model call", async t => {
-  const f = acceptanceFixture(t)
-
-  assert.equal(await f.notify(f.context, "ses_open"), true)
-  assert.equal(await f.notify(f.context, "ses_open"), false)
-
-  assert.equal(f.notices.length, 1)
-  assert.match(f.notices[0].title, /Приёмка не завершена/)
-  assert.match(f.notices[0].message, /A1/)
-  assert.match(f.notices[0].message, /unfinished/i)
-  assert.equal(f.stored.get(planKey("ses_open")).completedAt, undefined)
-  assert.equal(f.calls.length, 0)
-  assert.match(fs.readFileSync(f.file, "utf8"), /A1 \[not checked\]/)
-})
-
-test("a successful turn reports acceptance that is closed but not finalized", async t => {
-  const f = acceptanceFixture(t)
-  fs.writeFileSync(
-    f.file,
-    "## Checkpoint\n\n- Текущий шаг: 1\n\n## Acceptance criteria\n\n" +
-      '- A1 [closed] First criterion | check: test node --test ai-hooks/test/test-brief.mjs -t "first" | test: node --test ai-hooks/test/test-brief.mjs -t "first" => 1 passed\n' +
-      '- A2 [closed] Second criterion | check: test node --test ai-hooks/test/test-brief.mjs -t "second" | test: node --test ai-hooks/test/test-brief.mjs -t "second" => 1 passed\n'
-  )
-
-  assert.equal(await f.notify(f.context, "ses_open"), true)
-  assert.equal(await f.notify(f.context, "ses_open"), false)
-
-  assert.equal(f.notices.length, 1)
-  assert.match(f.notices[0].message, /not finalized/i)
-  assert.match(f.notices[0].message, /context_cache/)
-  assert.equal(f.stored.get(planKey("ses_open")).completedAt, undefined)
-  assert.equal(f.calls.length, 0)
-})
-
-test("the successful-turn handler runs guards and one acceptance notice without model work", async t => {
-  const f = acceptanceFixture(t)
-  const order = []
-
-  await handleSuccessfulTurn({
-    context: f.context,
-    sessionID: "ses_open",
-    source: { agent: "build" },
-    questionGuard: { check: async () => order.push("question") },
-    emptyResponseGuard: { check: async () => order.push("empty") },
-    acceptanceNotifier: f.notify,
-    settle: async () => order.push("settle")
-  })
-
-  assert.deepEqual(order, ["question", "empty", "settle"])
-  assert.equal(f.notices.length, 1)
-  assert.equal(f.calls.length, 0)
-  assert.equal(f.stored.get(planKey("ses_open")).completedAt, undefined)
-})
 
 test("a question, an agreed pause and an exact blocker start no model work", async t => {
   for (const [mode, criterion, turn, synthetic] of [
@@ -319,18 +257,16 @@ test("a question, an agreed pause and an exact blocker start no model work", asy
     ]
   ])
     await t.test(mode, async t => {
-      const f = acceptanceFixture(t, criterion)
+      const f = turnFixture(t, criterion)
       f.setTurn(turn)
       const questionGuard = await registerQuestionGuard(f.context)
       const emptyResponseGuard = await registerEmptyResponseGuard(f.context)
 
       await handleSuccessfulTurn({
-        context: f.context,
         sessionID: "ses_open",
         source: { agent: "build" },
         questionGuard,
         emptyResponseGuard,
-        acceptanceNotifier: f.notify,
         settle: async () => {}
       })
 
@@ -345,8 +281,6 @@ test("a question, an agreed pause and an exact blocker start no model work", asy
         f.calls.filter(call => call.method === "synthetic").length,
         synthetic ? 1 : 0
       )
-      assert.equal(f.notices.length, 1)
-      assert.match(f.notices[0].message, /A1/)
       assert.match(fs.readFileSync(f.file, "utf8"), new RegExp(criterion))
       assert.equal(f.stored.get(planKey("ses_open")).completedAt, undefined)
     })

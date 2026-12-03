@@ -4,6 +4,8 @@ import { cachePolicy } from "./cache-policy.mjs"
 import {
   acknowledgeSteering,
   adoptPlan,
+  briefDeliveredKey,
+  briefKey,
   clearHarnessPrompt,
   ensurePlan,
   markHarnessPrompt,
@@ -12,6 +14,7 @@ import {
   steeringKey
 } from "./plan-store.mjs"
 import handoffRpc from "./handoff-rpc.mjs"
+import { currentInstruction } from "./task-checkpoint.mjs"
 import {
   beginCompaction,
   cancelCompactions,
@@ -83,16 +86,17 @@ export async function registerHandoff(context, onTransfer, options = {}) {
       if (isCurrent && !await isCurrent()) return false
       const source = await context.session.get({ sessionID })
       const directory = source.location.directory
-      const brief = await context.storage.get(`brief:${sessionID}`)
+      const brief = await context.storage.get(briefKey(sessionID))
       if (!transfer && brief?.pending) {
         transfer = brief.pending
         isCurrent = async () =>
-          (await context.storage.get(`brief:${sessionID}`))?.pending?.id ===
+          (await context.storage.get(briefKey(sessionID)))?.pending?.id ===
           transfer.id
       }
       const plan = await readPlan(context, sessionID)
       let activePlan = plan?.completedAt ? null : plan
       const closedPlan = Boolean(plan?.completedAt)
+      const stage = activePlan?.stage ?? transfer?.brief?.stage ?? "handoff"
       const request = prompt?.text?.trim() ?? ""
       const explicit = /^[^\s]+\.md$/.test(request) ? request : null
       if (explicit) {
@@ -100,7 +104,7 @@ export async function registerHandoff(context, onTransfer, options = {}) {
           sessionID,
           directory,
           file: explicit,
-          stage: transfer?.brief?.stage ?? "handoff"
+          stage
         })
       }
       if (!activePlan && !closedPlan) {
@@ -119,10 +123,18 @@ export async function registerHandoff(context, onTransfer, options = {}) {
           sessionID,
           directory,
           objective: text,
-          stage: transfer?.brief?.stage ?? "handoff"
+          stage
         })
       }
       const planText = activePlan ? await fs.readFile(activePlan.file, "utf8") : ""
+      const reference = activePlan ? planReference(activePlan, directory) : ""
+      const manualResume = reference && continueAfterCompaction && !transfer
+      const steeringBefore = manualResume
+        ? await context.storage.get(steeringKey(sessionID))
+        : undefined
+      const instructionBefore = manualResume && plan?.id === activePlan.id
+        ? await currentInstruction(context, sessionID, reference)
+        : ""
       const operation = beginCompaction(sessionID, {
         planID: activePlan?.id,
         planPath: activePlan?.file,
@@ -168,23 +180,35 @@ export async function registerHandoff(context, onTransfer, options = {}) {
         return false
       }
       const steering = await context.storage.get(steeringKey(sessionID))
-      const instruction =
+      const savedInstruction =
         steering?.pending &&
         (!steering.planID || steering.planID === activePlan?.id) &&
         typeof steering.text === "string" &&
         steering.text.trim()
           ? steering.text.trim()
           : ""
+      const newSteering = savedInstruction &&
+        (steering.at !== steeringBefore?.at || steering.text !== steeringBefore?.text)
+      const instruction = transfer || newSteering ? savedInstruction : instructionBefore
+      const history = instruction && continueAfterCompaction && activePlan
+        ? await context.session.context?.({ sessionID }).catch(() => undefined)
+        : undefined
+      const recent = history?.findLast((message) =>
+        message.type === "compaction" && message.status === "completed"
+      )?.metadata?.recent
+      const retained = typeof recent === "string" && recent
+        .split(/\n\n(?=\[(?:User|Assistant|Tool)\]: )/)
+        .includes(`[User]: ${instruction}`)
       const continuation = activePlan
         ? [
-            planReference(activePlan, directory),
-            instruction ? `New user instruction: ${instruction}` : ""
+            reference,
+            instruction && !retained ? `New user instruction: ${instruction}` : ""
           ]
             .filter(Boolean)
             .join("\n")
         : ""
       const pendingState = transfer
-        ? (await context.storage.get(`brief:${sessionID}`))?.pending
+        ? (await context.storage.get(briefKey(sessionID)))?.pending
         : null
       if (transfer && pendingState?.id !== transfer.id) return false
       const rest = transfer
@@ -207,15 +231,15 @@ export async function registerHandoff(context, onTransfer, options = {}) {
           clearHarnessPrompt(sessionID, continuation)
         }
       }
-      if (delivered && instruction)
+      if (delivered && savedInstruction)
         await acknowledgeSteering(context, sessionID, steering)
       if (transfer) {
         if (rest)
-          await context.storage.set(`brief:${sessionID}`, {
+          await context.storage.set(briefKey(sessionID), {
             ...rest,
             ...(transfer.brief ?? {})
           })
-        await context.storage.set(`brief-delivered:${sessionID}`, {
+        await context.storage.set(briefDeliveredKey(sessionID), {
           transferID: transfer.id,
           planID: activePlan?.id,
           at: Date.now()

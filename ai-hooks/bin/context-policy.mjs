@@ -6,13 +6,9 @@ export const contextPolicy = Object.freeze({
     startTokens: 150000,
     maxTokens: 175000,
     keepTokens: 10000,
-    resumeEditBudget: 12,
-    softReads: 20,
-    hardReads: 40,
-    stopReads: 60,
-    verificationReads: 4,
     toolOutputBytes: 6 * 1024,
-    artifactFullOutputBytes: 24 * 1024
+    artifactFullOutputBytes: 24 * 1024,
+    researchActionAfter: 8
   })
 })
 export const observationWaitMs = () => {
@@ -27,6 +23,6 @@ export const lifecycleMetricsEnabled = () =>
   process.env.HARNESS_LIFECYCLE_METRICS !== "off"
 
 export const continuationSummaryPrompt =
-  "Summarize this conversation for continuation. Keep the open task and its exact next check, the source of any blocker, needed permissions and new user instructions for this task, plus brief evidence for closed results needed by the final reconciliation. Return only the summary, in at most 3000 characters, without tools. Refer to files by path; never copy file contents, environment assignments, credentials, tokens or secrets. Do not restate project rules; they are reloaded separately."
+  "Summarize this conversation for continuation. Keep the open task and its exact next check, the source of any blocker, needed permissions and outstanding user instructions for this task. If there is no task plan, retain the command, working directory, checked scope and result or log of completed checks that the next step needs. Do not list a completed check as the next step. Return only the summary, in at most 3000 characters, without tools. Refer to files by path; never copy file contents, environment assignments, credentials, tokens or secrets. Do not restate project rules; they are reloaded separately."
 
 export const readHandoffPrompt = () => continuationSummaryPrompt

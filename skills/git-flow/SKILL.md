@@ -55,6 +55,11 @@ Resolve the base branch, ticket, commit style, remote and project restrictions v
   finishes. Push only when authorized by the user (including `/commit` or
   an explicit MR request that requires a push). Reuse that authorization.
   Without authorization, keep commits local. Project restrictions still apply.
+- A later push request continues publication from the verified state. Recover
+  the last required check results from the plan or session and compare their
+  inputs with the changes to publish. Do not propose or run a fresh full suite
+  solely because the session compacted or because the user requested push.
+  Mandatory Git hooks still run normally.
 
 ## Merge request and Jira text — only on explicit request
 

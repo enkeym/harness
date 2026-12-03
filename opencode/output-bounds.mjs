@@ -56,7 +56,10 @@ export function boundToolResult(
       : null)
   if (!content?.length) return false
   const bytes = content.reduce((sum, part) => sum + Buffer.byteLength(part.text), 0)
-  if (bytes <= budget) return false
+  if (
+    bytes <= budget ||
+    (event.tool === "skill" && bytes <= contextPolicy.opencode.artifactFullOutputBytes)
+  ) return false
   const artifact = fullArtifact(content)
   if (artifact && bytes <= contextPolicy.opencode.artifactFullOutputBytes)
     return false

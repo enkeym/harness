@@ -26,7 +26,7 @@ write. Base branch and test runner: resolve by
   | A diff, a branch, or nothing named | This procedure |
   | One named symbol or file | That test by `test-conventions`, run its file; no inventory, coverage or full suite |
   | No production code to guard (a sample, a scratch script, demo code) | Not a test — write what was asked |
-  | Existing tests, nothing to write | Run the suite and report |
+  | Existing tests, nothing to write | Run the relevant tests and report |
   Object unclear → use the current change as scope; ask only if no scope can be inferred.
 
 ## Procedure
@@ -66,8 +66,8 @@ write. Base branch and test runner: resolve by
    through the package's test script when it sets config or env. No runner in
    the package → say so, skip the step. An uncovered changed branch →
    back to step 2 or a reason in the report. Coverage percent is not the goal.
-8. **Run** the touched spec files; run the full suite when project rules or impact require it. Red on existing
-   tests → report, never bend the expectation (`test-conventions`).
+8. **Run** the touched spec files. Follow the shared verification rules for a full suite.
+   Red on existing tests → report, never bend the expectation (`test-conventions`).
 
 ## Not tested
 
