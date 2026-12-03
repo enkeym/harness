@@ -1,21 +1,46 @@
+export const repeatNoticePrefix = "Harness repeat guard: this exact "
+
+const artifactMarker = /\r?\n\[full_result=[^;\r\n]+; bytes=\d+; read with harness_read_result\([^\r\n]+\]\s*$/
+const tokenSaveHeader = /^file: (.+)\r?\nmode: (?:full|lines)\r?\ndigest: [a-f0-9]{64}\r?\n/
+const tokenSaveVersion = /^⚠️ tokensave v\S+ is installed, but v\S+ is available\. Run `tokensave upgrade` to update\.\r?\n/u
+export const tokenSaveMetrics = /\n\ntokensave_metrics: [^\n]*\n?$/
+const unchangedRead = /^file: .+\r?\nmode: (?:full|lines|map|signatures)\r?\ndigest: [a-f0-9]{64}\r?\n(?:\r?\n)?unchanged: true(?:\r?\n|$)/
+
+export function readResultBlocks(result) {
+  const { type, value } = result ?? {}
+  if (type === "text" && typeof value === "string") return [value]
+  if (type !== "content" || !Array.isArray(value) ||
+      !value.every((item) => item?.type === "text" && typeof item.text === "string"))
+    return []
+  const blocks = value.map((item) => item.text)
+  if (blocks.length > 1 && blocks.at(-1).startsWith(repeatNoticePrefix))
+    blocks.pop()
+  return blocks
+}
+
+export function isUnchangedRead(result) {
+  return readResultBlocks(result).some((text) => unchangedRead.test(text.replace(tokenSaveVersion, "")))
+}
+
 export function readTexts(value, depth = 0) {
   if (depth > 10 || value == null) return []
   if (typeof value === "string") {
-    value = value.replace(/^⚠️ tokensave v\S+ is installed, but v\S+ is available\. Run `tokensave upgrade` to update\.\r?\n/u, "")
+    value = value.replace(tokenSaveVersion, "")
+    if (unchangedRead.test(value)) return []
     if (
       /^file: .+\nmode: (?:full|lines|map|signatures)\ndigest: [a-f0-9]{64}\n/.test(value) &&
       (value.match(/^file: /gm)?.length ?? 0) === 1
     ) {
       if (
         /^file: .+\nmode: full\n/.test(value) &&
-        !/\n\ntokensave_metrics: [^\n]*\n?$/.test(value)
+        !tokenSaveMetrics.test(value)
       )
         return []
       return [value]
     }
     if (/^\s*[{[]/.test(value)) {
       try {
-        return readTexts(JSON.parse(value.replace(/\n\ntokensave_metrics: [^\n]*\n?$/, "")), depth + 1)
+        return readTexts(JSON.parse(value.replace(tokenSaveMetrics, "")), depth + 1)
       } catch {
         return []
       }
@@ -38,4 +63,63 @@ export function readTexts(value, depth = 0) {
   return typeof value === "object"
     ? Object.values(value).flatMap(part => readTexts(part, depth + 1))
     : []
+}
+
+export function nativeReadContinuation(result, includeComplete = false) {
+  const text = readResultBlocks(result).join("")
+  const header = /^Read file (.+), lines (\d+)-(\d+)\r?\n/.exec(text)
+  const artifact = artifactMarker.exec(text)
+  const preview = text.slice(0, artifact?.index)
+  const nativeLimit = /\r?\n\[Output truncated\. Continue reading with offset: (\d+)\]\s*$/.exec(preview)
+  if (!header || (!includeComplete && !artifact && !nativeLimit)) return null
+
+  const start = Number(header[2])
+  const end = Number(header[3])
+  const truncated = Boolean(artifact || nativeLimit)
+  const resume = nativeLimit ? Number(nativeLimit[1]) : end + 1
+  if (![start, end, resume].every(Number.isSafeInteger) || start < 1 || end < start || resume < start) return null
+  const body = preview.slice(header[0].length, nativeLimit?.index)
+  const lines = body.split(/\r?\n/)
+  if (artifact && !nativeLimit) lines.pop()
+  const observed = []
+  let next = start
+  for (const line of lines) {
+    const prefix = `${next}:`
+    if (next >= resume || !line.startsWith(prefix)) break
+    observed.push(line.slice(prefix.length).replace(/^ /, ""))
+    next++
+  }
+  if (!observed.length && !truncated) return null
+  return {
+    file: header[1], start, end: next - 1, observed,
+    ...(truncated && { next, hasArtifact: Boolean(artifact) })
+  }
+}
+
+export function tokenSaveReadRange(result) {
+  const joined = readResultBlocks(result).join("").replace(tokenSaveVersion, "")
+  const bounded = artifactMarker.test(joined) && tokenSaveHeader.test(joined)
+  const texts = bounded ? [joined] : readTexts(result?.value)
+  for (const text of texts) {
+    const header = tokenSaveHeader.exec(text)
+    if (!header) continue
+    const artifact = artifactMarker.exec(text)
+    const rows = text.slice(header[0].length, artifact?.index).replace(/^\r?\n/, "").split(/\r?\n/)
+    const start = Number(/^[ \t]*(\d+)\t/.exec(rows[0])?.[1])
+    if (!Number.isSafeInteger(start) || start < 1) {
+      if (artifact) return { file: header[1], observed: [], hasArtifact: true }
+      continue
+    }
+    if (artifact) rows.pop()
+    const observed = []
+    let next = start
+    for (const row of rows) {
+      const entry = /^[ \t]*(\d+)\t(.*)$/.exec(row)
+      if (Number(entry?.[1]) !== next) break
+      observed.push(entry[2])
+      next++
+    }
+    return { file: header[1], start, end: next - 1, observed, ...(artifact && { next, hasArtifact: true }) }
+  }
+  return null
 }

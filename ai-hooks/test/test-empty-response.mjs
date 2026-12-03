@@ -25,6 +25,7 @@ const tool = (id, name = "read") => ({
   finish: "tool-calls",
   content: [{ type: "tool", id: `t-${name}`, name, state: { status: "completed" } }]
 })
+const idle = { type: "idle", outcome: "succeeded" }
 
 function fixture(messages) {
   const notices = []
@@ -32,7 +33,7 @@ function fixture(messages) {
   const context = {
     session: {
       context: async () => current,
-      synthetic: async ({ sessionID, text }) => notices.push({ sessionID, text })
+      synthetic: async (message) => notices.push(message)
     }
   }
   return {
@@ -77,34 +78,82 @@ test("a truncated length finish is not retried even without text", () => {
 })
 
 test("an empty reply gets one continuation notice", async () => {
-  const f = fixture([user("u1", "x"), reasoning("a1")])
+  const f = fixture([user("u1", "x"), reasoning("a1"), idle])
   const guard = await registerEmptyResponseGuard(f.context)
   assert.equal(await guard.check("ses_1", { id: "ses_1" }), "a1")
-  assert.deepEqual(f.notices, [{ sessionID: "ses_1", text: NOTICE }])
+  assert.equal(f.notices.length, 1)
+  assert.equal(f.notices[0].text, NOTICE)
+  assert.ok(f.notices[0].metadata.source)
 })
 
 test("the same empty reply is not retried twice", async () => {
-  const f = fixture([user("u1", "x"), reasoning("a1")])
+  const f = fixture([user("u1", "x"), reasoning("a1"), idle])
   const guard = await registerEmptyResponseGuard(f.context)
   await guard.check("ses_1", { id: "ses_1" })
   assert.equal(await guard.check("ses_1", { id: "ses_1" }), null)
   assert.equal(f.notices.length, 1)
 })
 
-test("a later empty reply is retried once the session answers", async () => {
-  const f = fixture([user("u1", "x"), reasoning("a1")])
-  const guard = await registerEmptyResponseGuard(f.context)
-  await guard.check("ses_1", { id: "ses_1" })
-  f.set([user("u1", "x"), reasoning("a1"), user("u2", "continue"), say("a2", "Готово.")])
-  assert.equal(await guard.check("ses_1", { id: "ses_1" }), null)
-  f.set([user("u1", "x"), reasoning("a1"), user("u2", "continue"), say("a2", "ok"), user("u3", "ещё"), reasoning("a3")])
-  assert.equal(await guard.check("ses_1", { id: "ses_1" }), "a3")
+test("after a second empty stop the guard reports failure once and allows a new user task", async () => {
+  const initial = [user("u1", "x"), reasoning("a1"), idle]
+  const f = fixture(initial)
+  const failures = []
+  const session = { id: "ses_1" }
+  const guard = await registerEmptyResponseGuard(f.context, (...notice) => failures.push(notice))
+  assert.equal(await guard.check(session.id, session), "a1")
+
+  const retried = [
+    ...initial,
+    { type: "synthetic", ...f.notices[0] },
+    { type: "synthetic", text: "Child reported" },
+    reasoning("a2"),
+    idle
+  ]
+  f.set(retried)
+  assert.equal(await guard.check(session.id, session), null)
+  assert.equal(await guard.check(session.id, session), null)
   assert.equal(f.notices.length, 2)
+  assert.equal(f.notices[1].resume, false)
+  assert.equal(f.notices[1].text, failures[0]?.[1])
+  assert.equal(failures.length, 1)
+
+  f.set([...retried, user("u2", "new task"), reasoning("a3"), idle])
+  assert.equal(await guard.check(session.id, session), "a3")
+  assert.equal(f.notices.length, 3)
+  assert.equal(f.notices[2].text, NOTICE)
 })
 
 test("child sessions are left alone", async () => {
-  const f = fixture([user("u1", "x"), reasoning("a1")])
+  const f = fixture([user("u1", "x"), reasoning("a1"), idle])
   const guard = await registerEmptyResponseGuard(f.context)
   assert.equal(await guard.check("ses_1", { id: "ses_1", parentID: "ses_0" }), null)
   assert.equal(f.notices.length, 0)
+})
+
+test("unconfirmed, superseded or interrupted terminals do not resume", async () => {
+  const initial = [user("u1", "x"), reasoning("a1")]
+  const f = fixture(initial)
+  const guard = await registerEmptyResponseGuard(f.context)
+  const session = { id: "ses_1" }
+  for (const messages of [
+    initial,
+    [...initial, { type: "idle", outcome: "interrupted" }],
+    [...initial, idle, user("u2", "new input")]
+  ]) {
+    f.set(messages)
+    assert.equal(await guard.check(session.id, session), null)
+  }
+  assert.equal(f.notices.length, 0)
+})
+
+test("a confirmed empty stop after native compaction reports without resuming", async () => {
+  const f = fixture([user("u1", "x"), { type: "compaction", status: "completed" }, reasoning("a1"), idle])
+  const guard = await registerEmptyResponseGuard(f.context)
+  const session = { id: "ses_1" }
+
+  assert.equal(await guard.check(session.id, session), null)
+  assert.equal(await guard.check(session.id, session), null)
+  assert.equal(f.notices.length, 1)
+  assert.equal(f.notices[0].resume, false)
+  assert.match(f.notices[0].text, /завершил ход без ответа/)
 })

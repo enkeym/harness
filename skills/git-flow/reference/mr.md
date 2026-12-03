@@ -41,13 +41,14 @@ commit rules: [../SKILL.md](../SKILL.md).
    reflected separately, an independent fix stays out, review fixes are
    rechecked against the final diff. Run the internal review pass; never publish
    review notes. Do not start a separate reviewer unless the user requests it.
-4. Mandatory checks: load `test-conventions`; run the project's full test
-   suites and required typecheck/lint/build checks after the last fix. Reuse
-   successful results only while their relevant inputs are unchanged. Fix
-   in-scope failures; failed or blocked required checks block publication.
+4. Mandatory checks: load `test-conventions`; run focused tests and required
+   typecheck/lint/build checks after the last fix. Follow the shared verification
+   rules for a full suite. Reuse successful results while their inputs are
+   unchanged. Fix in-scope failures; failed or blocked required checks block
+   publication.
    If a required check exposes a bug and its fix changes the diff, return to
    step 3: recheck every requirement, rerun the internal review and rebuild
-   the body, then repeat these checks. Push only the exact `HEAD` SHA and
+   the body, then repeat the affected checks. Push only the exact `HEAD` SHA and
    content that passed them. `test-coverage` is loaded only for an explicit
    coverage request.
 5. Commit fixes using the normal standards and security checks. Revalidate the
@@ -179,10 +180,10 @@ encoded, written out in full.
    duplicated or stale merge blocks before publication. Text that starts with
    `---`, `--` or ends in significant whitespace uses `--desc=value`,
    `--qa=value` or the matching `--*-file <path>`; never let the shell strip it.
-4. Mandatory checks after the last fix: the project's full test suites and
-   required typecheck/lint/build. Reuse successful results only while their
-   relevant inputs are unchanged; failed or blocked required checks block
-   publication.
+4. Mandatory checks after the last fix: focused tests and required
+   typecheck/lint/build. Follow the shared verification rules for a full suite.
+   Reuse successful results while their relevant inputs are unchanged; failed or
+   blocked required checks block publication.
 5. Commit fixes using the normal standards and security checks. Then revalidate
    the branch, `HEAD` SHA, project scope and staged paths; no unrelated change
    enters the commit.

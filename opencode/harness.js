@@ -7,9 +7,9 @@ import {
   observationWaitMs
 } from "../ai-hooks/bin/context-policy.mjs"
 import { awaitBounded, recordLifecycle } from "./lifecycle-metrics.mjs"
-import { deduplicateContext } from "./context-cache.mjs"
 import { registerHandoff } from "./handoff.mjs"
 import {
+  activeCompaction,
   compactionEnded,
   compactionFailed,
   compactionStarted,
@@ -19,10 +19,9 @@ import {
 import { registerBrief } from "./brief.mjs"
 import { taskCheckpoint } from "./task-checkpoint.mjs"
 import { registerContextCache } from "./evidence-cache.mjs"
-import { acceptanceStatus, planTarget, readPlan } from "./plan-store.mjs"
+import { planTarget, readPlan } from "./plan-store.mjs"
 import { registerLoopGuard } from "./loop-guard.mjs"
 import { registerQuestionGuard } from "./question-guard.mjs"
-import { registerAcceptanceConsent } from "./acceptance-consent.mjs"
 import { registerEmptyResponseGuard } from "./empty-response.mjs"
 import { registerFirstResponse } from "./first-response.mjs"
 import { collectObservations, observationAPI } from "./observations.mjs"
@@ -46,26 +45,11 @@ import {
 } from "./subagent-routing.mjs"
 import { billingPolicy, isPeakAt } from "./cost-policy.mjs"
 
-export function createAcceptanceNotifier(notify) {
-  const seen = new Set()
-  return async (context, sessionID) => {
-    const status = await acceptanceStatus(context, sessionID)
-    if (!status) return false
-    const key = `${sessionID}:${status.planID ?? status.path ?? status.kind}:${status.kind}:${status.first ?? ""}`
-    if (seen.has(key)) return false
-    seen.add(key)
-    notify("Приёмка не завершена", status.message)
-    return true
-  }
-}
-
 export async function handleSuccessfulTurn({
-  context,
   sessionID,
   source,
   questionGuard,
   emptyResponseGuard,
-  acceptanceNotifier,
   settle
 }) {
   try {
@@ -79,11 +63,6 @@ export async function handleSuccessfulTurn({
     process.stderr.write(`Harness empty response guard failed: ${error.message}\n`)
   }
   await settle()
-  try {
-    await acceptanceNotifier(context, sessionID)
-  } catch (error) {
-    process.stderr.write(`Harness acceptance notice failed: ${error.message}\n`)
-  }
 }
 
 const claimed = (globalThis[Symbol.for("harness.events.claimed")] ??= new Set())
@@ -123,12 +102,11 @@ export default {
     const budgetReached = () =>
       budgetDate !== null && budgetDate === localDate(Date.now())
     const notify = (title, message) => {
-      const pending = context.client.tui?.showToast?.({
+      const pending = context.client?.tui?.showToast?.({
         body: { title, message, variant: "warning", duration: 12000 }
       })
       pending?.catch?.(() => {})
     }
-    const acceptanceNotifier = createAcceptanceNotifier(notify)
     await context.model.transform((editor) => {
       for (const model of editor.list()) {
         if (model.limit.context <= 0) continue
@@ -299,8 +277,7 @@ export default {
       await applyResearchPermissions(context, event.sessionID, event.agent)
     })
     const questionGuard = await registerQuestionGuard(context)
-    const acceptanceConsent = await registerAcceptanceConsent(context)
-    const emptyResponseGuard = await registerEmptyResponseGuard(context)
+    const emptyResponseGuard = await registerEmptyResponseGuard(context, notify)
     await registerFirstResponse(context, directory)
     const sanitizeHttpResponse = (event) => {
       if (event.kind && event.kind !== "primary") return
@@ -340,7 +317,11 @@ export default {
         cacheReference
       )
       if (checkpoint) {
-        event.result = { summary: checkpoint.summary }
+        const manual = activeCompaction(event.sessionID)?.planID === checkpoint.plan.id
+        const instruction = checkpoint.instruction && !manual
+          ? `\nNew user instruction: ${checkpoint.instruction}`
+          : ""
+        event.result = { summary: `${checkpoint.summary}${instruction}` }
         return
       }
       if (event.result) return
@@ -383,9 +364,6 @@ export default {
         "session.execution.succeeded",
         "session.execution.failed",
         "session.execution.interrupted",
-        "session.tool.failed",
-        "shell.created",
-        "shell.exited",
         "session.model.selected",
         "session.deleted",
         "session.compaction.started",
@@ -395,7 +373,6 @@ export default {
     })
     const consume = async () => {
       for await (const event of events) {
-        contextCache.observeTestEvent(event)
         if (!claim(event)) continue
         if (event.type === "session.model.selected") {
           const model = event.data.model
@@ -560,12 +537,10 @@ export default {
           void (async () => {
             if (event.type === "session.execution.succeeded")
               await handleSuccessfulTurn({
-                context,
                 sessionID,
                 source,
                 questionGuard,
                 emptyResponseGuard,
-                acceptanceNotifier,
                 settle: settleTurn
               })
             else await settleTurn()
@@ -591,7 +566,6 @@ export default {
         )
     })
     await context.session.hook("context", (event) => {
-      event.messages = deduplicateContext(event.messages)
       for (let i = event.system.length - 1; i >= 0; i--) {
         const text = event.system[i].text
         if (

@@ -18,7 +18,7 @@ automatically.
    vulnerabilities, broken behavior and mandatory project-rule violations block
    the commit. Taste, cosmetic suggestions and optional refactors do not block it.
 4. Run required project checks and meaningful focused tests; reuse valid passing
-   evidence. Full suites run for an MR or when project rules/impact require them.
+   evidence. Follow the shared verification rules for a full suite.
    Do not automatically audit coverage, trace every dependency, inspect history,
    build guarantee tables or repeat a full review. After a fix, check changed
    hunks and affected behavior, retaining valid evidence for unchanged code.

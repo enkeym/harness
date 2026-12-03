@@ -5,6 +5,7 @@ import path from "node:path"
 import { test } from "node:test"
 import { registerLoopGuard } from "../../opencode/loop-guard.mjs"
 import { createPlan } from "../../opencode/plan-store.mjs"
+import { nativeReadContinuation } from "../../opencode/read-results.mjs"
 
 async function fixture(
   t,
@@ -15,7 +16,9 @@ async function fixture(
   ].join("\n"),
   { outputDir } = {}
 ) {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "harness-loop-guard-"))
+  const directory = fs.mkdtempSync(
+    path.join(os.tmpdir(), "harness-loop-guard-")
+  )
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }))
   const sessionHooks = new Map()
   const toolHooks = new Map()
@@ -23,7 +26,10 @@ async function fixture(
   const stored = new Map()
   const context = {
     location: { directory },
-    storage: { get: async key => stored.get(key), set: async (key, value) => stored.set(key, value) },
+    storage: {
+      get: async (key) => stored.get(key),
+      set: async (key, value) => stored.set(key, value)
+    },
     session: { hook: async (name, hook) => sessionHooks.set(name, hook) },
     tool: { hook: async (name, hook) => toolHooks.set(name, hook) }
   }
@@ -99,7 +105,7 @@ async function fixture(
   }
 }
 
-test("the guard leaves read-digest substitution to the MCP proxy", async t => {
+test("the guard leaves read-digest substitution to the MCP proxy", async (t) => {
   const f = await fixture(t)
   assert.equal(
     f.toolHooks.has("execute.before"),
@@ -108,249 +114,329 @@ test("the guard leaves read-digest substitution to the MCP proxy", async t => {
   )
 })
 
-test("compaction treats the next phase as unknown instead of repeating the previous edit", async t => {
-  const f = await fixture(t)
-  await f.after("edit", { file: "source.mjs" })
-  await f.sessionHooks.get("compaction")({ sessionID: "session", system: [] })
-  const resumed = await f.contextHook()
-  const resume = resumed.messages.at(-1).content[0].text
-  assert.match(resume, /next unfinished step/)
-  assert.doesNotMatch(resume, /make the first source edit/)
-
-  for (let i = 0; i < 41; i++) await f.after("read", { file: `r${i}.mjs` })
-  const after = await f.contextHook()
-  assert.ok(after.tools.execute, "an unknown phase must not withdraw tools")
-  assert.ok(after.tools.edit, "an unknown phase must not withdraw tools")
-})
-
-test("read budget warns at 20 reads and again at 40 without changing the tool list", async t => {
-  const f = await fixture(t)
-  for (let i = 0; i < 19; i++) await f.after("read", { file: `a${i}.mjs` })
-  const soft = {}
-  await f.after("read", { file: "a19.mjs" }, soft)
-  assert.match(f.notice(soft), /20 read calls without a file change/)
-
-  const warning = await f.contextHook()
-  assert.equal(warning.system.length, 0)
-  assert.ok(warning.tools.execute)
-
-  for (let i = 20; i < 39; i++) await f.after("read", { file: `a${i}.mjs` })
-  const thirtyNine = await f.contextHook()
-  assert.ok(thirtyNine.tools.edit)
-  assert.ok(thirtyNine.tools.execute)
-  assert.ok(thirtyNine.tools.read)
-  assert.ok(thirtyNine.tools.shell)
-
-  const hard = {}
-  await f.after("read", { file: "a39.mjs" }, hard)
-  assert.match(f.notice(hard), /read budget is exhausted/)
-  const forty = await f.contextHook()
-  for (const name of ["read", "grep", "glob", "skill", "shell", "execute", "edit"])
-    assert.ok(forty.tools[name], `${name} must stay listed to keep the cached prefix`)
-  assert.equal(forty.system.length, 0)
-
-  await f.after("edit", { file: "a.mjs" })
-  const resumed = await f.contextHook()
-  assert.ok(resumed.tools.execute)
-  assert.ok(resumed.tools.read)
-  assert.ok(resumed.tools.shell)
-  assert.equal(resumed.system.length, 0)
-})
-
-test("hard read budget keeps the Code Mode execute gateway in the request", async t => {
-  const f = await fixture(t)
-  for (let i = 0; i < 39; i++) await f.after("read", { file: `a${i}.mjs` })
-  const hard = {}
-  await f.after("read", { file: "a39.mjs" }, hard)
-
-  const event = await f.contextHook()
-  assert.ok(
-    event.tools.execute,
-    "execute must stay available because Code Mode is the only MCP gateway"
-  )
-  assert.match(f.notice(hard), /Do not start another read or shell command/)
-  assert.ok(event.tools.shell)
-
-  await f.after("execute", {
-    code: 'await tools.tokensave.tokensave_read({ file: "a.mjs", mode: "lines", lines: "1-2" })'
+test("native research continuation preserves a partially visible line", () => {
+  const result = {
+    type: "content",
+    value: [
+      { type: "text", text: "Read file source.txt, lines 3-10\n3: complete\n4: partial\n[Output truncated. Continue reading with offset: 4]" },
+      { type: "text", text: "Harness repeat guard: this exact read call already ran as tool call prior since the last file change. Reuse that result instead of repeating it." }
+    ]
+  }
+  assert.equal(nativeReadContinuation(result)?.next, 4)
+  result.value.splice(1, 0, {
+    type: "text",
+    text: "\n[full_result=/fixture/result.json; bytes=8000; read with harness_read_result(path, offset, bytes)]"
   })
-  const afterExecuteRead = await f.contextHook()
-  assert.ok(
-    afterExecuteRead.tools.execute,
-    "reading through execute must not remove the gateway"
-  )
+  assert.equal(nativeReadContinuation(result)?.next, 4)
 })
 
-test("verification, planning and discovery calls do not consume the read budget", async t => {
+test("research guidance continues bounded MCP reads from the first unseen line", async (t) => {
   const f = await fixture(t)
-  const bigLog = { output: "ok\n".repeat(4000) }
-  await f.after("shell", { command: "node --test --test-concurrency=1 ai-hooks/test/test-a.mjs" }, bigLog)
-  await f.after("shell", { command: "npm test" })
-  await f.after("shell", { command: "bash install.sh --check" })
-  await f.after("execute", { code: "await tools.brief_transition({ stage: \"plan\", handoff: \"h\" })" })
-  await f.after("execute", { code: "const r = await search({ query: \"playwright browser\" }); return r" })
-  for (let i = 0; i < 16; i++) await f.after("read", { file: `a${i}.mjs` })
-  const quiet = {}
-  await f.after("read", { file: "a16.mjs" }, quiet)
-  assert.equal(f.notice(quiet), "", "17 real reads after 5 verification calls stay below the soft level")
+  fs.writeFileSync(path.join(f.directory, "source.mjs"), "\n\ncomplete\npartial line\n")
+  const prefix = `file: source.mjs\nmode: lines\ndigest: ${"a".repeat(64)}\n\n     3\tcomplete\n     4\tpartial`
+  const marker = "\n[full_result=/fixture/result.json; bytes=8000; read with harness_read_result(path, offset, bytes)]"
+  const setup = Array.from({ length: 7 }, (_, index) => ({
+    type: "tool-result", name: "grep", id: `grep-${index}`, result: { type: "text", value: "Relevant hit" }
+  }))
+  const cases = [
+    ["tokensave_tokensave_read", { type: "content", value: [{ type: "text", text: prefix + marker }] }],
+    ["execute", { type: "text", value: prefix + marker }]
+  ]
+  for (const [name, result] of cases) {
+    const { system } = await f.contextHook({
+      messages: [
+        { role: "user", content: "Research the source." },
+        { role: "tool", content: setup },
+        { role: "assistant", content: [{ type: "tool-call", name, id: "bounded" }] },
+        { role: "tool", content: [{ type: "tool-result", name, id: "bounded", result }] }
+      ]
+    })
+    assert.match(system[0]?.text ?? "", /"source\.mjs" already shows line 3\. If you need its tail, continue at line 4\./, name)
+  }
+})
+
+test("research guidance does not claim coverage when the first MCP line is partial", async (t) => {
+  const f = await fixture(t)
+  fs.writeFileSync(path.join(f.directory, "source.mjs"), "\n\npartial line\n")
+  const output = `file: source.mjs\nmode: lines\ndigest: ${"a".repeat(64)}\n\n     3\tpartial\n[full_result=/fixture/result.json; bytes=8000; read with harness_read_result(path, offset, bytes)]`
+  const { system } = await f.contextHook({
+    messages: [
+      { role: "user", content: "Research the source." },
+      { role: "tool", content: Array.from({ length: 8 }, (_, index) => ({
+        type: "tool-result", name: "tokensave_tokensave_read", id: `read-${index}`,
+        result: { type: "text", value: output }
+      })) }
+    ]
+  })
+  assert.match(system[0]?.text ?? "", /source\.mjs.*continue at line 3.*harness_read_result/)
+  assert.doesNotMatch(system[0].text, /already shows/)
+})
+
+test("research guidance joins verified ranges and keeps changed lines unresolved", async (t) => {
+  const f = await fixture(t)
+  const file = path.join(f.directory, "source.txt")
+  const toolResult = (id, value) => ({ type: "tool-result", name: "read", id, result: { type: "text", value } })
+  const read = (id, value) => [
+    { role: "assistant", content: [{ type: "tool-call", name: "read", id }] },
+    { role: "tool", content: [toolResult(id, value)] }
+  ]
+  const messages = [
+    { role: "user", content: "Research the source." },
+    { role: "tool", content: Array.from({ length: 5 }, (_, index) => toolResult(`notes-${index}`, `Note ${index}`)) },
+    ...read("farther", "Read file source.txt, lines 3-4\n3: third\n4: fourth"),
+    ...read("nearer", `Read file ${file}, lines 2-3\n2: second\n3: third`),
+    ...read("bounded", `Read file ${file}, lines 1-10\n1: first\n2: second\n3: par\n[Output truncated. Continue reading with offset: 3]`)
+  ]
+  fs.writeFileSync(file, "first\nsecond\nthird\nfourth\n")
+  const current = await f.contextHook({ messages })
+  assert.match(current.system[0]?.text ?? "", /nearer.*farther.*continue at line 5/)
+
+  const parallel = await f.contextHook({
+    messages: [
+      ...messages.slice(0, 4),
+      { role: "tool", content: [...messages[5].content, ...messages[7].content] }
+    ]
+  })
+  assert.match(parallel.system[0]?.text ?? "", /nearer.*farther.*continue at line 5/)
+
+  fs.writeFileSync(file, "first\nsecond\nchanged\nfourth\n")
+  const changed = await f.contextHook({ messages })
+  assert.match(changed.system[0]?.text ?? "", /continue at line 3/)
+  assert.doesNotMatch(changed.system[0].text, /also shows/)
+
+  fs.renameSync(file, path.join(f.directory, "renamed.txt"))
+  const missing = await f.contextHook({ messages })
+  assert.match(missing.system[0]?.text ?? "", /verify the current source/)
+  assert.doesNotMatch(missing.system[0].text, /already shows|continue at line/)
+})
+
+test("research guidance skips empty results and preserves a worker's next action", async (t) => {
+  const f = await fixture(t)
+  const messages = [{ role: "user", content: "Investigate and fix the issue." }]
+  const addRead = (id, result) => messages.push(
+    { role: "assistant", content: [{ type: "tool-call", name: "read", id }] },
+    { role: "tool", content: [{ type: "tool-result", name: "read", id, result }] }
+  )
+  for (let index = 1; index < 8; index++)
+    addRead(`read-${index}`, { type: "text", value: `Observed line ${index}` })
+  addRead("empty-read", { type: "text", value: "  " })
+  addRead("failed-read", { type: "error-text", value: "File not found" })
+  messages.push(
+    { role: "assistant", content: [{ type: "tool-call", name: "tokensave_tokensave_read", id: "stub" }] },
+    { role: "tool", content: [{
+      type: "tool-result", name: "tokensave_tokensave_read", id: "stub",
+      result: { type: "text", value: `file: source.mjs\nmode: lines\ndigest: ${"a".repeat(64)}\nunchanged: true` }
+    }] }
+  )
+  const project = () => f.contextHook({ agent: "general", messages })
+
+  assert.deepEqual((await project()).system, [])
+  addRead("confirmed-read", { type: "text", value: "Confirmed calling code" })
+  const { system } = await project()
+  assert.equal(system.length, 1)
+  assert.match(system[0].text, /confirmed-read.*next authorized action/)
+  addRead("necessary-read", { type: "text", value: "Additional evidence" })
+  assert.deepEqual((await project()).system, [])
+})
+
+test("A1 unique reads do not trigger a budget in Build or review, including after a plan edit", async (t) => {
+  const f = await fixture(t)
+  const baseline = await f.contextHook()
+  const unexpected = []
+
+  for (const phase of ["review", "implementation"]) {
+    if (phase === "implementation") {
+      f.guard.finishTurn("session")
+      const plan = await createPlan(f.context, {
+        sessionID: "session",
+        directory: f.directory,
+        objective: "Verify cancellation",
+        stage: "implementation"
+      })
+      fs.appendFileSync(plan.file, "\n- Check cancellation during a successful read.\n")
+      await f.after("edit", { file: plan.file })
+    }
+
+    for (let count = 1; count <= 80; count++) {
+      const file = `${phase}-${count}.mjs`
+      const result = {}
+      if (count % 2 === 0) await f.after("read", { file }, result)
+      else
+        await f.after(
+          "execute",
+          {
+            code: `return await tools.tokensave.tokensave_read({ file: "${file}", mode: "lines", lines: "1-2" })`
+          },
+          result
+        )
+      const notice = f.notice(result)
+      if (notice) unexpected.push(`${phase}, read ${count}: ${notice}`)
+      if ([20, 40, 60, 64, 80].includes(count)) {
+        const event = await f.contextHook()
+        assert.deepEqual(event.tools, baseline.tools, `${phase}, read ${count}`)
+        assert.deepEqual(
+          event.system,
+          baseline.system,
+          `${phase}, read ${count}`
+        )
+      }
+    }
+  }
+
+  assert.deepEqual(unexpected, [])
+})
+
+test("a repeated verification run points at the earlier tool call", async (t) => {
+  const f = await fixture(t)
+  const input = { command: "npm test" }
+  await f.after("shell", input, {}, "session", "completed", "call-test")
 
   const repeatedTest = {}
-  await f.after("shell", { command: "npm test" }, repeatedTest, "session", "completed", "call-x")
-  assert.match(
-    f.notice(repeatedTest),
-    /already ran as tool call call-\d+/,
-    "an identical repeated verification run is still a proven repeat"
-  )
+  await f.after("shell", input, repeatedTest)
+  assert.match(f.notice(repeatedTest), /already ran as tool call call-test/)
+})
 
-  const gatheringExecute = {}
+test("a failed edit preserves repeat evidence and a successful edit clears it", async (t) => {
+  const f = await fixture(t)
+  const input = { file: "a.mjs" }
+  await f.after("read", input, {}, "session", "completed", "call-before-edit")
+
   await f.after(
-    "execute",
-    { code: 'return await tools.tokensave.tokensave_read({ file: "a.mjs", mode: "full" })' },
-    gatheringExecute
+    "edit",
+    input,
+    { message: "oldString not found" },
+    "session",
+    "error"
   )
-  await f.after("read", { file: "a17.mjs" })
-  const soft = {}
-  await f.after("read", { file: "a18.mjs" }, soft)
+  const afterFailure = {}
+  await f.after("read", input, afterFailure)
   assert.match(
-    f.notice(soft),
-    /20 read calls without a file change/,
-    "an execute that reads sources counts toward the budget"
+    f.notice(afterFailure),
+    /already ran as tool call call-before-edit/
   )
+
+  await f.after("edit", input)
+  const afterSuccess = {}
+  await f.after("read", input, afterSuccess)
+  assert.equal(f.notice(afterSuccess), "")
 })
 
-test("read-only audit in build gets advisory notices and keeps every tool", async t => {
-  const f = await fixture(t)
-  const soft = {}
-  for (let i = 0; i < 19; i++) await f.after("read", { file: `a${i}.mjs` })
-  await f.after("read", { file: "a19.mjs" }, soft)
-  assert.match(f.notice(soft), /20 read calls without a file change/)
-  assert.doesNotMatch(f.notice(soft), /Make the first edit/)
-
-  const hard = {}
-  for (let i = 20; i < 39; i++) await f.after("read", { file: `a${i}.mjs` })
-  await f.after("read", { file: "a39.mjs" }, hard)
-  assert.match(f.notice(hard), /read budget is exhausted/)
-  assert.doesNotMatch(f.notice(hard), /Make the edit named in the plan/)
-
-  const stop = {}
-  for (let i = 40; i < 59; i++) await f.after("read", { file: `a${i}.mjs` })
-  await f.after("read", { file: "a59.mjs" }, stop)
-  assert.match(f.notice(stop), /read checkpoint is reached without a file change/)
-  assert.match(f.notice(stop), /Verification tools stay available/)
-
-  const event = await f.contextHook()
-  for (const name of ["read", "grep", "glob", "skill", "shell", "execute", "edit"])
-    assert.ok(event.tools[name], `${name} must stay available in an unknown phase`)
-})
-
-test("checkpoints without a plan keep verification and MCP tools after an edit", async t => {
-  const f = await fixture(t)
-  await f.after("edit", { file: "a.mjs" })
-  for (let i = 0; i < 59; i++) await f.after("read", { file: `a${i}.mjs` })
-  for (const [checkpoint, names] of [
-    [59, (await f.contextHook()).tools],
-    [60, null],
-    [64, null]
-  ]) {
-    if (checkpoint === 60) {
-      const stop = {}
-      await f.after("read", { file: "a59.mjs" }, stop)
-      assert.match(f.notice(stop), /read checkpoint is reached without a file change/)
-    }
-    if (checkpoint === 64)
-      for (let i = 0; i < 4; i++) await f.after("read", { file: `a${60 + i}.mjs` })
-    const tools = names ?? (await f.contextHook()).tools
-    for (const name of ["read", "grep", "glob", "skill", "shell", "execute", "edit", "write"])
-      assert.ok(tools[name], `${name} must stay available at ${checkpoint} reads`)
-  }
-})
-
-test("a handoff plan keeps verification and MCP tools at every checkpoint", async t => {
-  const f = await fixture(t)
-  await createPlan(f.context, {
-    sessionID: "session",
-    directory: f.directory,
-    objective: "Continue the remaining plan",
-    stage: "handoff"
-  })
-  await f.after("edit", { file: "a.mjs" })
-  for (let i = 0; i < 59; i++) await f.after("read", { file: `a${i}.mjs` })
-  for (const checkpoint of [59, 60, 64]) {
-    if (checkpoint === 60) await f.after("read", { file: "a59.mjs" })
-    if (checkpoint === 64)
-      for (let i = 0; i < 4; i++) await f.after("read", { file: `a${60 + i}.mjs` })
-    const { tools } = await f.contextHook()
-    for (const name of ["read", "grep", "glob", "skill", "shell", "execute", "edit", "write"])
-      assert.ok(tools[name], `${name} must stay available at ${checkpoint} reads`)
-  }
-})
-
-test("a failed edit neither resets the budget nor authorizes withdrawal", async t => {
-  const f = await fixture(t)
-  for (let i = 0; i < 19; i++) await f.after("read", { file: `a${i}.mjs` })
-  await f.after("edit", { file: "a.mjs" }, { message: "oldString not found" }, "session", "error")
-  const twentieth = {}
-  await f.after("read", { file: "a19.mjs" }, twentieth)
-  assert.match(
-    f.notice(twentieth),
-    /20 read calls without a file change/,
-    "the failed edit did not reset the counter"
-  )
-  assert.doesNotMatch(f.notice(twentieth), /Make the first edit/)
-
-  for (let i = 20; i < 60; i++) await f.after("read", { file: `a${i}.mjs` })
-  const event = await f.contextHook()
-  assert.ok(event.tools.read, "unknown phase keeps verification tools after a failed edit")
-  assert.ok(event.tools.execute)
-})
-
-test("different ranges, corrected arguments and read batches are not repeats", async t => {
+test("different ranges, corrected arguments and read batches are not repeats", async (t) => {
   const f = await fixture(t)
   const rangeA = {}
-  await f.after("execute", { code: 'tokensave_read({ file: "a.mjs", mode: "lines", lines: "1-2" })' }, rangeA)
+  await f.after(
+    "execute",
+    { code: 'tokensave_read({ file: "a.mjs", mode: "lines", lines: "1-2" })' },
+    rangeA
+  )
   assert.equal(f.notice(rangeA), "")
   const rangeB = {}
-  await f.after("execute", { code: 'tokensave_read({ file: "a.mjs", mode: "lines", lines: "3-4" })' }, rangeB)
-  assert.equal(f.notice(rangeB), "", "another range of the same file is new material")
+  await f.after(
+    "execute",
+    { code: 'tokensave_read({ file: "a.mjs", mode: "lines", lines: "3-4" })' },
+    rangeB
+  )
+  assert.equal(
+    f.notice(rangeB),
+    "",
+    "another range of the same file is new material"
+  )
 
-  await f.after("execute", { code: "tokensave_read({ file: \"a.mjs\", lines: \"bad\" })" }, {}, "session", "error", "call-bad")
+  await f.after(
+    "execute",
+    { code: 'tokensave_read({ file: "a.mjs", lines: "bad" })' },
+    {},
+    "session",
+    "error",
+    "call-bad"
+  )
   const corrected = {}
-  await f.after("execute", { code: 'tokensave_read({ file: "a.mjs", lines: "5-6" })' }, corrected, "session", "completed", "call-fixed")
-  assert.equal(f.notice(corrected), "", "a corrected argument after a failure is not a repeat")
+  await f.after(
+    "execute",
+    { code: 'tokensave_read({ file: "a.mjs", lines: "5-6" })' },
+    corrected,
+    "session",
+    "completed",
+    "call-fixed"
+  )
+  assert.equal(
+    f.notice(corrected),
+    "",
+    "a corrected argument after a failure is not a repeat"
+  )
 
   const batch = {
     code: 'await Promise.all([tokensave_read({ file: "x.mjs", mode: "lines", lines: "1-2" }), tokensave_read({ file: "y.mjs", mode: "lines", lines: "1-2" })])'
   }
   const batchFirst = {}
-  await f.after("execute", batch, batchFirst, "session", "completed", "call-batch-1")
-  assert.equal(f.notice(batchFirst), "", "a batch of independent reads is one budget step and no repeat")
+  await f.after(
+    "execute",
+    batch,
+    batchFirst,
+    "session",
+    "completed",
+    "call-batch-1"
+  )
+  assert.equal(
+    f.notice(batchFirst),
+    "",
+    "a batch of independent reads is not a repeat"
+  )
   const batchSecond = {}
-  await f.after("execute", batch, batchSecond, "session", "completed", "call-batch-2")
-  assert.match(f.notice(batchSecond), /already ran as tool call call-batch-1/, "the identical batch repeated is a proven repeat")
+  await f.after(
+    "execute",
+    batch,
+    batchSecond,
+    "session",
+    "completed",
+    "call-batch-2"
+  )
+  assert.match(
+    f.notice(batchSecond),
+    /already ran as tool call call-batch-1/,
+    "the identical batch repeated is a proven repeat"
+  )
 })
 
-test("a repeated identical call points at the earlier tool call", async t => {
+test("a repeated identical call points at the earlier tool call", async (t) => {
   const f = await fixture(t)
   const first = {}
-  await f.after("read", { file: "a.mjs" }, first, "session", "completed", "call-1")
+  await f.after(
+    "read",
+    { file: "a.mjs" },
+    first,
+    "session",
+    "completed",
+    "call-1"
+  )
   assert.equal(f.notice(first), "")
   const second = {}
-  await f.after("read", { file: "a.mjs" }, second, "session", "completed", "call-2")
+  await f.after(
+    "read",
+    { file: "a.mjs" },
+    second,
+    "session",
+    "completed",
+    "call-2"
+  )
   assert.match(f.notice(second), /already ran as tool call call-1/)
 })
 
-test("large tool results keep a bounded prefix, an artifact and the guard notice", async t => {
-  const outputDir = fs.mkdtempSync(path.join(os.tmpdir(), "harness-output-bounds-"))
+test("large repeated tool results keep a bounded prefix, an artifact and the repeat notice", async (t) => {
+  const outputDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "harness-output-bounds-")
+  )
   t.after(() => fs.rmSync(outputDir, { recursive: true, force: true }))
   const f = await fixture(t, undefined, { outputDir })
-  for (let i = 0; i < 19; i++) await f.after("read", { file: `a${i}.mjs` })
+  const input = { command: "cat big.log" }
+  await f.after("shell", input, {}, "session", "completed", "call-log")
 
   const text = "output line\n".repeat(4000)
   const result = { output: text }
-  await f.after("shell", { command: "cat big.log" }, result)
+  await f.after("shell", input, result)
   const kept = result.content.map((part) => part.text).join("")
   assert.ok(Buffer.byteLength(kept) <= 20 * 1024 + 1024)
-  assert.match(kept, /20 read calls without a file change/)
+  assert.match(kept, /already ran as tool call call-log/)
   const marker = /full_result=([^;]+); bytes=(\d+);/.exec(kept)
   assert.ok(marker, "the bounded result must name its artifact")
   assert.equal(Number(marker[2]), Buffer.byteLength(text))
@@ -374,24 +460,55 @@ test("large tool results keep a bounded prefix, an artifact and the guard notice
   await f.after("read", { file: "small.mjs" }, small)
   assert.equal(small.content[0].text, "short")
 
-  const json = { content: [{ type: "text", text: JSON.stringify({ rows: "a".repeat(30000) }) }] }
+  const json = {
+    content: [
+      { type: "text", text: JSON.stringify({ rows: "a".repeat(30000) }) }
+    ]
+  }
   await f.after("execute", { code: "return rows" }, json)
   assert.match(f.notice(json), /full_result=.*harness_read_result/)
-
-  const skillResult = { content: [{ type: "text", text: "skill doc\n".repeat(900) }] }
-  await f.after("skill", { id: "optimize" }, skillResult)
-  const skillText = skillResult.content.map((part) => part.text).join("")
-  assert.match(skillText, /full_result=.*harness_read_result/)
-  assert.ok(Buffer.byteLength(skillText) <= 6 * 1024)
 })
 
-test("an explicit full artifact read passes the execute bound up to the hard ceiling", async t => {
-  const outputDir = fs.mkdtempSync(path.join(os.tmpdir(), "harness-output-bounds-"))
+test("simplification regression: skills fit the existing full-output ceiling", async (t) => {
+  const outputDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "harness-skill-output-")
+  )
+  t.after(() => fs.rmSync(outputDir, { recursive: true, force: true }))
+  const f = await fixture(t, undefined, { outputDir })
+  const tail = "Keep this final instruction."
+  const text = `${"s".repeat(24 * 1024 - tail.length)}${tail}`
+  const skill = { content: [{ type: "text", text }] }
+  await f.after("skill", { id: "review" }, skill)
+  assert.deepEqual(skill.content, [{ type: "text", text }])
+  assert.deepEqual(fs.readdirSync(outputDir), [])
+
+  const shell = { content: [{ type: "text", text }] }
+  await f.after("shell", { command: "cat output.log" }, shell)
+  assert.match(f.notice(shell), /full_result=.*harness_read_result/)
+  assert.ok(Buffer.byteLength(shell.content.map((part) => part.text).join("")) <= 6 * 1024)
+
+  const oversized = { content: [{ type: "text", text: `${text}!` }] }
+  await f.after("skill", { id: "external" }, oversized)
+  assert.match(f.notice(oversized), /full_result=.*harness_read_result/)
+  assert.ok(Buffer.byteLength(oversized.content.map((part) => part.text).join("")) <= 6 * 1024)
+})
+
+test("an explicit full artifact read passes the execute bound up to the hard ceiling", async (t) => {
+  const outputDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "harness-output-bounds-")
+  )
   t.after(() => fs.rmSync(outputDir, { recursive: true, force: true }))
   const f = await fixture(t, undefined, { outputDir })
 
   const text = "я".repeat(10000)
-  const within = { content: [{ type: "text", text: JSON.stringify({ harnessArtifact: true, full: true, text }) }] }
+  const within = {
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify({ harnessArtifact: true, full: true, text })
+      }
+    ]
+  }
   await f.after("execute", { code: "return artifactWithin" }, within)
   assert.equal(
     within.content[0].text,
@@ -400,21 +517,34 @@ test("an explicit full artifact read passes the execute bound up to the hard cei
   )
 
   const huge = "y".repeat(25 * 1024)
-  const over = { content: [{ type: "text", text: JSON.stringify({ harnessArtifact: true, full: true, text: huge }) }] }
+  const over = {
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify({ harnessArtifact: true, full: true, text: huge })
+      }
+    ]
+  }
   await f.after("execute", { code: "return artifactOver" }, over)
   const kept = over.content.map((part) => part.text).join("")
   assert.ok(Buffer.byteLength(kept) <= 6 * 1024 + 1024)
   assert.match(kept, /full_result=.*harness_read_result/)
 
-  const plain = { content: [{ type: "text", text: JSON.stringify({ rows: "z".repeat(7 * 1024) }) }] }
+  const plain = {
+    content: [
+      { type: "text", text: JSON.stringify({ rows: "z".repeat(7 * 1024) }) }
+    ]
+  }
   await f.after("execute", { code: "return rows" }, plain)
   const plainKept = plain.content.map((part) => part.text).join("")
   assert.ok(Buffer.byteLength(plainKept) <= 6 * 1024 + 1024)
   assert.match(plainKept, /full_result=.*harness_read_result/)
 })
 
-test("mixed non-text execute results are never bounded or rewritten", async t => {
-  const outputDir = fs.mkdtempSync(path.join(os.tmpdir(), "harness-output-bounds-"))
+test("mixed non-text execute results are never bounded or rewritten", async (t) => {
+  const outputDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "harness-output-bounds-")
+  )
   t.after(() => fs.rmSync(outputDir, { recursive: true, force: true }))
   const f = await fixture(t, undefined, { outputDir })
 
@@ -430,103 +560,23 @@ test("mixed non-text execute results are never bounded or rewritten", async t =>
   assert.deepEqual(fs.readdirSync(outputDir), [])
 })
 
-test("an open acceptance criterion keeps verification and edit tools after exceeding the reserve", async t => {
+test("a finished turn clears the earlier tool calls from repeat tracking", async (t) => {
   const f = await fixture(t)
-  const plan = await createPlan(f.context, {
-    sessionID: "session",
-    directory: f.directory,
-    objective: "Verify cancellation",
-    stage: "implementation"
-  })
-  fs.appendFileSync(plan.file, "\n## Acceptance criteria\n\n- A1 [not checked] Cancel during a successful status read\n")
-  await f.after("edit", { file: "a.mjs" })
-  for (let i = 0; i < 59; i++) await f.after("read", { file: `a${i}.mjs` })
-  const beforeStop = await f.contextHook()
-  for (const name of ["read", "edit", "shell", "execute"])
-    assert.ok(beforeStop.tools[name], `${name} at 59 reads`)
-  const stop = {}
-  await f.after("read", { file: "a59.mjs" }, stop)
-
-  assert.match(f.notice(stop), /A1/)
-  const atStop = await f.contextHook()
-  for (const name of ["read", "edit", "shell", "execute"])
-    assert.ok(atStop.tools[name], `${name} at 60 reads`)
-
-  await f.after("shell", { command: "node --test cancel.test.mjs" })
-  const exhausted = {}
-  for (let i = 0; i < 4; i++) await f.after("read", { file: "same.mjs" }, i === 3 ? exhausted : {})
-  assert.match(f.notice(exhausted), /reserve exhausted.*A1.*not checked/i)
-  const { tools } = await f.contextHook()
-  for (const name of ["read", "edit", "shell", "execute"]) assert.ok(tools[name], name)
-  assert.match(fs.readFileSync(plan.file, "utf8"), /A1 \[not checked\]/)
-
-  const repeated = {}
-  await f.after("read", { file: "same.mjs" }, repeated)
-  assert.match(f.notice(repeated), /repeat guard/i)
-  assert.doesNotMatch(f.notice(repeated), /reserve exhausted/i)
-  assert.ok((await f.contextHook()).tools.read)
-})
-
-test("a finished turn resets the read budget and the phase for the next user message", async t => {
-  const f = await fixture(t)
-  await f.after("edit", { file: "a.mjs" })
-  for (let i = 0; i < 19; i++) await f.after("read", { file: `a${i}.mjs` })
-  const soft = {}
-  await f.after("read", { file: "a19.mjs" }, soft)
-  assert.match(f.notice(soft), /20 read calls since the last file change/)
-
-  for (let i = 20; i < 60; i++) await f.after("read", { file: `a${i}.mjs` })
-  const finished = await f.contextHook()
-  for (const name of ["read", "shell", "execute", "edit"])
-    assert.ok(finished.tools[name], `${name} must stay available before the turn ends`)
+  const input = { file: "a.mjs" }
+  await f.after("read", input)
 
   f.guard.finishTurn("session")
-  const fresh = await f.contextHook()
-  assert.ok(fresh.tools.shell)
-  assert.ok(fresh.tools.read)
-  assert.equal(fresh.system.length, 0)
-
-  const nextTask = {}
-  for (let i = 0; i < 20; i++) await f.after("read", { file: `b${i}.mjs` }, i === 19 ? nextTask : {})
-  assert.match(f.notice(nextTask), /20 read calls without a file change/)
-  assert.doesNotMatch(f.notice(nextTask), /Make the first edit/)
-  for (let i = 20; i < 60; i++) await f.after("read", { file: `b${i}.mjs` })
-  const readOnly = await f.contextHook()
-  assert.ok(readOnly.tools.read, "a new task is an unknown phase until it edits")
-  assert.ok(readOnly.tools.shell, "an unknown phase must not withdraw tools")
-
-  await f.sessionHooks.get("compaction")({ sessionID: "session", system: [] })
-  const resumed = await f.contextHook()
-  assert.ok(resumed.tools.shell)
-  assert.match(resumed.messages[0].content[0].text, /Harness resume after compaction/)
-  assert.doesNotMatch(JSON.stringify(resumed.messages), /progress guard/)
-
-  await f.after("edit", { file: "c.mjs" })
-  for (let i = 0; i < 19; i++) await f.after("read", { file: `c${i}.mjs` })
-  const implemented = {}
-  await f.after("read", { file: "c19.mjs" }, implemented)
-  assert.match(f.notice(implemented), /20 read calls since the last file change/)
+  const nextTurn = {}
+  await f.after("read", input, nextTurn)
+  assert.equal(f.notice(nextTurn), "")
 })
 
-test("plan mode and sessions without edit tools are never blocked", async t => {
-  const f = await fixture(t)
-  for (let i = 0; i < 60; i++) await f.after("read", { file: `a${i}.mjs` })
-
-  const plan = await f.contextHook({ agent: "plan" })
-  assert.ok(plan.tools.read)
-  assert.ok(plan.tools.execute)
-  assert.equal(plan.system.length, 0)
-
-  const readOnly = await f.contextHook({ tools: { read: {}, execute: {} } })
-  assert.ok(readOnly.tools.read)
-  assert.ok(readOnly.tools.execute)
-  assert.equal(readOnly.system.length, 0)
-})
-
-test("compaction resumes once with cached ranges and skills without carrying the edit phase", async t => {
+test("compaction resumes once with cached ranges and skills without a tool-call limit", async (t) => {
   const f = await fixture(t)
   await f.after("skill", { id: "react-frontend" })
   await f.after("edit", { file: "a.mjs" })
+  const input = { file: "a.mjs" }
+  await f.after("read", input)
   await f.sessionHooks.get("compaction")({ sessionID: "session", system: [] })
 
   const first = await f.contextHook()
@@ -535,22 +585,36 @@ test("compaction resumes once with cached ranges and skills without carrying the
   assert.match(resume, /Cached context/)
   assert.match(resume, /Cached ranges: source\.mjs:2-3/)
   assert.match(resume, /Active skills before compaction: react-frontend/)
-  assert.match(resume, /Reload only a skill whose text is missing from the current context or has changed/)
-  assert.doesNotMatch(resume, /Do not reload them unless the step changes stack/)
   assert.match(
     resume,
-    /Resume protocol: continue the next unfinished step of the plan within 12 tool calls/
+    /Reload only a skill whose text is missing from the current context or has changed/
   )
-  assert.doesNotMatch(resume, /make the first source edit/)
+  assert.doesNotMatch(
+    resume,
+    /Do not reload them unless the step changes stack/
+  )
+  assert.match(
+    resume,
+    /Resume protocol: continue the next unfinished step authorized by the plan or user request/
+  )
+  assert.doesNotMatch(
+    resume,
+    /make the first source edit|within \d+ tool calls/
+  )
   assert.equal((resume.match(/Do not rebuild the plan/g) ?? []).length, 1)
   assert.equal(f.references.length, 1)
 
   const second = await f.contextHook()
+  assert.deepEqual(second.messages, [])
   assert.equal(second.system.length, 0)
   assert.equal(f.references.length, 1)
+
+  const afterCompaction = {}
+  await f.after("read", input, afterCompaction)
+  assert.equal(f.notice(afterCompaction), "")
 })
 
-test("a failed skill call is not counted as an active skill", async t => {
+test("a failed skill call is not counted as an active skill", async (t) => {
   const f = await fixture(t)
   await f.after(
     "skill",
@@ -567,7 +631,7 @@ test("a failed skill call is not counted as an active skill", async t => {
   assert.doesNotMatch(resume, /optimize/)
 })
 
-test("compaction without cached ranges states the resume protocol once", async t => {
+test("compaction without cached ranges states the resume protocol once", async (t) => {
   const f = await fixture(t, "")
   await f.sessionHooks.get("compaction")({ sessionID: "session", system: [] })
 
@@ -576,11 +640,8 @@ test("compaction without cached ranges states the resume protocol once", async t
   assert.match(resume, /No cached ranges\. Do not rebuild the plan/)
   assert.match(
     resume,
-    /Resume protocol: continue the next unfinished step of the plan within 12 tool calls/
+    /Resume protocol: continue the next unfinished step authorized by the plan or user request/
   )
-  assert.match(
-    resume,
-    /for analysis-only work that is the next research or verification step, not an edit the plan does not authorize/
-  )
+  assert.doesNotMatch(resume, /within \d+ tool calls/)
   assert.equal((resume.match(/Do not rebuild the plan/g) ?? []).length, 1)
 })

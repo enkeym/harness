@@ -8,7 +8,8 @@
 `skill-context.mjs` обслуживает протокол SessionStart/UserPromptSubmit для
 клиентов, которые подключают его явно. Настройка: [OpenCode](../docs/opencode.md).
 
-Проверка: node --test --test-concurrency=1 ai-hooks/test/test-*.mjs.
+По умолчанию запускайте тесты затронутого поведения. Если полный набор явно
+требуется, команда из корня: `node --test --test-concurrency=1 ai-hooks/test/test-*.mjs`.
 
 Шумная неинтерактивная команда: `bash ~/.ai-hooks/bin/brief-output.sh npm test`.
 При успехе выводятся последние 20 строк, при ошибке — первые 20 и последние 60.

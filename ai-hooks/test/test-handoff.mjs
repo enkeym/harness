@@ -5,7 +5,7 @@ import os from "node:os"
 import path from "node:path"
 import { registerHandoff } from "../../opencode/handoff.mjs"
 import { registerContextCache } from "../../opencode/evidence-cache.mjs"
-import { completePlan, createPlan, planReference } from "../../opencode/plan-store.mjs"
+import { completePlan, createPlan, planReference, recordSteering, steeringKey } from "../../opencode/plan-store.mjs"
 import {
   beginCompaction,
   cancelCompactions,
@@ -495,6 +495,63 @@ test("A4 admission does not continue work and confirmed success delivers one con
   compactionEnded({ sessionID: "source", reason: "manual" })
   await new Promise((resolve) => setImmediate(resolve))
   assert.equal(f.prompts.length, 1)
+})
+
+test("manual handoff does not replay completed steering when compaction drops the idle record", async (t) => {
+  const f = fixture(t)
+  const plan = await createPlan(f.context, {
+    sessionID: "source",
+    directory: f.directory,
+    objective: "Continue the managed plan",
+    stage: "implementation"
+  })
+  const instruction = "Extract the predicate."
+  await recordSteering(f.context, "source", instruction, plan.id)
+  const prompt = { type: "user", text: instruction }
+  const history = [prompt, { type: "idle", outcome: "succeeded" }]
+  f.context.session.context = async () => history
+  f.setCompact(async () => { history.pop() })
+  await registerHandoff(f.context)
+
+  await f.run()
+
+  assert.equal(f.prompts.length, 1)
+  assert.doesNotMatch(f.prompts[0].text, /Extract the predicate/)
+
+  history.push({ type: "idle", outcome: "succeeded" })
+  const latest = "Push the verified change."
+  f.setCompact(async () => { await recordSteering(f.context, "source", latest, plan.id) })
+
+  await f.run()
+
+  assert.equal(f.prompts.length, 2)
+  assert.match(f.prompts[1].text, /New user instruction: Push the verified change\./)
+  assert.doesNotMatch(f.prompts[1].text, /Extract the predicate/)
+})
+
+test("manual handoff retries steering after continuation delivery fails", async (t) => {
+  const f = fixture(t)
+  const plan = await createPlan(f.context, {
+    sessionID: "source",
+    directory: f.directory,
+    objective: "Continue the managed plan",
+    stage: "implementation"
+  })
+  const instruction = "Use the corrected acceptance check."
+  await recordSteering(f.context, "source", instruction, plan.id)
+  f.context.session.context = async () => [{ type: "user", text: instruction }]
+  await registerHandoff(f.context)
+  const deliver = f.context.session.prompt
+  f.context.session.prompt = async () => { throw new Error("Delivery failed") }
+
+  await assert.rejects(f.run(), /Delivery failed/)
+  assert.equal(f.stored.get(steeringKey("source")).pending, true)
+
+  f.context.session.prompt = deliver
+  await f.run()
+  assert.equal(f.prompts.length, 1)
+  assert.ok(f.prompts[0].text.includes(`New user instruction: ${instruction}`))
+  assert.equal(f.stored.get(steeringKey("source")).pending, false)
 })
 
 test("A5 native events without inputID cannot claim or complete a manual operation", async (t) => {

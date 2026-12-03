@@ -8,6 +8,7 @@ const handshakeDelayMs = Number(process.env.FAKE_MCP_HANDSHAKE_DELAY_MS || 0)
 const delayId = process.env.FAKE_MCP_DELAY_ID
 const delayMs = Number(process.env.FAKE_MCP_DELAY_MS || 0)
 const hangNames = new Set((process.env.FAKE_MCP_HANG_NAMES || "").split(",").filter(Boolean))
+const sourceReads = JSON.parse(process.env.FAKE_MCP_SOURCE_READS ?? "null")
 const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`)
 const clientRequests = new Map()
 if (process.env.FAKE_MCP_DESCENDANT) {
@@ -48,10 +49,20 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     result = {
       tools: [
         {
-          name: "read",
+          name: sourceReads ? "tokensave_read" : "read",
           description:
             "Read a bounded range.\n\ntokensave is a code-graph MCP server. Repeated routing guidance.",
-          inputSchema: { type: "object" },
+          inputSchema: sourceReads
+            ? {
+                type: "object",
+                properties: {
+                  file: { type: "string" },
+                  mode: { type: "string" },
+                  lines: { type: "string" }
+                },
+                required: ["file", "mode", "lines"]
+              }
+            : { type: "object" },
           annotations: { readOnlyHint: true }
         }
       ]
@@ -107,9 +118,10 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     }
     if (request.params.name === "more")
       send({ jsonrpc: "2.0", method: "notifications/tools/list_changed" })
+    const sourceRead = sourceReads?.[request.params.arguments?.lines]
     result = {
-      content: [{ type: "text", text: "file content once" }],
-      structuredContent: {
+      content: [{ type: "text", text: sourceReads ? sourceRead ?? "Unexpected source range" : "file content once" }],
+      structuredContent: sourceReads ? undefined : {
         distinctMetadata: 42,
         ...(request.params.name.startsWith("browser_") || request.params.name.startsWith("tokensave_")
           ? { arguments: request.params.arguments }
@@ -121,7 +133,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
           }
           : {})
       },
-      isError: false
+      isError: Boolean(sourceReads && !sourceRead)
     }
   }
   const reply = () => send({ jsonrpc: "2.0", id: request.id, result })

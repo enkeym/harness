@@ -225,6 +225,49 @@ test('changed file content is validated by the backend even when a held digest i
   assert.notEqual(c.calls()[1].arguments.if_digest, c.calls()[2].arguments.if_digest);
 });
 
+test('index replacement and project switches discard the held digest', async t => {
+  const c = client(t);
+  const project = path.join(c.dir, 'project');
+  const index = path.join(project, '.tokensave', 'tokensave.db');
+  fs.mkdirSync(path.dirname(index), { recursive: true });
+  fs.writeFileSync(index, 'initial index');
+  const args = { file: 'a', graph_root: project };
+
+  await c.call('tokensave_read', args);
+  assert.equal((await c.call('tokensave_read', args)).result.content[0].text, 'unchanged: true');
+  fs.writeFileSync(`${index}.new`, 'replacement index');
+  fs.renameSync(`${index}.new`, index);
+
+  assert.match((await c.call('tokensave_read', args)).result.content[0].text, /useful content/);
+  assert.equal(c.calls().at(-1).arguments.if_digest, undefined);
+  await c.call('tokensave_read', { ...args, graph_root: c.dir });
+  assert.equal(c.calls().at(-1).arguments.if_digest, undefined);
+
+  const nested = { ...args, graph_root: path.join(project, 'nested') };
+  await c.call('tokensave_read', nested);
+  assert.equal((await c.call('tokensave_read', nested)).result.content[0].text, 'unchanged: true');
+  const nestedIndex = path.join(nested.graph_root, '.tokensave', 'tokensave.db');
+  fs.mkdirSync(path.dirname(nestedIndex), { recursive: true });
+  fs.writeFileSync(nestedIndex, 'closer index');
+  assert.match((await c.call('tokensave_read', nested)).result.content[0].text, /useful content/);
+  assert.equal(c.calls().at(-1).arguments.if_digest, undefined);
+
+  const indexDir = path.dirname(index);
+  const branchDatabase = 'branches/topic.db';
+  const branchIndex = path.join(indexDir, branchDatabase);
+  fs.mkdirSync(path.dirname(branchIndex));
+  fs.writeFileSync(path.join(indexDir, 'branch-meta.json'), JSON.stringify({
+    branches: { topic: { db_file: branchDatabase } }
+  }));
+  fs.writeFileSync(branchIndex, 'topic index');
+  const branch = { ...args, graph_branch: 'topic' };
+  await c.call('tokensave_read', branch);
+  assert.equal((await c.call('tokensave_read', branch)).result.content[0].text, 'unchanged: true');
+  fs.writeFileSync(branchIndex, 'updated topic index');
+  assert.match((await c.call('tokensave_read', branch)).result.content[0].text, /useful content/);
+  assert.equal(c.calls().at(-1).arguments.if_digest, undefined);
+});
+
 test('branch switches change digest keys without spawning git', async t => {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'fake-repo-'));
   t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
