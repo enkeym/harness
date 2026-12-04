@@ -329,6 +329,16 @@ test("OpenCode keeps user CLI settings and installs CLI defaults only when missi
   assert.equal(fs.readFileSync(source).equals(defaults), true)
 })
 
+test("OpenCode installs packages when npm defaults to global mode", (t) => {
+  const home = sandbox(t)
+  const directory = path.join(home, "config")
+  fs.mkdirSync(directory, { recursive: true })
+  const run = runInstaller(home, { npm_config_global: "true" })
+
+  const installed = run(directory)
+  assert.equal(installed.status, 0, installed.stderr + installed.stdout)
+})
+
 test("OpenCode migrates a managed CLI link without changing the shared default", (t) => {
   const home = sandbox(t)
   const run = runInstaller(home)
