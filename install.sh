@@ -5,13 +5,14 @@ HARNESS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [ "${1:-}" = "--venv" ]; then
   exec bash "$HARNESS/bin/ragsave-venv.sh"
 fi
-if ! npm --prefix "$HARNESS/opencode" ls --all --omit=dev >/dev/null 2>&1; then
+npm_local() { npm_config_global=false npm "$@"; }
+if ! npm_local --prefix "$HARNESS/opencode" ls --all --omit=dev >/dev/null 2>&1; then
   for arg in "$@"; do
     if [ "$arg" = "--check" ]; then
-      echo 'Установите зависимости: npm --prefix opencode ci --ignore-scripts' >&2
+      echo 'Установите зависимости: ./install.sh' >&2
       exit 1
     fi
   done
-  npm --prefix "$HARNESS/opencode" ci --ignore-scripts
+  npm_local --prefix "$HARNESS/opencode" ci --ignore-scripts
 fi
 exec node "$HARNESS/bin/opencode-install.mjs" "$@"
