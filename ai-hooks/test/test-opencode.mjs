@@ -3330,6 +3330,48 @@ test("installed OpenCode research reuses verified results without compaction thr
   }
 })
 
+test("installed OpenCode resolves a TokenSave read missing its Code Mode namespace", async (t) => {
+  const source = "file: source.mjs\nmode: lines\n\n     1\texport const answer = 42\n"
+  const { api, session, wait } = await installedOpenCodeFixture(t, {
+    compaction: { auto: false },
+    mcp: {
+      tokensave: {
+        type: "local",
+        command: [process.execPath, path.join(import.meta.dirname, "fixtures/fake-mcp.mjs")],
+        environment: { FAKE_MCP_STARTS: "/dev/null", FAKE_MCP_SOURCE_READS: JSON.stringify({ "1-1": source }) }
+      }
+    },
+    answer(input) {
+      if (input.input.some((item) => item.type === "function_call_output")) return "Source inspection complete."
+      return {
+        name: "execute",
+        args: { code: 'return await tools.tokensave_read({file:"source.mjs",mode:"lines",lines:"1-1"});\n' }
+      }
+    }
+  })
+
+  await wait(async () => {
+    const { data } = await api("/mcp")
+    return data.some(({ name, status }) => name === "tokensave" && status.status === "connected")
+  })
+
+  const readSource = async (permissions) => {
+    const id = await session("Read indexed source", permissions)
+    await api(`/session/${id}/prompt`, { text: "Read the first line of source.mjs." })
+    await api(`/experimental/session/${id}/wait`, {})
+    const { data } = await api(`/session/${id}/message?order=asc&limit=100`)
+    const calls = data.flatMap((message) => message.content ?? [])
+      .filter((part) => part.type === "tool" && part.name === "execute")
+    assert.equal(calls.length, 1)
+    return JSON.stringify(calls[0].state.content)
+  }
+
+  assert.match(await readSource(), /export const answer = 42/)
+  const denied = await readSource([{ action: "tokensave_tokensave_read", resource: "*", effect: "deny" }])
+  assert.match(denied, /Unknown tool 'tokensave\.tokensave_read'|denied/i)
+  assert.doesNotMatch(denied, /export const answer = 42/)
+})
+
 test("installed OpenCode progress evidence invalidates only proven changed inputs", async (t) => {
   const file = "source.txt"
   const original = `ORIGINAL_KEY ${"x".repeat(600)}\n`

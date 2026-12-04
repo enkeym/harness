@@ -5,7 +5,7 @@ import { registerRetrievalRouting } from "../../opencode/retrieval-routing.mjs"
 test("retrieval guidance reaches native tools without changing execution or schemas", async () => {
   const execute = async () => ({ content: "original result" })
   const tools = new Map(["read", "grep", "glob", "shell", "skill", "execute", "tokensave_tokensave_read", "edit"].map(name => [name, { name, description: `Original ${name}`, input: { type: "object" }, execute }]))
-  const context = { tool: { transform: async transform => transform({ get: name => tools.get(name), update: (name, update) => update(tools.get(name)) }) } }
+  const context = { tool: { hook: async () => {}, transform: async transform => transform({ get: name => tools.get(name), update: (name, update) => update(tools.get(name)) }) } }
 
   await registerRetrievalRouting(context)
 
@@ -39,5 +39,27 @@ test("retrieval guidance reaches native tools without changing execution or sche
 })
 
 test("routing supports clients with only a subset of native tools", async () => {
-  await registerRetrievalRouting({ tool: { transform: async transform => transform({ get: () => undefined, update: () => assert.fail("missing tool updated") }) } })
+  await registerRetrievalRouting({ tool: { hook: async () => {}, transform: async transform => transform({ get: () => undefined, update: () => assert.fail("missing tool updated") }) } })
+})
+
+test("the TokenSave namespace repair preserves regular Code Mode programs", async () => {
+  const hooks = new Map()
+  await registerRetrievalRouting({
+    tool: { transform: async () => {}, hook: async (name, hook) => hooks.set(name, hook) }
+  })
+  const before = hooks.get("execute.before")
+
+  for (const [tool, code] of [
+    ["execute", 'return await tools.tokensave.tokensave_read({file:"source.mjs"});'],
+    ["execute", 'return "tools.tokensave_read({})";'],
+    ["execute", "/* tools.tokensave_read({}) */\nreturn 42;"],
+    ["execute", "const tools = { tokensave_read: () => 42 };\nreturn tools.tokensave_read();"],
+    ["execute", "return tools.tokensave_read_other({});"],
+    ["shell", "return await tools.tokensave_read({});"]
+  ]) {
+    const input = { code }
+    const event = { tool, input }
+    await before(event)
+    assert.deepEqual(event.input, { code })
+  }
 })

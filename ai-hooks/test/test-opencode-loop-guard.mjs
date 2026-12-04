@@ -623,7 +623,8 @@ test("compaction resumes once with cached ranges and skills without a tool-call 
     resume,
     /Resume protocol: continue the next unfinished step authorized by the plan or user request/
   )
-  assert.match(resume, /mode="full" only when you need the entire contract of a small file/)
+  assert.match(resume, /read a whole file only when you need the entire contract of a small file/)
+  assert.doesNotMatch(resume, /\btokensave_read\b/)
   assert.doesNotMatch(
     resume,
     /make the first source edit|within \d+ tool calls/

@@ -277,7 +277,7 @@ export async function registerLoopGuard(
               s.skills.size
                 ? `Active skills before compaction: ${[...s.skills].join(", ")}. Reload only a skill whose text is missing from the current context or has changed; a name alone does not prove its text is loaded.`
                 : "",
-              'Resume protocol: continue the next unfinished step authorized by the plan or user request. Prefer named ranges; use tokensave_read with mode="full" only when you need the entire contract of a small file.'
+              "Resume protocol: continue the next unfinished step authorized by the plan or user request. Prefer named ranges; read a whole file only when you need the entire contract of a small file."
             ]
               .filter(Boolean)
               .join("\n")
