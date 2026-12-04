@@ -1,6 +1,7 @@
 import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
+import lockfile from "proper-lockfile"
 import { billingPolicy, deepseekPricingWindowAt } from "./cost-policy.mjs"
 import { numeric } from "../ai-hooks/bin/cache-metrics.mjs"
 import { hash } from "../ai-hooks/bin/context-state.mjs"
@@ -390,22 +391,64 @@ async function pages(read, stats) {
   return data
 }
 
-async function save(record, stateDirectory, cancelled) {
-  const base = observationDirectory(record.project, stateDirectory)
-  const directory = path.join(base, "sessions")
-  await fs.mkdir(directory, { recursive: true, mode: 0o700 })
-  await fs.chmod(base, 0o700)
-  await fs.chmod(directory, 0o700)
-  const file = path.join(directory, `${record.sessionID}.json`)
+export async function updateObservationFile(file, update) {
+  let compromised
+  const release = await lockfile.lock(file, {
+    realpath: false,
+    stale: 10_000,
+    retries: { retries: 24, minTimeout: 25, maxTimeout: 500 },
+    onCompromised: (error) => { compromised = error }
+  })
   try {
-    const previous = JSON.parse(await fs.readFile(file, "utf8"))
-    record.assessment = previous.assessment ?? record.assessment
-    record.handoff = record.handoff ?? previous.handoff ?? null
-  } catch (error) {
-    if (error.code !== "ENOENT") throw error
+    const next = await update(await readJSON(file, null))
+    return next && !compromised ? await writePrivateJSON(file, next) : null
+  } finally {
+    if (compromised) throw compromised
+    await release()
   }
+}
+
+function mergeHandoff(current, previous) {
+  if (!current || !previous) return current ?? previous ?? null
+  const targetIDs = [
+    ...(previous.targetIDs ?? []),
+    previous.targetID,
+    ...(current.targetIDs ?? []),
+    current.targetID
+  ].filter(Boolean)
+  return { ...current, targetIDs: [...new Set(targetIDs)] }
+}
+
+function priceSnapshot(models, record) {
+  const used = new Set(
+    record.sequence
+      .filter((step) => step.model)
+      .map((step) => `${step.model.providerID}/${step.model.id}`)
+  )
+  const snapshotModels = models
+    .filter((model) => used.has(`${model.providerID}/${model.id}`))
+    .map(({ providerID, id, cost }) => ({ providerID, id, cost }))
+  const deepseekModels = snapshotModels.filter((model) => model.providerID === "deepseek")
+  const { pricing } = billingPolicy()
+  return {
+    capturedAt: record.observedAt,
+    source: "opencode-model-registry",
+    validatedForBilling:
+      snapshotModels.length > 0 &&
+      deepseekModels.length === snapshotModels.length &&
+      pricing.validatedForBilling,
+    models: snapshotModels,
+    ...(deepseekModels.length > 0 && { timeDependentPricing: pricing })
+  }
+}
+
+async function save(file, update, cancelled) {
+  const directory = path.dirname(file)
+  await fs.mkdir(directory, { recursive: true, mode: 0o700 })
+  await fs.chmod(path.dirname(directory), 0o700)
+  await fs.chmod(directory, 0o700)
   if (cancelled?.()) return null
-  return writePrivateJSON(file, record)
+  return updateObservationFile(file, update)
 }
 
 export async function collectObservations(
@@ -419,6 +462,7 @@ export async function collectObservations(
     if (cancelled?.()) return
     if (visited.has(id)) throw new Error("Cyclic OpenCode session family")
     visited.add(id)
+    const snapshotStartedAt = performance.timeOrigin + performance.now()
     const info = await api.get(id)
     if (
       visited.size === 1 &&
@@ -427,111 +471,52 @@ export async function collectObservations(
     )
       return
     const messages = await pages((cursor) => api.messages(id, cursor), stats)
-    const previous = await readJSON(
-      path.join(
-        observationDirectory(info.location.directory, stateDirectory),
-        "sessions",
-        `${info.id}.json`
-      ),
-      null
+    const file = path.join(
+      observationDirectory(info.location.directory, stateDirectory),
+      "sessions",
+      `${info.id}.json`
     )
+    const previous = await readJSON(file, null)
     const coverage = api.messageCoverage ?? "complete-pages"
-    const previousSequence =
-      coverage === "active-context" ? (previous?.sequence ?? []) : []
-    const previousIDs = new Set(previousSequence.map((step) => step.id))
-    const messageCoverage =
-      coverage === "active-context" &&
-      previous?.messageCoverage === "complete-pages" &&
-      messages.every((message) => previousIDs.has(message.id))
-        ? "complete-pages"
-        : coverage
     let taskId = null
     try {
       taskId = api.task ? await api.task(id) : null
     } catch {
       taskId = null
     }
-    const record = summarizeSession(
-      {
-        info,
-        messages,
-        previousSequence,
-        messageCoverage,
-        taskId
-      },
-      api.version
-    )
-    record.handoff =
-      (api.handoff ? await api.handoff(id) : null) ?? previous?.handoff ?? null
-    if (record.handoff && previous?.handoff)
-      record.handoff.targetIDs = [
-        ...new Set(
-          [
-            ...(previous.handoff.targetIDs ?? []),
-            previous.handoff.targetID,
-            ...(record.handoff.targetIDs ?? []),
-            record.handoff.targetID
-          ].filter(Boolean)
-        )
-      ]
+    const handoff = await api.handoff?.(id)
+    const knownHandoff = mergeHandoff(handoff, previous?.handoff)
+    const gaps = []
+    let models
     try {
-      const models = await api.prices(info.location.directory)
-      const used = new Set(
-        record.sequence
-          .filter((step) => step.model)
-          .map((step) => `${step.model.providerID}/${step.model.id}`)
-      )
-      const snapshotModels = models
-        .filter((model) => used.has(`${model.providerID}/${model.id}`))
-        .map((model) => ({
-          providerID: model.providerID,
-          id: model.id,
-          cost: model.cost
-        }))
-      const deepseekModels = snapshotModels.filter(
-        (model) => model.providerID === "deepseek"
-      )
-      const { pricing } = billingPolicy()
-      record.priceSnapshot = {
-        capturedAt: record.observedAt,
-        source: "opencode-model-registry",
-        validatedForBilling:
-          snapshotModels.length > 0 &&
-          deepseekModels.length === snapshotModels.length &&
-          pricing.validatedForBilling,
-        models: snapshotModels
-      }
-      if (deepseekModels.length > 0) {
-        record.priceSnapshot.timeDependentPricing = pricing
-      }
+      models = await api.prices(info.location.directory)
     } catch {
-      record.priceSnapshot = null
-      record.gaps.push("model-price-snapshot-unavailable")
+      models = null
     }
     let children = []
+    let childIDs
+    let childrenComplete = false
     try {
       children = await pages((cursor) => api.children(id, cursor), stats)
       if (children.some((child) => child.parentID !== id))
         throw new Error("Invalid child filter")
-      record.delegation.childIDs = [
-        ...new Set(children.map((child) => child.id))
-      ]
-      record.delegation.childrenComplete = true
+      childIDs = [...new Set(children.map((child) => child.id))]
+      childrenComplete = true
     } catch {
       children = []
-      record.gaps.push("children-unavailable")
+      gaps.push("children-unavailable")
     }
     for (const child of children) {
       try {
         await collect(child.id)
       } catch {
-        record.delegation.childrenComplete = false
-        record.gaps.push("child-observation-unavailable")
+        childrenComplete = false
+        gaps.push("child-observation-unavailable")
       }
     }
     const continuations = [
       ...new Set(
-        [record.handoff?.targetID, ...(record.handoff?.targetIDs ?? [])].filter(
+        [knownHandoff?.targetID, ...(knownHandoff?.targetIDs ?? [])].filter(
           Boolean
         )
       )
@@ -541,11 +526,34 @@ export async function collectObservations(
       try {
         await collect(targetID)
       } catch {
-        record.gaps.push("handoff-observation-unavailable")
+        gaps.push("handoff-observation-unavailable")
       }
     }
     if (cancelled?.()) return
-    const saved = await save(record, stateDirectory, cancelled)
+    const saved = await save(file, (latest) => {
+      if (cancelled?.() || latest?.snapshotStartedAt > snapshotStartedAt) return null
+      const previousSequence = coverage === "active-context" ? (latest?.sequence ?? []) : []
+      const previousIDs = new Set(previousSequence.map((step) => step.id))
+      const messageCoverage = latest?.messageCoverage === "complete-pages" &&
+        messages.every((message) => previousIDs.has(message.id))
+        ? "complete-pages"
+        : coverage
+      const record = summarizeSession({ info, messages, previousSequence, messageCoverage, taskId }, api.version)
+      try {
+        record.priceSnapshot = priceSnapshot(models, record)
+      } catch {
+        record.priceSnapshot = null
+        record.gaps.push("model-price-snapshot-unavailable")
+      }
+      return {
+        ...record,
+        snapshotStartedAt,
+        gaps: [...new Set([...record.gaps, ...gaps])],
+        delegation: { childIDs: childIDs ?? latest?.delegation?.childIDs ?? [], childrenComplete },
+        assessment: latest?.assessment ?? record.assessment,
+        handoff: mergeHandoff(handoff, latest?.handoff)
+      }
+    }, cancelled)
     if (saved) files.push(saved)
   }
   await collect(sessionID)

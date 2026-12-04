@@ -27,7 +27,8 @@ export async function taskCheckpoint(context, sessionID, cacheReference = "") {
   const cached = String(cacheReference)
     .split("\n")
     .find((line) => line.startsWith("Cached context: "))
-  const reference = planReference(plan, context.location?.directory)
+  const session = await context.session.get?.({ sessionID }).catch(() => undefined)
+  const reference = planReference(plan, session?.location?.directory)
   const instruction = await currentInstruction(context, sessionID, reference)
   return {
     plan,

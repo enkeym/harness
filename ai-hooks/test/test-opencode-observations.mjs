@@ -120,6 +120,87 @@ test("collector preserves verified pages until an unseen message requires anothe
   assert.deepEqual((await readRecord()).sequence.map((step) => step.id), ["msg_2", "msg_3"])
 })
 
+test("a delayed parent collection cannot overwrite a newer child observation", async (t) => {
+  const state = await fs.mkdtemp(path.join(os.tmpdir(), "harness-observations-"))
+  t.after(() => fs.rm(state, { recursive: true, force: true }))
+  const child = "ses_child"
+  const captured = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  const api = {
+    version: "2.4.4",
+    messageCoverage: "active-context",
+    get: async (id) => info(id),
+    messages: async (id) => ({ data: [message(id === child ? "msg_old" : "msg_root")], cursor: {} }),
+    children: async (id) => ({ data: id === child ? [] : [{ id: child, parentID: id }], cursor: {} }),
+    prices: async () => [],
+    task: async (id) => {
+      if (id === child) {
+        captured.resolve()
+        await resume.promise
+      }
+      return null
+    }
+  }
+  const older = collectObservations(api, "ses_root", { stateDirectory: state })
+
+  await captured.promise
+  await collectObservations({
+    ...api,
+    task: undefined,
+    messages: async () => ({ data: [message("msg_old"), message("msg_new")], cursor: {} })
+  }, child, { stateDirectory: state })
+  resume.resolve()
+  await older
+
+  const recordPath = path.join(observationDirectory("/project", state), "sessions", `${child}.json`)
+  const record = JSON.parse(await fs.readFile(recordPath, "utf8"))
+  assert.deepEqual(record.sequence.map(step => step.id), ["msg_old", "msg_new"])
+})
+
+test("overlapping active snapshots merge messages, prices and handoffs at save time", async (t) => {
+  const state = await fs.mkdtemp(path.join(os.tmpdir(), "harness-observations-"))
+  t.after(() => fs.rm(state, { recursive: true, force: true }))
+  const root = "ses_root"
+  const olderStep = message("msg_old")
+  const newerStep = { ...message("msg_new"), model: { ...olderStep.model, id: "deepseek-v4-flash" } }
+  const start = (step, targetID) => {
+    const captured = Promise.withResolvers()
+    const resume = Promise.withResolvers()
+    const collection = collectObservations({
+      version: "2.4.4",
+      messageCoverage: "active-context",
+      get: async (id) => info(id),
+      messages: async (id) => ({ data: id === root ? [step] : [], cursor: {} }),
+      children: async () => ({ data: [], cursor: {} }),
+      prices: async () => [olderStep.model, newerStep.model],
+      handoff: async (id) => id === root ? { targetID } : null,
+      task: async (id) => {
+        if (id === root) {
+          captured.resolve()
+          await resume.promise
+        }
+        return null
+      }
+    }, root, { stateDirectory: state })
+    return { captured: captured.promise, resume: resume.resolve, collection }
+  }
+  const older = start(olderStep, "ses_first")
+  await older.captured
+  const newer = start(newerStep, "ses_second")
+  await newer.captured
+
+  older.resume()
+  await older.collection
+  newer.resume()
+  await newer.collection
+
+  const file = path.join(observationDirectory("/project", state), "sessions", `${root}.json`)
+  const record = JSON.parse(await fs.readFile(file, "utf8"))
+  assert.deepEqual(record.sequence.map(step => step.id), ["msg_old", "msg_new"])
+  assert.deepEqual(record.priceSnapshot.models.map(model => model.id), [olderStep.model.id, newerStep.model.id])
+  assert.deepEqual(record.handoff.targetIDs, ["ses_first", "ses_second"])
+})
+
 test("a cancelled collection writes no late session record", async (t) => {
   const state = await fs.mkdtemp(path.join(os.tmpdir(), "harness-observations-"))
   t.after(() => fs.rm(state, { recursive: true, force: true }))
@@ -160,7 +241,7 @@ test("a collection that expires during the final write leaves no late session re
 
   const files = await collectObservations(api, "ses_root", {
     stateDirectory: state,
-    cancelled: () => ++checks >= 3
+    cancelled: () => ++checks >= 4
   })
 
   assert.deepEqual(files, [], "an expiry during the final write reports no saved file")

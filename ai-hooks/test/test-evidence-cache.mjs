@@ -276,6 +276,10 @@ test("context cache restores unchanged ranges and never fabricates unobserved ra
 
   assert.match(restored.content, /2\tsecond\n3\tthird/)
   assert.doesNotMatch(restored.content, /1\tchanged/)
+  for (const file of ["./source.mjs", path.join(f.directory, "source.mjs")]) {
+    const alias = await f.run({ action: "restore", sources: [{ file, lines: "2-3" }] })
+    assert.match(alias.content, /2\tsecond\n3\tthird/)
+  }
   await assert.rejects(f.run({ action: "save", sources: [{ file: "source.mjs", lines: "1-3" }] }), /observed/)
 })
 

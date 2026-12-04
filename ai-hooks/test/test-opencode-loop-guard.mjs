@@ -297,6 +297,16 @@ test("a repeated verification run points at the earlier tool call", async (t) =>
   assert.match(f.notice(repeatedTest), /already ran as tool call call-test/)
 })
 
+test("an identical RAGSave search points at the earlier tool call", async (t) => {
+  const f = await fixture(t)
+  const input = { query: "task checkpoint" }
+  await f.after("ragsave_rag_search", input, {}, "session", "completed", "call-rag")
+
+  const repeatedSearch = {}
+  await f.after("ragsave_rag_search", input, repeatedSearch)
+  assert.match(f.notice(repeatedSearch), /already ran as tool call call-rag/)
+})
+
 test("a failed edit preserves repeat evidence and a successful edit clears it", async (t) => {
   const f = await fixture(t)
   const input = { file: "a.mjs" }
@@ -613,6 +623,7 @@ test("compaction resumes once with cached ranges and skills without a tool-call 
     resume,
     /Resume protocol: continue the next unfinished step authorized by the plan or user request/
   )
+  assert.match(resume, /mode="full" only when you need the entire contract of a small file/)
   assert.doesNotMatch(
     resume,
     /make the first source edit|within \d+ tool calls/

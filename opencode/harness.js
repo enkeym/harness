@@ -14,9 +14,11 @@ import {
   compactionFailed,
   compactionStarted,
   cancelCompactions,
-  finishCompaction
+  finishCompaction,
+  interruptCompaction
 } from "./session-compaction.mjs"
 import { registerBrief } from "./brief.mjs"
+import { isFileEdit } from "./brief-edits.mjs"
 import { taskCheckpoint } from "./task-checkpoint.mjs"
 import { registerContextCache } from "./evidence-cache.mjs"
 import { planTarget, readPlan } from "./plan-store.mjs"
@@ -39,6 +41,7 @@ import {
 import { deepseekModels } from "./model-routing.mjs"
 import {
   applyResearchPermissions,
+  canonicalProfile,
   configureSubagentAgents,
   researchProfiles,
   subagentModelReference
@@ -50,15 +53,19 @@ export async function handleSuccessfulTurn({
   source,
   questionGuard,
   emptyResponseGuard,
+  readContext,
   settle
 }) {
+  if (!source) return settle()
+  let messages
+  const readOnce = readContext && (() => (messages ??= readContext()))
   try {
-    await questionGuard.check(sessionID, source)
+    await questionGuard.check(sessionID, source, readOnce)
   } catch (error) {
     process.stderr.write(`Harness question guard failed: ${error.message}\n`)
   }
   try {
-    await emptyResponseGuard.check(sessionID, source)
+    await emptyResponseGuard.check(sessionID, source, readOnce)
   } catch (error) {
     process.stderr.write(`Harness empty response guard failed: ${error.message}\n`)
   }
@@ -98,6 +105,15 @@ export default {
       }
     }
     sync(true)
+    const pendingSyncs = new Set()
+    const scheduleSync = (dir) => {
+      if (pendingSyncs.has(dir)) return
+      pendingSyncs.add(dir)
+      setTimeout(() => {
+        pendingSyncs.delete(dir)
+        sync(false, dir)
+      }, contextPolicy.opencode.indexSyncDelayMs).unref()
+    }
     let budgetDate = null
     const budgetReached = () =>
       budgetDate !== null && budgetDate === localDate(Date.now())
@@ -272,8 +288,13 @@ export default {
     const loopGuard = await registerLoopGuard(context, contextCache)
     const handoff = await registerHandoff(context)
     const brief = await registerBrief(context, handoff)
+    await context.tool.hook("execute.before", async (event) => {
+      if (event.tool !== "execute" || !isFileEdit(event.tool, event.input)) return
+      const session = await context.session.get({ sessionID: event.sessionID })
+      if (session?.agent === "ask") throw new Error("Ask mode does not allow file edits.")
+    })
     await context.session.hook("prompt", async (event) => {
-      if (event.agent && !researchProfiles.includes(event.agent)) return
+      if (event.agent && !researchProfiles.includes(canonicalProfile(event.agent))) return
       await applyResearchPermissions(context, event.sessionID, event.agent)
     })
     const questionGuard = await registerQuestionGuard(context)
@@ -343,8 +364,10 @@ export default {
           if (error.code !== "ERR_MISSING_PLAN") throw error
           return null
         })
-        if (plan && !plan.completedAt)
-          references.push(`Task plan: ${planTarget(plan, directory)}`)
+        if (plan && !plan.completedAt) {
+          const session = await context.session.get({ sessionID: event.sessionID }).catch(() => undefined)
+          references.push(`Task plan: ${planTarget(plan, session?.location?.directory)}`)
+        }
       }
       if (!Array.isArray(event.system)) return
       event.system = event.system.filter(
@@ -475,10 +498,7 @@ export default {
           continue
         }
         if (event.type === "session.execution.interrupted") {
-          cancelCompactions(
-            event.data.sessionID,
-            "Session was interrupted before compaction finished"
-          )
+          interruptCompaction(event.data.sessionID)
         }
         if (event.type.startsWith("session.execution.")) {
           const sessionID = event.data.sessionID
@@ -491,7 +511,8 @@ export default {
             .get({ sessionID })
             .catch(() => undefined)
           const owner = source?.location.directory
-          sync(false, owner ?? directory)
+          if (!source?.parentID || !researchProfiles.includes(canonicalProfile(source.agent)))
+            scheduleSync(owner ?? directory)
           void observe(sessionID, owner ?? directory)?.then((warnings) => {
             if (warnings.some(warning =>
               warning.code === "long-session" && warning.sessionID === sessionID
@@ -541,6 +562,7 @@ export default {
                 source,
                 questionGuard,
                 emptyResponseGuard,
+                readContext: () => context.session.context({ sessionID }),
                 settle: settleTurn
               })
             else await settleTurn()

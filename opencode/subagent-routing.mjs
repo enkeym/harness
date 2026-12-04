@@ -1,3 +1,4 @@
+import path from "node:path"
 import { resolveEnv } from "../bin/env.mjs"
 import { bundledDefaultModel } from "./model-routing.mjs"
 import {
@@ -67,6 +68,8 @@ const researchReadActions = [
   "skill",
   "list_mcp_resources",
   "read_mcp_resource",
+  "opencode_list_mcp_resources",
+  "opencode_read_mcp_resource",
   "context_cache_restore",
   "tokensave_tokensave_read",
   "tokensave_tokensave_search",
@@ -83,19 +86,36 @@ const researchReadActions = [
   "tokensave_tokensave_branch_diff",
   "tokensave_tokensave_log",
   "tokensave_harness_read_result",
+  ...[
+    "ambiguous_calls", "annotations", "by_qualified_name", "call_chain", "callers_for",
+    "circular", "complexity", "config", "constructors", "coupling", "dead_code",
+    "dependencies", "dependency_depth", "derives", "diagnose",
+    "distribution", "doc", "doc_coverage", "dsm", "entities", "field_sites",
+    "file_dependents", "find_exact_symbol", "gini", "god_class", "health", "hotspots",
+    "implementations", "impls", "imports", "inheritance_depth", "largest", "module_api",
+    "node", "port_order", "port_status", "rank", "recursion", "redundancy", "runtime",
+    "signature", "signature_search", "similar", "simplify_scan", "test_coverage",
+    "test_map", "test_risk", "todos", "type_hierarchy", "unsafe_patterns", "unused_imports"
+  ].map(name => `tokensave_tokensave_${name}`),
   "ragsave_rag_search",
   "ragsave_rag_status"
 ]
 
-export const researchSessionPermissions = [
+const researchReadPermissions = [
   { action: "*", resource: "*", effect: "deny" },
   ...researchReadActions.map((action) => ({
     action,
     resource: "*",
     effect: "allow"
-  })),
+  }))
+]
+const researchReadRestrictions = [
   { action: "skill", resource: "browser", effect: "deny" },
   { action: "read", resource: "*.env*", effect: "ask" }
+]
+export const researchSessionPermissions = [
+  ...researchReadPermissions,
+  ...researchReadRestrictions
 ]
 
 const samePermission = (left, right) =>
@@ -113,8 +133,14 @@ export function mergeResearchPermissions(existing = []) {
   )
   return [
     ...user.filter((rule) => rule.effect === "allow"),
-    ...researchSessionPermissions,
-    ...user.filter((rule) => rule.effect !== "allow")
+    ...researchReadPermissions,
+    ...user.filter((rule) => rule.effect === "ask").flatMap((rule) =>
+      researchReadActions
+        .filter((action) => path.matchesGlob(action, rule.action))
+        .map((action) => ({ ...rule, action }))
+    ),
+    ...researchReadRestrictions,
+    ...user.filter((rule) => rule.effect === "deny")
   ]
 }
 

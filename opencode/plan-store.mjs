@@ -39,20 +39,18 @@ export const clearHarnessPrompt = (sessionID, text) => {
   if (harnessPrompts.get(sessionID) === text) harnessPrompts.delete(sessionID)
 }
 
-export const consumeHarnessPrompt = (sessionID, text) => {
-  if (harnessPrompts.get(sessionID) !== text) return false
-  harnessPrompts.delete(sessionID)
-  return true
-}
+export const isHarnessPrompt = (sessionID, text) =>
+  harnessPrompts.get(sessionID) === text
 
-export async function acknowledgeSteering(context, sessionID, steering) {
+export async function setSteeringDelivery(context, sessionID, steering, delivered) {
   const current = await context.storage.get(steeringKey(sessionID))
   if (!current?.pending) return false
   if (steering?.at !== undefined && current.at !== steering.at) return false
   if (steering?.text !== undefined && current.text !== steering.text) return false
   await context.storage.set(steeringKey(sessionID), {
     ...current,
-    pending: false
+    pending: !delivered,
+    retryDelivery: !delivered
   })
   return true
 }
@@ -182,6 +180,9 @@ export async function readPlan(context, sessionID) {
     throw new Error("Unsafe managed plan path")
   if (plan.completedAt) return plan
   try {
+    const directory = path.dirname(plan.file)
+    if ((await fs.realpath(directory)) !== directory)
+      throw new Error("Plan directory must not be a symlink")
     if (!(await fs.lstat(plan.file)).isFile())
       throw new Error("Managed plan must be a regular file")
   } catch (error) {
@@ -251,6 +252,8 @@ export async function adoptPlan(
     throw error
   })
   if (!stat?.isFile()) throw new Error("Plan path must be a regular file")
+  if ((await fs.realpath(plans)) !== plans)
+    throw new Error("Plan directory must not be a symlink")
   const id = path.basename(target, ".md")
   const indexed = await context.storage.get(planIndexKey(id))
   if (indexed?.sessionID && indexed.sessionID !== sessionID)

@@ -1,13 +1,13 @@
 import fs from "node:fs/promises"
 import { cachePolicy } from "./cache-policy.mjs"
 import {
-  acknowledgeSteering,
   adoptPlan,
   briefDeliveredKey,
   briefKey,
   clearHarnessPrompt,
   markHarnessPrompt,
   planReference,
+  setSteeringDelivery,
   readPlan,
   steeringKey
 } from "./plan-store.mjs"
@@ -167,7 +167,9 @@ export async function registerHandoff(context, onTransfer, options = {}) {
           : ""
       const newSteering = savedInstruction &&
         (steering.at !== steeringBefore?.at || steering.text !== steeringBefore?.text)
-      const instruction = transfer || newSteering ? savedInstruction : instructionBefore
+      const instruction = transfer || newSteering || (savedInstruction && steering.retryDelivery)
+        ? savedInstruction
+        : instructionBefore
       const history = instruction && continueAfterCompaction && activePlan
         ? await context.session.context?.({ sessionID }).catch(() => undefined)
         : undefined
@@ -191,6 +193,8 @@ export async function registerHandoff(context, onTransfer, options = {}) {
       if (transfer && pendingState?.id !== transfer.id) return false
       let delivered = false
       if (continueAfterCompaction && activePlan && continuation) {
+        if (savedInstruction && instruction === savedInstruction)
+          await setSteeringDelivery(context, sessionID, steering, false)
         markHarnessPrompt(sessionID, continuation)
         try {
           await context.session.prompt({
@@ -204,7 +208,7 @@ export async function registerHandoff(context, onTransfer, options = {}) {
         }
       }
       if (delivered && savedInstruction)
-        await acknowledgeSteering(context, sessionID, steering)
+        await setSteeringDelivery(context, sessionID, steering, true)
       if (transfer) {
         if ((await context.storage.get(briefKey(sessionID)))?.pending?.id === transfer.id)
           await context.storage.set(briefKey(sessionID), {})

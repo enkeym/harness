@@ -87,7 +87,8 @@ export function beginCompaction(sessionID, info = {}) {
 }
 
 export function activeCompaction(sessionID) {
-  return (state.queues.get(sessionID) ?? [])[0] ?? null
+  const operation = (state.queues.get(sessionID) ?? [])[0]
+  return operation?.interrupted ? null : operation ?? null
 }
 
 export async function compactSession(context, sessionID, operation) {
@@ -381,6 +382,24 @@ export function cancelCompactions(sessionID, error = "Compaction cancelled") {
   state.orphans.delete(sessionID)
   state.tracked.delete(sessionID)
   state.owners.delete(sessionID)
+}
+
+export function interruptCompaction(sessionID) {
+  const operation = state.owners.get(sessionID)
+  if (operation?.status !== "pending" || operation.interrupted) return
+  const error = { message: "Session was interrupted before compaction finished" }
+  if (!operation.started && !operation.pendingStarts.length) {
+    settle(operation, "failed", { error })
+    finishCompaction(sessionID)
+    return
+  }
+  operation.interrupted = true
+  operation.resolve({
+    status: "failed",
+    operationID: operation.id,
+    sessionID,
+    error
+  })
 }
 
 export function finishCompaction(sessionID) {

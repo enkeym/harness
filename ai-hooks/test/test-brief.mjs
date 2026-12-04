@@ -609,6 +609,26 @@ test("steering during the final session lookup prevents delivery of a cancelled 
   assert.equal(f.stored.has("brief-delivered:source"), false)
 })
 
+test("a failed continuation keeps the pending brief even when its prompt hook ran twice", async (t) => {
+  const f = fixture(t)
+  const brief = await registerBrief(f.context, await registerHandoff(f.context), f.policy)
+  await f.call("source", "plan")
+  const prompt = f.context.session.prompt
+  f.context.session.prompt = async (value) => {
+    const event = { sessionID: value.sessionID, prompt: { text: value.text } }
+    await Promise.all([f.hooks.prompt(event), f.hooks.prompt(event)])
+    throw new Error("prompt delivery unavailable")
+  }
+
+  await assert.rejects(brief.settle("source", true), /prompt delivery unavailable/)
+  assert.ok(f.stored.get("brief:source").pending)
+  assert.equal(f.stored.has("brief-delivered:source"), false)
+
+  f.context.session.prompt = prompt
+  assert.equal(await brief.settle("source", true), true)
+  assert.equal(f.stored.get("brief:source").pending, undefined)
+})
+
 test("a compaction failure is retried without losing the authorized implementation", async (t) => {
   const f = fixture(t)
   const brief = await registerBrief(
@@ -914,6 +934,22 @@ test("planning keeps production edits behind the implementation transition", asy
 
   assert.equal(typeof f.toolHooks["execute.before"], "function")
   await assert.rejects(before(production), /planning phase/i)
+  await assert.rejects(before(production, "tokensave_tokensave_create_file"), /planning phase/i)
+  await assert.rejects(f.toolHooks["execute.before"]({
+    sessionID: "source",
+    tool: "tokensave_tokensave_delete_symbol",
+    input: { symbol: "accepts" }
+  }), /planning phase/i)
+  await assert.rejects(f.toolHooks["execute.before"]({
+    sessionID: "source",
+    tool: "execute",
+    input: { code: 'return tools.tokensave.tokensave_create_file({ path: "other.mjs" })' }
+  }), /planning phase/i)
+  await assert.rejects(f.toolHooks["execute.before"]({
+    sessionID: "source",
+    tool: "execute",
+    input: { code: 'return tools.write({ path: "other.mjs" })' }
+  }), /planning phase/i)
   await assert.doesNotReject(before(plan.file))
   const original = fs.readFileSync(plan.file, "utf8")
   fs.writeFileSync(plan.file, replaceSection(original, "## Стадия", "implementation"))

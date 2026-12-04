@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto"
 import { readBriefPolicy, planningInstructions } from "../ai-hooks/bin/brief-policy.mjs"
-import { briefDeliveredKey, briefKey, createPlan, consumeHarnessPrompt, planTarget, readPlan, recordSteering, updatePlan } from "./plan-store.mjs"
+import { briefDeliveredKey, briefKey, createPlan, isHarnessPrompt, planTarget, readPlan, recordSteering, updatePlan } from "./plan-store.mjs"
 import { hasRawConfiguration } from "./handoff.mjs"
 import { recordLifecycle } from "./lifecycle-metrics.mjs"
-import { briefEditTargets, isPlanTarget, verificationOrder } from "./brief-edits.mjs"
+import { briefEditTargets, isFileEdit, isPlanTarget, verificationOrder } from "./brief-edits.mjs"
 
 const registry = (name) =>
   (globalThis[Symbol.for(`harness.brief.${name}`)] ??= new Set())
@@ -66,9 +66,9 @@ export async function registerBrief(context, handoff, policy = readBriefPolicy("
   }))
   await context.session.hook("prompt", async event => {
     const promptText = event.prompt?.text ?? ""
-    const internal = consumeHarnessPrompt(event.sessionID, promptText)
+    if (isHarnessPrompt(event.sessionID, promptText)) return
     const activePlan = await readPlan(context, event.sessionID).catch(() => undefined)
-    if (!internal && activePlan && !activePlan.completedAt)
+    if (activePlan && !activePlan.completedAt)
       await recordSteering(context, event.sessionID, promptText, activePlan.id)
     const key = briefKey(event.sessionID)
     const state = await context.storage.get(key)
@@ -103,21 +103,21 @@ export async function registerBrief(context, handoff, policy = readBriefPolicy("
   })
   if (typeof context.tool?.hook === "function") {
     await context.tool.hook("execute.before", async event => {
+      if (!isFileEdit(event.tool, event.input)) return
       const targets = briefEditTargets(event.tool, event.input)
-      if (!targets.length) return
       let plan
       try {
         plan = await readPlan(context, event.sessionID)
       } catch (error) {
         if (error.code !== "ERR_MISSING_PLAN") throw error
         const { location } = await context.session.get({ sessionID: event.sessionID })
-        if (targets.every(target => isPlanTarget(target, location.directory, error.planPath))) return
+        if (targets.length && targets.every(target => isPlanTarget(target, location.directory, error.planPath))) return
         throw error
       }
       if (plan?.ownership !== "managed" || plan.completedAt) return
       if (plan.stage !== "planning" && !(await context.storage.get(briefKey(event.sessionID)))?.pending) return
       const { location } = await context.session.get({ sessionID: event.sessionID })
-      if (targets.every(target => isPlanTarget(target, location?.directory ?? plan.root, plan.file))) return
+      if (targets.length && targets.every(target => isPlanTarget(target, location?.directory ?? plan.root, plan.file))) return
       throw new Error(
         "Planning phase allows only edits to the managed plan. Use brief_transition(stage=implement) when implementation is authorized, or context_cache(action=complete) to close the brief."
       )

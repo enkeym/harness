@@ -478,9 +478,18 @@ export async function registerContextCache(context) {
               .join(", ") || "none")
         ]
         for (const selection of selections) {
+          let file
+          try {
+            file = await sourceFile(selection.file)
+          } catch (error) {
+            if (error.code !== "ENOENT") throw error
+            output.push(`stale: ${selection.file}; source no longer exists.`)
+            continue
+          }
+          const relative = path.relative(root, file)
           const sources = saved.sources.filter(
             (source) =>
-              source.file === selection.file &&
+              source.file === relative &&
               source.start <= selection.end &&
               source.end >= selection.start
           )
@@ -491,10 +500,7 @@ export async function registerContextCache(context) {
             continue
           }
           try {
-            const current = await fs.readFile(
-              await sourceFile(selection.file),
-              "utf8"
-            )
+            const current = await fs.readFile(file, "utf8")
             output.push(...restoreRanges(selection, sources, current))
           } catch (error) {
             if (error.code !== "ENOENT") throw error

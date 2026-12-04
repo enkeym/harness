@@ -6,6 +6,7 @@ export const contextPolicy = Object.freeze({
     startTokens: 150000,
     maxTokens: 175000,
     keepTokens: 10000,
+    indexSyncDelayMs: 1000,
     toolOutputBytes: 6 * 1024,
     artifactFullOutputBytes: 24 * 1024,
     researchActionAfter: 8
