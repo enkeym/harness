@@ -1,5 +1,6 @@
 const retrieval = "For indexed project files, follow the TokenSave/RAGSave route in the harness instructions."
 const pathGuidance = "Locate unknown file paths before reading. Resolve skill links from the skill's Base directory, not the project root."
+const unqualifiedRead = /^(\s*(?:return[ \t]+)?(?:await\s+)?tools\.)tokensave_read(?=\s*\()/
 
 const guidance = {
   read: retrieval,
@@ -21,5 +22,10 @@ export async function registerRetrievalRouting(context) {
         }
       })
     }
+  })
+  await context.tool.hook("execute.before", event => {
+    if (event.tool !== "execute" || typeof event.input?.code !== "string") return
+    const code = event.input.code.replace(unqualifiedRead, "$1tokensave.tokensave_read")
+    if (code !== event.input.code) event.input = { ...event.input, code }
   })
 }
