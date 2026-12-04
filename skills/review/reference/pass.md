@@ -43,8 +43,9 @@ workflow determines what must be reviewed and which checks may run.
 ### Assign
 
 - Record the repository, exact base and target revision or working-tree
-  snapshot, and inventory once (`git diff --stat <range>` for ordinary diffs,
-  plus in-scope untracked files). For an audit, record the target files.
+  snapshot, and inventory once (`git diff --name-status <range>` for ordinary
+  diffs, plus in-scope untracked files). Use `--stat` only to estimate patch
+  size; it can shorten paths. For an audit, record the target files.
   Split by contract, risk and patch size rather than file count. Every group
   has one primary reviewer responsible for full coverage of its assignment.
   A large file can be split by named symbols or hunks with their callers.
