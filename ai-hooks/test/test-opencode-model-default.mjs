@@ -221,11 +221,19 @@ test("research sessions keep the closed policy after global rules", async () => 
   assert.equal(effect(effective, "read"), "allow")
   assert.equal(effect(effective, "read", ".env.local"), "ask")
   assert.equal(effect(effective, "tokensave_tokensave_read"), "allow")
+  assert.equal(effect(effective, "tokensave_tokensave_health"), "allow")
+  assert.equal(effect(effective, "tokensave_tokensave_node"), "allow")
+  assert.equal(effect(effective, "tokensave_tokensave_diagnostics"), "deny")
   assert.equal(effect(effective, "ragsave_rag_search"), "allow")
+  assert.equal(effect(effective, "opencode_list_mcp_resources"), "allow")
+  assert.equal(effect(effective, "opencode_read_mcp_resource"), "allow")
 
   const updates = []
   const userRules = [
     { action: "edit", resource: "*", effect: "allow" },
+    { action: "shell", resource: "*", effect: "ask" },
+    { action: "read", resource: "private/*", effect: "ask" },
+    { action: "skill", resource: "browser", effect: "ask" },
     { action: "read", resource: "secret/*", effect: "deny" }
   ]
   const context = {
@@ -239,6 +247,9 @@ test("research sessions keep the closed policy after global rules", async () => 
   assert.equal(await applyResearchPermissions(context, "general"), false)
   const permissions = updates[0].permissions
   assert.equal(effect(permissions, "edit"), "deny")
+  assert.equal(effect(permissions, "shell"), "deny")
+  assert.equal(effect(permissions, "skill", "browser"), "deny")
+  assert.equal(effect(permissions, "read", "private/file"), "ask")
   assert.equal(effect(permissions, "read", "secret/file"), "deny")
   assert.equal(effect(permissions, "read", "notes/file"), "allow")
   assert.equal(effect(permissions, "context_cache"), "deny")

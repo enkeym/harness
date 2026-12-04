@@ -24,6 +24,18 @@ permissions:
   - action: tokensave_tokensave_insert_at_symbol
     resource: "*"
     effect: deny
+  - action: tokensave_tokensave_create_file
+    resource: "*"
+    effect: deny
+  - action: tokensave_tokensave_delete_symbol
+    resource: "*"
+    effect: deny
+  - action: tokensave_tokensave_rename
+    resource: "*"
+    effect: deny
+  - action: tokensave_tokensave_replace_lines
+    resource: "*"
+    effect: deny
   - action: shell
     resource: "*"
     effect: allow

@@ -6,6 +6,9 @@ Contents: Report · MR comments · Finding · Summary · Menu.
 
 Two parts and nothing around them: the report in plain chat markdown, then
 the menu. No preamble on what was run — that goes to the summary.
+Show the findings before opening the menu. Use the same colored severity
+headings in a pre-menu report, the final answer and any revised report;
+never flatten findings into a single list without severity labels.
 
 ~~~
 **Ревью: <режим из строки-заголовка>**

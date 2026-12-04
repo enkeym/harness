@@ -52,10 +52,13 @@ function proseLines(text) {
   return out
 }
 
-const asks = (line) => QUESTION_END_RE.test(line)
-  || QUESTION_MID_RE.test(line)
-  || (!UAC_RE.test(line) && AWAIT_RE.test(line.replace(QUOTED_RE, "")))
-  || OPTIONS_HEAD_RE.test(line)
+const asks = (line) => {
+  const prose = line.replace(QUOTED_RE, "")
+  return QUESTION_END_RE.test(prose)
+    || QUESTION_MID_RE.test(prose)
+    || (!UAC_RE.test(prose) && AWAIT_RE.test(prose))
+    || OPTIONS_HEAD_RE.test(prose)
+}
 
 export function pendingQuestion(text) {
   const lines = proseLines(text)
@@ -105,10 +108,10 @@ export function lastTurn(messages) {
 
 export async function registerQuestionGuard(context) {
   const guarded = new Map()
-  const check = async (sessionID, source) => {
+  const check = async (sessionID, source, readContext = () => context.session.context({ sessionID })) => {
     if (!sessionID) return null
     if (source?.parentID) return null
-    const messages = await context.session.context({ sessionID })
+    const messages = await readContext()
     const { human, text, menu, tools, first } = lastTurn(messages)
     if (human === null || guarded.get(sessionID) === human) return null
     if (menu || !text) return null

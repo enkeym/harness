@@ -1716,7 +1716,11 @@ test("OpenCode discovers ask with shell access and native edit and MCP mutation 
   for (const action of [
     "edit",
     "tokensave_tokensave_str_replace",
-    "tokensave_tokensave_multi_str_replace"
+    "tokensave_tokensave_multi_str_replace",
+    "tokensave_tokensave_create_file",
+    "tokensave_tokensave_delete_symbol",
+    "tokensave_tokensave_rename",
+    "tokensave_tokensave_replace_lines"
   ]) {
     assert.equal(effect(action), "deny", action)
   }
@@ -2045,8 +2049,8 @@ for (const type of [
       import plugin from ${JSON.stringify(pathToFileURL(path.join(harnessRoot, "opencode/harness.js")).href)};
       const calls = () => fs.existsSync(process.env.FAKE_INDEXER_CALLS) ? fs.readFileSync(process.env.FAKE_INDEXER_CALLS, 'utf8').trim().split('\\n') : [];
       const wait = async (count) => {
-        const deadline = Date.now() + 5000;
-        while (calls().length < count && Date.now() < deadline) await setTimeout(25);
+        const deadline = performance.now() + 5000;
+        while (calls().length < count && performance.now() < deadline) await setTimeout(25);
         if (calls().length < count) throw new Error('Sync did not complete');
       };
       await plugin.setup({
@@ -2057,8 +2061,25 @@ for (const type of [
         rpc: { register: async () => ({}) },
         storage: { scan: async () => ({ entries: [] }), get: async () => undefined },
         model: { transform: async callback => callback({ list: () => [] }) },
-        event: { subscribe: async () => (async function* () { await wait(3); yield { type: process.env.TEST_EVENT, data: { sessionID: "ses_fixture" } }; })() },
-        session: { hook: async () => {}, get: async () => ({ location: { directory: process.env.TEST_MOVED } }) }
+        event: { subscribe: async () => (async function* () {
+          await wait(3);
+          const type = process.env.TEST_EVENT;
+          if (type === "session.execution.succeeded") {
+            yield { type, data: { sessionID: "ses_research" } };
+            yield { type, data: { sessionID: "ses_research_alias" } };
+            yield { type, data: { sessionID: "ses_fixture" } };
+          }
+          yield { type, data: { sessionID: "ses_fixture" } };
+        })() },
+        session: { hook: async () => {}, get: async ({ sessionID }) =>
+          sessionID === "ses_fixture"
+            ? { location: { directory: process.env.TEST_MOVED } }
+            : {
+                agent: sessionID === "ses_research" ? "explore" : "harness-explore-high",
+                parentID: "ses_fixture",
+                location: { directory: process.env.TEST_PROJECT }
+              }
+        }
       });
       await wait(5);
       await setTimeout(100);
@@ -2633,6 +2654,19 @@ test("auto compaction keeps the current user request and drops completed steerin
   history.push({ type: "user", text: current, time: { created: 3 } })
   assert.equal((await taskCheckpoint(f.context, "source")).instruction, current)
   assert.equal((await taskCheckpoint(f.context, "source")).instruction, current)
+})
+
+test("auto compaction uses the live session directory and preserves long steering", async (t) => {
+  const f = checkpointFixture(t)
+  const plan = await f.plan(["- Verify the result."])
+  const moved = sandbox(t)
+  f.context.session.get = async () => ({ location: { directory: moved } })
+  const text = "New requirement. ".repeat(cachePolicy.taskCheckpointChars).trimEnd()
+  f.context.session.context = async () => [{ type: "user", text }]
+
+  const checkpoint = await taskCheckpoint(f.context, "source")
+  assert.ok(checkpoint.summary.startsWith(`Task plan: ${plan.file}\n`))
+  assert.equal(checkpoint.instruction, text)
 })
 
 async function installedOpenCodeFixture(

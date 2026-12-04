@@ -975,21 +975,19 @@ export async function updateAssessment(sessionID, patch, options = {}) {
   const { records } = await readCostEvidence(options)
   const matches = records.filter((record) => record.sessionID === sessionID)
   if (matches.length !== 1) throw new Error("Unknown or ambiguous session ID")
-  const record = matches[0]
-  const { observationDirectory } = await import("./observations.mjs")
-  record.assessment = {
-    ...record.assessment,
-    ...patch,
-    updatedAt: new Date().toISOString()
-  }
-  return writePrivateJSON(
-    path.join(
-      observationDirectory(record.project, options.stateDirectory),
-      "sessions",
-      `${sessionID}.json`
-    ),
-    record
+  const { observationDirectory, updateObservationFile } = await import("./observations.mjs")
+  const file = path.join(
+    observationDirectory(matches[0].project, options.stateDirectory),
+    "sessions",
+    `${sessionID}.json`
   )
+  return updateObservationFile(file, (record) => {
+    if (!record) throw new Error("Unknown session ID")
+    return {
+      ...record,
+      assessment: { ...record.assessment, ...patch, updatedAt: new Date().toISOString() }
+    }
+  })
 }
 
 export function formatCostReport(report) {

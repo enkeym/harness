@@ -18,13 +18,9 @@ const repeatTools = new Set([
   "execute",
   "skill",
   "webfetch",
-  "websearch"
+  "websearch",
+  "ragsave_rag_search"
 ])
-const isEdit = (tool, input) =>
-  isFileEdit(tool) ||
-  (tool === "execute" && typeof input?.code === "string" &&
-    input.code.includes("tokensave_multi_str_replace"))
-
 const stableKey = (value) => {
   if (Array.isArray(value)) return `[${value.map(stableKey).join(",")}]`
   if (value && typeof value === "object")
@@ -68,7 +64,7 @@ const isResearchResult = (part) => {
 
 const isResearchAction = (part) =>
   part.type === "tool-call" &&
-  (isEdit(part.name, part.input) || part.name === "shell" || part.name === "bash")
+      (isFileEdit(part.name, part.input) || part.name === "shell" || part.name === "bash")
 
 function researchRange(part, includeComplete) {
   if (part.name === "read") return nativeReadContinuation(part.result, includeComplete)
@@ -281,7 +277,7 @@ export async function registerLoopGuard(
               s.skills.size
                 ? `Active skills before compaction: ${[...s.skills].join(", ")}. Reload only a skill whose text is missing from the current context or has changed; a name alone does not prove its text is loaded.`
                 : "",
-              'Resume protocol: continue the next unfinished step authorized by the plan or user request. Do not call tokensave_read with mode="full". Read only named ranges you still need.'
+              'Resume protocol: continue the next unfinished step authorized by the plan or user request. Prefer named ranges; use tokensave_read with mode="full" only when you need the entire contract of a small file.'
             ]
               .filter(Boolean)
               .join("\n")
@@ -319,7 +315,7 @@ export async function registerLoopGuard(
         )
       else if (!previous) s.repeats.set(key, event.id ?? key)
     }
-    if (event.status === "completed" && !event.error && isEdit(event.tool, event.input))
+    if (event.status === "completed" && !event.error && isFileEdit(event.tool, event.input))
       s.repeats.clear()
   })
 

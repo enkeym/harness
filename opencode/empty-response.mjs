@@ -25,11 +25,11 @@ export function emptyCompletion(messages) {
 
 export async function registerEmptyResponseGuard(context, notify = () => {}) {
   const handled = new Map()
-  const check = async (sessionID, source) => {
+  const check = async (sessionID, source, readContext = () => context.session.context({ sessionID })) => {
     if (!sessionID || !source || source.parentID) return null
     const brief = await context.storage?.get(briefKey(sessionID))
     if (brief?.pending || brief?.submitted) return null
-    const messages = await context.session.context({ sessionID })
+    const messages = await readContext()
     if (messages?.at(-1)?.type !== "idle") return null
     const empty = emptyCompletion(messages)
     if (!empty || handled.get(sessionID) === empty) return null

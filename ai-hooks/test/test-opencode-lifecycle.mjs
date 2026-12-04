@@ -235,6 +235,18 @@ function turnFixture(t, first) {
   }
 }
 
+test("a turn without session details settles without sending guard notices", async () => {
+  const calls = []
+  await handleSuccessfulTurn({
+    sessionID: "ses_open",
+    questionGuard: { check: async () => calls.push("question") },
+    emptyResponseGuard: { check: async () => calls.push("empty") },
+    settle: async () => calls.push("settle")
+  })
+
+  assert.deepEqual(calls, ["settle"])
+})
+
 test("a question, an agreed pause and an exact blocker start no model work", async t => {
   for (const [mode, criterion, turn, synthetic] of [
     [
@@ -261,15 +273,21 @@ test("a question, an agreed pause and an exact blocker start no model work", asy
       f.setTurn(turn)
       const questionGuard = await registerQuestionGuard(f.context)
       const emptyResponseGuard = await registerEmptyResponseGuard(f.context)
+      let contextReads = 0
 
       await handleSuccessfulTurn({
         sessionID: "ses_open",
         source: { agent: "build" },
         questionGuard,
         emptyResponseGuard,
+        readContext: () => {
+          contextReads++
+          return f.context.session.context()
+        },
         settle: async () => {}
       })
 
+      assert.equal(contextReads, 1)
       assert.deepEqual(
         f.calls.filter(call =>
           ["prompt", "generate", "compact"].includes(call.method)

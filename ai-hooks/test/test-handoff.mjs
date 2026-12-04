@@ -14,6 +14,7 @@ import {
   compactionFailed,
   compactionStarted,
   finishCompaction,
+  interruptCompaction,
   waitForCompaction
 } from "../../opencode/session-compaction.mjs"
 
@@ -91,6 +92,83 @@ test("Handoff compacts the same session and reuses the managed plan", async (t) 
   assert.equal(fs.existsSync(path.join(f.directory, ".opencode/HANDOFF.md")), false)
   assert.equal(f.events.at(-1).data.status, "ready")
   assert.equal(f.events.at(-1).data.targetID, undefined)
+})
+
+test("Handoff refuses a plan under a symlinked plans directory", async (t) => {
+  const f = fixture(t)
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "harness-outside-plan-"))
+  t.after(() => fs.rmSync(outside, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(f.directory, ".opencode"))
+  fs.writeFileSync(path.join(outside, "sample.md"), "# Test plan\n")
+  fs.symlinkSync(outside, path.join(f.directory, ".opencode", "plans"), "dir")
+  await registerHandoff(f.context)
+
+  await assert.rejects(f.run(".opencode/plans/sample.md"), /symlink/)
+  assert.equal(f.compacted.length, 0)
+  assert.equal(fs.readFileSync(path.join(outside, "sample.md"), "utf8"), "# Test plan\n")
+})
+
+test("Handoff rejects a bound plan when its plans directory becomes a symlink", async (t) => {
+  const f = fixture(t)
+  const plan = await createPlan(f.context, {
+    sessionID: "source",
+    directory: f.directory,
+    objective: "Verify the result",
+    stage: "implementation"
+  })
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "harness-outside-plan-"))
+  t.after(() => fs.rmSync(outside, { recursive: true, force: true }))
+  const original = fs.readFileSync(plan.file, "utf8")
+  const moved = path.join(outside, "plans")
+  const plans = path.dirname(plan.file)
+  fs.renameSync(plans, moved)
+  fs.symlinkSync(moved, plans, "dir")
+  await registerHandoff(f.context)
+
+  await assert.rejects(f.run(), /symlink/)
+  assert.equal(f.compacted.length, 0)
+  assert.equal(fs.readFileSync(path.join(moved, path.basename(plan.file)), "utf8"), original)
+})
+
+test("an interrupted waiter leaves the native compaction reserved until its terminal event", async (t) => {
+  const f = fixture(t)
+  const admission = Promise.withResolvers()
+  let requests = 0
+  f.context.session.compact = () => ++requests === 1 ? admission.promise : { id: "next" }
+  const first = beginCompaction("source")
+  const requesting = compactSession(f.context, "source", first)
+
+  compactionStarted({ sessionID: "source", inputID: "first", reason: "manual" })
+  interruptCompaction("source")
+  assert.equal((await waitForCompaction(first, 100)).status, "failed")
+  const duplicate = beginCompaction("source")
+  await compactSession(f.context, "source", duplicate)
+  assert.equal(duplicate.status, "superseded")
+  assert.equal(requests, 1)
+
+  compactionEnded({ sessionID: "source", reason: "manual" })
+  admission.resolve({ id: "first" })
+  await requesting
+  finishCompaction("source")
+  const next = beginCompaction("source")
+  await compactSession(f.context, "source", next)
+  assert.equal(requests, 2)
+})
+
+test("an interrupted queued compaction can be retried without a terminal event", async (t) => {
+  const f = fixture(t)
+  let requests = 0
+  f.context.session.compact = async () => ({ id: `manual-${++requests}` })
+  const first = beginCompaction("source")
+  await compactSession(f.context, "source", first)
+
+  interruptCompaction("source")
+  assert.equal((await waitForCompaction(first, 100)).status, "failed")
+
+  const next = beginCompaction("source")
+  await compactSession(f.context, "source", next)
+  assert.equal(requests, 2)
+  assert.equal(next.status, "pending")
 })
 
 test("Handoff reuses the managed plan after the session moved to another directory", async (t) => {
@@ -507,7 +585,7 @@ test("manual handoff does not replay completed steering when compaction drops th
   assert.doesNotMatch(f.prompts[1].text, /Extract the predicate/)
 })
 
-test("manual handoff retries steering after continuation delivery fails", async (t) => {
+test("manual handoff retries steering after failed delivery and compaction drops the user message", async (t) => {
   const f = fixture(t)
   const plan = await createPlan(f.context, {
     sessionID: "source",
@@ -517,7 +595,9 @@ test("manual handoff retries steering after continuation delivery fails", async 
   })
   const instruction = "Use the corrected acceptance check."
   await recordSteering(f.context, "source", instruction, plan.id)
-  f.context.session.context = async () => [{ type: "user", text: instruction }]
+  const history = [{ type: "user", text: instruction }]
+  f.context.session.context = async () => history
+  f.setCompact(async () => { history.length = 0 })
   await registerHandoff(f.context)
   const deliver = f.context.session.prompt
   f.context.session.prompt = async () => { throw new Error("Delivery failed") }
