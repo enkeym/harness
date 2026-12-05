@@ -59,6 +59,7 @@ export const remainingHeading = "## Оставшиеся шаги"
 const objectiveHeading = "## Objective"
 const stageHeading = "## Стадия"
 const managedPlanName = /^[a-z0-9-]{1,32}-[0-9a-f]{8}\.md$/
+const planArtifactMs = 7 * 24 * 60 * 60 * 1000
 const markdown = unified().use(remarkParse)
 export const planPath = (plan) => path.relative(plan.root, plan.file)
 
@@ -423,8 +424,10 @@ export async function prunePlans(context, root) {
       (entry.endsWith(".tmp") ||
         managedPlanName.test(original) ||
         boundFiles.has(path.join(plans, original)))
-    if (!list.length && !legacyBriefFile.test(entry) && !atomicPlan) continue
-    if (Date.now() - stat.mtimeMs < cachePolicy.taskContextMs) continue
+    const planArtifact = /\.(?:diff|patch)$/i.test(entry)
+    if (!list.length && !legacyBriefFile.test(entry) && !atomicPlan && !planArtifact) continue
+    const retention = planArtifact ? planArtifactMs : cachePolicy.taskContextMs
+    if (Date.now() - stat.mtimeMs < retention) continue
     let keep = false
     let live = false
     for (const sessionID of new Set(list.map(binding => binding.sessionID))) {

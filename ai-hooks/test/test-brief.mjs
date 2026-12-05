@@ -796,8 +796,8 @@ test("an explicit brief implements a plan based on inline findings without subag
   const event = { sessionID: "source", system: [] }
   await f.hooks.context(event)
   const instructions = event.system.map(({ text }) => text).join("\n")
-  assert.match(instructions, /Run a full suite only if the user or project rules explicitly require it/)
-  assert.match(instructions, /only after all reviews and resulting fixes are complete/)
+  assert.match(instructions, /Run a full suite only when explicitly required/)
+  assert.match(instructions, /only when explicitly required, after all reviews and fixes/)
   await assert.doesNotReject(edit("module.test.mjs"))
   await assert.doesNotReject(edit("module.mjs"))
 })

@@ -1,10 +1,8 @@
 # OpenCode harness
 
 Load a skill by its exact, case-sensitive `id` from the available-skills catalog; the display `name` is not an ID (OpenCode: `{"id":"opencode"}` for built-in OpenCode). Do not lowercase IDs, repeat an unchanged invalid ID, or infer one from a display name. If the exact registered ID fails, report it and continue only with work that does not need that skill.
-Resolve skill-relative links against the `Base directory for this skill` returned by `skill`, including after compaction; never scan the home tree for a located skill. A shell must run a concrete needed command, never a placeholder.
-Follow `rules/core.md` for indexed retrieval and `tokensave-routing` for callable paths, argument formats and read sizing. In OpenCode discover MCP schemas with `search` inside `execute`, then call the returned `tools.<server>.<tool>` path with one input object; do not guess tool names or dump catalogs.
-Browser work follows `rules/core.md`'s Browser and internet section; load `test-browser` for browser QA. For public research without a search tool use supported page retrieval or report the limitation.
-Use `context_cache` only for observed TokenSave ranges the next step needs. On restore omit `sources` to keep the selection. Only an open managed brief needs explicit completion; follow `task-brief` for that brief.
+Resolve skill links against the returned `Base directory`, including after compaction. Follow `rules/core.md` for indexed retrieval and `tokensave-routing` for callable paths, arguments and read sizing; in OpenCode discover MCP schemas with `search` in `execute`, then call `tools.<server>.<tool>` without guessing names.
+Browser work follows `rules/core.md`; load `test-browser` for browser QA. Use `context_cache` only for observed ranges the next step needs; only an open managed brief needs explicit completion.
 
 ## Subagent delegation
 

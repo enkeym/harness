@@ -88,6 +88,23 @@ test("a research child restores its compacted evidence without reading or cleari
   assert.notEqual(f.stored.get(contextCacheKey("child")), parent)
 })
 
+test("a subagent shares the parent cached ranges without consuming them", async t => {
+  const f = await fixture(t)
+  await f.save()
+  const parent = f.stored.get(contextCacheKey("source"))
+
+  await f.memory.share("source", "child")
+
+  assert.equal(f.stored.get(contextCacheKey("source")), parent)
+  const child = f.stored.get(contextCacheKey("child"))
+  assert.ok(child)
+  assert.notEqual(child, parent)
+
+  const restored = await f.run({ action: "restore", sources: [{ file: "source.mjs", lines: "2-3" }] }, "child")
+  assert.match(restored.content, /2\tsecond\n3\tthird/)
+  assert.equal(f.stored.get(contextCacheKey("source")), parent)
+})
+
 test("context cache restores verified file contents even if the saved text is damaged", async t => {
   const f = await fixture(t)
   await f.save()
@@ -753,6 +770,55 @@ test("expired plans tracked by git stay while untracked plans expire", async t =
 
   assert.equal(fs.existsSync(tracked), true)
   assert.equal(fs.existsSync(untracked), false)
+})
+
+test("orphaned plan diffs expire after the artifact window while fresh ones stay", async t => {
+  const f = await fixture(t)
+  execFileSync("git", ["init", "--quiet", f.directory])
+  const plans = path.join(f.directory, ".opencode/plans")
+  fs.mkdirSync(plans, { recursive: true })
+  const stale = path.join(plans, "review.diff")
+  const fresh = path.join(plans, "review.patch")
+  fs.writeFileSync(stale, "diff --git a b\n")
+  fs.writeFileSync(fresh, "diff --git a b\n")
+  const old = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000)
+  fs.utimesSync(stale, old, old)
+  f.context.storage.scan = f.scan
+
+  await registerContextCache(f.context)
+
+  assert.equal(fs.existsSync(stale), false)
+  assert.equal(fs.existsSync(fresh), true)
+})
+
+test("a plan artifact bound to a completed plan keeps the artifact window", async t => {
+  const f = await fixture(t)
+  const plans = path.join(f.directory, ".opencode/plans")
+  fs.mkdirSync(plans, { recursive: true })
+  const artifact = path.join(plans, "review.diff")
+  fs.writeFileSync(artifact, "diff --git a b\n")
+  f.stored.set(planKey("source"), {
+    version: 1,
+    id: "review",
+    file: artifact,
+    root: f.directory,
+    sessionID: "source",
+    ownership: "managed",
+    stage: "implementation",
+    updatedAt: Date.now(),
+    completedAt: new Date().toISOString()
+  })
+  const between = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000)
+  fs.utimesSync(artifact, between, between)
+  f.context.storage.scan = f.scan
+
+  await f.memory.prune(true)
+  assert.equal(fs.existsSync(artifact), true)
+
+  const old = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000)
+  fs.utimesSync(artifact, old, old)
+  await f.memory.prune(true)
+  assert.equal(fs.existsSync(artifact), false)
 })
 
 test("expired plans without a live binding are removed while user-owned plans stay", async t => {

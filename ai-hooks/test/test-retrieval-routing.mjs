@@ -15,9 +15,9 @@ test("retrieval guidance reaches native tools without changing execution or sche
     assert.match(description, /^For indexed project files, follow the TokenSave\/RAGSave route/)
     assert.ok(description.endsWith(`\n\nOriginal ${name}`))
   }
-  assert.match(tools.get("shell").description, /never search \/ or the home tree/)
-  assert.match(tools.get("shell").description, /never create placeholder\/background shells/)
-  assert.match(tools.get("shell").description, /A known path or an earlier MCP call does not justify local source retrieval/)
+  assert.match(tools.get("shell").description, /never scan \/ or the home tree/)
+  assert.match(tools.get("shell").description, /never a placeholder or background shell/)
+  assert.match(tools.get("shell").description, /Do not use a shell for known indexed paths/)
   assert.match(tools.get("skill").description, /Load only a skill whose described scope this task actually touches/)
   assert.equal(tools.get("skill").description.includes("before project exploration"), false)
   assert.match(tools.get("skill").description, /returned Base directory/)
@@ -53,7 +53,16 @@ test("the TokenSave namespace repair preserves regular Code Mode programs", asyn
     ["execute", 'return await tools.tokensave.tokensave_read({file:"source.mjs"});'],
     ["execute", 'return "tools.tokensave_read({})";'],
     ["execute", "/* tools.tokensave_read({}) */\nreturn 42;"],
+    ["execute", "/*\n  tools.tokensave_read({})\n*/\nreturn 42;"],
+    ["execute", 'const text = `\n  tools.tokensave_read({file:"a"})\n`;\nreturn text;'],
+    ["execute", "return /tools.tokensave_read()/.source;"],
     ["execute", "const tools = { tokensave_read: () => 42 };\nreturn tools.tokensave_read();"],
+    ["execute", "const { tools } = source;\nreturn tools.tokensave_read();"],
+    ["execute", "function run(tools) {\n  return tools.tokensave_read();\n}"],
+    ["execute", "const run = tools => tools.tokensave_read();"],
+    ["execute", "const service = { run(tools) { return tools.tokensave_read(); } };"],
+    ["execute", "function run(...tools) { return tools.tokensave_read(); }"],
+    ["execute", "return service . tools.tokensave_read();"],
     ["execute", "return tools.tokensave_read_other({});"],
     ["shell", "return await tools.tokensave_read({});"]
   ]) {
@@ -62,4 +71,37 @@ test("the TokenSave namespace repair preserves regular Code Mode programs", asyn
     await before(event)
     assert.deepEqual(event.input, { code })
   }
+})
+
+test("the namespace repair qualifies multiline, search and RAG calls", async () => {
+  const hooks = new Map()
+  await registerRetrievalRouting({
+    tool: { transform: async () => {}, hook: async (name, hook) => hooks.set(name, hook) }
+  })
+  const before = hooks.get("execute.before")
+
+  for (const [code, expected] of [
+    ['return tools.tokensave_read({file:"a"});', 'return tools.tokensave.tokensave_read({file:"a"});'],
+    ['return await tools.tokensave_search({query:"a"});', 'return await tools.tokensave.tokensave_search({query:"a"});'],
+    ['const a = 1\n  return tools.tokensave_status({});', 'const a = 1\n  return tools.tokensave.tokensave_status({});'],
+    ['return tools.rag_search({query:"a"});', 'return tools.ragsave.rag_search({query:"a"});'],
+    ['return tools.tokensave_tokensave_read({file:"a"});', 'return tools.tokensave.tokensave_read({file:"a"});'],
+    ['tools.rag_status({});', 'tools.ragsave.rag_status({});'],
+    ['const hit = await tools.tokensave_read({file:"a"});', 'const hit = await tools.tokensave.tokensave_read({file:"a"});'],
+    ['if (ok) return tools.tokensave_search({query:"a"});', 'if (ok) return tools.tokensave.tokensave_search({query:"a"});'],
+    ['const a = tools.tokensave_status({}), b = tools.rag_status({});', 'const a = tools.tokensave.tokensave_status({}), b = tools.ragsave.rag_status({});'],
+    ['return tools.tokensave_tokensave_context({task:"a"});', 'return tools.tokensave.tokensave_context({task:"a"});'],
+    ['return tools.tokensave_diff({});', 'return tools.tokensave.tokensave_diff({});'],
+    ['return tools.rag_index({});', 'return tools.ragsave.rag_index({});'],
+    ['return `${tools.tokensave_read({file:"a"})}`;', 'return `${tools.tokensave.tokensave_read({file:"a"})}`;'],
+    ['return tools.tokensave_read ({file:"a"});', 'return tools.tokensave.tokensave_read ({file:"a"});']
+  ]) {
+    const event = { tool: "execute", input: { code } }
+    await before(event)
+    assert.equal(event.input.code, expected)
+  }
+
+  const shell = { tool: "shell", input: { code: 'return tools.tokensave_read({});' } }
+  await before(shell)
+  assert.equal(shell.input.code, 'return tools.tokensave_read({});')
 })

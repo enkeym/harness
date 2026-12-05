@@ -1,6 +1,6 @@
 import path from "node:path"
 
-export const verificationOrder = "For production changes, write a focused regression and observe Red before the fix. Rerun it for Green and obtain independent review. Use focused checks for review fixes. Run a full suite only if the user or project rules explicitly require it, and only after all reviews and resulting fixes are complete. Run it once on the final inputs. Record each check's command, working directory, scope and result, and the next step in the plan. Reuse results after compaction, commit or push while the relevant inputs are unchanged."
+export const verificationOrder = "Write a focused regression and observe Red before production fixes, then Green and independent review. Run a full suite only when explicitly required, after all reviews and fixes, once on final inputs. Record each check's command, directory, scope, result and next step; reuse results while inputs are unchanged."
 
 const tokenSaveEditTools = [
   "str_replace", "multi_str_replace", "create_file", "delete_symbol", "insert_at",

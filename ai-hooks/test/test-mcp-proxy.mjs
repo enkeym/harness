@@ -13,11 +13,11 @@ const proxy = path.resolve(here, '../bin/mcp-proxy.mjs');
 const backend = path.join(here, 'fixtures/fake-mcp.mjs');
 const initialize = { protocolVersion: '2024-11-05', capabilities: { tools: { listChanged: true } }, serverInfo: { name: 'fake', version: '1' } };
 
-function client(t, { lazy = false, playwright = false, extension = false, token = true, protocol, policy = {}, stubborn = false, descendant = false, breakOnce = false, name, resources = false, onRequest, handshakeDelayMs = 0, recordCalls = false, environment = {} } = {}) {
+function client(t, { lazy = false, playwright = false, extension = false, token = true, protocol, policy = {}, stubborn = false, descendant = false, breakOnce = false, name, resources = false, onRequest, handshakeDelayMs = 0, recordCalls = false, recordInitialize = false, environment = {} } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-proxy-'));
   const starts = path.join(dir, 'starts');
   const calls = recordCalls ? path.join(dir, 'calls') : undefined;
-  const catalog = path.join(dir, 'catalog.json');
+  const handshake = recordInitialize ? path.join(dir, 'initialize.json') : undefined;  const catalog = path.join(dir, 'catalog.json');
   const policyFile = path.join(dir, 'policy.json');
   fs.writeFileSync(policyFile, JSON.stringify(policy));
   const tools = playwright
@@ -26,7 +26,7 @@ function client(t, { lazy = false, playwright = false, extension = false, token 
   const backendArgs = extension ? [backend, '--extension'] : [backend];
   fs.writeFileSync(catalog, JSON.stringify({ command: process.execPath, args: backendArgs, initialize, tools }));
   const p = spawn(process.execPath, [proxy, ...(lazy ? ['--catalog', catalog, ...(playwright ? ['--playwright-compat'] : [])] : ['--compact']), '--', process.execPath, ...backendArgs], {
-    env: { ...process.env, PLAYWRIGHT_MCP_EXTENSION_TOKEN: token ? 'test-token' : '', HARNESS_MCP_POLICY_FILE: policyFile, FAKE_MCP_STARTS: starts, FAKE_MCP_STUBBORN: stubborn ? '1' : '', FAKE_MCP_DESCENDANT: descendant ? '1' : '', FAKE_MCP_BREAK_ONCE: breakOnce ? '1' : '', FAKE_MCP_NAME: name ?? '', FAKE_MCP_RESOURCES: resources ? '1' : '', FAKE_MCP_HANDSHAKE_DELAY_MS: String(handshakeDelayMs), ...(calls ? { FAKE_MCP_CALLS: calls } : {}), ...(protocol ? { FAKE_MCP_PROTOCOL: protocol } : {}), ...environment }, stdio: ['pipe', 'pipe', 'pipe'],
+    env: { ...process.env, PLAYWRIGHT_MCP_EXTENSION_TOKEN: token ? 'test-token' : '', HARNESS_MCP_POLICY_FILE: policyFile, FAKE_MCP_STARTS: starts, FAKE_MCP_STUBBORN: stubborn ? '1' : '', FAKE_MCP_DESCENDANT: descendant ? '1' : '', FAKE_MCP_BREAK_ONCE: breakOnce ? '1' : '', FAKE_MCP_NAME: name ?? '', FAKE_MCP_RESOURCES: resources ? '1' : '', FAKE_MCP_HANDSHAKE_DELAY_MS: String(handshakeDelayMs), ...(calls ? { FAKE_MCP_CALLS: calls } : {}), ...(handshake ? { FAKE_MCP_INITIALIZE: handshake } : {}), ...(protocol ? { FAKE_MCP_PROTOCOL: protocol } : {}), ...environment }, stdio: ['pipe', 'pipe', 'pipe'],
   });
   const pending = new Map();
   const notifications = [];
@@ -64,7 +64,7 @@ function client(t, { lazy = false, playwright = false, extension = false, token 
       send({ id, method, params });
     });
   }
-  return { rpc, send, starts, calls, notifications, messages, exited, p };
+  return { rpc, send, starts, calls, handshake, notifications, messages, exited, p };
 }
 
 test('catalog discovery and ping do not launch the lazy backend; concurrent calls launch it once', async (t) => {
@@ -76,6 +76,24 @@ test('catalog discovery and ping do not launch the lazy backend; concurrent call
   const results = await Promise.all([c.rpc('tools/call', { name: 'read' }), c.rpc('tools/call', { name: 'read' })]);
   assert.equal(fs.readFileSync(c.starts, 'utf8'), 'start\n');
   for (const response of results) assert.equal(response.result.content[0].text, 'file content once');
+});
+
+test('a catalog tool call before initialize uses the pinned handshake instead of crashing', async (t) => {
+  const c = client(t, { lazy: true });
+  const response = await c.rpc('tools/call', { name: 'read' });
+  assert.ok(response.result, JSON.stringify(response));
+  assert.equal(response.result.content[0].text, 'file content once');
+  assert.equal(fs.readFileSync(c.starts, 'utf8'), 'start\n');
+});
+
+test('a call before initialize sends client handshake params instead of the server result', async (t) => {
+  const c = client(t, { lazy: true, recordInitialize: true });
+  await c.rpc('tools/call', { name: 'read' });
+  const params = JSON.parse(fs.readFileSync(c.handshake, 'utf8'));
+  assert.deepEqual(params.capabilities, {});
+  assert.deepEqual(params.clientInfo, { name: 'harness-mcp-proxy', version: '1' });
+  assert.equal(params.serverInfo, undefined);
+  assert.equal(params.protocolVersion, initialize.protocolVersion);
 });
 
 for (const lazy of [false, true]) {
