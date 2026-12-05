@@ -24,7 +24,7 @@ for (const event of ['SessionStart', 'UserPromptSubmit']) {
       assert.match(context, /restore missing instructions after compaction or session transfer/);
     } else {
       assert.match(context, /core\.md/);
-      assert.match(context, /missing from the current context or have changed/);
+      assert.match(context, /reload missing ones after compaction or session transfer/);
       assert.equal(context.includes('task-brief'), false);
       assert.ok(context.length < 400);
     }

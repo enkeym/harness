@@ -943,16 +943,21 @@ async function ready() {
     starting = { promise, resolve }
     launch()
     write({
+      jsonrpc: "2.0",
+      method: "initialize",
       ...initialization,
       id: handshakeId,
       params: {
-        ...initialization.params,
+        ...(initialization?.params ?? {
+          capabilities: {},
+          clientInfo: { name: "harness-mcp-proxy", version: "1" }
+        }),
         protocolVersion: catalog.initialize.protocolVersion
       }
     })
     handshakeTimer = setTimeout(
       () => fail(new Error("MCP backend initialization timed out")),
-      10000
+      Math.max(10000, policy.requestTimeoutMs)
     )
     handshakeTimer.unref()
   }

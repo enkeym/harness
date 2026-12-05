@@ -48,6 +48,7 @@ function runInstaller(home, extraEnv = {}) {
         env: {
           ...process.env,
           HOME: home,
+          XDG_STATE_HOME: path.join(home, ".local/state"),
           SHELL: "/bin/bash",
           OPENCODE_CONFIG_DIR: configDirectory,
           ...extraEnv
@@ -181,6 +182,7 @@ test("OpenCode installer preserves both configs and reports conflicting skills",
         env: {
           ...process.env,
           HOME: home,
+          XDG_STATE_HOME: path.join(home, ".local/state"),
           SHELL: "/bin/bash",
           OPENCODE_CONFIG_DIR: directory
         },
@@ -1990,6 +1992,7 @@ function executionSandbox(t) {
     "cache-policy.mjs",
     "context-cache.mjs",
     "retrieval-routing.mjs",
+    "state-retention.mjs",
     "dsml.mjs",
     "read-results.mjs",
     "AGENTS.md",

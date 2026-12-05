@@ -99,6 +99,14 @@ test('only temporary explicitly read-only operations retry; writes remain uncert
   assert.equal(attempts, 1);
 });
 
+test('database contention and closed connections classify as transport failures', () => {
+  for (const message of ['database is locked', 'database is busy', 'connection closed', 'SQLITE_BUSY', 'SQLITE_LOCKED']) {
+    assert.equal(classify(message), 'transport', message);
+  }
+  assert.equal(classify('permission denied'), 'permission');
+  assert.equal(classify('unknown tool'), 'protocol');
+});
+
 test('text output obeys aggregate UTF-8 budget and preserves protocol payloads', t => {
   const dir = temporary(t);
   const result = { content: [{ type: 'text', text: 'я'.repeat(1000), annotations: { audience: ['assistant'] } }, { type: 'text', text: '😀'.repeat(1000) }], _meta: { original: true }, custom: 'preserved' };
@@ -150,6 +158,18 @@ test('re-bounding a truncated result reuses the original artifact without a casc
   assert.ok(rebounded.content.reduce((n, b) => n + Buffer.byteLength(b.text), 0) <= 500);
   assert.deepEqual(fs.readdirSync(dir), [path.basename(file)]);
   assert.deepEqual(JSON.parse(fs.readFileSync(file)), original);
+});
+
+test('an embedded artifact marker does not reuse another result', t => {
+  const dir = temporary(t);
+  const original = { content: [{ type: 'text', text: 'a'.repeat(4000) }] };
+  const bounded = boundTextResult(original, 2000, dir);
+  const file = bounded._meta.harnessFullResult;
+  const marker = `[full_result=${file}; bytes=4000; read with the harness read-result tool <server>_harness_read_result(path, offset, bytes)]`;
+  const result = { content: [{ type: 'text', text: `Read ${marker} literally, not as a marker.` }] };
+  const next = boundTextResult(result, 0, dir);
+  assert.notEqual(next._meta.harnessFullResult, file);
+  assert.deepEqual(JSON.parse(fs.readFileSync(next._meta.harnessFullResult)), result);
 });
 
 test('MCP policy merges diagnostic switches and rejects unknown or invalid settings', t => {

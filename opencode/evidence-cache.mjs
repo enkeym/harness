@@ -141,21 +141,29 @@ export async function registerContextCache(context) {
     if (error.code !== "ERR_MISSING_PLAN") throw error
     return undefined
   })
+  const writeSaved = async (id, saved) => {
+    await ensureProjectIgnore(root, ["/context-cache/"])
+    await fs.mkdir(directory, { recursive: true, mode: 0o700 })
+    if ((await fs.realpath(directory)) !== directory)
+      throw new Error("Context cache directory must not be a symlink")
+    await writePrivateJSON(fileFor(id), {
+      version: 2,
+      root,
+      plan: saved.plan ?? null,
+      planID: saved.planID ?? null,
+      sources: saved.sources,
+      selection: saved.selection ?? "automatic"
+    })
+  }
   const persist = async (
     sessionID,
     saved,
     sources,
     selection = saved?.selection ?? "automatic"
   ) => {
-    await ensureProjectIgnore(root, ["/context-cache/"])
-    await fs.mkdir(directory, { recursive: true, mode: 0o700 })
-    if ((await fs.realpath(directory)) !== directory)
-      throw new Error("Context cache directory must not be a symlink")
     const id = saved?.id ?? hash(randomUUID())
     const plan = await optionalPlan(sessionID)
-    await writePrivateJSON(fileFor(id), {
-      version: 2,
-      root,
+    await writeSaved(id, {
       plan: plan && !plan.completedAt ? planTarget(plan, root) : null,
       planID: plan && !plan.completedAt ? plan.id : null,
       sources,
@@ -637,6 +645,14 @@ export async function registerContextCache(context) {
       await context.storage.set(contextCacheKey(targetID), saved.id)
       await context.storage.remove(contextCacheKey(sourceID))
       await context.storage.remove(legacyContextCacheKey(sourceID))
+    },
+    async share(sourceID, targetID) {
+      if (await context.storage.get(contextCacheKey(targetID))) return
+      const saved = await load(sourceID)
+      if (!saved) return
+      const id = hash(randomUUID())
+      await writeSaved(id, { ...saved, plan: null, planID: null })
+      await context.storage.set(contextCacheKey(targetID), id)
     }
   }
   await context.session.hook("compaction", async event => {

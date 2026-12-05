@@ -34,6 +34,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   }
   let result = {}
   if (request.method === "initialize") {
+    if (process.env.FAKE_MCP_INITIALIZE)
+      fs.writeFileSync(process.env.FAKE_MCP_INITIALIZE, JSON.stringify(request.params))
     result = {
       protocolVersion:
         process.env.FAKE_MCP_PROTOCOL || request.params.protocolVersion,

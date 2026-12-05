@@ -159,7 +159,7 @@ export function classify(error, write = false) {
   if (/permission|denied|unauth|forbidden|401|403/i.test(s)) return 'permission';
   if (/ENOENT|not found|missing.*index|индекс.*не построен/i.test(s)) return 'missing';
   if (/(invalid|bad).*(arg|param|schema)|-32602/i.test(s)) return 'argument';
-  if (/ECONNRESET|ETIMEDOUT|temporar|transport closed/i.test(s)) return 'transport';
+  if (/ECONNRESET|ETIMEDOUT|temporar|transport closed|database is (?:locked|busy|closed)|connection closed|SQLITE_(?:BUSY|LOCKED)/i.test(s)) return 'transport';
   return 'protocol';
 }
 
@@ -192,7 +192,7 @@ export function plainTextResult(result, { anyText = false } = {}) {
     });
 }
 
-const artifactMarker = /\[full_result=([^;\s\]]+); bytes=(\d+);/;
+const artifactMarker = /\r?\n\[full_result=([^;\s\]]+); bytes=(\d+); read with [^\n]*harness_read_result\([^\n]+\]\s*$/;
 
 function reusableArtifact(result, dir) {
   const root = path.resolve(dir);
@@ -253,7 +253,7 @@ export function boundTextResult(result, budget, dir, policy = mcpPolicy, options
   const file = reused ? reused.file : writeArtifact(result, dir, policy);
   const fullBytes = reused ? reused.bytes : bytes;
   const fullHint = options?.suggestFullRead === false ? '' : ' or full=true';
-  const marker = `\n[full_result=${file}; bytes=${fullBytes}; read with harness_read_result(path, offset, bytes)${fullHint}]`;
+  const marker = `\n[full_result=${file}; bytes=${fullBytes}; read with the harness read-result tool <server>_harness_read_result(path, offset, bytes)${fullHint}]`;
   const content = [];
   let remaining = Math.max(0, budget - Buffer.byteLength(marker));
   for (const block of result.content) {

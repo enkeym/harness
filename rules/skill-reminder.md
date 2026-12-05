@@ -1,1 +1,1 @@
-Select applicable skills under ~/.config/harness/repo/rules/core.md for this task. Read only instructions that are missing from the current context or have changed; reuse unchanged instructions still present and restore missing ones after compaction or session transfer.
+Select applicable skills from `rules/core.md` for this task. Reuse instructions still in context; reload missing ones after compaction or session transfer.

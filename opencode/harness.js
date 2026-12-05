@@ -33,6 +33,7 @@ import {
   defaultCostConfig
 } from "./cost-report.mjs"
 import { registerRetrievalRouting } from "./retrieval-routing.mjs"
+import { pruneHarnessState } from "./state-retention.mjs"
 import {
   sanitizeDsmlJsonStream,
   sanitizeDsmlStream,
@@ -294,6 +295,11 @@ export default {
       if (session?.agent === "ask") throw new Error("Ask mode does not allow file edits.")
     })
     await context.session.hook("prompt", async (event) => {
+      const session = await context.session.get({ sessionID: event.sessionID }).catch(() => undefined)
+      if (session?.parentID)
+        await contextCache.share(session.parentID, event.sessionID).catch((error) => {
+          process.stderr.write(`Harness context cache share failed: ${error.message}\n`)
+        })
       if (event.agent && !researchProfiles.includes(canonicalProfile(event.agent))) return
       await applyResearchPermissions(context, event.sessionID, event.agent)
     })
@@ -571,6 +577,13 @@ export default {
             } catch (error) {
               process.stderr.write(
                 `Harness context cache cleanup failed: ${error.message}\n`
+              )
+            }
+            try {
+              await pruneHarnessState()
+            } catch (error) {
+              process.stderr.write(
+                `Harness state cleanup failed: ${error.message}\n`
               )
             }
           })().catch((error) => {

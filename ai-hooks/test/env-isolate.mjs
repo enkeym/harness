@@ -11,6 +11,7 @@ process.env.TMPDIR = dir;
 process.on('exit', () => fs.rmSync(dir, { recursive: true, force: true }));
 process.env.AI_HOOKS_LOG_DIR = path.join(dir, 'logs');
 process.env.AI_HOOKS_STATE_DIR = path.join(dir, 'state');
+process.env.XDG_STATE_HOME = path.join(dir, 'state');
 // Глобальные git-хуки tokensave (core.hooksPath) на каждый commit песочницы
 // с .tokensave/ запускали `tokensave sync`, и она оставалась в
 // ~/.tokensave/global.db навсегда. Переменные окружения git сильнее
