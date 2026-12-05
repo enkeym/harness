@@ -1,6 +1,11 @@
 import "./env-isolate.mjs"
 import assert from "node:assert/strict"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
 import { test } from "node:test"
+import { harnessEnvFile } from "../../bin/env.mjs"
+import { registerSetupOffers } from "../../opencode/setup-offers.mjs"
 import {
   applyResearchPermissions,
   configureSubagentAgents,
@@ -11,12 +16,96 @@ import {
   subagentProfiles,
   workerProfiles
 } from "../../opencode/subagent-routing.mjs"
-import { bundledDefaultModel } from "../../opencode/model-routing.mjs"
 
 const model = (variants) => ({
   providerID: "custom",
   id: "default",
   variants: variants.map((id) => ({ id, settings: { reasoningEffort: id } }))
+})
+
+function offerFixture(t) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "harness-offers-"))
+  t.mock.method(os, "homedir", () => home)
+  let catalog = []
+  async function register(directory) {
+    let methods
+    await registerSetupOffers({
+      location: { directory },
+      rpc: { register: async (_, handlers) => { methods = handlers } }
+    }, {
+      envOptions: { env: {} },
+      listModels: async () => {
+        if (catalog instanceof Error) throw catalog
+        return catalog
+      }
+    })
+    return methods
+  }
+  function indexed(name) {
+    const root = path.join(home, name)
+    fs.mkdirSync(path.join(root, ".git"), { recursive: true })
+    fs.mkdirSync(path.join(root, ".ragsave"), { recursive: true })
+    fs.writeFileSync(path.join(root, ".ragsave/rag.db"), "")
+    return root
+  }
+  return { home, register, indexed, setCatalog: (value) => { catalog = value } }
+}
+
+test("claims the map offer once per indexed project even when the model catalog fails", async (t) => {
+  const f = offerFixture(t)
+  f.setCatalog(new Error("catalog unavailable"))
+  const root = f.indexed("first")
+  const nested = path.join(root, "nested")
+  fs.mkdirSync(nested)
+  const fromNested = await f.register(nested)
+  const fromRoot = await f.register(root)
+  const claims = await Promise.all([fromNested.claim(), fromRoot.claim()])
+  assert.equal(claims.filter(({ impactMap }) => impactMap).length, 1)
+
+  const second = await f.register(f.indexed("second"))
+  assert.deepEqual(await second.claim(), { impactMap: true, models: [] })
+  const existing = f.indexed("existing")
+  fs.mkdirSync(path.join(existing, "docs/links"), { recursive: true })
+  assert.equal((await (await f.register(existing)).claim()).impactMap, false)
+  const legacy = f.indexed("legacy")
+  fs.mkdirSync(path.join(legacy, "docs"))
+  fs.writeFileSync(path.join(legacy, "docs/implicit-links.md"), "")
+  assert.equal((await (await f.register(legacy)).claim()).impactMap, false)
+  const unindexed = await f.register(path.join(f.home, "unindexed"))
+  assert.equal((await unindexed.claim()).impactMap, false)
+})
+
+test("offers an available subagent model once and saves only an explicit current choice", async (t) => {
+  const f = offerFixture(t)
+  const methods = await f.register(f.home)
+  assert.deepEqual(await methods.claim(), { impactMap: false, models: [] })
+  const available = { ...model(["low"]), name: "Available" }
+  f.setCatalog([available, { ...available, id: "disabled", enabled: false }])
+  const reopened = await f.register(f.home)
+  const claims = await Promise.all([methods.claim(), reopened.claim()])
+  assert.deepEqual(claims.flatMap(({ models }) => models), [
+    { title: "Available", value: "custom/default" }
+  ])
+  assert.deepEqual(await (await f.register(f.home)).claim(), { impactMap: false, models: [] })
+  assert.equal(fs.existsSync(harnessEnvFile()), false)
+  const selected = claims[0].models.length ? methods : reopened
+  assert.deepEqual(await selected.saveModel({ value: "custom/disabled" }), { saved: false })
+  f.setCatalog([])
+  assert.deepEqual(await selected.saveModel({ value: "custom/default" }), { saved: false })
+
+  fs.mkdirSync(path.dirname(harnessEnvFile()), { recursive: true })
+  fs.writeFileSync(harnessEnvFile(), "OTHER_SETTING=value")
+  fs.chmodSync(harnessEnvFile(), 0o644)
+  f.setCatalog([available])
+  const results = await Promise.all([
+    selected.saveModel({ value: "custom/default" }),
+    selected.saveModel({ value: "custom/default" })
+  ])
+  assert.equal(results.filter(({ saved }) => saved).length, 1)
+  assert.equal(fs.readFileSync(harnessEnvFile(), "utf8"),
+    "OTHER_SETTING=value\nOPENCODE_DEFAULT_MODEL=custom/default\n")
+  assert.equal(fs.statSync(harnessEnvFile()).mode & 0o777, 0o600)
+  assert.deepEqual(await (await f.register(f.home)).claim(), { impactMap: false, models: [] })
 })
 
 function agents() {
@@ -159,15 +248,13 @@ test("falls back to supported subagent efforts", () => {
     reference: "custom/default",
     models: []
   })
-  assert.deepEqual(missing.explore.model, {
-    providerID: "custom",
-    id: "default"
-  })
-  assert.match(missing["explore-max"].description, /default model settings/)
+  assert.equal(missing.explore.model, undefined)
+  assert.match(missing["explore-max"].description, /session model/)
 })
 
-test("handles unset and suffixed subagent model references", () => {
+test("inherits the session model when unset and keeps explicit agent models", () => {
   const unset = agents()
+  unset.general.model = { providerID: "user", id: "configured" }
   configureSubagentAgents(editor(unset), {
     reference: undefined,
     models: [
@@ -178,11 +265,21 @@ test("handles unset and suffixed subagent model references", () => {
       }
     ]
   })
-  assert.equal(unset.explore.model.providerID, "opencode-go")
-  assert.equal(unset.explore.model.id, "deepseek-v4.1-flash")
-  assert.equal(unset.explore.model.variant, "low")
-  assert.ok(bundledDefaultModel.endsWith("deepseek-v4.1-flash"))
+  assert.equal(unset.explore.model, undefined)
+  assert.equal(unset["harness-explore-max"].model, undefined)
+  assert.equal(effect(unset["explore-max"].permissions, "edit"), "deny")
+  assert.deepEqual(unset.general.model, { providerID: "user", id: "configured" })
+})
 
+test("routes a suffixed reference only when the model is an enabled chat model", () => {
+  for (const flags of [{ enabled: false }, { type: "image" }]) {
+    const state = agents()
+    configureSubagentAgents(editor(state), {
+      reference: "custom/default#high",
+      models: [{ ...model(["high"]), ...flags }]
+    })
+    assert.equal(state.explore.model, undefined)
+  }
   const suffixed = agents()
   configureSubagentAgents(editor(suffixed), {
     reference: "custom/default#high",

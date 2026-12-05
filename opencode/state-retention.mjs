@@ -11,7 +11,7 @@ export const stateRetentionMs = () => {
   return (Number.isFinite(days) && days > 0 ? days : 7) * DAY
 }
 
-const defaultStateDirectory = () =>
+export const defaultStateDirectory = () =>
   path.join(
     process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state"),
     "harness"

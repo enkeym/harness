@@ -1,7 +1,7 @@
 export const repeatNoticePrefix = "Harness repeat guard: this exact "
 
 const artifactMarker = /\r?\n\[full_result=[^;\r\n]+; bytes=\d+; read with [^\r\n]*?harness_read_result\([^\r\n]+\]\s*$/
-const tokenSaveHeader = /^file: (.+)\r?\nmode: (?:full|lines)\r?\ndigest: [a-f0-9]{64}\r?\n/
+const tokenSaveHeader = /^file: (.+)\r?\nmode: (?:full|lines)\r?\ndigest: [a-f0-9]{64}\r?\n(?:token_count: \d+\r?\n)?/
 const tokenSaveVersion = /^⚠️ tokensave v\S+ is installed, but v\S+ is available\. Run `tokensave upgrade` to update\.\r?\n/u
 export const tokenSaveMetrics = /\n\ntokensave_metrics: [^\n]*\n?$/
 const unchangedRead = /^file: .+\r?\nmode: (?:full|lines|map|signatures)\r?\ndigest: [a-f0-9]{64}\r?\n(?:\r?\n)?unchanged: true(?:\r?\n|$)/

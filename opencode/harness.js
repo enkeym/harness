@@ -48,6 +48,7 @@ import {
   subagentModelReference
 } from "./subagent-routing.mjs"
 import { billingPolicy, isPeakAt } from "./cost-policy.mjs"
+import { registerSetupOffers } from "./setup-offers.mjs"
 
 export async function handleSuccessfulTurn({
   sessionID,
@@ -146,17 +147,30 @@ export default {
         })
       }
     })
+    let refreshSubagentModels
     if (context.agent?.transform && context.model?.list) {
-      const listed = await context.model.list()
-      const models = Array.isArray(listed) ? listed : (listed?.data ?? [])
+      const envOptions = { harnessRoot: fileURLToPath(new URL("..", import.meta.url)) }
+      const listModels = async () => {
+        const listed = await context.model.list()
+        return Array.isArray(listed) ? listed : (listed?.data ?? [])
+      }
+      let reference
+      try {
+        reference = subagentModelReference(envOptions)
+      } catch {
+        process.stderr.write("Harness could not read the subagent model setting; using session defaults.\n")
+      }
+      let models = reference ? await listModels().catch(() => []) : []
       await context.agent.transform((editor) =>
-        configureSubagentAgents(editor, {
-          reference: subagentModelReference({
-            harnessRoot: fileURLToPath(new URL("..", import.meta.url))
-          }),
-          models
-        })
+        configureSubagentAgents(editor, { reference, models })
       )
+      if (reference && context.agent.reload) {
+        refreshSubagentModels = async () => {
+          models = await listModels()
+          await context.agent.reload()
+        }
+      }
+      await registerSetupOffers(context, { envOptions, listModels })
     }
     const refreshBudgetDay = async () => {
       if (budgetDate === null || budgetDate === localDate(Date.now())) return
@@ -390,6 +404,7 @@ export default {
     const events = await context.event.subscribe({
       signal: abort.signal,
       types: [
+        ...(refreshSubagentModels ? ["model.updated"] : []),
         "session.execution.succeeded",
         "session.execution.failed",
         "session.execution.interrupted",
@@ -402,6 +417,13 @@ export default {
     })
     const consume = async () => {
       for await (const event of events) {
+        if (event.type === "model.updated") {
+          if (event.location?.directory === context.location?.directory)
+            await refreshSubagentModels?.().catch((error) => {
+              process.stderr.write(`Harness subagent model refresh failed: ${error.message}\n`)
+            })
+          continue
+        }
         if (!claim(event)) continue
         if (event.type === "session.model.selected") {
           const model = event.data.model

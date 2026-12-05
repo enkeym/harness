@@ -29,6 +29,68 @@ test("read reuse ignores changing TokenSave metrics and keeps a resolvable origi
   assert.match(projected[2].content[0].result.value, /retained in tool call first/)
 })
 
+function numberedRead(file, start, digest = "a".repeat(64)) {
+  const rows = Array.from({ length: 60 }, (_, index) => `${start + index}\tsource evidence`).join("\n")
+  return `file: ${file}\nmode: lines\ndigest: ${digest}\ntoken_count: 600\n\n${rows}`
+}
+
+test("reuses exact reads across different Execute batches and preserves the other results", (t) => {
+  const shared = numberedRead("source.mjs", 4)
+  const metrics = "\n\ntokensave_metrics: before=20 after=20 result=15 saved=0"
+  const firstValue = JSON.stringify([shared, numberedRead("other.mjs", 1)])
+  const secondValue = [
+    { status: "fulfilled", value: shared + metrics },
+    { status: "fulfilled", value: numberedRead("source.mjs", 5) },
+    { status: "rejected", reason: "catalog unavailable" }
+  ]
+  return Promise.all(["text", "content"].map(type => t.test(type, () => {
+    const first = result("first", firstValue)
+    const second = result("second", JSON.stringify(secondValue))
+    if (type === "content") {
+      for (const { content: [part] } of [first, second])
+        part.result = { type, value: [{ type: "text", text: part.result.value }] }
+    }
+    const before = structuredClone([first, second])
+
+    const projected = deduplicateContext([first, second])
+    const { value } = projected[1].content[0].result
+    const output = JSON.parse(type === "text" ? value : value[0].text)
+
+    assert.deepEqual(projected[0], first)
+    assert.equal(output[0].status, "fulfilled")
+    assert.match(output[0].value, /source\.mjs.*lines 4–63.*tool call first/)
+    assert.deepEqual(output.slice(1), secondValue.slice(1))
+    assert.ok(JSON.stringify(projected).length < JSON.stringify([first, second]).length)
+    assert.deepEqual([first, second], before)
+  })))
+})
+
+test("reuses a whole identical Execute batch even when its individual reads are small", () => {
+  const shortRead = numberedRead("source.mjs", 4).split("\n").slice(0, 7).join("\n")
+  const batch = JSON.stringify(Array.from({ length: 5 }, () => shortRead))
+  const first = result("first", batch)
+  const second = result("second", batch)
+  const [original, repeated] = deduplicateContext([first, second])
+  assert.deepEqual(original, first)
+  assert.match(repeated.content[0].result.value, /retained in tool call first/)
+})
+
+test("Execute batches keep changed and truncated reads and reads after edits or context loss", () => {
+  const shared = numberedRead("source.mjs", 4)
+  const batch = (id, read) => result(id, JSON.stringify([read, "another result"]))
+  const first = batch("first", shared)
+  const again = batch("again", shared)
+  const edited = { role: "assistant", content: [{ type: "tool-call", name: "patch" }] }
+  const changed = batch("changed", numberedRead("source.mjs", 4, "b".repeat(64)))
+  const partial = batch("partial", shared + "\n[full_result=/fixture/truncated]")
+
+  assert.deepEqual(deduplicateContext([first, changed])[1], changed)
+  assert.deepEqual(deduplicateContext([first, partial])[1], partial)
+  assert.deepEqual(deduplicateContext([partial, again])[1], again)
+  assert.deepEqual(deduplicateContext([first, edited, again])[2], again)
+  assert.deepEqual(deduplicateContext([again])[0], again)
+})
+
 test("JSON MCP reads with native metrics deduplicate only complete identical results", () => {
   const body = Array.from({ length: 60 }, (_, index) => `${index + 1}\tsource evidence`).join("\n")
   const value = { file: "source.mjs", mode: "lines", digest: "a".repeat(64), body }

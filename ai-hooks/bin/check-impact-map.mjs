@@ -11,11 +11,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { repoRootOr } from '../state-core.mjs';
-import { INDEX_NAME, domainFiles, mapDirOf, pathsOf } from '../links-core.mjs';
+import { INDEX_NAME, LEGACY_MAP, domainFiles, mapDirOf, pathsOf } from '../links-core.mjs';
 
 const INDEX_MAX = 30;
 const ENTITY_MAX = 80;
-const LEGACY = ['docs/implicit-links.md'];
 // Что не обходить, сверяя глобы с деревом: глоб на артефакт сборки — не связь.
 const SKIP_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', '.next', 'coverage']);
 
@@ -90,8 +89,8 @@ function checkPaths(file, text) {
 
 const mapDir = mapDirOf(root);
 if (!mapDir) {
-  const legacy = LEGACY.map((f) => path.join(root, f)).find((f) => fs.existsSync(f));
-  if (!legacy) {
+  const legacy = path.join(root, LEGACY_MAP);
+  if (!fs.existsSync(legacy)) {
     process.stdout.write(`карта: в ${root} её нет — проверять нечего\n`);
     process.exit(0);
   }

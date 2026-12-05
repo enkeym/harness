@@ -1,5 +1,5 @@
 const previousBundledInputLimit = 120000
-export const bundledDefaultModel = "opencode-go/deepseek-v4.1-flash"
+const bundledDefaultModel = "opencode-go/deepseek-v4.1-flash"
 const executorModelReference = "{env:OPENCODE_DEFAULT_MODEL}"
 
 export const deepseekModels = {
@@ -23,7 +23,6 @@ const trimEffort = (model, source) => {
 }
 
 export function migrateBundledModels(config, defaults) {
-  if (config.model === bundledDefaultModel) config.model = executorModelReference
   const bundled = defaults?.providers?.deepseek?.models
   if (!bundled) return
   const aliases = new Map()
@@ -69,6 +68,8 @@ const bundledModelID = (model) => {
 }
 
 export function configureModelRouting(config) {
+  if ([executorModelReference, bundledDefaultModel].includes(config.model))
+    delete config.model
   const specialists = ["harness-brief", "harness-plan", "harness-review", "harness-review-flash"]
   for (const name of specialists) {
     if (config.agents) delete config.agents[name]
@@ -80,15 +81,7 @@ export function configureModelRouting(config) {
     if (agent && bundledModelID(agent.model)) delete agent.model
   }
   const compaction = config.agents?.compaction
-  if (compaction) compaction.model = `${executorModelReference}#low`
-}
-
-export function applyDefaultModel(config, configured) {
-  if (configured) return config
-  if (!config.model || config.model === executorModelReference)
-    config.model = bundledDefaultModel
-  const compaction = config.agents?.compaction
-  if (compaction?.model === `${executorModelReference}#low`)
-    compaction.model = `${bundledDefaultModel}#low`
-  return config
+  if ([`${executorModelReference}#low`, `${bundledDefaultModel}#low`].includes(compaction?.model))
+    delete compaction.model
+  if (compaction && !Object.keys(compaction).length) delete config.agents.compaction
 }

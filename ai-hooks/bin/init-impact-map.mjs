@@ -10,9 +10,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { repoRootOr } from '../state-core.mjs';
-import { hasIndex, MAP_DIR, INDEX_NAME } from '../links-core.mjs';
-
-const LEGACY = ['docs/implicit-links.md'];
+import { hasIndex, MAP_DIR, INDEX_NAME, LEGACY_MAP } from '../links-core.mjs';
 
 const INDEX_SKELETON = `# Карта скрытых связей — индекс
 
@@ -36,9 +34,8 @@ if (fs.existsSync(path.join(root, MAP_DIR))) {
   process.exit(0);
 }
 
-const legacy = LEGACY.find((f) => fs.existsSync(path.join(root, f)));
-if (legacy) {
-  say(`карта: ${legacy} — плоская, разбить на INDEX.md и файлы сущностей`);
+if (fs.existsSync(path.join(root, LEGACY_MAP))) {
+  say(`карта: ${LEGACY_MAP} — плоская, разбить на INDEX.md и файлы сущностей`);
   process.exit(1);
 }
 

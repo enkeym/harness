@@ -6,6 +6,7 @@ import {
 } from "./cost-policy.mjs"
 import { OPENCODE_GO_PROVIDER_ID } from "./opencode-go-tuning/tuning.mjs"
 import { requestedEffortFor } from "./subagent-profiles.mjs"
+import setupRpc from "./setup-offers-rpc.mjs"
 
 const sessionMessages = (context, sessionID) =>
   context.data?.session?.message?.list?.(sessionID) ??
@@ -269,7 +270,7 @@ export default {
         }
       ]
     }))
-    return context.client.rpc(handoffRpc).events.on("changed", ({ data }) => {
+    const stopHandoff = context.client.rpc(handoffRpc).events.on("changed", ({ data }) => {
       const current = context.ui.router.current()
       if (current.type !== "session" || current.sessionID !== data.sessionID) return
       context.ui.toast.show({
@@ -281,5 +282,54 @@ export default {
         context.ui.router.navigate({ type: "session", sessionID: data.targetID })
       }
     })
+    let offering = false
+    const stopOffers = context.data?.on?.("session.execution.succeeded", async ({ data, location }) => {
+      const current = context.ui.router.current()
+      if (offering || current.type !== "session" || current.sessionID !== data.sessionID ||
+          !context.ui.dialog?.select || context.data.session.get(data.sessionID)?.parentID) return
+
+      offering = true
+      try {
+        const rpc = context.client.rpc(setupRpc)
+        const request = { location: location ?? context.location }
+        const offers = await rpc.claim({}, request).catch(() => null)
+        if (!offers) return
+        const { impactMap, models } = offers
+        if (impactMap) context.ui.toast.show({
+          title: "Карта связей проекта",
+          message: "В проекте есть индекс. Запустите /impact-map, чтобы создать карту связей.",
+          variant: "info"
+        })
+        if (!models.length) return
+        const value = await context.ui.dialog.select({
+          title: "Выбрать модель для субагентов",
+          options: [
+            { title: "Использовать модель текущей сессии", value: "" },
+            ...models.map((model) => ({ ...model, description: model.value }))
+          ]
+        })
+        if (!value) return
+        const { saved } = await rpc.saveModel({ value }, request)
+        context.ui.toast.show({
+          title: "Модель субагентов",
+          message: saved
+            ? "Модель сохранена в ~/.config/harness/env. Для применения выполните opencode reload в терминале."
+            : "Выбранная модель не сохранена: настройка или список моделей изменились.",
+          variant: saved ? "success" : "warning"
+        })
+      } catch {
+        context.ui.toast.show({
+          title: "Настройка Harness",
+          message: "Не удалось проверить или сохранить настройки.",
+          variant: "warning"
+        })
+      } finally {
+        offering = false
+      }
+    })
+    return () => {
+      stopOffers?.()
+      stopHandoff()
+    }
   }
 }
