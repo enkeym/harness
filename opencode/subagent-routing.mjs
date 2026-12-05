@@ -1,6 +1,5 @@
 import path from "node:path"
 import { resolveEnv } from "../bin/env.mjs"
-import { bundledDefaultModel } from "./model-routing.mjs"
 import {
   canonicalProfile,
   profileAliases,
@@ -156,33 +155,34 @@ export async function applyResearchPermissions(context, sessionID, agent) {
   return true
 }
 
-export function subagentModelReference(options) {
-  return resolveEnv("OPENCODE_DEFAULT_MODEL", options)
-}
+export const subagentModelEnv = "OPENCODE_DEFAULT_MODEL"
 
-export function trimModelReference(reference) {
-  return (reference || bundledDefaultModel).split("#")[0]
+export function subagentModelReference({ env = process.env, ...options } = {}) {
+  const { [subagentModelEnv]: configured, ...rest } = env
+  return configured?.trim() || resolveEnv(subagentModelEnv, { ...options, env: rest })?.trim()
 }
 
 export function parseModelReference(reference) {
-  const [providerID, ...rest] = trimModelReference(reference).split("/")
+  const [providerID, ...rest] = (reference ?? "").split("#")[0].split("/")
   const id = rest.join("/")
   return providerID && id ? { providerID, id } : null
 }
 
+export const isSubagentModel = (model) =>
+  model.enabled !== false && (!model.type || model.type === "chat")
+
 export function resolveSubagentModel({ reference, models = [], effort }) {
   const base = parseModelReference(reference)
   if (!base) return null
-  const model = models.find(
-    (candidate) =>
-      candidate.providerID === base.providerID &&
-      (candidate.id === base.id || candidate.modelID === base.id)
-  )
-  const available = model?.variants?.map((variant) => variant.id) ?? []
+  const candidates = models.filter((model) => model.providerID === base.providerID)
+  const model = candidates.find((candidate) => candidate.id === base.id) ??
+    candidates.find((candidate) => candidate.modelID === base.id && isSubagentModel(candidate))
+  if (!model || !isSubagentModel(model)) return null
+  const available = model.variants?.map((variant) => variant.id) ?? []
   const order = effortFallback[effort] ?? []
   const variant = order.find((value) => available.includes(value)) ?? null
   return {
-    model: variant ? { ...base, variant } : base,
+    model: { ...base, id: model.id, ...(variant ? { variant } : {}) },
     variant,
     requested: effort ?? null,
     downgraded: effort !== undefined && variant !== effort
@@ -224,15 +224,14 @@ export function configureSubagentAgents(editor, { reference, models = [] }) {
       models,
       effort: profileEffort[canonical]
     })
-    if (!resolved) continue
     editor.update(id, (draft) => {
       draft.name ||= defaults.name
       draft.mode = "subagent"
-      draft.model = resolved.model
-      draft.description = effortNote(
-        draft.description || defaults.description,
-        resolved
-      )
+      const description = draft.description || defaults.description
+      if (resolved) draft.model = resolved.model
+      draft.description = resolved
+        ? effortNote(description, resolved)
+        : draft.model ? description : `${description} Uses the session model.`
       if (hidden) draft.hidden = true
       if (researchProfiles.includes(canonical))
         draft.permissions = [

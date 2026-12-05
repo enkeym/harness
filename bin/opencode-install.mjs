@@ -15,7 +15,6 @@ import {
 } from "../opencode/config.mjs"
 import { contextPolicy } from "../ai-hooks/bin/context-policy.mjs"
 import {
-  applyDefaultModel,
   configureModelRouting,
   migrateBundledModels
 } from "../opencode/model-routing.mjs"
@@ -25,7 +24,6 @@ import {
   harnessInstructionFiles
 } from "../opencode/instructions.mjs"
 import { writePrivateJSON } from "../opencode/local-state.mjs"
-import { resolveEnv } from "./env.mjs"
 
 const root = path.resolve(import.meta.dirname, "..")
 const home = os.homedir()
@@ -87,10 +85,6 @@ const desired = structuredClone(mergeConfig(defaults, current))
 migrateBundledModels(desired, defaults)
 configureModelRouting(desired)
 removeLegacySubagentTools(desired)
-applyDefaultModel(
-  desired,
-  resolveEnv("OPENCODE_DEFAULT_MODEL", { harnessRoot: root })
-)
 const canonicalInstructionPath = (entry) => {
   if (
     typeof entry !== "string" ||

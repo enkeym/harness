@@ -9,6 +9,7 @@ import path from 'node:path';
 // карты → каталог уходит в .git/info/exclude, путь тот же.
 export const MAP_DIR = 'docs/links';
 export const INDEX_NAME = 'INDEX.md';
+export const LEGACY_MAP = 'docs/implicit-links.md';
 
 // Каталог карты под корнем проекта; нет → null.
 export function mapDirOf(root) {

@@ -57,6 +57,50 @@ const metadataContext = (sessions, models = [], providers = []) => ({
   }
 })
 
+test("offers setup after a turn in the open parent session and saves the selected model", async () => {
+  const notifications = []
+  const f = context([], notifications, [
+    { id: "ses_test" },
+    { id: "ses_child", parentID: "ses_test" }
+  ])
+  let onSucceeded
+  const saved = []
+  const locations = []
+  f.value.data.on = (type, handler) => {
+    assert.equal(type, "session.execution.succeeded")
+    onSucceeded = handler
+    return () => { onSucceeded = undefined }
+  }
+  f.value.client.rpc = () => ({
+    events: { on: () => () => {} },
+    claim: async (_, { location }) => {
+      locations.push(location)
+      return {
+        impactMap: true,
+        models: [{ title: "Test model", value: "test/model" }]
+      }
+    },
+    saveModel: async ({ value }, { location }) => {
+      locations.push(location)
+      saved.push(value)
+      return { saved: true }
+    }
+  })
+  f.setSelection("test/model")
+  const dispose = await plugin.setup(f.value)
+
+  await onSucceeded?.({ data: { sessionID: "ses_child" } })
+  assert.equal(f.dialogs.length, 0)
+  const location = { directory: "/project/worktree" }
+  await onSucceeded?.({ data: { sessionID: "ses_test" }, location })
+  assert.match(notifications[0]?.message ?? "", /\/impact-map/)
+  assert.equal(f.dialogs[0].options[0].value, "")
+  assert.deepEqual(saved, ["test/model"])
+  assert.deepEqual(locations, [location, location])
+  dispose()
+  assert.equal(onSucceeded, undefined)
+})
+
 test("/cost recomputes the open session from message time and tariffs", async () => {
   const notifications = []
   const messages = [

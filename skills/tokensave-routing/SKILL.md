@@ -60,14 +60,20 @@ for a new dialogue as a substitute for diagnosis.
 - Start with a few search hits and read about 30–80 lines around the relevant
   one. Expand only when the needed context crosses that range. Do not scan a
   file in successive slices just to reconstruct its full contents.
-- Use `format: "text"` where supported. Reuse `if_digest` only for the same
-  range still held in context. Read a whole small file when its full contract
-  is needed; avoid large `full`, `map`, `signatures` or whole-symbol bodies.
+- Use `format: "text"` where supported. Before adding a read to a batch, check
+  whether the complete range is already in context and the file is unchanged.
+  If so, reuse those lines. If you need to verify the range, pass its
+  `if_digest` only while you still have the complete result. Read a whole
+  small file when its full contract is needed; avoid large `full`, `map`,
+  `signatures` or whole-symbol bodies.
 - For TokenSave ranges use `mode: "lines", lines: "A-B"`; unsupported
   `offset`/`limit` arguments do not bound a read. Never truncate a
   serialized tool response with `.slice()`: narrow the query before calling it
   and return complete selected content, preserving its header and real line
-  numbers.
+  numbers. Batch reads only if their combined output is likely to fit. When
+  the tool returns a `full_result` marker, use its artifact reader for the
+  missing fragment before reissuing the same source read. Reread the source
+  if it changed or the saved result cannot supply the needed lines.
 - For each indexed read, including in a batch, use the exact path relative to
   the selected project, confirmed in the worktree the index serves.
   Reuse paths from source or Git inventory when available. Resolve filenames,

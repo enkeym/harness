@@ -134,7 +134,7 @@ test("native research continuation preserves a partially visible line", () => {
 test("research guidance continues bounded MCP reads from the first unseen line", async (t) => {
   const f = await fixture(t)
   fs.writeFileSync(path.join(f.directory, "source.mjs"), "\n\ncomplete\npartial line\n")
-  const prefix = `file: source.mjs\nmode: lines\ndigest: ${"a".repeat(64)}\n\n     3\tcomplete\n     4\tpartial`
+  const prefix = `file: source.mjs\nmode: lines\ndigest: ${"a".repeat(64)}\ntoken_count: 4\n\n     3\tcomplete\n     4\tpartial`
   const marker = "\n[full_result=/fixture/result.json; bytes=8000; read with harness_read_result(path, offset, bytes)]"
   const setup = Array.from({ length: 7 }, (_, index) => ({
     type: "tool-result", name: "grep", id: `grep-${index}`, result: { type: "text", value: "Relevant hit" }

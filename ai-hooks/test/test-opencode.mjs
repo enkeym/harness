@@ -389,7 +389,7 @@ test("OpenCode leaves foreign and dangling CLI links untouched", (t) => {
   assert.equal(fs.readFileSync(external, "utf8"), '{ "mouse": true }\n')
 })
 
-test("OpenCode installs a concrete model when the default variable is missing", (t) => {
+test("OpenCode installation leaves model selection to the session", (t) => {
   const home = sandbox(t)
   const fallback = runInstaller(home, { OPENCODE_DEFAULT_MODEL: "" })
   const configured = runInstaller(home, {
@@ -403,11 +403,9 @@ test("OpenCode installs a concrete model when the default variable is missing", 
   const fallbackConfig = readConfig(
     path.join(fallbackDirectory, "opencode.jsonc")
   )
-  assert.equal(fallbackConfig.model, "opencode-go/deepseek-v4.1-flash")
-  assert.equal(
-    fallbackConfig.agents.compaction.model,
-    "opencode-go/deepseek-v4.1-flash#low"
-  )
+  assert.equal(fallbackConfig.model, undefined)
+  assert.equal(fallbackConfig.agents.compaction?.model, undefined)
+  assert.equal(fs.existsSync(path.join(home, ".config/harness/env")), false)
   const fallbackCheck = fallback(fallbackDirectory, "--check")
   assert.equal(
     fallbackCheck.status,
@@ -417,16 +415,17 @@ test("OpenCode installs a concrete model when the default variable is missing", 
 
   const configuredDirectory = path.join(home, "configured")
   fs.mkdirSync(configuredDirectory, { recursive: true })
+  writeConfig(path.join(configuredDirectory, "opencode.jsonc"), {
+    model: "{env:OPENCODE_DEFAULT_MODEL}",
+    agents: { compaction: { model: "opencode-go/deepseek-v4.1-flash#low" } }
+  })
   const kept = configured(configuredDirectory)
   assert.equal(kept.status, 0, kept.stderr + kept.stdout)
   const configuredConfig = readConfig(
     path.join(configuredDirectory, "opencode.jsonc")
   )
-  assert.equal(configuredConfig.model, "{env:OPENCODE_DEFAULT_MODEL}")
-  assert.equal(
-    configuredConfig.agents.compaction.model,
-    "{env:OPENCODE_DEFAULT_MODEL}#low"
-  )
+  assert.equal(configuredConfig.model, undefined)
+  assert.equal(configuredConfig.agents.compaction?.model, undefined)
   const configuredCheck = configured(configuredDirectory, "--check")
   assert.equal(
     configuredCheck.status,
@@ -461,10 +460,9 @@ test("model routing removes legacy overrides and preserves user configuration", 
   assert.equal(loaded.model, "deepseek/deepseek-v4-pro#max")
   assert.equal(loaded.agents.plan.model, undefined)
   assert.equal(loaded.agents.plan.description, "Preserve me")
-  assert.equal(
-    loaded.agents.compaction.model,
-    "{env:OPENCODE_DEFAULT_MODEL}#low"
-  )
+  assert.deepEqual(loaded.agents.compaction.model, {
+    providerID: "deepseek", id: "deepseek-flash"
+  })
   assert.equal(loaded.agents.explore.model, "custom/model")
   assert.equal(loaded.agents.custom.model, "deepseek/deepseek-v4-pro#max")
   assert.equal(loaded.agents["harness-review"], undefined)
@@ -495,10 +493,7 @@ test("model routing removes legacy overrides and preserves user configuration", 
   configureModelRouting(stale)
   assert.equal(stale.agents.ask.model, undefined)
   assert.equal(stale.agents.build.model, undefined)
-  assert.equal(
-    stale.agents.compaction.model,
-    "{env:OPENCODE_DEFAULT_MODEL}#low"
-  )
+  assert.equal(stale.agents.compaction, undefined)
   const empty = {}
   configureModelRouting(empty)
   assert.deepEqual(empty, {})
@@ -1982,6 +1977,8 @@ function executionSandbox(t) {
     "model-routing.mjs",
     "subagent-routing.mjs",
     "subagent-profiles.mjs",
+    "setup-offers.mjs",
+    "setup-offers-rpc.mjs",
     "observations.mjs",
     "lifecycle-metrics.mjs",
     "cost-policy.mjs",
@@ -2408,6 +2405,69 @@ test("compaction injects the continuation prompt into the native request without
       encoding: "utf8",
       timeout: 10000,
       env: { ...process.env, ...env, TEST_PROJECT: project }
+    }
+  )
+  assert.equal(result.status, 0, result.stderr + result.stdout)
+})
+
+test("OpenCode refreshes subagent routing when its model catalog becomes available", (t) => {
+  const { directory, harnessRoot, project, env } = executionSandbox(t)
+  const runner = `
+    import assert from 'node:assert/strict';
+    import plugin from ${JSON.stringify(pathToFileURL(path.join(harnessRoot, "opencode/harness.js")).href)};
+    const model = { providerID: "custom", id: "selected" };
+    const models = [];
+    const snapshots = [];
+    const drained = Promise.withResolvers();
+    let transform;
+    const rebuild = () => {
+      transform({ get: () => undefined, update(id, change) {
+        const draft = {};
+        change(draft);
+        if (id === "explore-high") snapshots.push(draft.model);
+      } });
+    };
+    const location = { directory: process.env.TEST_PROJECT };
+    const cleanup = await plugin.setup({
+      location,
+      app: { version: "2.4.5" },
+      command: { transform: async () => {} },
+      tool: { transform: async () => {}, hook: async () => {} },
+      rpc: { register: async () => ({}) },
+      storage: { scan: async () => ({ entries: [] }), get: async () => undefined },
+      model: { transform: async () => {}, list: async () => [...models] },
+      agent: {
+        transform: async callback => { transform = callback; rebuild(); },
+        reload: async () => rebuild()
+      },
+      event: { subscribe: async ({ types }) => (async function* () {
+        if (types.includes("model.updated")) {
+          models.push(model);
+          yield { type: "model.updated", data: {}, location };
+          models.length = 0;
+          yield { type: "model.updated", data: {}, location };
+        }
+        drained.resolve();
+      })() },
+      session: { hook: async () => {} }
+    });
+    await drained.promise;
+    cleanup();
+    assert.deepEqual(snapshots, [undefined, model, undefined]);
+  `
+  const result = spawnSync(
+    process.execPath,
+    ["--input-type=module", "-e", runner],
+    {
+      cwd: directory,
+      encoding: "utf8",
+      timeout: 10000,
+      env: {
+        ...process.env,
+        ...env,
+        TEST_PROJECT: project,
+        OPENCODE_DEFAULT_MODEL: "custom/selected"
+      }
     }
   )
   assert.equal(result.status, 0, result.stderr + result.stdout)
