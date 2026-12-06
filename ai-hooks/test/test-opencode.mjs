@@ -2524,7 +2524,7 @@ test("OpenCode warns about #high in build for any provider", async (t) => {
   assert.equal(result.status, 0, result.stderr + result.stdout)
 })
 
-test("OpenCode handles one execution event once across plugin instances", async (t) => {
+test("OpenCode shares event claims without losing a plugin instance's compaction resume", async (t) => {
   const { directory, harnessRoot, project, env } = executionSandbox(t)
   const runner = `
     import fs from 'node:fs';
@@ -2533,7 +2533,10 @@ test("OpenCode handles one execution event once across plugin instances", async 
     const calls = () => fs.existsSync(process.env.FAKE_INDEXER_CALLS) ? fs.readFileSync(process.env.FAKE_INDEXER_CALLS, 'utf8').trim().split('\\n').filter(Boolean) : [];
     let release;
     const gate = new Promise(resolve => { release = resolve });
-    const context = () => ({
+    const compactions = Promise.withResolvers();
+    let subscribers = 0;
+    const hooks = new Map();
+    const context = (register = async () => {}) => ({
       location: { directory: process.env.TEST_PROJECT },
       app: { version: "2.2.5" },
       command: { transform: async () => {} },
@@ -2541,11 +2544,22 @@ test("OpenCode handles one execution event once across plugin instances", async 
       rpc: { register: async () => ({}) },
       storage: { scan: async () => ({ entries: [] }), get: async () => undefined },
       model: { transform: async callback => callback({ list: () => [] }) },
-      event: { subscribe: async () => (async function* () { await gate; yield { id: "evt_shared", type: process.env.TEST_EVENT, data: { sessionID: "ses_fixture" } }; })() },
-      session: { hook: async () => {}, get: async () => ({ location: { directory: process.env.TEST_PROJECT } }) }
+      event: { subscribe: async () => (async function* () {
+        await gate;
+        yield { id: "evt_compaction", type: "session.compaction.ended", data: { sessionID: "ses_fixture", reason: "manual", text: "Summary." } };
+        if (++subscribers === 2) compactions.resolve();
+        yield { id: "evt_shared", type: process.env.TEST_EVENT, data: { sessionID: "ses_fixture" } };
+      })() },
+      session: {
+        hook: register,
+        context: async () => [],
+        get: async () => ({ location: { directory: process.env.TEST_PROJECT } })
+      }
     });
     const stopFirst = await plugin.setup(context());
-    const stopSecond = await plugin.setup(context());
+    const stopSecond = await plugin.setup(context(async (name, hook) => {
+      hooks.set(name, [...(hooks.get(name) ?? []), hook]);
+    }));
     const settle = async (min = 0) => {
       let last = -1;
       let stable = 0;
@@ -2560,10 +2574,15 @@ test("OpenCode handles one execution event once across plugin instances", async 
     };
     const startup = await settle(4);
     fs.writeFileSync(process.env.FAKE_INDEXER_CALLS, "");
+    const projection = { sessionID: "ses_fixture", agent: "build", messages: [], system: [], tools: {}, options: {} };
+    for (const hook of hooks.get("compaction")) await hook({ ...projection });
     release();
+    await compactions.promise;
+    for (const hook of hooks.get("context")) await hook(projection);
+    const resumed = JSON.stringify(projection.messages).includes("Harness resume after compaction:");
     await settle(2);
     await setTimeout(300);
-    process.stdout.write(JSON.stringify({ startup, total: calls().length }));
+    process.stdout.write(JSON.stringify({ startup, total: calls().length, resumed }));
     await stopFirst();
     await stopSecond();
   `
@@ -2583,12 +2602,13 @@ test("OpenCode handles one execution event once across plugin instances", async 
     }
   )
   assert.equal(result.status, 0, result.stderr + result.stdout)
-  const { startup, total } = JSON.parse(result.stdout)
+  const { startup, total, resumed } = JSON.parse(result.stdout)
   assert.ok(
     startup >= 4,
     `both instances synced their project first, saw ${startup}`
   )
   assert.equal(total, 2)
+  assert.equal(resumed, true)
 })
 
 function checkpointFixture(t) {
@@ -3573,6 +3593,7 @@ test("installed OpenCode shared progress survives repeated native compaction", a
       const request = requests.slice(before).find((value) => value.handoff)
       const projection = JSON.stringify(request?.input)
       assert.match(projection ?? "", /Cached ranges: findings\.txt:1-1/, `${role}, compaction ${count}`)
+      assert.equal((projection.match(/Cached context:/g) ?? []).length, 1, `${role}, compaction ${count}`)
       const summaries = compactions.map((value) => value.summary)
       assert.ok(summaries.every((summary) => [fact, open, next].every((text) => summary.includes(text))), role)
 
@@ -3581,6 +3602,7 @@ test("installed OpenCode shared progress survives repeated native compaction", a
       await api(`/experimental/session/${id}/wait`, {})
       assert.equal(requests.length - resume, 1, `${role}, resumed ${count}`)
       const resumed = JSON.stringify(requests[resume].input.input)
+      assert.equal((resumed.match(/Harness resume after compaction:/g) ?? []).length, 1, `${role}, resumed ${count}`)
       for (const retained of [fact, open, next]) {
         assert.ok(resumed.includes(retained), `${role}, resumed ${count}: missing ${retained}`)
       }
@@ -3607,10 +3629,18 @@ export default { id: "harness", setup: async context => {
   })
   return teardown
 } }`
-  const { api, session, wait, requests } = await installedOpenCodeFixture(t, {
+  const file = "checkpoint-source.txt"
+  const { directory, api, session, wait, requests } = await installedOpenCodeFixture(t, {
     pluginSource,
-    compaction: { auto: false }
+    compaction: { auto: false },
+    answer(input) {
+      const last = input.input.findLast(item => item.role === "user")
+      if (JSON.stringify(last)?.includes("NATIVE_STEERING") &&
+          !input.input.some(item => item.type === "function_call_output"))
+        return { name: "read", args: { path: path.join(directory, file) } }
+    }
   })
+  fs.writeFileSync(path.join(directory, file), "Verified checkpoint evidence.\n")
   const untilIdle = (id) => api(`/experimental/session/${id}/wait`, {})
   const prompt = async (id, text) => {
     await api(`/session/${id}/prompt`, { text })
@@ -3636,6 +3666,14 @@ export default { id: "harness", setup: async context => {
   const nativeSummary = await summary(native)
   assert.doesNotMatch(nativeSummary, /NATIVE_STEERING/)
   assert.match(nativeSummary, /continue the first unfinished step/)
+  assert.match(nativeSummary, /Cached context:/)
+  const nativeResume = requests.length
+  await prompt(native, "Resume from the checkpoint.")
+  const resumedInput = requests.slice(nativeResume).find(request => request.primary)?.input
+  const projection = JSON.stringify(resumedInput.input.filter(item => item.role === "user"))
+  assert.match(projection, /Cached ranges: checkpoint-source\.txt:1-1/)
+  assert.equal((projection.match(/Task plan:/g) ?? []).length, 1)
+  assert.equal((projection.match(/Cached context:/g) ?? []).length, 1)
 
   const manualInstruction = "MANUAL_STEERING: run only the corrected check."
   const manual = await prepare("Manual steering", manualInstruction)

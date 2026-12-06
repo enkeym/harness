@@ -18,6 +18,7 @@ import { completePlan, planTarget, prunePlans, readPlan } from "./plan-store.mjs
 
 export const contextCacheKey = (sessionID) => `context-cache:${sessionID}`
 export const legacyContextCacheKey = (sessionID) => `task-context:${sessionID}`
+const clearedSelection = "cleared"
 const validID = (id) => typeof id === "string" && /^[a-f0-9]{64}$/.test(id)
 
 function numberedLines(text) {
@@ -179,6 +180,7 @@ export async function registerContextCache(context) {
   }
   const load = async (sessionID) => {
     const id = await context.storage.get(contextCacheKey(sessionID))
+    if (id === clearedSelection) return null
     if (validID(id)) {
       await validateCache(id, directory)
       const saved = await readCache(id, directory)
@@ -241,9 +243,14 @@ export async function registerContextCache(context) {
       )
     return canonical
   }
-  const clear = async (sessionID, saved) => {
+  const clear = async (sessionID, saved, { explicit = false } = {}) => {
+    const key = contextCacheKey(sessionID)
+    const session = explicit
+      ? await context.session.get({ sessionID }).catch(() => undefined)
+      : undefined
     if (saved) await fs.rm(fileFor(saved.id), { force: true })
-    await context.storage.remove(contextCacheKey(sessionID))
+    if (session?.parentID) await context.storage.set(key, clearedSelection)
+    else await context.storage.remove(key)
     await context.storage.remove(legacyContextCacheKey(sessionID))
   }
   const pruneBase = async (base, prefix) => {
@@ -395,7 +402,7 @@ export async function registerContextCache(context) {
         const saved = await load(sessionID)
         if (action === "complete") {
           const plan = await completePlan(context, sessionID)
-          await clear(sessionID, saved)
+          await clear(sessionID, saved, { explicit: true })
           const completion =
             plan?.completedAt
               ? ` Plan marked complete: ${plan.id}.`
@@ -417,7 +424,7 @@ export async function registerContextCache(context) {
             return { content: await reference(sessionID) }
           }
           if (!selections.length) {
-            await clear(sessionID, saved)
+            await clear(sessionID, saved, { explicit: true })
             return {
               content:
                 "Context cache selection cleared. Other tasks and plan files were preserved."
@@ -533,9 +540,15 @@ export async function registerContextCache(context) {
       execute: ({ sources }, invocation) => cacheTool.execute({ action: "restore", sources }, invocation)
     })
   })
+  const pendingShares = new Map()
   const memory = {
     reference,
     prune,
+    async forgetEmptySelection(sessionID) {
+      const key = contextCacheKey(sessionID)
+      if (await context.storage.get(key) === clearedSelection)
+        await context.storage.remove(key)
+    },
     async prepare(sessionID, messages) {
       const saved = await load(sessionID)
       const sources = []
@@ -647,12 +660,29 @@ export async function registerContextCache(context) {
       await context.storage.remove(legacyContextCacheKey(sourceID))
     },
     async share(sourceID, targetID) {
-      if (await context.storage.get(contextCacheKey(targetID))) return
-      const saved = await load(sourceID)
-      if (!saved) return
-      const id = hash(randomUUID())
-      await writeSaved(id, { ...saved, plan: null, planID: null })
-      await context.storage.set(contextCacheKey(targetID), id)
+      const pending = pendingShares.get(targetID)
+      if (pending) return pending
+      const copy = (async () => {
+        const key = contextCacheKey(targetID)
+        if (await load(targetID) || await context.storage.get(key)) return
+        const saved = await load(sourceID)
+        if (!saved) return
+        const id = hash(randomUUID())
+        await writeSaved(id, {
+          ...saved,
+          plan: null,
+          planID: null,
+          sources: saved.sources.map(source => ({ ...source, automatic: true })),
+          selection: "automatic"
+        })
+        await context.storage.set(key, id)
+      })()
+      pendingShares.set(targetID, copy)
+      try {
+        await copy
+      } finally {
+        pendingShares.delete(targetID)
+      }
     }
   }
   await context.session.hook("compaction", async event => {

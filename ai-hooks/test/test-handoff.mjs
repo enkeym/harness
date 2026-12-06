@@ -171,6 +171,85 @@ test("an interrupted queued compaction can be retried without a terminal event",
   assert.equal(next.status, "pending")
 })
 
+for (const outcome of ["timeout", "interrupted"]) {
+  test(`Handoff retries after native idle with no terminal event following ${outcome}`, async (t) => {
+    const f = fixture(t)
+    const compact = f.context.session.compact
+    let requests = 0
+    f.context.session.compact = (options) =>
+      ++requests === 1 ? { id: "abandoned" } : compact(options)
+    const previous = beginCompaction("source")
+    await compactSession(f.context, "source", previous)
+    compactionStarted({ sessionID: "source", inputID: "abandoned", reason: "manual" })
+    if (outcome === "interrupted") interruptCompaction("source")
+    const result = await waitForCompaction(previous, 5)
+    assert.equal(result.status, outcome === "interrupted" ? "failed" : "timeout")
+
+    const waiting = Promise.withResolvers()
+    const idle = Promise.withResolvers()
+    f.context.session.wait = () => {
+      waiting.resolve()
+      return idle.promise
+    }
+    await registerHandoff(f.context)
+    const retry = f.run()
+    await waiting.promise
+    assert.equal(requests, 1)
+    idle.resolve()
+    await retry
+    assert.equal(requests, 2)
+    assert.equal(f.events.at(-1).data.status, "ready")
+  })
+}
+
+test("Handoff retries after idle when the previous native start preceded its admission receipt", async (t) => {
+  const f = fixture(t)
+  const compact = f.context.session.compact
+  const admission = Promise.withResolvers()
+  f.context.session.compact = () => admission.promise
+  const previous = beginCompaction("source")
+  const requesting = compactSession(f.context, "source", previous)
+  compactionStarted({ sessionID: "source", reason: "manual" })
+  assert.equal((await waitForCompaction(previous, 5)).status, "timeout")
+  f.context.session.compact = compact
+  await registerHandoff(f.context)
+
+  await f.run()
+  admission.resolve({ id: "abandoned" })
+  await requesting
+
+  assert.equal(previous.status, "expired")
+  assert.equal(f.compacted.length, 1)
+  assert.equal(f.events.at(-1).data.status, "ready")
+})
+
+test("a late end before the retry starts cannot mask its native failure", async (t) => {
+  const f = fixture(t)
+  let requests = 0
+  f.context.session.compact = (options) => {
+    if (++requests === 1) return { id: "abandoned" }
+    compactionEnded({ sessionID: options.sessionID, reason: "manual", text: "Old summary" })
+    compactionStarted({ sessionID: options.sessionID, inputID: "retry", reason: "manual" })
+    compactionFailed({
+      sessionID: options.sessionID,
+      inputID: "retry",
+      reason: "manual",
+      error: { message: "provider rejected retry" }
+    })
+    return { id: "retry" }
+  }
+  const previous = beginCompaction("source")
+  await compactSession(f.context, "source", previous)
+  compactionStarted({ sessionID: "source", inputID: "abandoned", reason: "manual" })
+  assert.equal((await waitForCompaction(previous, 5)).status, "timeout")
+  await registerHandoff(f.context)
+
+  await assert.rejects(f.run(), /provider rejected retry/)
+
+  assert.equal(requests, 2)
+  assert.deepEqual(f.prompts, [])
+})
+
 test("Handoff reuses the managed plan after the session moved to another directory", async (t) => {
   const f = fixture(t)
   const plan = await createPlan(f.context, {
@@ -710,6 +789,22 @@ test("B6 a native start timeout retains the owner until its native end and super
   compactionStarted({ sessionID: "source", inputID: "manual-2", reason: "manual" })
   compactionEnded({ sessionID: "source", reason: "manual" })
   assert.equal(retry.status, "completed")
+})
+
+test("a terminal event with neither reason nor input ID cannot finish a tracked compaction", async (t) => {
+  const f = fixture(t)
+  f.context.session.compact = async () => ({ id: "manual-1" })
+  const operation = beginCompaction("source")
+  await compactSession(f.context, "source", operation)
+  compactionStarted({ sessionID: "source", inputID: "manual-1", reason: "manual" })
+
+  compactionEnded({ sessionID: "source" })
+  assert.equal(operation.status, "pending")
+  compactionFailed({ sessionID: "source", error: { message: "no identity" } })
+  assert.equal(operation.status, "pending")
+
+  compactionEnded({ sessionID: "source", reason: "manual" })
+  assert.equal(operation.status, "completed")
 })
 
 test("B6 a timed out operation without a native start releases the owner for retry", async (t) => {

@@ -4,7 +4,16 @@ const artifactMarker = /\r?\n\[full_result=[^;\r\n]+; bytes=\d+; read with [^\r\
 const tokenSaveHeader = /^file: (.+)\r?\nmode: (?:full|lines)\r?\ndigest: [a-f0-9]{64}\r?\n(?:token_count: \d+\r?\n)?/
 const tokenSaveVersion = /^⚠️ tokensave v\S+ is installed, but v\S+ is available\. Run `tokensave upgrade` to update\.\r?\n/u
 export const tokenSaveMetrics = /\n\ntokensave_metrics: [^\n]*\n?$/
-const unchangedRead = /^file: .+\r?\nmode: (?:full|lines|map|signatures)\r?\ndigest: [a-f0-9]{64}\r?\n(?:\r?\n)?unchanged: true(?:\r?\n|$)/
+const unchangedRead = /^file: .+\r?\n(?:unchanged: true\r?\nmode: (?:full|lines|map|signatures)\r?\ndigest: [a-f0-9]{64}(?:\r?\n|$)|mode: (?:full|lines|map|signatures)\r?\ndigest: [a-f0-9]{64}\r?\n(?:\r?\n)?unchanged: true(?:\r?\n|$))/
+const tokenSaveMode = /^(?:full|lines|map|signatures)$/
+const tokenSaveDigest = /^[a-f0-9]{64}$/
+
+function tokenSaveReadMetadata(value) {
+  return value !== null && typeof value === "object" &&
+    typeof value.file === "string" && value.file.length > 0 &&
+    !/[\r\n]/.test(value.file) &&
+    tokenSaveMode.test(value.mode) && tokenSaveDigest.test(value.digest)
+}
 
 export function readResultBlocks(result) {
   const { type, value } = result ?? {}
@@ -19,7 +28,17 @@ export function readResultBlocks(result) {
 }
 
 export function isUnchangedRead(result) {
-  return readResultBlocks(result).some((text) => unchangedRead.test(text.replace(tokenSaveVersion, "")))
+  return readResultBlocks(result).some((text) => {
+    const body = text.replace(tokenSaveVersion, "")
+    if (unchangedRead.test(body)) return true
+    if (!/^\s*\{/.test(body)) return false
+    try {
+      const read = JSON.parse(body.replace(tokenSaveMetrics, ""))
+      return tokenSaveReadMetadata(read) && read.unchanged === true
+    } catch {
+      return false
+    }
+  })
 }
 
 export function readTexts(value, depth = 0) {
@@ -48,12 +67,7 @@ export function readTexts(value, depth = 0) {
     return []
   }
   if (
-    typeof value === "object" &&
-    typeof value.file === "string" &&
-    value.file.length > 0 &&
-    !/[\r\n]/.test(value.file) &&
-    /^(?:full|lines|map|signatures)$/.test(value.mode) &&
-    /^[a-f0-9]{64}$/.test(value.digest) &&
+    tokenSaveReadMetadata(value) &&
     typeof value.body === "string" &&
     !value.unchanged &&
     !value.full_result
