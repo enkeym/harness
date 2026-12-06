@@ -16,17 +16,18 @@ export async function registerBrief(context, handoff, policy = readBriefPolicy("
   const settling = registry("settling")
   await context.tool.transform(editor => editor.add({
     name: "brief_transition",
-    description: "Start an explicitly requested brief with stage=plan, or return an authorized planning phase with stage=implement. End the current turn after success. During active implementation, update the bound plan in place without calling this tool.",
+    description: "Open a managed brief as directed by task-brief with stage=plan, or enter authorized implementation with stage=implement. End the turn after success.",
     input: {
       type: "object",
       properties: {
         stage: { type: "string", enum: ["plan", "implement"] },
-        handoff: { type: "string", minLength: 1, maxLength: 6000 }
+        handoff: { type: "string", minLength: 1, maxLength: 6000 },
+        trackAcceptance: { type: "boolean", description: "Use with stage=plan for briefs with intended implementation; requires a Markdown acceptance checklist." }
       },
       required: ["stage", "handoff"],
       additionalProperties: false
     },
-    execute: async ({ stage, handoff: summary }, invocation) => {
+    execute: async ({ stage, handoff: summary, trackAcceptance }, invocation) => {
       const sessionID = invocation.sessionID
       if (queueing.has(sessionID)) throw new Error("Brief transfer already being queued")
       queueing.add(sessionID)
@@ -46,7 +47,8 @@ export async function registerBrief(context, handoff, policy = readBriefPolicy("
               sessionID,
               directory: (await context.session.get({ sessionID })).location.directory,
               objective: summary,
-              stage: "planning"
+              stage: "planning",
+              trackAcceptance
             })
           : await updatePlan(context, {
               sessionID,
@@ -95,7 +97,7 @@ export async function registerBrief(context, handoff, policy = readBriefPolicy("
     const { location } = await context.session.get({ sessionID: event.sessionID })
     const target = planTarget(plan, location?.directory)
     if (phase === "planning") {
-      event.system.push({ type: "text", text: `${planningInstructions} Task plan: ${target}. Keep the objective, decisions, checkpoint and remaining steps in that file; do not repeat them in the Handoff. Use brief_transition(stage=implement) only when implementation is authorized and the plan is ready. Pass only the plan path in the Handoff. For a finished analysis-only brief or an explicitly cancelled brief, use context_cache(action=complete).` })
+      event.system.push({ type: "text", text: `${planningInstructions} Task plan: ${target}. Call stage=implement only when implementation is authorized. Pass only the plan path in the Handoff; do not repeat the objective, decisions, checkpoint and remaining steps in the Handoff.` })
     } else {
       event.system.push({ type: "text", text: `Implementation is authorized. Task plan: ${target}. ${noImplementationTransfer} Read the plan and continue its next unfinished step. Record scope changes, completed checks and the next step there. When work is finished, use context_cache(action=complete) to mark the plan complete and release its cached context.` })
       event.system.push({ type: "text", text: verificationOrder })

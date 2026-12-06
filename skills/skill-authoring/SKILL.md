@@ -1,8 +1,10 @@
 ---
 name: skill-authoring
-description: "Create, analyze or update this harness's skills and agent instruction files. Load before changing skill definitions, triggers, references or shared instruction routing."
+description: "Audit or change agent instructions. Load before work that can change what instructions an agent receives or when, including features that generate, inject or route them."
 ---
 
 # skill-authoring
 
-Keep SKILL.md focused on decisions the agent cannot infer. Use name and description frontmatter; state the scope and when the skill must be loaded, including analysis when applicable. Shared workflows must apply across models and clients; resolve tools, paths, diagnostics and session controls from the active environment. Keep client-specific commands in the corresponding integration documentation. Store substantial conditional guidance in linked reference files. Reuse existing skills and shared rules. Global sources live in skills/ and are installed into each client's skill directory; use the active catalog for discovery. Validate names, links, commands and routing rules together; do not invent tools or force model changes.
+Trace the active instruction and its delivery before editing. A catalog entry exposes a skill; routing tells the agent when to load it. Find the existing owner of each requirement. Amend, merge or remove its text before adding a directive; keep the behavior, exceptions and authorization boundaries that still apply. Add a rule only for a decision the agent cannot already make from the existing instructions.
+
+Keep cross-client procedure in the skill, client-specific delivery in the integration, and substantial conditional detail in linked references. Refer to the owner instead of repeating its procedure. Use the [template](reference/template.md) for a new skill. Review the diff for semantic losses and duplicate obligations, then verify both a triggering and a nearby non-triggering task when routing changes.

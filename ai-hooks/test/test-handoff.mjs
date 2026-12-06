@@ -18,11 +18,10 @@ import {
   waitForCompaction
 } from "../../opencode/session-compaction.mjs"
 
-function fixture(t) {
+function fixture(t, { sessionID = "source", stored = new Map() } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "harness-handoff-"))
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }))
-  t.after(() => { cancelCompactions("source"); finishCompaction("source") })
-  const stored = new Map()
+  t.after(() => { cancelCompactions(sessionID); finishCompaction(sessionID) })
   const events = []
   const compacted = []
   const prompts = []
@@ -40,7 +39,7 @@ function fixture(t) {
     session: {
       wait: async () => {},
       hook: async (name, hook) => { sessionHooks.set(name, hook) },
-      context: async ({ sessionID } = {}) => !sessionID || sessionID === "source" ? [{ id: "msg_source", type: "user", content: [{ type: "text", text: "Continue" }] }] : [],
+      context: async ({ sessionID: requested } = {}) => !requested || requested === sessionID ? [{ id: "msg_source", type: "user", content: [{ type: "text", text: "Continue" }] }] : [],
       get: async () => ({ location: { directory }, agent: "build", model: { id: "model", providerID: "fixture" }, title: "Source" }),
       generate: async () => ({ text: "Continue the remaining plan." }),
       prompt: async (value) => { prompts.push(value) },
@@ -65,7 +64,7 @@ function fixture(t) {
     prompts,
     sessionHooks,
     setCompact: (value) => { compact = value },
-    run: (text = "") => execute({ sessionID: "source", prompt: { text } })
+    run: (text = "", requested = sessionID) => execute({ sessionID: requested, prompt: { text } })
   }
 }
 
@@ -561,8 +560,10 @@ test("A3 a handoff never revives a closed task", async (t) => {
   await registerHandoff(closed.context)
   await closed.run()
   await closed.run(path.relative(closed.directory, existing.file))
+  fs.unlinkSync(existing.file)
+  await closed.run()
 
-  assert.equal(closed.compacted.length, 2)
+  assert.equal(closed.compacted.length, 3)
   assert.equal(closed.stored.get("plan:source").id, existing.id)
   assert.ok(closed.stored.get("plan:source").completedAt)
   assert.equal(closed.prompts.length, 0)
@@ -578,18 +579,62 @@ test("handoff to a closed plan leaves a newer plan bound", async (t) => {
   })
   const closed = await newPlan("Finished task")
   const completed = await completePlan(f.context, "source")
-  const indexKey = planIndexKey(closed.id)
+  const indexKey = planIndexKey(closed.file)
+  const legacyKey = planIndexKey(closed.id)
   const { completedAt, ...legacyIndex } = f.stored.get(indexKey)
   assert.equal(completedAt, completed.completedAt)
-  f.stored.set(indexKey, legacyIndex)
+  f.stored.delete(indexKey)
+  f.stored.set(legacyKey, legacyIndex)
   const active = await newPlan("Active task")
+  const restoredIndex = f.stored.get(indexKey)
+  assert.equal(restoredIndex.completedAt, completed.completedAt)
   await registerHandoff(f.context)
+  const relative = path.relative(f.directory, closed.file)
 
-  await f.run(path.relative(f.directory, closed.file))
+  await f.run(relative)
 
   assert.equal(f.compacted.length, 1)
   assert.equal(f.stored.get("plan:source").id, active.id)
   assert.equal(f.prompts.length, 0)
+
+  f.stored.delete(indexKey)
+  f.stored.set(legacyKey, restoredIndex)
+  await assert.rejects(f.run(relative, "another-session"), /Plan is bound to another session/)
+  await f.run(relative)
+
+  assert.equal(f.compacted.length, 2)
+  assert.equal(f.stored.get("plan:source").id, active.id)
+  assert.equal(f.prompts.length, 0)
+})
+
+test("handoff keeps same-named plans in different projects independent", async (t) => {
+  const first = fixture(t)
+  const second = fixture(t, { stored: first.stored, sessionID: "second" })
+  const relative = ".opencode/plans/release.md"
+  const projects = [[first, "source"], [second, "second"]]
+  for (const [project] of projects) {
+    const file = path.join(project.directory, relative)
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, "## Objective\n\nReview the release.\n")
+    await registerHandoff(project.context)
+  }
+
+  for (const [project, sessionID] of projects) {
+    await project.run(relative)
+    assert.equal(project.prompts.length, 1)
+    const completed = await completePlan(project.context, sessionID)
+    assert.equal(completed.file, path.join(project.directory, relative))
+    assert.ok(completed.completedAt)
+    if (project === first) {
+      first.stored.set(planIndexKey(completed.id), first.stored.get(planIndexKey(completed.file)))
+    }
+  }
+
+  for (const [project] of projects) {
+    await assert.rejects(project.run(relative, "another-session"), /Plan is bound to another session/)
+    await project.run(relative)
+    assert.equal(project.prompts.length, 1)
+  }
 })
 
 test("A4 admission does not continue work and confirmed success delivers one continuation", async (t) => {
