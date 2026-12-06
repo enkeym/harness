@@ -8,9 +8,11 @@ import { registerBrief } from "../../opencode/brief.mjs"
 import { registerHandoff } from "../../opencode/handoff.mjs"
 import { registerContextCache } from "../../opencode/evidence-cache.mjs"
 import {
+  adoptPlan,
   checkpointHeading,
   completePlan,
   createPlan,
+  planIndexKey,
   planKey,
   planPath,
   readPlan,
@@ -150,6 +152,8 @@ test("brief compacts the source session and keeps the plan bound to it", async (
   assert.equal(f.sessions.size, 1)
   assert.equal(f.compacted.length, 1)
   assert.equal(f.compacted[0].sessionID, "source")
+  assert.match(f.prompts.at(-1).text, /Harness continuation/)
+  assert.match(f.prompts.at(-1).text, /ready and implementation is already authorized; then call brief_transition\(stage=implement\)/)
   const planningContext = { sessionID: "source", system: [] }
   await f.hooks.context(planningContext)
   const planningSystem = planningContext.system
@@ -556,7 +560,7 @@ test("manual Handoff keeps planning instructions and the session model", async (
   f.finish()
 
   await handoff({ sessionID: "source" })
-  assert.match(f.prompts.at(-1).text, /continue planning without implementing code/i)
+  assert.match(f.prompts.at(-1).text, /stay in planning until the plan is ready and implementation is already authorized/i)
   f.finish()
   await f.call("source", "implement")
   await brief.settle("source", true)
@@ -802,7 +806,115 @@ test("an explicit brief implements a plan based on inline findings without subag
   await assert.doesNotReject(edit("module.mjs"))
 })
 
-test("a compacted reviewer completes Build acceptance from the plan without machine validation", async (t) => {
+test("a brief with tracked acceptance needs explicit criteria before implementation", async (t) => {
+  const f = fixture(t)
+  const brief = await registerBrief(f.context, await registerHandoff(f.context), f.policy)
+  const transition = (input) =>
+    f.tools.get("brief_transition").execute(input, { sessionID: "source" })
+  await transition({ stage: "plan", handoff: "Move both release entry points", trackAcceptance: true })
+  await brief.settle("source", true)
+  f.finish()
+  const plan = await readPlan(f.context, "source")
+  const implement = { stage: "implement", handoff: planPath(plan) }
+
+  await assert.rejects(transition(implement), /Acceptance checklist/)
+
+  fs.appendFileSync(plan.file, "\n```md\n## Acceptance\n\n- [ ] HTTP still publishes\n```\n")
+  await assert.rejects(transition(implement), /Acceptance checklist/)
+  assert.equal((await readPlan(f.context, "source")).stage, "planning")
+  assert.equal(f.stored.get("brief:source").pending, undefined)
+
+  fs.appendFileSync(plan.file, "\n## Acceptance\n\n- [ ] HTTP still publishes\n- [ ] CLI still publishes\n")
+  await transition(implement)
+  await brief.settle("source", true)
+  assert.equal((await readPlan(f.context, "source")).stage, "implementation")
+})
+
+test("resuming a tracked brief after another plan preserves its acceptance gate", async (t) => {
+  const f = fixture(t)
+  await registerContextCache(f.context)
+  const binding = { sessionID: "source", directory: f.directory }
+  const tracked = await createPlan(f.context, {
+    ...binding,
+    objective: "Check scheduled publication",
+    stage: "implementation",
+    trackAcceptance: true
+  })
+  fs.appendFileSync(tracked.file, "\n## Acceptance\n\n- [ ] Scheduled replay avoids duplicate audit entries.\n")
+  const other = path.join(path.dirname(tracked.file), "other.md")
+  fs.writeFileSync(other, "# Other work\n")
+  await adoptPlan(f.context, { ...binding, file: other })
+  const indexKey = planIndexKey(tracked.file)
+  f.stored.set(planIndexKey(tracked.id), f.stored.get(indexKey))
+  f.stored.delete(indexKey)
+
+  const resumed = await adoptPlan(f.context, { ...binding, file: tracked.file })
+
+  await assert.rejects(
+    f.tools.get("context_cache").execute({ action: "complete" }, { sessionID: "source" }),
+    /Unchecked acceptance criteria/
+  )
+  assert.equal(resumed.stage, "implementation")
+  assert.equal(resumed.ownership, "managed")
+})
+
+test("completion preserves a tracked brief until every criterion is checked", async (t) => {
+  const f = fixture(t)
+  await registerContextCache(f.context)
+  const plan = await createPlan(f.context, {
+    sessionID: "source",
+    directory: f.directory,
+    objective: "Verify both entry points and audit deduplication",
+    stage: "implementation",
+    trackAcceptance: true
+  })
+  const complete = () =>
+    f.tools.get("context_cache").execute({ action: "complete" }, { sessionID: "source" })
+  const initial = fs.readFileSync(plan.file, "utf8")
+  const criteria = "\n## Acceptance\n\n- [x] HTTP publishes — HTTP contract test passed.\n- [ ] Scheduled replay avoids duplicate audit entries.\n"
+  fs.appendFileSync(plan.file, criteria)
+
+  await assert.rejects(complete(), /Unchecked acceptance criteria/)
+  assert.equal((await readPlan(f.context, "source")).completedAt, undefined)
+  fs.writeFileSync(plan.file, initial)
+  await assert.rejects(complete(), /Acceptance checklist/)
+
+  const checked = criteria.replace(
+    "- [ ] Scheduled replay avoids duplicate audit entries.",
+    "- [x] Scheduled replay avoids duplicate audit entries — replay contract test passed."
+  )
+  fs.writeFileSync(plan.file, initial + checked + criteria)
+  await assert.rejects(complete(), /Acceptance checklist/)
+  fs.writeFileSync(plan.file, initial + checked.replaceAll("- [x]", "- \\[x]"))
+  await assert.rejects(complete(), /Acceptance checklist/)
+
+  fs.writeFileSync(plan.file, initial + checked)
+  await complete()
+  assert.ok((await readPlan(f.context, "source")).completedAt)
+})
+
+test("an explicitly cancelled tracked brief closes without claiming acceptance", async (t) => {
+  const f = fixture(t)
+  await registerContextCache(f.context)
+  await createPlan(f.context, {
+    sessionID: "source",
+    directory: f.directory,
+    objective: "Move the publication module",
+    stage: "implementation",
+    trackAcceptance: true
+  })
+
+  const result = await f.tools.get("context_cache").execute(
+    { action: "complete", cancelled: true }, { sessionID: "source" }
+  )
+
+  assert.match(result.content, /Plan marked cancelled/)
+  const plan = await readPlan(f.context, "source")
+  assert.equal(plan.cancelledAt, plan.completedAt)
+  assert.ok(plan.cancelledAt)
+})
+
+test("a compacted reviewer can still complete an untracked plan", async (t) => {
   const f = fixture(t)
   await registerContextCache(f.context)
   const handoff = await registerHandoff(f.context)

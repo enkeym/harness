@@ -763,7 +763,7 @@ test("live session binding keeps an expired cache and managed plan while a user 
   assert.ok(Date.now() - fs.statSync(plan.file).mtimeMs < cachePolicy.taskContextMs)
   assert.equal(fs.existsSync(userPlan), true)
   assert.equal(f.stored.has(planKey("source")), true)
-  assert.equal(f.stored.has(planIndexKey(plan.id)), true)
+  assert.equal(f.stored.has(planIndexKey(plan.file)), true)
 })
 
 test("compaction keeps the selected evidence of a live task past the orphan retention window", async t => {
@@ -817,7 +817,7 @@ test("compaction rebuilds truncated evidence without restoring a missing plan", 
   f.context.storage.scan = f.scan
   await f.memory.prune(true)
   assert.equal(f.stored.get(planKey("source")).id, plan.id)
-  assert.equal(f.stored.get(planIndexKey(plan.id)).file, plan.file)
+  assert.equal(f.stored.get(planIndexKey(plan.file)).file, plan.file)
   await assert.rejects(f.run({ action: "complete" }), /plan file is missing/i)
 })
 
@@ -935,11 +935,12 @@ test("expired plans without a live binding are removed while user-owned plans st
   assert.equal(fs.existsSync(userPlan), true)
   assert.equal(fs.existsSync(unknownPlan), true)
   assert.equal(f.stored.get(planKey("closed"))?.file, userPlan)
-  assert.equal(f.stored.has(planIndexKey(closed.id)), false)
+  assert.equal(f.stored.has(planIndexKey(closed.file)), false)
 })
 
-test("a completed managed plan expires even when its session remains open", async t => {
+test("pruning expires both indexes of a completed plan without touching a same-named plan elsewhere", async t => {
   const f = await fixture(t)
+  const other = await fixture(t)
   const plan = await createPlan(f.context, {
     sessionID: "source",
     directory: f.directory,
@@ -953,13 +954,64 @@ test("a completed managed plan expires even when its session remains open", asyn
 
   await f.run({ action: "complete" })
   assert.equal(fs.existsSync(file), false)
+  const indexKey = planIndexKey(plan.file)
+  const legacyKey = planIndexKey(plan.id)
+  const index = f.stored.get(indexKey)
+  const { ownership, ...legacyIndex } = index
+  f.stored.set(legacyKey, legacyIndex)
+  other.context.storage = f.context.storage
+  const otherFile = path.join(other.directory, path.relative(f.directory, plan.file))
+  fs.mkdirSync(path.dirname(otherFile), { recursive: true })
+  fs.writeFileSync(otherFile, "## Objective\n\nKeep work from the other project.\n")
+  await adoptPlan(other.context, { sessionID: "other", directory: other.directory, file: otherFile })
+  await other.run({ action: "complete" }, "other")
+  const otherKey = planIndexKey(otherFile)
+  const otherIndex = f.stored.get(otherKey)
+  assert.equal(otherIndex.file, otherFile)
+
+  await f.memory.prune(true)
+  assert.equal(f.stored.get(indexKey), index)
+  assert.equal(f.stored.get(legacyKey), legacyIndex)
+
   const old = new Date(Date.now() - cachePolicy.taskContextMs - 1000)
   fs.utimesSync(plan.file, old, old)
   await f.memory.prune(true)
 
   assert.equal(fs.existsSync(plan.file), false)
-  assert.equal(f.stored.has(planIndexKey(plan.id)), false)
+  assert.equal(f.stored.has(indexKey), false)
+  assert.equal(f.stored.has(legacyKey), false)
+  assert.equal(f.stored.get(otherKey), otherIndex)
+  assert.equal(fs.existsSync(otherFile), true)
   assert.match((await f.run({ action: "complete" })).content, /Plan marked complete:/)
+})
+
+test("pruning preserves a legacy user plan whose index does not record ownership", async t => {
+  const f = await fixture(t)
+  const binding = { sessionID: "source", directory: f.directory }
+  const file = path.join(f.directory, ".opencode/plans/release.md")
+  const text = "## Objective\n\nReview the release.\n"
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, text)
+  const userPlan = await adoptPlan(f.context, { ...binding, file })
+  await f.run({ action: "complete" })
+  const active = await createPlan(f.context, { ...binding, objective: "Check another release", stage: "implementation" })
+  const legacyKey = planIndexKey(userPlan.id)
+  const { ownership, completedAt, ...legacyIndex } = f.stored.get(planIndexKey(file))
+  f.stored.delete(planIndexKey(file))
+  f.stored.set(legacyKey, legacyIndex)
+  const old = new Date(Date.now() - cachePolicy.taskContextMs - 1000)
+  fs.utimesSync(file, old, old)
+  f.context.storage.scan = f.scan
+  f.context.session.get = async () => {
+    throw Object.assign(new Error("Session not found"), { status: 404 })
+  }
+
+  await f.memory.prune(true)
+
+  assert.equal(fs.existsSync(file), true)
+  assert.equal(fs.readFileSync(file, "utf8"), text)
+  assert.equal(f.stored.get(legacyKey), legacyIndex)
+  assert.equal(f.stored.get(planKey("source"))?.file, active.file)
 })
 
 test("pruning a completed plan leaves its newer live binding in place", async t => {
@@ -980,7 +1032,7 @@ test("pruning a completed plan leaves its newer live binding in place", async t 
   await f.memory.prune(true)
 
   assert.equal(fs.existsSync(completed.file), false)
-  assert.equal(f.stored.has(planIndexKey(completed.id)), false)
+  assert.equal(f.stored.has(planIndexKey(completed.file)), false)
   assert.equal(fs.existsSync(active.file), true)
   assert.equal(f.stored.get(planKey("source"))?.id, active.id)
 })
@@ -1115,7 +1167,7 @@ test("expired managed plans and caches of a closed session are removed", async t
   assert.equal(fs.existsSync(plan.file), false)
   assert.equal(f.stored.has(contextCacheKey("source")), false)
   assert.equal(f.stored.has(planKey("source")), false)
-  assert.equal(f.stored.has(planIndexKey(plan.id)), false)
+  assert.equal(f.stored.has(planIndexKey(plan.file)), false)
 })
 
 test("active context cache refreshes its idle window and a missing file clears its binding", async t => {

@@ -143,14 +143,11 @@ export async function registerHandoff(context, onTransfer, options = {}) {
         )
         return false
       }
-      const currentPlan = await readPlan(context, sessionID)
-      const currentPlanText = currentPlan
+      const currentPlan = activePlan ? await readPlan(context, sessionID) : null
+      const currentPlanText = currentPlan && !currentPlan.completedAt
         ? await fs.readFile(currentPlan.file, "utf8")
         : ""
-      if (
-        activePlan &&
-        (!currentPlan || !samePlan(activePlan, currentPlan, planText, currentPlanText))
-      ) {
+      if (activePlan && !samePlan(activePlan, currentPlan, planText, currentPlanText)) {
         await notify(
           sessionID,
           "error",

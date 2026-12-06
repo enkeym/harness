@@ -18,7 +18,7 @@ import {
 export const briefKey = (sessionID) => `brief:${sessionID}`
 export const briefDeliveredKey = (sessionID) => `brief-delivered:${sessionID}`
 export const planKey = (sessionID) => `plan:${sessionID}`
-export const planIndexKey = (id) => `plan-index:${id}`
+export const planIndexKey = (fileOrID) => `plan-index:${fileOrID}`
 export const steeringKey = (sessionID) => `plan-steering:${sessionID}`
 export async function recordSteering(context, sessionID, text = "", planID = "") {
   await context.storage.set(steeringKey(sessionID), {
@@ -58,6 +58,7 @@ export const checkpointHeading = "## Checkpoint"
 export const remainingHeading = "## Оставшиеся шаги"
 const objectiveHeading = "## Objective"
 const stageHeading = "## Стадия"
+const acceptanceHeading = "## Acceptance"
 const managedPlanName = /^[a-z0-9-]{1,32}-[0-9a-f]{8}\.md$/
 const planArtifactMs = 7 * 24 * 60 * 60 * 1000
 const markdown = unified().use(remarkParse)
@@ -69,7 +70,7 @@ export const planTarget = (plan, directory) => {
 }
 
 export const planReference = (plan, directory) =>
-  `Task plan: ${planTarget(plan, directory)}\nThe plan file is the single source of the objective, decisions, checkpoint and remaining steps. ${plan.stage === "planning" ? "Read it and continue planning without implementing code." : "Read it and continue the first unfinished step there."} Do not restate its content in this message.`
+  `Task plan: ${planTarget(plan, directory)}\nHarness continuation under the existing user instructions. The plan file is the single source of the objective, decisions, checkpoint and remaining steps. ${plan.stage === "planning" ? "Read it. Stay in planning until the plan is ready and implementation is already authorized; then call brief_transition(stage=implement)." : "Read it and continue the first unfinished step there."} Do not restate its content in this message.`
 
 const firstLine = (text) =>
   text
@@ -104,14 +105,16 @@ const objectiveSection = (text) =>
     : `${objectiveHeading}\n\n${text.trim()}`
 
 const indexPlan = (context, plan) =>
-  context.storage.set(planIndexKey(plan.id), {
+  context.storage.set(planIndexKey(plan.file), {
     version: 1,
     id: plan.id,
     file: plan.file,
     root: plan.root,
     sessionID: plan.sessionID,
     ownership: plan.ownership,
+    ...(plan.trackAcceptance ? { trackAcceptance: true, stage: plan.stage } : {}),
     ...(plan.completedAt ? { completedAt: plan.completedAt } : {}),
+    ...(plan.cancelledAt ? { cancelledAt: plan.cancelledAt } : {}),
     updatedAt: plan.updatedAt
   })
 
@@ -120,19 +123,34 @@ const bindPlan = async (context, plan, previous) => {
   await context.storage.set(planKey(plan.sessionID), plan)
 }
 
-const sectionRange = (lines, heading) => {
+const sectionRange = (lines, heading, unique = false) => {
   const headings = sectionHeadingLines(lines)
   const index = headings.findIndex(start => lines[start].trimEnd() === heading)
   if (index === -1) return null
+  if (unique && headings.slice(index + 1).some(start => lines[start].trimEnd() === heading)) return null
   return { start: headings[index], end: headings[index + 1] ?? lines.length }
 }
 
-const sectionContent = (text, heading) => {
+const sectionContent = (text, heading, unique = false) => {
   const lines = text.replace(/\r\n/g, "\n").split("\n")
-  const range = sectionRange(lines, heading)
+  const range = sectionRange(lines, heading, unique)
   return range
     ? lines.slice(range.start + 1, range.end).join("\n").trim()
     : ""
+}
+
+function acceptanceCriteria(text) {
+  const checklist = sectionContent(text, acceptanceHeading, true)
+  const { children } = markdown.parse(checklist)
+  const criteria = children.flatMap(node => node.type === "list" ? node.children : [])
+  const marks = criteria.map(item => {
+    const paragraph = item.children[0]
+    if (item.children.some(node => node.type === "list") || paragraph?.type !== "paragraph") return null
+    return /^\[([ xX])\][ \t]+(?=\S)/.exec(checklist.slice(paragraph.position.start.offset))?.[1] ?? null
+  })
+  if (!marks.length || marks.includes(null) || children.some(node => node.type !== "list"))
+    throw new Error(`Acceptance checklist required: put a flat list of criteria in one ${acceptanceHeading} section.`)
+  return marks
 }
 
 const initialCheckpoint = (text) => {
@@ -198,11 +216,17 @@ export async function readPlan(context, sessionID) {
   return plan
 }
 
-export async function completePlan(context, sessionID) {
+export async function completePlan(context, sessionID, { cancelled = false } = {}) {
   const plan = await readPlan(context, sessionID)
   if (!plan || plan.completedAt) return plan
+  if (plan.trackAcceptance && !cancelled) {
+    if (plan.stage !== "implementation")
+      throw new Error("A brief with tracked acceptance must reach implementation before completion.")
+    if (acceptanceCriteria(await fs.readFile(plan.file, "utf8")).includes(" "))
+      throw new Error("Unchecked acceptance criteria remain. Verify them before completing the brief.")
+  }
   const completedAt = Date.now()
-  const completed = { ...plan, completedAt, updatedAt: completedAt }
+  const completed = { ...plan, completedAt, ...(cancelled ? { cancelledAt: completedAt } : {}), updatedAt: completedAt }
   await context.storage.set(planKey(sessionID), completed)
   await indexPlan(context, completed)
   return completed
@@ -210,7 +234,7 @@ export async function completePlan(context, sessionID) {
 
 export async function createPlan(
   context,
-  { sessionID, directory, objective, stage }
+  { sessionID, directory, objective, stage, trackAcceptance }
 ) {
   const root = await fs.realpath(directory)
   const local = await ensureProjectIgnore(root, ["/plans/"])
@@ -231,6 +255,7 @@ export async function createPlan(
     sessionID,
     ownership: "managed",
     stage,
+    ...(trackAcceptance ? { trackAcceptance: true } : {}),
     updatedAt: Date.now()
   }
   const previous = await context.storage.get(planKey(sessionID))
@@ -256,12 +281,18 @@ export async function adoptPlan(
   if ((await fs.realpath(plans)) !== plans)
     throw new Error("Plan directory must not be a symlink")
   const id = path.basename(target, ".md")
-  const indexed = await context.storage.get(planIndexKey(id))
+  const candidate = (await context.storage.get(planIndexKey(target))) ??
+    (await context.storage.get(planIndexKey(id)))
+  const indexed = candidate?.file === target ? candidate : undefined
   if (indexed?.sessionID && indexed.sessionID !== sessionID)
     throw new Error("Plan is bound to another session")
   const bound = await context.storage.get(planKey(sessionID))
   if (bound?.file === target) return bound
-  if (indexed?.file === target && indexed.completedAt) return indexed
+  if (indexed?.completedAt) return indexed
+  if (indexed?.trackAcceptance) {
+    await bindPlan(context, indexed, bound)
+    return indexed
+  }
   await ensureProjectIgnore(root, ["/plans/"])
   const plan = {
     version: 1,
@@ -286,6 +317,8 @@ export async function updatePlan(
   const hasProgress = Boolean(remaining?.trim() || checkpoint?.trim())
   if (hasProgress || plan.ownership === "managed") {
     const original = await fs.readFile(plan.file, "utf8")
+    if (plan.trackAcceptance && plan.stage === "planning" && stage === "implementation")
+      acceptanceCriteria(original)
     const current = sectionContent(original, checkpointHeading)
     const fillsRemaining = remaining?.trim() && !sectionContent(original, remainingHeading)
     let text = original
@@ -373,7 +406,7 @@ export async function prunePlans(context, root) {
       typeof value.id === "string" &&
       typeof value.sessionID === "string" &&
       planFile(value.file) &&
-      key === planIndexKey(value.id)
+      (key === planIndexKey(value.file) || key === planIndexKey(value.id))
     if (!valid) {
       await context.storage.remove(key)
       continue
@@ -382,7 +415,7 @@ export async function prunePlans(context, root) {
       key,
       value,
       sessionID: value.sessionID,
-      ownership: value.ownership ?? "managed"
+      ownership: value.ownership
     })
   }
   const drop = async (file) => {
@@ -417,7 +450,9 @@ export async function prunePlans(context, root) {
     seen.add(file)
     if (tracked.has(file)) continue
     const list = bindings.get(file) ?? []
-    if (list.some(({ ownership }) => ownership === "user")) continue
+    const managed = list.some(({ ownership }) => ownership === "managed")
+    if (list.some(({ ownership }) => ownership === "user") || (list.length > 0 && !managed))
+      continue
     const original = entry.replace(atomicWriteSuffix, "")
     const atomicPlan =
       original !== entry && original.endsWith(".md") &&

@@ -1,9 +1,6 @@
 # Skill template
 
-Starting shape for a new SKILL.md. Delete every section that has nothing to
-say; a heading with one filler bullet costs more than it carries.
-Keep shared instructions independent of the model and client; resolve available
-tools and client-specific capabilities from the active environment.
+Starting shape for a new `SKILL.md`. Keep only sections needed to apply the skill.
 
 ````markdown
 ---
@@ -13,7 +10,7 @@ description: <What it covers — key terms>. Load before <task> or when <trigger
 
 # <Subject>
 
-<Governing rule in one line.> <Boundary: what lives in AGENTS.md or `<skill>`.>
+<Governing rule and scope. Link to existing requirements where needed.>
 
 ## <Task or category>
 
@@ -22,7 +19,7 @@ description: <What it covers — key terms>. Load before <task> or when <trigger
 
 ## <Procedure>
 
-1. <Step with the exact command or tool.>
+1. <Step using the active client's supported capabilities.>
 
 ## Output
 

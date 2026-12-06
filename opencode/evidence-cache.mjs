@@ -350,11 +350,12 @@ export async function registerContextCache(context) {
     const cacheTool = {
       name: "context_cache",
       description:
-        "Save and restore selected already-observed TokenSave ranges with hash validation. Complete marks the active task plan finished and clears its cache.",
+        "Save and restore observed TokenSave ranges. Complete closes the task plan and clears its cache; use cancelled=true only for explicit cancellation.",
       input: {
         type: "object",
         properties: {
           action: { type: "string", enum: ["save", "restore", "complete"] },
+          cancelled: { type: "boolean", description: "Close an explicitly cancelled plan without claiming acceptance." },
           sources: {
             type: "array",
             description: `Selected observed ranges to cache, each at most ${cachePolicy.taskSourceLines} lines; omit to keep the current selection and pass an empty array to clear it.`,
@@ -376,7 +377,7 @@ export async function registerContextCache(context) {
         required: ["action"],
         additionalProperties: false
       },
-      execute: async ({ action, sources }, { sessionID }) => {
+      execute: async ({ action, sources, cancelled }, { sessionID }) => {
         if (
           sources !== undefined &&
           (!Array.isArray(sources) ||
@@ -401,11 +402,11 @@ export async function registerContextCache(context) {
         })
         const saved = await load(sessionID)
         if (action === "complete") {
-          const plan = await completePlan(context, sessionID)
+          const plan = await completePlan(context, sessionID, { cancelled })
           await clear(sessionID, saved, { explicit: true })
           const completion =
             plan?.completedAt
-              ? ` Plan marked complete: ${plan.id}.`
+              ? ` Plan marked ${plan.cancelledAt ? "cancelled" : "complete"}: ${plan.id}.`
               : ""
           const cleanup = saved
             ? "Context cache cleared."
