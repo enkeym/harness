@@ -44,6 +44,10 @@
   "terminal.integrated.profiles.windows": {
     "Git Bash": {
       "source": "Git Bash"
+    },
+    "OpenCode": {
+      "source": "Git Bash",
+      "args": ["-l", "-i", "-c", "opencode; exec bash"]
     }
   },
   "workbench.startupEditor": "none",

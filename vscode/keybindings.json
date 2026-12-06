@@ -1032,24 +1032,16 @@
   },
   {
     "key": "ctrl+k",
-    "command": "runCommands",
+    "command": "workbench.action.terminal.newWithProfile",
     "args": {
-      "commands": [
-        "workbench.action.terminal.new",
-        {
-          "command": "workbench.action.terminal.sendSequence",
-          "args": {
-            "text": "opencode\n"
-          }
-        }
-      ]
+      "profileName": "OpenCode"
     }
   },
   {
     "key": "ctrl+shift+k",
-    "command": "workbench.action.terminal.sendSequence",
+    "command": "workbench.action.terminal.newWithProfile",
     "args": {
-      "text": "opencode\n"
+      "profileName": "OpenCode"
     }
   },
   {
