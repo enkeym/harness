@@ -50,6 +50,18 @@
       "args": ["-l", "-i", "-c", "opencode; exec bash"]
     }
   },
+  "terminal.integrated.profiles.linux": {
+    "OpenCode": {
+      "path": "bash",
+      "args": ["-l", "-c", "opencode; exec bash"]
+    }
+  },
+  "terminal.integrated.profiles.osx": {
+    "OpenCode": {
+      "path": "zsh",
+      "args": ["-l", "-i", "-c", "opencode; exec zsh"]
+    }
+  },
   "workbench.startupEditor": "none",
   "explorer.confirmDragAndDrop": false,
   "search.quickOpen.includeHistory": false,
