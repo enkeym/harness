@@ -29,12 +29,12 @@ function client(t, automation = true, policy = {}, env = {}) {
   const exited = new Promise(resolve => child.on('exit', resolve));
   t.after(async () => { child.stdin.end(); const timer = setTimeout(() => child.kill('SIGKILL'), 2000); await exited; clearTimeout(timer); fs.rmSync(dir, { recursive: true, force: true }); });
   return { generation, budget, dir, clock, calls: () => fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse),
-    call(name, args = {}) {
+    call(name, args = {}, _meta) {
       const current = ++id;
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error('proxy timed out')), 4000);
         pending.set(current, value => { clearTimeout(timer); resolve(value); });
-        child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: current, method: 'tools/call', params: { name, arguments: args } })}\n`);
+        child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: current, method: 'tools/call', params: { name, arguments: args, _meta } })}\n`);
       });
     } };
 }
@@ -125,6 +125,28 @@ test('ordinary sessions bound text and retrieve exact artifacts or UTF-8 ranges 
   assert.equal(c.calls().length, 1);
   assert.equal((await c.call('harness_read_result', { path: file, offset: 40001 })).error.code, -32602);
   assert.equal((await c.call('harness_read_result', { path: c.generation })).error.code, -32602);
+});
+
+test('artifact reads return complete results for MCP 2026-07-28', async t => {
+  const c = client(t, false);
+  const meta = {
+    'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+    'io.modelcontextprotocol/clientCapabilities': {},
+  };
+  const proxyArtifact = (await c.call('large')).result._meta.harnessFullResult;
+  const text = 'я'.repeat(4000);
+  const event = { status: 'completed', tool: 'execute', result: { content: [{ type: 'text', text }] } };
+  assert.equal(boundToolResult(event, { dir: path.dirname(proxyArtifact) }), true);
+  const executeArtifact = event.result._meta.harnessFullResult;
+
+  const [{ result: range }, { result: full }] = await Promise.all([
+    c.call('harness_read_result', { path: proxyArtifact, offset: 2, bytes: 8 }, meta),
+    c.call('harness_read_result', { path: executeArtifact, full: true }, meta),
+  ]);
+
+  assert.deepEqual([range.resultType, full.resultType], ['complete', 'complete']);
+  assert.deepEqual(range.structuredContent, { text: 'я'.repeat(4), offset: 2, nextOffset: 10, totalBytes: 40000 });
+  assert.deepEqual(full.structuredContent, { harnessArtifact: true, full: true, path: executeArtifact, text });
 });
 
 test('a full proxy artifact within the ceiling passes the output bound', async t => {
