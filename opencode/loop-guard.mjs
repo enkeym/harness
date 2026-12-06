@@ -21,6 +21,7 @@ const repeatTools = new Set([
   "websearch",
   "ragsave_rag_search"
 ])
+const resumeParts = new WeakSet()
 const stableKey = (value) => {
   if (Array.isArray(value)) return `[${value.map(stableKey).join(",")}]`
   if (value && typeof value === "object")
@@ -222,7 +223,8 @@ export async function registerLoopGuard(
       sessions.set(sessionID, {
         skills: new Set(),
         repeats: new Map(),
-        resume: false,
+        compacting: false,
+        resume: null,
         dsmlLoopWarned: false
       })
     return sessions.get(sessionID)
@@ -230,9 +232,7 @@ export async function registerLoopGuard(
   const sessionOf = (event) => event.sessionID ?? currentSession
 
   await context.session.hook("compaction", async (event) => {
-    const s = state(sessionOf(event))
-    s.resume = true
-    s.repeats.clear()
+    state(sessionOf(event)).compacting = true
   })
 
   await context.session.hook("context", async (event) => {
@@ -262,28 +262,37 @@ export async function registerLoopGuard(
         })
       }
     }
-    if (s.resume) {
-      s.resume = false
+    if (s.resume && Array.isArray(event.messages)) {
+      const skills = s.resume
+      s.resume = null
+      const projectedLines = new Set()
+      for (const message of event.messages) {
+        if (message.role !== "user" || !Array.isArray(message.content)) continue
+        for (const part of message.content) {
+          if (resumeParts.has(part)) return
+          if (part.type !== "text" || typeof part.text !== "string") continue
+          for (const line of part.text.split("\n")) projectedLines.add(line)
+        }
+      }
       const reference = await contextCache.reference(sessionOf(event))
-      event.messages.push({
-        role: "user",
-        content: [
-          {
-            type: "text",
-            text: [
-              "Harness resume after compaction:",
-              reference ||
-                "No cached ranges. Do not rebuild the plan; use the compaction summary and the plan file.",
-              s.skills.size
-                ? `Active skills before compaction: ${[...s.skills].join(", ")}. Reload only a skill whose text is missing from the current context or has changed; a name alone does not prove its text is loaded.`
-                : "",
-              "Resume protocol: continue the next unfinished step authorized by the plan or user request. Prefer named ranges; read a whole file only when you need the entire contract of a small file."
-            ]
-              .filter(Boolean)
-              .join("\n")
-          }
+      const cacheInstructions = reference
+        ? reference.split("\n").filter((line) => !projectedLines.has(line)).join("\n")
+        : "No cached ranges. Do not rebuild the plan; use the compaction summary and the plan file."
+      const resume = {
+        type: "text",
+        text: [
+          "Harness resume after compaction:",
+          cacheInstructions,
+          skills.size
+            ? `Active skills before compaction: ${[...skills].join(", ")}. Reload only a skill whose text is missing from the current context or has changed; a name alone does not prove its text is loaded.`
+            : "",
+          "Resume protocol: continue the next unfinished step authorized by the plan or user request. Prefer named ranges; read a whole file only when you need the entire contract of a small file."
         ]
-      })
+          .filter(Boolean)
+          .join("\n")
+      }
+      resumeParts.add(resume)
+      event.messages.push({ role: "user", content: [resume] })
     }
   })
 
@@ -320,6 +329,18 @@ export async function registerLoopGuard(
   })
 
   return {
+    finishCompaction(sessionID, completed) {
+      const s = sessions.get(sessionID)
+      if (!s?.compacting) return
+      s.compacting = false
+      if (!completed) return
+      s.resume = new Set([...(s.resume ?? []), ...s.skills])
+      s.skills.clear()
+      s.repeats.clear()
+    },
+    forgetSession(sessionID) {
+      sessions.delete(sessionID)
+    },
     finishTurn(sessionID) {
       state(sessionID ?? currentSession).repeats.clear()
     }

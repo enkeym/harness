@@ -372,21 +372,15 @@ export default {
         )
         sanitizeMessageTexts(event.messages)
       }
-      const references = cacheReference
-        .split("\n")
-        .filter(
-          (line) =>
-            line.startsWith("Cached context: ") ||
-            line.startsWith("Task plan: ")
-        )
-      if (!references.some((line) => line.startsWith("Task plan: "))) {
+      let planReference
+      if (!cacheReference.split("\n").some((line) => line.startsWith("Task plan: "))) {
         const plan = await readPlan(context, event.sessionID).catch((error) => {
           if (error.code !== "ERR_MISSING_PLAN") throw error
           return null
         })
         if (plan && !plan.completedAt) {
           const session = await context.session.get({ sessionID: event.sessionID }).catch(() => undefined)
-          references.push(`Task plan: ${planTarget(plan, session?.location?.directory)}`)
+          planReference = `Task plan: ${planTarget(plan, session?.location?.directory)}`
         }
       }
       if (!Array.isArray(event.system)) return
@@ -395,8 +389,8 @@ export default {
       )
       event.system.push({
         type: "text",
-        text: references.length
-          ? `${continuationSummaryPrompt}\n\n${references.join("\n")}`
+        text: planReference
+          ? `${continuationSummaryPrompt}\n\n${planReference}`
           : continuationSummaryPrompt
       })
     })
@@ -424,6 +418,18 @@ export default {
             })
           continue
         }
+        const compactionFinished =
+          event.type === "session.compaction.ended" ||
+          event.type === "session.compaction.failed"
+        if (compactionFinished && (event.data.reason || event.data.inputID))
+          loopGuard.finishCompaction(
+            event.data.sessionID,
+            event.type === "session.compaction.ended"
+          )
+        if (event.type === "session.execution.interrupted")
+          loopGuard.finishCompaction(event.data.sessionID, false)
+        if (event.type === "session.deleted")
+          loopGuard.forgetSession(event.data.sessionID)
         if (!claim(event)) continue
         if (event.type === "session.model.selected") {
           const model = event.data.model
@@ -496,10 +502,7 @@ export default {
           )
           continue
         }
-        if (
-          event.type === "session.compaction.ended" ||
-          event.type === "session.compaction.failed"
-        ) {
+        if (compactionFinished) {
           const result =
             event.type === "session.compaction.ended"
               ? compactionEnded(event.data)
@@ -523,6 +526,9 @@ export default {
             "Session was deleted before compaction finished"
           )
           finishCompaction(event.data.sessionID)
+          await contextCache.forgetEmptySelection(event.data.sessionID).catch((error) => {
+            process.stderr.write(`Harness context cache cleanup failed: ${error.message}\n`)
+          })
           continue
         }
         if (event.type === "session.execution.interrupted") {

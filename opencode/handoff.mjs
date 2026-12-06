@@ -18,7 +18,8 @@ import {
   cancelCompactions,
   compactSession,
   compactionErrorText,
-  waitForCompaction
+  waitForCompaction,
+  waitForIdleBeforeCompaction
 } from "./session-compaction.mjs"
 
 const active =
@@ -78,7 +79,7 @@ export async function registerHandoff(context, onTransfer, options = {}) {
         "preparing",
         "Готовлю очистку контекста в текущей сессии: сохраняю план и доказательства."
       )
-      await context.session.wait({ sessionID })
+      await waitForIdleBeforeCompaction(context, sessionID)
       if (isCurrent && !await isCurrent()) return false
       const source = await context.session.get({ sessionID })
       const directory = source.location.directory

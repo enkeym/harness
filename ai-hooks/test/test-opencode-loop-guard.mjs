@@ -6,7 +6,7 @@ import { test } from "node:test"
 import { contextPolicy } from "../bin/context-policy.mjs"
 import { registerLoopGuard } from "../../opencode/loop-guard.mjs"
 import { createPlan } from "../../opencode/plan-store.mjs"
-import { nativeReadContinuation } from "../../opencode/read-results.mjs"
+import { isUnchangedRead, nativeReadContinuation, readTexts } from "../../opencode/read-results.mjs"
 
 async function fixture(
   t,
@@ -113,6 +113,26 @@ test("the guard leaves read-digest substitution to the MCP proxy", async (t) => 
     false,
     "the proxy owns the read identity and the digest injection"
   )
+})
+
+test("TokenSave 7.19.1 unchanged responses contain no newly read source", () => {
+  const file = "source.mjs"
+  const digest = "a".repeat(64)
+  const metrics = "\n\ntokensave_metrics: before=92 after=99 result=37 saved=0\n"
+  const header = `file: ${file}\nmode: lines\ndigest: ${digest}\n`
+  const responses = [
+    `${header}unchanged: true\n`,
+    `file: ${file}\nunchanged: true\nmode: lines\ndigest: ${digest}\ntoken_count: 23\n`,
+    JSON.stringify({ unchanged: true, file, mode: "lines", mtime_ns: 100, digest, token_count: 23 }, null, 2)
+  ]
+  for (const response of responses) {
+    const value = response + metrics
+    assert.equal(isUnchangedRead({ type: "text", value }), true)
+    assert.deepEqual(readTexts(value), [])
+  }
+  const source = `${header}\n1\tunchanged: true\n${metrics}`
+  assert.equal(isUnchangedRead({ type: "text", value: source }), false)
+  assert.deepEqual(readTexts(source), [source])
 })
 
 test("native research continuation preserves a partially visible line", () => {
@@ -597,6 +617,21 @@ test("a finished turn clears the earlier tool calls from repeat tracking", async
   assert.equal(f.notice(nextTurn), "")
 })
 
+test("an unfinished or failed compaction does not emit a resume receipt", async (t) => {
+  const f = await fixture(t)
+  await f.after("skill", { id: "react-frontend" })
+  await f.sessionHooks.get("compaction")({ sessionID: "session", system: [] })
+
+  assert.deepEqual((await f.contextHook()).messages, [])
+  f.guard.finishCompaction("session", false)
+  assert.deepEqual((await f.contextHook()).messages, [])
+  assert.deepEqual(f.references, [])
+
+  await f.sessionHooks.get("compaction")({ sessionID: "session", system: [] })
+  f.guard.finishCompaction("session", true)
+  assert.match(JSON.stringify((await f.contextHook()).messages), /react-frontend/)
+})
+
 test("compaction resumes once with cached ranges and skills without a tool-call limit", async (t) => {
   const f = await fixture(t)
   await f.after("skill", { id: "react-frontend" })
@@ -604,6 +639,7 @@ test("compaction resumes once with cached ranges and skills without a tool-call 
   const input = { file: "a.mjs" }
   await f.after("read", input)
   await f.sessionHooks.get("compaction")({ sessionID: "session", system: [] })
+  f.guard.finishCompaction("session", true)
 
   const first = await f.contextHook()
   const resume = first.messages.at(-1).content[0].text
@@ -640,6 +676,13 @@ test("compaction resumes once with cached ranges and skills without a tool-call 
   const afterCompaction = {}
   await f.after("read", input, afterCompaction)
   assert.equal(f.notice(afterCompaction), "")
+
+  await f.after("skill", { id: "test-conventions" })
+  await f.sessionHooks.get("compaction")({ sessionID: "session", system: [] })
+  f.guard.finishCompaction("session", true)
+  const nextResume = (await f.contextHook()).messages.at(-1).content[0].text
+  assert.match(nextResume, /Active skills before compaction: test-conventions/)
+  assert.doesNotMatch(nextResume, /react-frontend/)
 })
 
 test("a failed skill call is not counted as an active skill", async (t) => {
@@ -653,6 +696,7 @@ test("a failed skill call is not counted as an active skill", async (t) => {
   )
   await f.after("skill", { id: "react-frontend" })
   await f.sessionHooks.get("compaction")({ sessionID: "session", system: [] })
+  f.guard.finishCompaction("session", true)
 
   const resume = (await f.contextHook()).messages.at(-1).content[0].text
   assert.match(resume, /Active skills before compaction: react-frontend/)
@@ -662,6 +706,7 @@ test("a failed skill call is not counted as an active skill", async (t) => {
 test("compaction without cached ranges states the resume protocol once", async (t) => {
   const f = await fixture(t, "")
   await f.sessionHooks.get("compaction")({ sessionID: "session", system: [] })
+  f.guard.finishCompaction("session", true)
 
   const event = await f.contextHook()
   const resume = event.messages[0].content[0].text
@@ -672,4 +717,24 @@ test("compaction without cached ranges states the resume protocol once", async (
   )
   assert.doesNotMatch(resume, /within \d+ tool calls/)
   assert.equal((resume.match(/Do not rebuild the plan/g) ?? []).length, 1)
+})
+
+test("two context hooks add one resume receipt to the same projection", async (t) => {
+  const first = await fixture(t)
+  const second = await fixture(t)
+  for (const f of [first, second]) {
+    await f.sessionHooks.get("compaction")({ sessionID: "session", system: [] })
+    f.guard.finishCompaction("session", true)
+  }
+
+  const prompt = {
+    role: "user",
+    content: [{ type: "text", text: "Harness resume after compaction:\nExplain this heading." }]
+  }
+  const projected = await first.contextHook({ messages: [prompt] })
+  const combined = await second.contextHook(projected)
+
+  assert.equal((JSON.stringify(combined.messages).match(/Resume protocol:/g) ?? []).length, 1)
+  assert.deepEqual(combined.messages[0], prompt)
+  assert.deepEqual((await second.contextHook()).messages, [])
 })

@@ -35,13 +35,24 @@ const remove = (operation) => {
   if (!queue.length) state.queues.delete(operation.sessionID)
 }
 
-const settle = (operation, status, data = {}) => {
-  if (!operation || operation.status !== "pending") return null
-  operation.status = status
+const releaseOwner = (operation) => {
   if (state.tracked.get(operation.sessionID) === operation)
     state.tracked.delete(operation.sessionID)
   if (state.owners.get(operation.sessionID) === operation)
     state.owners.delete(operation.sessionID)
+}
+
+const rememberOrphan = (operation) => {
+  state.orphans.set(operation.sessionID, {
+    reason: operation.reason,
+    inputID: operation.inputID
+  })
+}
+
+const settle = (operation, status, data = {}) => {
+  if (!operation || operation.status !== "pending") return null
+  operation.status = status
+  releaseOwner(operation)
   remove(operation)
   operation.resolve({
     status,
@@ -256,6 +267,7 @@ const finishRetainedOwner = (data, tracked) => {
 }
 
 export function compactionEnded(data = {}) {
+  if (!data.inputID && !data.reason) return null
   const queue = state.queues.get(data.sessionID) ?? []
   const sequence = sequenceFor(data.sessionID)
   const tracked = state.tracked.get(data.sessionID)
@@ -314,6 +326,7 @@ export function compactionEnded(data = {}) {
 }
 
 export function compactionFailed(data = {}) {
+  if (!data.inputID && !data.reason) return null
   const queue = state.queues.get(data.sessionID) ?? []
   const sequence = sequenceFor(data.sessionID)
   const tracked = state.tracked.get(data.sessionID)
@@ -408,6 +421,19 @@ export function finishCompaction(sessionID) {
   state.active.delete(sessionID)
 }
 
+export async function waitForIdleBeforeCompaction(context, sessionID) {
+  const owner = state.owners.get(sessionID)
+  const nativeStartedOrAdmitted = owner?.started || owner?.admitted
+  await context.session.wait({ sessionID })
+  if (!nativeStartedOrAdmitted || state.owners.get(sessionID) !== owner) return
+  if (owner.status === "expired") releaseOwner(owner)
+  else if (owner.interrupted) {
+    settle(owner, "failed")
+    rememberOrphan(owner)
+  } else return
+  finishCompaction(sessionID)
+}
+
 export async function waitForCompaction(operation, timeoutMs) {
   if (!operation) return { status: "failed", error: { message: "No compaction operation" } }
   let timer
@@ -422,19 +448,11 @@ export async function waitForCompaction(operation, timeoutMs) {
       if (wasPending) {
         operation.status = "expired"
         remove(operation)
-        if (
-          !operation.started &&
-          state.owners.get(operation.sessionID) === operation
-        )
-          state.owners.delete(operation.sessionID)
+        if (!operation.started) releaseOwner(operation)
         const active = state.active.get(operation.sessionID)
         if (active?.operation === operation)
           state.active.delete(operation.sessionID)
-        if (operation.started)
-          state.orphans.set(operation.sessionID, {
-            reason: operation.reason,
-            inputID: operation.inputID
-          })
+        if (operation.started) rememberOrphan(operation)
         return {
           status: "timeout",
           operationID: operation.id,

@@ -105,6 +105,87 @@ test("a subagent shares the parent cached ranges without consuming them", async 
   assert.equal(f.stored.get(contextCacheKey("source")), parent)
 })
 
+test("a subagent keeps its own compacted reads when the inherited explicit cache is full", async t => {
+  const f = await fixture(t)
+  const parentLines = Array.from({ length: cachePolicy.taskSourceEntries }, (_, index) => `parent evidence ${index + 1}`)
+  fs.writeFileSync(path.join(f.directory, "source.mjs"), parentLines.join("\n"))
+  const parentRead = `file: source.mjs\nmode: lines\ndigest: ${"a".repeat(64)}\n\n` +
+    parentLines.map((text, index) => `${index + 1}\t${text}`).join("\n")
+  const history = (content) => [{
+    type: "assistant",
+    content: [{ type: "tool", name: "execute", state: { status: "completed", content } }]
+  }]
+  f.context.session.context = async () => history(parentRead)
+  await f.run({
+    action: "save",
+    sources: parentLines.map((_, index) => ({ file: "source.mjs", lines: String(index + 1) }))
+  })
+  await f.memory.share("source", "child")
+  fs.writeFileSync(path.join(f.directory, "child.mjs"), "child evidence\n")
+  const read = `file: child.mjs\nmode: lines\ndigest: ${"b".repeat(64)}\n\n1\tchild evidence`
+  f.context.session.context = async () => history(read)
+
+  await f.hooks.get("compaction")({ sessionID: "child", messages: [] })
+
+  const sources = [{ file: "child.mjs", lines: "1" }, { file: "source.mjs", lines: "2-3" }]
+  const restore = f.tools.get("context_cache_restore")
+  const child = await restore.execute({ sources }, { sessionID: "child" })
+  const parent = await restore.execute({ sources }, { sessionID: "source" })
+  assert.match(child.content, /1\tchild evidence/)
+  assert.match(child.content, /2\tparent evidence 2\n3\tparent evidence 3/)
+  assert.doesNotMatch(parent.content, /1\tchild evidence/)
+
+  await f.run({ action: "save", sources: [sources[0]] }, "child")
+  await f.memory.share("source", "child")
+  const chosen = await restore.execute({}, { sessionID: "child" })
+  assert.match(chosen.content, /Cached ranges: child\.mjs:1-1/)
+  assert.doesNotMatch(chosen.content, /source\.mjs/)
+})
+
+test("sharing replaces a child binding whose cache file is gone", async t => {
+  const f = await fixture(t)
+  await f.save()
+  await f.memory.share("source", "child")
+  const childKey = contextCacheKey("child")
+  const stale = f.stored.get(childKey)
+  fs.unlinkSync(path.join(f.directory, ".opencode/context-cache", `${stale}.json`))
+
+  await f.memory.share("source", "child")
+
+  assert.notEqual(f.stored.get(childKey), stale)
+  const restored = await f.run({ action: "restore", sources: [{ file: "source.mjs", lines: "2-3" }] }, "child")
+  assert.match(restored.content, /2\tsecond\n3\tthird/)
+})
+
+for (const action of ["save", "complete"]) {
+  test(`a child cache cleared with ${action} stays clear on the next prompt`, async t => {
+    const f = await fixture(t)
+    f.context.session.get = async ({ sessionID }) => ({
+      id: sessionID,
+      ...(sessionID === "child" && { parentID: "source" })
+    })
+    await f.save()
+    await f.memory.share("source", "child")
+    await f.run({ action, ...(action === "save" && { sources: [] }) }, "child")
+
+    const memory = await registerContextCache(f.context)
+    await memory.share("source", "child")
+
+    assert.match((await f.run({ action: "restore" }, "child")).content, /No saved context cache/)
+    assert.match((await f.run({ action: "restore" })).content, /Cached ranges: source\.mjs:2-3/)
+  })
+}
+
+test("two simultaneous shares create only one child cache file", async t => {
+  const f = await fixture(t)
+  await f.save()
+
+  await Promise.all([f.memory.share("source", "child"), f.memory.share("source", "child")])
+
+  const bindings = ["source", "child"].map(sessionID => `${f.stored.get(contextCacheKey(sessionID))}.json`)
+  assert.deepEqual(fs.readdirSync(path.join(f.directory, ".opencode/context-cache")).sort(), bindings.sort())
+})
+
 test("context cache restores verified file contents even if the saved text is damaged", async t => {
   const f = await fixture(t)
   await f.save()
