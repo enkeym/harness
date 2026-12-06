@@ -167,8 +167,10 @@ function artifactCall(message) {
     )
       throw new Error("Invalid artifact arguments")
     const result = readArtifact(input.path)
+    const replyArtifact = (payload) =>
+      reply(message, { ...payload, resultType: "complete" })
     if (input.full)
-      reply(message, {
+      replyArtifact({
         ...result,
         structuredContent: {
           harnessArtifact: true,
@@ -192,7 +194,7 @@ function artifactCall(message) {
       )
       if (!text && start < data.length)
         throw new Error("bytes must fit at least one UTF-8 character")
-      reply(message, {
+      replyArtifact({
         content: [{ type: "text", text }],
         structuredContent: {
           text,
