@@ -14,7 +14,7 @@ const proxy = path.resolve(here, '../bin/mcp-proxy.mjs');
 const backend = path.join(here, 'fixtures/fake-mcp.mjs');
 const initialize = { protocolVersion: '2024-11-05', capabilities: { tools: { listChanged: true } }, serverInfo: { name: 'fake', version: '1' } };
 
-function client(t, { lazy = false, playwright = false, extension = false, token = true, protocol, policy = {}, stubborn = false, descendant = false, breakOnce = false, name, resources = false, onRequest, handshakeDelayMs = 0, recordCalls = false, recordInitialize = false, environment = {} } = {}) {
+function client(t, { lazy = false, playwright = false, restartOnLegacyFallback = false, extension = false, token = true, protocol, policy = {}, stubborn = false, descendant = false, breakOnce = false, name, resources = false, onRequest, onNotification, handshakeDelayMs = 0, recordCalls = false, recordInitialize = false, environment = {} } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-proxy-'));
   const starts = path.join(dir, 'starts');
   const calls = recordCalls ? path.join(dir, 'calls') : undefined;
@@ -26,7 +26,7 @@ function client(t, { lazy = false, playwright = false, extension = false, token 
     : [{ name: 'read', description: 'Cached description', inputSchema: { type: 'object' } }];
   const backendArgs = extension ? [backend, '--extension'] : [backend];
   fs.writeFileSync(catalog, JSON.stringify({ command: process.execPath, args: backendArgs, initialize, tools }));
-  const p = spawn(process.execPath, [proxy, ...(lazy ? ['--catalog', catalog, ...(playwright ? ['--playwright-compat'] : [])] : ['--compact']), '--', process.execPath, ...backendArgs], {
+  const p = spawn(process.execPath, [proxy, ...(lazy ? ['--catalog', catalog, ...(playwright ? ['--playwright-compat'] : [])] : ['--compact']), ...(restartOnLegacyFallback ? ['--restart-on-legacy-fallback'] : []), '--', process.execPath, ...backendArgs], {
     env: { ...process.env, PLAYWRIGHT_MCP_EXTENSION_TOKEN: token ? 'test-token' : '', HARNESS_MCP_POLICY_FILE: policyFile, FAKE_MCP_STARTS: starts, FAKE_MCP_STUBBORN: stubborn ? '1' : '', FAKE_MCP_DESCENDANT: descendant ? '1' : '', FAKE_MCP_BREAK_ONCE: breakOnce ? '1' : '', FAKE_MCP_NAME: name ?? '', FAKE_MCP_RESOURCES: resources ? '1' : '', FAKE_MCP_HANDSHAKE_DELAY_MS: String(handshakeDelayMs), ...(calls ? { FAKE_MCP_CALLS: calls } : {}), ...(handshake ? { FAKE_MCP_INITIALIZE: handshake } : {}), ...(protocol ? { FAKE_MCP_PROTOCOL: protocol } : {}), ...environment }, stdio: ['pipe', 'pipe', 'pipe'],
   });
   const pending = new Map();
@@ -40,6 +40,7 @@ function client(t, { lazy = false, playwright = false, extension = false, token 
     if (message.method) {
       notifications.push(message);
       if (Object.hasOwn(message, 'id') && onRequest) send({ id: message.id, ...onRequest(message) });
+      else onNotification?.(message);
       return;
     }
     messages.push(message);
@@ -67,6 +68,73 @@ function client(t, { lazy = false, playwright = false, extension = false, token 
   }
   return { rpc, send, starts, calls, handshake, notifications, messages, exited, p };
 }
+
+test('legacy fallback starts a fresh backend after stdio discovery times out', { timeout: 5000 }, async (t) => {
+  const discovery = Promise.withResolvers();
+  const c = client(t, {
+    restartOnLegacyFallback: true,
+    recordInitialize: true,
+    environment: { FAKE_MCP_DUAL_ERA: 'hold' },
+    onRequest: () => ({ result: {} }),
+    onNotification: discovery.resolve,
+  });
+  const id = 'probe';
+  c.send({ id, method: 'server/discover' });
+  assert.deepEqual(await discovery.promise, { jsonrpc: '2.0', method: 'test/discovery_received', params: {} });
+
+  const response = await c.rpc('initialize', initialize, id);
+
+  assert.ifError(response.error);
+  assert.equal(response.result.protocolVersion, initialize.protocolVersion);
+  assert.deepEqual(JSON.parse(fs.readFileSync(c.handshake, 'utf8')), initialize);
+  assert.equal(fs.readFileSync(c.starts, 'utf8'), 'start\nstart\n');
+  assert.equal((await c.rpc('tools/call', { name: 'read' })).result.content[0].text, 'file content once');
+  assert.deepEqual(c.messages.filter(message => message.id === id), [response]);
+});
+
+test('queued discovery is not written to the replacement backend when initialize reuses its id', async (t) => {
+  const c = client(t, { restartOnLegacyFallback: true, environment: { FAKE_MCP_DUAL_ERA: '1' } });
+  const id = 'probe';
+  c.p.stdin.cork();
+  c.send({ id, method: 'server/discover' });
+  const initialization = c.rpc('initialize', initialize, id);
+  c.p.stdin.uncork();
+
+  const response = await initialization;
+  assert.ifError(response.error);
+  assert.equal(response.result.protocolVersion, initialize.protocolVersion);
+  assert.deepEqual(c.messages, [response]);
+});
+
+test('legacy fallback still restarts when the discovery response has already arrived', async (t) => {
+  const c = client(t, { restartOnLegacyFallback: true, environment: { FAKE_MCP_DUAL_ERA: '1' } });
+  const id = 'probe';
+  assert.deepEqual((await c.rpc('server/discover', {}, id)).result, { modern: true });
+
+  assert.ifError((await c.rpc('initialize', initialize, id)).error);
+  assert.equal(fs.readFileSync(c.starts, 'utf8'), 'start\nstart\n');
+});
+
+test('modern discovery and tool calls stay on the original backend', async (t) => {
+  const c = client(t, { restartOnLegacyFallback: true, recordCalls: true, environment: { FAKE_MCP_DUAL_ERA: '1' } });
+  assert.deepEqual((await c.rpc('server/discover')).result, { modern: true });
+  assert.equal((await c.rpc('tools/call', { name: 'read' })).result.content[0].text, 'file content once');
+
+  assert.equal((await c.rpc('initialize', initialize)).error?.code, -32601);
+  assert.equal(fs.readFileSync(c.starts, 'utf8'), 'start\n');
+  assert.equal(fs.readFileSync(c.calls, 'utf8'), '2:read\n');
+});
+
+test('direct legacy initialize and servers without the fallback option keep the original backend', async (t) => {
+  const direct = client(t, { restartOnLegacyFallback: true, environment: { FAKE_MCP_DUAL_ERA: '1' } });
+  const unconfigured = client(t, { environment: { FAKE_MCP_DUAL_ERA: '1' } });
+
+  assert.ifError((await direct.rpc('initialize', initialize)).error);
+  assert.deepEqual((await unconfigured.rpc('server/discover')).result, { modern: true });
+  assert.equal((await unconfigured.rpc('initialize', initialize)).error?.code, -32601);
+  assert.equal(fs.readFileSync(direct.starts, 'utf8'), 'start\n');
+  assert.equal(fs.readFileSync(unconfigured.starts, 'utf8'), 'start\n');
+});
 
 test('catalog discovery and ping do not launch the lazy backend; concurrent calls launch it once', async (t) => {
   const c = client(t, { lazy: true });

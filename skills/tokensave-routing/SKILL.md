@@ -76,8 +76,11 @@ for a new dialogue as a substitute for diagnosis.
   if it changed or the saved result cannot supply the needed lines.
 - For each indexed read, including in a batch, use the exact path relative to
   the selected project, confirmed in the worktree the index serves.
-  Reuse paths from source or Git inventory when available. Resolve filenames,
-  symbols and abbreviated paths with `tokensave_files` or scoped search.
+  Reuse paths from current source or a current Git inventory (`git ls-files`).
+  Paths in historical `git show` or `git diff` output belong to the revisions
+  shown. Use `git show <rev>:<path>` for historical content. For a worktree
+  read, resolve historical paths, filenames, symbols and abbreviated paths
+  with `tokensave_files` or scoped search.
   Resolve skill links from the Base directory returned by `skill`; use the
   client's read tool for external skill references. `cannot canonicalize ...
   No such file or directory` means the supplied path could not be resolved.
