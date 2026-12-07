@@ -24,7 +24,7 @@ const options = args.slice(0, split)
 const command = args[split + 1]
 if (split < 0 || !command)
   throw new Error(
-    "usage: mcp-proxy.mjs [--compact] [--catalog file] -- command [args]"
+    "usage: mcp-proxy.mjs [--compact] [--catalog file] [--restart-on-legacy-fallback] -- command [args]"
   )
 const catalogAt = options.indexOf("--catalog")
 const catalog =
@@ -40,6 +40,8 @@ if (
 }
 const compact = options.includes("--compact")
 const playwrightCompat = options.includes("--playwright-compat")
+let legacyFallback = !catalog && options.includes("--restart-on-legacy-fallback")
+let discoveryId
 const backendArgs = args.slice(split + 2)
 const extensionTokenRequired =
   playwrightCompat && backendArgs.includes("--extension")
@@ -933,12 +935,25 @@ input.on("line", (line) => {
   }
   if (catalog && !starting && message.method?.startsWith("notifications/")) return
   if (!prepareCall(message)) return
-  if (Object.hasOwn(message, "id") && message.method)
-    pending.set(message.id, message.method)
-  ready()
+  const tracked = Object.hasOwn(message, "id") && message.method
+  if (legacyFallback && message.method) {
+    if (tracked === "server/discover" && discoveryId === undefined) {
+      discoveryId = message.id
+    } else {
+      legacyFallback = false
+      if (tracked === "initialize" && discoveryId !== undefined) {
+        dropPending(discoveryId)
+        if (child?.pid) terminateBackend(child, "SIGKILL")
+        launch()
+      }
+    }
+  }
+  if (tracked) pending.set(message.id, message.method)
+  const backendReady = ready()
+  const target = child
+  backendReady
     .then(() => {
-      if (closing) return
-      const tracked = Object.hasOwn(message, "id") && message.method
+      if (closing || (!catalog && child !== target)) return
       if (tracked && !pending.has(message.id)) return
       if (tracked)
         requestTimers.set(

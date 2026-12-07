@@ -16,6 +16,12 @@ TokenSave работает через `ai-hooks/bin/mcp-proxy.mjs --compact`: о
 В `tokensave_read` значение `lines` в форме `590,615` или `590 615` переводится
 в ожидаемое `590-615`.
 
+RAGSave в OpenCode использует автоматическое согласование MCP. Если клиент
+после начального `server/discover` переходит к `initialize`, proxy с
+`--restart-on-legacy-fallback` передаёт `initialize` свежему процессу RAGSave.
+При успешном современном рукопожатии или прямом `initialize` хватает одного
+запуска.
+
 Playwright закреплён на `@playwright/mcp@0.0.83` и в WSL подключается к Windows
 Chrome через расширение в профиле текущего пользователя. Конфигурация
 задаётся в user scope; proxy отдаёт сохранённый каталог и запускает `npx`

@@ -11,6 +11,8 @@ const hangNames = new Set((process.env.FAKE_MCP_HANG_NAMES || "").split(",").fil
 const sourceReads = JSON.parse(process.env.FAKE_MCP_SOURCE_READS ?? "null")
 const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`)
 const clientRequests = new Map()
+const dualEra = process.env.FAKE_MCP_DUAL_ERA
+let firstRequest
 if (process.env.FAKE_MCP_DESCENDANT) {
   const descendant = spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); process.stdout.write(''); setInterval(() => {}, 1000)"], { stdio: "inherit" })
   send({ jsonrpc: "2.0", method: "test/descendant", params: { pid: descendant.pid } })
@@ -21,6 +23,10 @@ if (process.env.FAKE_MCP_STUBBORN) {
 }
 createInterface({ input: process.stdin }).on("line", (line) => {
   const request = JSON.parse(line)
+  if (dualEra === "hold" && !request.method && request.id === "discovery-ping") {
+    send({ jsonrpc: "2.0", method: "test/discovery_received", params: request.result })
+    return
+  }
   if (!request.method && clientRequests.has(request.id)) {
     const id = clientRequests.get(request.id)
     clientRequests.delete(request.id)
@@ -33,7 +39,22 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     return
   }
   let result = {}
-  if (request.method === "initialize") {
+  firstRequest ??= request.method
+  if (dualEra && request.method === "server/discover") {
+    if (dualEra === "hold") {
+      send({ jsonrpc: "2.0", id: "discovery-ping", method: "ping" })
+      return
+    }
+    result = { modern: true }
+  } else if (request.method === "initialize") {
+    if (dualEra && firstRequest !== "initialize") {
+      send({
+        jsonrpc: "2.0",
+        id: request.id,
+        error: { code: -32601, message: "initialize rejected after modern discovery" }
+      })
+      return
+    }
     if (process.env.FAKE_MCP_INITIALIZE)
       fs.writeFileSync(process.env.FAKE_MCP_INITIALIZE, JSON.stringify(request.params))
     result = {

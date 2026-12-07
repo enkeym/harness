@@ -5,7 +5,7 @@
   },
   "ragsave": {
     "command": "node",
-    "args": ["~/.ai-hooks/bin/mcp-proxy.mjs", "--", "bash", "~/.ai-hooks/bin/mcp-serve.sh", "ragsave"]
+    "args": ["~/.ai-hooks/bin/mcp-proxy.mjs", "--restart-on-legacy-fallback", "--", "bash", "~/.ai-hooks/bin/mcp-serve.sh", "ragsave"]
   },
   "playwright": {
     "command": "node",
