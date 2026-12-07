@@ -11,9 +11,9 @@ import {
   hash,
   reserveTextBudget,
   redactDiagnostic,
-  plainTextResult,
-  utf8Prefix
+  plainTextResult
 } from "./context-state.mjs"
+import { artifactInput, readArtifactResult } from "./context-artifact.mjs"
 import { mcpPolicy as policy, retryAllowed, retryDelay } from "./mcp-policy.mjs"
 import { execFileSync } from "node:child_process"
 import { playwrightEnv } from "../../bin/playwright-env.mjs"
@@ -105,43 +105,8 @@ const artifactTool = {
   name: "harness_read_result",
   description:
     "Read a full_result artifact from this proxy. offset and bytes select a UTF-8 byte range; an offset inside a character moves forward to the next one and the reply carries the effective offset. full=true returns the complete original text as structuredContent {harnessArtifact, full, text}; returned unchanged from execute it passes the client output bound up to a hard ceiling, and larger replies are bounded like other results.",
-  inputSchema: {
-    type: "object",
-    properties: {
-      path: { type: "string" },
-      offset: { type: "integer", minimum: 0 },
-      bytes: { type: "integer", minimum: 1 },
-      full: { type: "boolean" }
-    },
-    required: ["path"],
-    additionalProperties: false
-  },
+  inputSchema: artifactInput,
   annotations: { readOnlyHint: true }
-}
-const artifactCache = new Map()
-const artifactCacheSize = 4
-
-function readArtifact(file) {
-  const fd = fs.openSync(
-    file,
-    fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW
-  )
-  try {
-    const stat = fs.fstatSync(fd)
-    if (!stat.isFile() || (stat.mode & 0o077) !== 0)
-      throw new Error("Artifact must be a private regular file")
-    const stamp = `${stat.ino}:${stat.size}:${stat.mtimeMs}`
-    const cached = artifactCache.get(file)
-    if (cached?.stamp === stamp) return cached.value
-    const value = JSON.parse(fs.readFileSync(fd, "utf8"))
-    artifactCache.delete(file)
-    artifactCache.set(file, { stamp, value })
-    while (artifactCache.size > artifactCacheSize)
-      artifactCache.delete(artifactCache.keys().next().value)
-    return value
-  } finally {
-    fs.closeSync(fd)
-  }
 }
 
 function artifactCall(message) {
@@ -152,58 +117,24 @@ function artifactCall(message) {
     return false
   try {
     const input = message.params.arguments || {}
-    if (
-      typeof input.path !== "string" ||
-      path.dirname(input.path) !== artifactDir ||
-      !/^[a-f0-9-]{36}\.json$/.test(path.basename(input.path)) ||
-      Object.keys(input).some(
-        (key) => !["path", "offset", "bytes", "full"].includes(key)
-      ) ||
-      (input.full !== undefined && typeof input.full !== "boolean") ||
-      !Number.isSafeInteger(input.offset ?? 0) ||
-      (input.offset ?? 0) < 0 ||
-      !Number.isSafeInteger(input.bytes ?? policy.resultBytes) ||
-      (input.bytes ?? policy.resultBytes) < 1
-    )
-      throw new Error("Invalid artifact arguments")
-    const result = readArtifact(input.path)
+    const artifact = readArtifactResult(input, artifactDir, policy.resultBytes)
     const replyArtifact = (payload) =>
       reply(message, { ...payload, resultType: "complete" })
     if (input.full)
       replyArtifact({
-        ...result,
+        ...artifact.result,
         structuredContent: {
           harnessArtifact: true,
           full: true,
           path: input.path,
-          text: result.content.map((block) => block.text).join("")
+          text: artifact.text
         }
       })
-    else {
-      const data = Buffer.from(
-        result.content.map((block) => block.text).join("")
-      )
-      const offset = input.offset ?? 0
-      if (offset > data.length)
-        throw new Error("offset must be within the artifact")
-      let start = offset
-      while (start < data.length && (data[start] & 0xc0) === 0x80) start++
-      const text = utf8Prefix(
-        data.subarray(start).toString("utf8"),
-        input.bytes ?? policy.resultBytes
-      )
-      if (!text && start < data.length)
-        throw new Error("bytes must fit at least one UTF-8 character")
+    else
       replyArtifact({
-        content: [{ type: "text", text }],
-        structuredContent: {
-          text,
-          offset: start,
-          nextOffset: start + Buffer.byteLength(text),
-          totalBytes: data.length
-        }
+        content: [{ type: "text", text: artifact.text }],
+        structuredContent: artifact
       })
-    }
   } catch (error) {
     send({
       jsonrpc: "2.0",

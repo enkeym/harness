@@ -192,7 +192,7 @@ export function plainTextResult(result, { anyText = false } = {}) {
     });
 }
 
-const artifactMarker = /\r?\n\[full_result=([^;\s\]]+); bytes=(\d+); read with [^\n]*harness_read_result\([^\n]+\]\s*$/;
+export const artifactMarker = /\r?\n\[full_result=([^;\r\n]+); bytes=(\d+); read with [^\r\n]*?harness_read_(?:result|artifact)\([^\r\n]+\]\s*$/;
 
 function reusableArtifact(result, dir) {
   const root = path.resolve(dir);
@@ -252,8 +252,9 @@ export function boundTextResult(result, budget, dir, policy = mcpPolicy, options
   const reused = reusableArtifact(result, dir);
   const file = reused ? reused.file : writeArtifact(result, dir, policy);
   const fullBytes = reused ? reused.bytes : bytes;
-  const fullHint = options?.suggestFullRead === false ? '' : ' or full=true';
-  const marker = `\n[full_result=${file}; bytes=${fullBytes}; read with the harness read-result tool <server>_harness_read_result(path, offset, bytes)${fullHint}]`;
+  const fullHint = options?.suggestFullRead === false || fullBytes > (options?.fullReadMaxBytes ?? Infinity) ? '' : ' or full=true';
+  const reader = options?.artifactReader ?? 'the harness read-result tool <server>_harness_read_result';
+  const marker = `\n[full_result=${file}; bytes=${fullBytes}; read with ${reader}(path, offset, bytes)${fullHint}]`;
   const content = [];
   let remaining = Math.max(0, budget - Buffer.byteLength(marker));
   for (const block of result.content) {

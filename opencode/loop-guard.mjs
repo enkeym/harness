@@ -5,7 +5,7 @@ import { createInterface } from "node:readline"
 import { contextPolicy } from "../ai-hooks/bin/context-policy.mjs"
 import { isFileEdit } from "./brief-edits.mjs"
 import { deduplicateContext } from "./context-cache.mjs"
-import { boundToolResult } from "./output-bounds.mjs"
+import { boundToolResult, registerArtifactReader } from "./output-bounds.mjs"
 import { sanitizeMessageTexts } from "./dsml.mjs"
 import { inside } from "./local-state.mjs"
 import { isUnchangedRead, nativeReadContinuation, readTexts, repeatNoticePrefix, tokenSaveReadRange } from "./read-results.mjs"
@@ -202,7 +202,7 @@ async function researchActionPrompt(event, messages, retainedCalls, directory) {
       const next = extensions.length ? extensions.at(-1).range.end + 1 : range.next
       if (next) instruction += ` If you need its tail, continue at line ${next}.`
       if (range.hasArtifact)
-        instruction += " The tool result also explains how to continue with harness_read_result if available."
+        instruction += " The full_result marker names the reader for the saved result."
     }
   }
   event.system.push({
@@ -216,6 +216,7 @@ export async function registerLoopGuard(
   contextCache,
   { outputDir = undefined } = {}
 ) {
+  await registerArtifactReader(context, outputDir)
   const sessions = new Map()
   let currentSession = null
   const state = (sessionID) => {

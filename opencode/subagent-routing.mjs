@@ -1,5 +1,6 @@
 import path from "node:path"
 import { resolveEnv } from "../bin/env.mjs"
+import { artifactReaderName } from "../ai-hooks/bin/context-artifact.mjs"
 import {
   canonicalProfile,
   profileAliases,
@@ -65,6 +66,7 @@ const researchReadActions = [
   "webfetch",
   "websearch",
   "skill",
+  artifactReaderName,
   "list_mcp_resources",
   "read_mcp_resource",
   "opencode_list_mcp_resources",

@@ -1,7 +1,7 @@
 # Impact map — what the graph cannot see
 
 Read by `review-standards` and `test-coverage` before the impact pass, and by
-`task-brief` when the task touches a listed domain. The graph
+`task-brief` if already applicable and the task touches a listed domain. The graph
 (`tokensave_impact`, `callers`, `callees`) answers
 "who calls this". This file answers the rest: links that exist at runtime but
 not in any call edge, and that a change silently breaks.

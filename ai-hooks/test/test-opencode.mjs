@@ -13,6 +13,7 @@ import { createServer } from "node:http"
 import { setTimeout } from "node:timers/promises"
 import { loadConfig, readConfig, writeConfig } from "../../opencode/config.mjs"
 import { contextPolicy } from "../bin/context-policy.mjs"
+import { contextOutputDir } from "../bin/context-state.mjs"
 import {
   configureModelRouting,
   migrateBundledModels
@@ -29,6 +30,7 @@ import { createPlan, recordSteering } from "../../opencode/plan-store.mjs"
 import { registerContextCache } from "../../opencode/evidence-cache.mjs"
 import { taskCheckpoint } from "../../opencode/task-checkpoint.mjs"
 import { cachePolicy } from "../../opencode/cache-policy.mjs"
+import { boundToolResult } from "../../opencode/output-bounds.mjs"
 
 function sandbox(t, beforeCleanup = async () => {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "harness-opencode-"))
@@ -3104,6 +3106,74 @@ test("installed OpenCode verified empty terminal is handled once", async (t) => 
   assert.equal(attempts.filter(({ task }) => task === "PERSISTENT").length, 2)
 })
 
+test("installed OpenCode recovers each independent late subagent result once", async (t) => {
+  const attempts = []
+  const notice = "Harness empty response guard:"
+  const initial = "The initial work is complete."
+  const { api, session, wait } = await installedOpenCodeFixture(t, {
+    compaction: { auto: false },
+    answer(input) {
+      const projection = JSON.stringify(input.input)
+      const result = [...projection.matchAll(/LATE_SUBAGENT_(\d+)/g)].at(-1)?.[1]
+      if (!result) return initial
+      attempts.push(result)
+      return projection.lastIndexOf(notice) > projection.lastIndexOf(`LATE_SUBAGENT_${result}`)
+        ? `Applied result ${result}.`
+        : " "
+    }
+  })
+  const id = await session("Late subagent results")
+  const history = async () => (await api(`/session/${id}/message?order=asc&limit=100`)).data
+  await api(`/session/${id}/prompt`, { text: "Finish the initial work." })
+  await api(`/experimental/session/${id}/wait`, {})
+
+  for (const result of [1, 2]) {
+    await api(`/session/${id}/synthetic`, {
+      text: `LATE_SUBAGENT_${result}`,
+      metadata: { source: "subagent" }
+    })
+    await wait(async () => (await history()).some(({ type, content }) =>
+      type === "assistant" && content.some((part) => part.text === `Applied result ${result}.`)
+    ))
+    await api(`/experimental/session/${id}/wait`, {})
+  }
+
+  assert.deepEqual(attempts, ["1", "1", "2", "2"])
+  const replies = (await history()).flatMap(({ type, content }) =>
+    type === "assistant" ? content.filter(({ type, text }) => type === "text" && text.trim()).map(({ text }) => text) : []
+  )
+  assert.deepEqual(replies, [initial, "Applied result 1.", "Applied result 2."])
+})
+
+test("installed OpenCode reads a webfetch preview artifact without MCP or an index", async (t) => {
+  const text = "aя🌿".repeat(1500)
+  let preview
+  let readback
+  const { directory, api, session } = await installedOpenCodeFixture(t, {
+    compaction: { auto: false },
+    answer({ input }) {
+      const output = input.findLast(({ type }) => type === "function_call_output")
+      if (output) {
+        readback = output.output
+        return "Artifact read."
+      }
+      const file = /full_result=([^;]+);/.exec(preview)[1]
+      return { name: "harness_read_artifact", args: { path: file, full: true } }
+    }
+  })
+  for (const index of [".tokensave", ".ragsave"]) assert.equal(fs.existsSync(path.join(directory, index)), false)
+  const event = { tool: "webfetch", status: "completed", result: { content: [{ type: "text", text }] } }
+  boundToolResult(event, { dir: contextOutputDir(path.join(directory, "state")) })
+  preview = event.result.content.at(-1).text
+  assert.match(preview, /harness_read_artifact/)
+  const id = await session("Read a webfetch artifact", undefined, { agent: "explore" })
+
+  await api(`/session/${id}/prompt`, { text: preview })
+  await api(`/experimental/session/${id}/wait`, {})
+
+  assert.ok(JSON.stringify(readback)?.includes(text), `artifact read was incomplete: ${JSON.stringify(readback)?.slice(-300)}`)
+})
+
 test("installed OpenCode necessary research remains unrestricted", async (t) => {
   const files = Array.from({ length: 61 }, (_, index) => `finding-${index}.txt`)
   const roles = ["ask", "build", "explore"]
@@ -3315,7 +3385,7 @@ test("installed OpenCode research reuses verified results without compaction", a
     .filter((part) => part.type === "tool" && part.name === "read")
   assert.equal(reads.length, 9)
   const preview = reads[7].state.content.map((part) => part.text).join("")
-  assert.match(preview, /full_result=/)
+  assert.match(preview, /full_result=.*harness_read_artifact/)
   const visible = [...preview.matchAll(/^(\d+): Entry \d+ x{100}$/gm)]
   assert.ok(visible.length > 1)
   const last = Number(visible.at(-1)[1])
@@ -3328,7 +3398,7 @@ test("installed OpenCode research reuses verified results without compaction", a
     .find((item) => item.role === "developer" && item.content.includes("Harness research:"))
     ?.content
   assert.match(hint ?? "", new RegExp(`lines 1–${last}\\b`))
-  assert.match(hint, /harness_read_result/)
+  assert.match(hint, /full_result/)
   assert.match(hint, new RegExp(`tool call ${outputs[6].call_id} also shows lines 48–56`))
   assert.equal(reads[8].state.input.offset, 57)
   assert.equal(data.some((message) => message.type === "compaction"), false)
@@ -4008,6 +4078,7 @@ test("keeps delegated Ask work read only", () => {
       "glob",
       "grep",
       "tokensave_tokensave_search",
+      "harness_read_artifact",
       "context_cache_restore"
     ])
       assert.equal(permissionEffect(agent, action), "allow", `${id} ${action}`)
