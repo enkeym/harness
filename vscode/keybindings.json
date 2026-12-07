@@ -1038,13 +1038,6 @@
     }
   },
   {
-    "key": "ctrl+shift+k",
-    "command": "workbench.action.terminal.newWithProfile",
-    "args": {
-      "profileName": "OpenCode"
-    }
-  },
-  {
     "key": "ctrl+k ctrl+l",
     "command": "-editor.toggleFold",
     "when": "editorTextFocus && foldingEnabled"
