@@ -13,6 +13,7 @@ import {
   requestedEffortFor,
   researchProfiles,
   researchSessionPermissions,
+  routeSubagentLaunch,
   subagentProfiles,
   workerProfiles
 } from "../../opencode/subagent-routing.mjs"
@@ -249,12 +250,13 @@ test("falls back to supported subagent efforts", () => {
     models: []
   })
   assert.equal(missing.explore.model, undefined)
-  assert.match(missing["explore-max"].description, /session model/)
+  assert.match(missing["explore-max"].description, /parent model family with the profile's effort where supported/)
 })
 
-test("inherits the session model when unset and keeps explicit agent models", () => {
+test("defers unset profile models until launch and keeps explicit agent models", () => {
   const unset = agents()
   unset.general.model = { providerID: "user", id: "configured" }
+  unset["general-high"].model = { ...unset.general.model, variant: "low" }
   configureSubagentAgents(editor(unset), {
     reference: undefined,
     models: [
@@ -269,6 +271,24 @@ test("inherits the session model when unset and keeps explicit agent models", ()
   assert.equal(unset["harness-explore-max"].model, undefined)
   assert.equal(effect(unset["explore-max"].permissions, "edit"), "deny")
   assert.deepEqual(unset.general.model, { providerID: "user", id: "configured" })
+  assert.match(unset["general-high"].description, /configured model \(#low\)/)
+})
+
+test("routes a legacy profile at launch and leaves native resolution available when lookup fails", async () => {
+  const context = {
+    agent: { get: async () => ({ data: { id: "harness-explore-max" } }) },
+    session: { get: async () => ({ model: { providerID: "custom", id: "default" } }) }
+  }
+  const input = { agent: "harness-explore-max" }
+  const launch = { sessionID: "parent", input }
+
+  await routeSubagentLaunch(context, launch, async () => {
+    throw new Error("model catalog unavailable")
+  })
+  assert.equal(launch.input, input)
+
+  await routeSubagentLaunch(context, launch, async () => [model(["high", "low"])])
+  assert.deepEqual(launch.input, { ...input, model: "custom/default#high" })
 })
 
 test("routes a suffixed reference only when the model is an enabled chat model", () => {

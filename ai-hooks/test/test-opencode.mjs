@@ -1050,7 +1050,18 @@ export default { id: "harness", setup: async context => {
           value.tools?.length && value.prompt_cache_key === session.data.id
       )
     const system = primary.map(instructionText).join("\n")
+    if (agent === "build" || agent === "ask") {
+      const { description } = primary[0].tools.find(({ name }) => name === "subagent")
+      assert.match(description, /Default low-effort read-only research/)
+      assert.match(description, /High-effort read-only research/)
+      if (agent === "build") assert.match(description, /Default low-effort worker/)
+      else assert.doesNotMatch(description, /Default low-effort worker|High-effort worker|Maximum-effort worker/)
+      assert.doesNotMatch(description, /harness-(?:explore|general)-/)
+    }
     if (agent === "build") {
+      assert.match(system, /Choose the child profile by its task, independently of the parent model and effort/)
+      assert.match(system, /Start with `low` for bounded, checkable work, such as finding a definition or direct caller/)
+      assert.match(system, /Use `high` when tracing several paths, testing competing explanations, or checking interacting components could change a decision or result/)
       const request = primary[0]
       const names = ["read", "grep", "glob", "shell", "skill", "execute"]
       const descriptions = new Map(
@@ -2766,7 +2777,7 @@ test("auto compaction uses the live session directory and preserves long steerin
 
 async function installedOpenCodeFixture(
   t,
-  { respond, answer, summarize, pluginSource, compaction, mcp } = {}
+  { respond, answer, summarize, pluginSource, compaction, mcp, agents, models, defaultSubagentModel } = {}
 ) {
   let child
   let server
@@ -2934,6 +2945,7 @@ export default { id: "harness", setup: async context => harness.setup(context) }
     JSON.stringify({
       model: "fixture/model",
       mcp: mcp && { servers: mcp },
+      agents,
       compaction: compaction ?? {
         auto: true,
         buffer:
@@ -2952,7 +2964,8 @@ export default { id: "harness", setup: async context => harness.setup(context) }
               modelID: "model",
               settings: { api: "chat" },
               limit: { context: 1000000, output: 1000 }
-            }
+            },
+            ...models
           }
         }
       }
@@ -2971,6 +2984,7 @@ export default { id: "harness", setup: async context => harness.setup(context) }
       cwd: directory,
       env: {
         ...env,
+        ...(defaultSubagentModel && { OPENCODE_DEFAULT_MODEL: defaultSubagentModel }),
         OPENCODE_CONFIG_DIR: config,
         XDG_CONFIG_HOME: path.join(directory, "xdg"),
         XDG_DATA_HOME: path.join(directory, "data"),
@@ -3026,6 +3040,106 @@ export default { id: "harness", setup: async context => harness.setup(context) }
     ).data.id
   return { directory, api, session, wait, requests }
 }
+
+test("installed OpenCode routes fresh subagent effort without changing the parent", async (t) => {
+  const fixtureModel = (id, efforts) => ({
+    modelID: id,
+    settings: { api: "chat" },
+    limit: { context: 1000000, output: 1000 },
+    variants: efforts.map((id) => ({ id, body: { reasoning: { effort: id } } }))
+  })
+  let pending
+  const { api, session, requests } = await installedOpenCodeFixture(t, {
+    compaction: { auto: false },
+    agents: {
+      "general-high": { model: "fixture/model#low" },
+      "harness-general-max": { model: "fixture/high-only#high" }
+    },
+    models: {
+      model: fixtureModel("model", ["low", "high"]),
+      "high-only": fixtureModel("high-only", ["high"])
+    },
+    defaultSubagentModel: "fixture/not-registered",
+    answer(input) {
+      if (!pending || !input.tools?.some(({ name }) => name === "subagent"))
+        return "Fixture step complete."
+      const args = pending
+      pending = undefined
+      return { name: "subagent", args }
+    }
+  })
+  const parent = (variant, id = "model") =>
+    session(`Parent ${id} ${variant}`, undefined, { model: { providerID: "fixture", id, variant } })
+  const high = await parent("high")
+  const low = await parent("low")
+  const highOnly = await parent("high", "high-only")
+  let exploreSession
+  const cases = [
+    { title: "explore under high", parentID: high, parentEffort: "high", agent: "explore", effort: "low" },
+    { title: "explore-high under low", parentID: low, parentEffort: "low", agent: "explore-high", effort: "high" },
+    { title: "research alias under low", parentID: low, parentEffort: "low", agent: "harness-explore-high", effort: "high" },
+    { title: "explore-max without max", parentID: low, parentEffort: "low", agent: "explore-max", effort: "high" },
+    { title: "explore without low", parentID: highOnly, parentEffort: "high", agent: "explore", effort: "default", modelID: "high-only" },
+    { title: "explicit tool model", parentID: low, parentEffort: "low", agent: "explore", effort: "high", model: "fixture/model#high" },
+    { title: "explicit tool model without a variant", parentID: low, parentEffort: "low", agent: "explore-high", effort: "default", model: "fixture/model" },
+    { title: "configured profile model", parentID: high, parentEffort: "high", agent: "general-high", effort: "low" },
+    { title: "alias of a configured profile", parentID: high, parentEffort: "high", agent: "harness-general-high", effort: "low" },
+    { title: "alias with its own configured model", parentID: low, parentEffort: "low", agent: "harness-general-max", effort: "high", modelID: "high-only" },
+    { title: "continued explore", parentID: high, parentEffort: "high", agent: "explore", effort: "low", resume: true }
+  ]
+  for (const { title, parentID, parentEffort, agent, effort, modelID = "model", model, resume } of cases) {
+    await t.test(title, async () => {
+      if (resume) await api(`/session/${parentID}/model`, {
+        model: { providerID: "fixture", id: "high-only", variant: parentEffort }
+      })
+      const { data: { model: parentModel } } = await api(`/session/${parentID}`)
+      const children = `/session?parentID=${parentID}`
+      const { data: before } = await api(children)
+      const childPrompt = `Child task: ${title}.`
+      const start = requests.length
+      pending = {
+        agent, description: title, prompt: childPrompt,
+        ...(model && { model }),
+        ...(resume && { sessionID: exploreSession })
+      }
+
+      await api(`/session/${parentID}/prompt`, { text: `Run ${title}.` })
+      await api(`/experimental/session/${parentID}/wait`, {})
+
+      const { data: after } = await api(children)
+      const child = resume
+        ? after.find(({ id }) => id === exploreSession)
+        : after.find(({ id }) => !before.some((session) => session.id === id))
+      assert.equal(after.length, before.length + (resume ? 0 : 1))
+      assert.ok(child, `Missing child session for ${title}`)
+      if (title === cases[0].title) exploreSession = child.id
+      const { data: messages } = await api(`/session/${child.id}/message?order=asc&limit=100`)
+      const turns = messages.filter(({ type }) => type === "assistant")
+      const wire = requests.slice(start)
+      const childWire = wire.filter(({ input }) =>
+        input.input.some((item) => item.role === "user" && JSON.stringify(item).includes(childPrompt))
+      )
+      assert.equal(childWire.length, 1)
+      assert.equal(wire[0].model, parentModel.id)
+      assert.equal(wire[0].input.reasoning?.effort, parentEffort)
+      const { data: parentState } = await api(`/session/${parentID}`)
+      assert.deepEqual(parentState.model, parentModel)
+      assert.deepEqual(
+        {
+          session: child.model,
+          assistant: turns.at(-1)?.model,
+          wire: { id: childWire[0].model, effort: childWire[0].input.reasoning?.effort }
+        },
+        {
+          session: { providerID: "fixture", id: modelID, variant: effort },
+          assistant: { providerID: "fixture", id: modelID, variant: effort },
+          wire: { id: modelID, effort: effort === "default" ? undefined : effort }
+        }
+      )
+      assert.equal(turns.length, resume ? 2 : 1)
+    })
+  }
+})
 
 test("installed OpenCode simple turns carry no research overhead", async (t) => {
   const { directory, api, session, requests } = await installedOpenCodeFixture(t, {

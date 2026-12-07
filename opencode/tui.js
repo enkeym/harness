@@ -115,11 +115,14 @@ const activeSubagents = (context, sessionID) =>
     )
     .sort((a, b) => (a.time?.created ?? 0) - (b.time?.created ?? 0))
 
+const subagentVariant = (model) =>
+  model?.variant && model.variant !== "default" ? model.variant : undefined
+
 export const subagentModelLabel = (session) => {
   const model = session.model ?? {}
   const providerID = model.providerID ?? session.providerID
   const id = model.id ?? model.modelID ?? session.modelID
-  const variant = model.variant
+  const variant = subagentVariant(model)
   const requested = requestedEffortFor(session.agent)
   const base = providerID && id
     ? `${providerID}/${id}${variant ? `#${variant}` : " · вариант по умолчанию"}`
@@ -147,7 +150,7 @@ export const subagentMetadata = (context, sessionID) => {
   return {
     model: modelName,
     provider: providerName,
-    variant: model?.variant && model.variant !== "default" ? model.variant : undefined
+    variant: subagentVariant(model)
   }
 }
 

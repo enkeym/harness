@@ -45,6 +45,7 @@ import {
   canonicalProfile,
   configureSubagentAgents,
   researchProfiles,
+  routeSubagentLaunch,
   subagentModelReference
 } from "./subagent-routing.mjs"
 import { billingPolicy, isPeakAt } from "./cost-policy.mjs"
@@ -147,13 +148,13 @@ export default {
         })
       }
     })
+    const listModels = async () => {
+      const listed = await context.model.list()
+      return Array.isArray(listed) ? listed : (listed?.data ?? [])
+    }
     let refreshSubagentModels
     if (context.agent?.transform && context.model?.list) {
       const envOptions = { harnessRoot: fileURLToPath(new URL("..", import.meta.url)) }
-      const listModels = async () => {
-        const listed = await context.model.list()
-        return Array.isArray(listed) ? listed : (listed?.data ?? [])
-      }
       let reference
       try {
         reference = subagentModelReference(envOptions)
@@ -304,6 +305,10 @@ export default {
     const handoff = await registerHandoff(context)
     const brief = await registerBrief(context, handoff)
     await context.tool.hook("execute.before", async (event) => {
+      if (event.tool === "subagent" && context.agent?.get && context.model?.list) {
+        await routeSubagentLaunch(context, event, listModels)
+        return
+      }
       if (event.tool !== "execute" || !isFileEdit(event.tool, event.input)) return
       const session = await context.session.get({ sessionID: event.sessionID })
       if (session?.agent === "ask") throw new Error("Ask mode does not allow file edits.")

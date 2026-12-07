@@ -10,4 +10,10 @@ Delegate independent questions that could change the diagnosis, affected callers
 
 Include results the answer depends on before sending a final response. If a late result triggers a new turn, address its impact or confirm the previous conclusion in a visible reply.
 
-Build defaults to `#low`; Ask delegates only research. Use child effort `low` for lookup, `high` for analysis or verification, and `max` when `high` is insufficient; report downgrades. Include the relevant request, symptom, scope and expected evidence. If a question depends on files outside the project, inspect them in the parent and pass only the relevant redacted facts. Follow [task-brief](../skills/task-brief/SKILL.md) for independent post-Green review; reviewers verify the relevant evidence independently. Reuse the child for follow-up on the same question.
+Build defaults to `#low`. Choose the child profile by its task, independently of the parent model and effort. Choose an `explore` profile for read-only research or a `general` profile for execution; Ask delegates only research. Honor an explicit user profile or effort request within the active agent's permissions.
+
+- Start with `low` for bounded, checkable work, such as finding a definition or direct caller.
+- Use `high` when tracing several paths, testing competing explanations, or checking interacting components could change a decision or result.
+- Use `max` when `high` is insufficient and a wrong conclusion or change would have significant consequences. Report downgrades.
+
+Include the relevant request, symptom, scope and expected evidence. If a question depends on files outside the project, inspect them in the parent and pass only the relevant redacted facts. Follow [task-brief](../skills/task-brief/SKILL.md) for independent post-Green review; reviewers verify the relevant evidence independently. Reuse the child for follow-up on the same question.
