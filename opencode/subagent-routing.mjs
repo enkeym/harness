@@ -25,31 +25,32 @@ const profileDefaults = {
   explore: {
     name: "Explore",
     description:
-      "Research subagent: searches and reads code or sources without editing."
+      "Default low-effort read-only research for a bounded question, such as locating a definition, direct caller, or source."
   },
   general: {
     name: "General",
-    description: "Worker subagent: researches and executes multi-step work."
+    description:
+      "Default low-effort worker for a bounded change or check with a clear outcome."
   },
   "explore-high": {
     name: "Explore High",
     description:
-      "High-effort research subagent: path, symbol and documentation lookup."
+      "High-effort read-only research when tracing several paths or testing competing explanations could change a decision."
   },
   "explore-max": {
     name: "Explore Max",
     description:
-      "Maximum-effort research subagent for ambiguous or consequential investigation."
+      "Maximum-effort read-only research when high effort is insufficient to resolve consequential uncertainty."
   },
   "general-high": {
     name: "General High",
     description:
-      "High-effort worker subagent: nontrivial implementation and multi-component checks."
+      "High-effort worker when implementation or verification spans interactions that could change the result."
   },
   "general-max": {
     name: "General Max",
     description:
-      "Maximum-effort worker subagent for the hardest implementation or verification."
+      "Maximum-effort worker when high effort is insufficient and a wrong implementation or verification result would have significant consequences."
   }
 }
 
@@ -191,6 +192,43 @@ export function resolveSubagentModel({ reference, models = [], effort }) {
   }
 }
 
+export async function routeSubagentLaunch(context, event, listModels) {
+  const { agent, sessionID, model } = event.input ?? {}
+  const effort = requestedEffortFor(agent)
+  if (!effort || sessionID || model) return
+
+  try {
+    const getAgent = async (agentID) => {
+      const entry = await context.agent.get({ agentID })
+      return entry?.data ?? entry
+    }
+    const profile = await getAgent(agent)
+    if (!profile || profile.model) return
+
+    const canonical = canonicalProfile(agent)
+    let selected = canonical === agent ? undefined : (await getAgent(canonical))?.model
+    if (!selected) {
+      const parent = await context.session.get({ sessionID: event.sessionID })
+      const { providerID, id } = parent?.model ?? {}
+      if (!providerID || !id) return
+      selected = resolveSubagentModel({
+        reference: `${providerID}/${id}`,
+        models: await listModels(),
+        effort
+      })?.model
+    }
+    if (!selected) return
+    const { providerID, id, variant } = selected
+    const reference = `${providerID}/${id}`
+    event.input = {
+      ...event.input,
+      model: variant && variant !== "default" ? `${reference}#${variant}` : reference
+    }
+  } catch {
+    return
+  }
+}
+
 function effortNote(description, resolved) {
   const actual = resolved.variant ?? "default model settings"
   const note = resolved.downgraded
@@ -229,11 +267,16 @@ export function configureSubagentAgents(editor, { reference, models = [] }) {
     editor.update(id, (draft) => {
       draft.name ||= defaults.name
       draft.mode = "subagent"
-      const description = draft.description || defaults.description
-      if (resolved) draft.model = resolved.model
-      draft.description = resolved
-        ? effortNote(description, resolved)
-        : draft.model ? description : `${description} Uses the session model.`
+      if (resolved) {
+        draft.model = resolved.model
+        draft.description = effortNote(defaults.description, resolved)
+      } else if (draft.model) {
+        const variant = draft.model.variant
+        const configured = variant ? `configured model (#${variant})` : "configured model"
+        draft.description = `${defaults.description} Uses its ${configured}.`
+      } else {
+        draft.description = `${defaults.description} Uses the parent model family with the profile's effort where supported.`
+      }
       if (hidden) draft.hidden = true
       if (researchProfiles.includes(canonical))
         draft.permissions = [

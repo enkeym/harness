@@ -209,7 +209,7 @@ test("the subagent dialog shows each confirmed model and requested effort", asyn
       id: "ses_three",
       parentID: "ses_test",
       agent: "general",
-      model: { providerID: "provider", id: "child" },
+      model: { providerID: "provider", id: "child", variant: "default" },
       time: { created: 3 }
     },
     {
