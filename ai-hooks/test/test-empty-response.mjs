@@ -94,6 +94,60 @@ test("the same empty reply is not retried twice", async () => {
   assert.equal(f.notices.length, 1)
 })
 
+for (const answersOnRetry of [true, false]) {
+  test(`a late subagent result gets one continuation when the retry ${answersOnRetry ? "answers" : "is empty"}`, async () => {
+    const session = { id: "ses_1" }
+    const initial = [user("u1", "x"), say("a1", "Готово."), idle]
+    const lateResult = { type: "synthetic", text: "Child reported", metadata: { source: "subagent" } }
+    const stopped = [...initial, lateResult, reasoning("a2"), idle]
+    const f = fixture(stopped)
+    const failures = []
+    const guard = await registerEmptyResponseGuard(f.context, (...notice) => failures.push(notice))
+
+    assert.equal(await guard.check(session.id, session), "a2")
+    assert.equal(await guard.check(session.id, session), null)
+    assert.equal(f.notices.length, 1)
+    assert.equal(f.notices[0].text, NOTICE)
+    assert.notEqual(f.notices[0].resume, false)
+
+    const retry = answersOnRetry ? say("a3", "Учёл результат проверки.") : reasoning("a3")
+    f.set([...stopped, { type: "synthetic", ...f.notices[0] }, retry, idle])
+    assert.equal(await guard.check(session.id, session), null)
+    assert.equal(await guard.check(session.id, session), null)
+    assert.equal(f.notices.length, answersOnRetry ? 1 : 2)
+    assert.equal(failures.length, answersOnRetry ? 0 : 1)
+    if (!answersOnRetry) assert.equal(f.notices[1].resume, false)
+  })
+}
+
+test("a synthetic result without late subagent provenance does not resume", async () => {
+  const session = { id: "ses_1" }
+  const f = fixture([])
+  const guard = await registerEmptyResponseGuard(f.context)
+  const answer = [user("u1", "x"), say("a1", "Готово.")]
+  const child = { type: "synthetic", text: "Child reported", metadata: { source: "subagent" } }
+  f.set([...answer, child, reasoning("a2"), idle])
+  assert.equal(await guard.check(session.id, session), null)
+  assert.equal(f.notices[0]?.resume, false)
+
+  f.set([...answer, idle, { ...child, metadata: { source: "other" } }, reasoning("a3"), idle])
+  assert.equal(await guard.check(session.id, session), null)
+  assert.equal(f.notices[1]?.resume, false)
+})
+
+for (const state of ["pending", "submitted"]) {
+  test(`a ${state} brief transition suppresses recovery of a late result`, async () => {
+    const session = { id: "ses_1" }
+    const child = { type: "synthetic", text: "Child reported", metadata: { source: "subagent" } }
+    const f = fixture([user("u1", "x"), say("a1", "Готово."), idle, child, reasoning("a2"), idle])
+    f.context.storage = { get: async (key) => key === "brief:ses_1" ? { [state]: true } : undefined }
+    const guard = await registerEmptyResponseGuard(f.context)
+
+    assert.equal(await guard.check(session.id, session), null)
+    assert.equal(f.notices.length, 0)
+  })
+}
+
 test("after a second empty stop the guard reports failure once and allows a new user task", async () => {
   const initial = [user("u1", "x"), reasoning("a1"), idle]
   const f = fixture(initial)

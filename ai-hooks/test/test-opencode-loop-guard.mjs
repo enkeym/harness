@@ -23,6 +23,7 @@ async function fixture(
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }))
   const sessionHooks = new Map()
   const toolHooks = new Map()
+  const nativeTools = new Map()
   const references = []
   const stored = new Map()
   const context = {
@@ -32,7 +33,10 @@ async function fixture(
       set: async (key, value) => stored.set(key, value)
     },
     session: { hook: async (name, hook) => sessionHooks.set(name, hook) },
-    tool: { hook: async (name, hook) => toolHooks.set(name, hook) }
+    tool: {
+      hook: async (name, hook) => toolHooks.set(name, hook),
+      transform: async (handler) => handler({ add: (tool) => nativeTools.set(tool.name, tool) })
+    }
   }
   const contextCache = {
     reference: async (sessionID) => {
@@ -100,6 +104,7 @@ async function fixture(
     notice,
     sessionHooks,
     toolHooks,
+    nativeTools,
     directory,
     context,
     references
@@ -161,7 +166,7 @@ test("research guidance continues bounded MCP reads from the first unseen line",
   }))
   const cases = [
     ["tokensave_tokensave_read", { type: "content", value: [{ type: "text", text: prefix + marker }] }],
-    ["execute", { type: "text", value: prefix + marker }]
+    ["execute", { type: "text", value: prefix + marker.replace("harness_read_result", "harness_read_artifact") }]
   ]
   for (const [name, result] of cases) {
     const { system } = await f.contextHook({
@@ -189,7 +194,7 @@ test("research guidance does not claim coverage when the first MCP line is parti
       })) }
     ]
   })
-  assert.match(system[0]?.text ?? "", /source\.mjs.*continue at line 3.*harness_read_result/)
+  assert.match(system[0]?.text ?? "", /source\.mjs.*continue at line 3.*full_result/)
   assert.doesNotMatch(system[0].text, /already shows/)
 })
 
@@ -484,7 +489,7 @@ test("large repeated tool results keep a bounded prefix, an artifact and the rep
     output: "Read 4000 lines"
   }
   await f.after("read", { file: "big.mjs" }, withSummary)
-  assert.match(f.notice(withSummary), /full_result=.*harness_read_result/)
+  assert.match(f.notice(withSummary), /full_result=.*harness_read_artifact/)
   assert.equal(withSummary.output, "Read 4000 lines")
 
   const small = { content: [{ type: "text", text: "short" }] }
@@ -497,7 +502,60 @@ test("large repeated tool results keep a bounded prefix, an artifact and the rep
     ]
   }
   await f.after("execute", { code: "return rows" }, json)
-  assert.match(f.notice(json), /full_result=.*harness_read_result/)
+  assert.match(f.notice(json), /full_result=.*harness_read_artifact/)
+})
+
+test("a webfetch artifact can be read through the registered native tool without an index", async (t) => {
+  const outputDir = fs.mkdtempSync(path.join(os.tmpdir(), "harness-output-bounds-"))
+  t.after(() => fs.rmSync(outputDir, { recursive: true, force: true }))
+  const f = await fixture(t, undefined, { outputDir })
+  assert.deepEqual(fs.readdirSync(f.directory), [])
+
+  const text = "aя🌿".repeat(1500)
+  const result = { content: [{ type: "text", text }] }
+  await f.after("webfetch", { url: "https://example.test/" }, result)
+
+  const preview = f.notice(result)
+  const marker = /full_result=([^;]+); bytes=(\d+);/.exec(preview)
+  assert.equal(Number(marker?.[2]), Buffer.byteLength(text))
+  assert.match(preview, /harness_read_artifact/)
+  const tool = f.nativeTools.get("harness_read_artifact")
+  assert.ok(tool, "the tool advertised in the marker must be registered")
+  const read = async (input) => (await tool.execute(input, { sessionID: "session" })).content
+  const file = marker[1]
+  assert.equal(await read({ path: file, full: true }), text)
+  const range = JSON.parse(await read({ path: file, offset: 2, bytes: 4 }))
+  assert.deepEqual(
+    { offset: range.offset, nextOffset: range.nextOffset, text: range.text },
+    { offset: 3, nextOffset: 7, text: "🌿" }
+  )
+
+  const largeText = text.repeat(3)
+  const large = { content: [{ type: "text", text: largeText }] }
+  await f.after("webfetch", { url: "https://example.test/large" }, large)
+  const largePreview = f.notice(large)
+  assert.doesNotMatch(largePreview, /full=true/)
+  const largeFile = /full_result=([^;]+);/.exec(largePreview)[1]
+  await assert.rejects(() => read({ path: largeFile, full: true }), /offset.*bytes/)
+  const capped = JSON.parse(await read({ path: largeFile, bytes: 100_000 }))
+  assert.ok(capped.nextOffset <= contextPolicy.opencode.toolOutputBytes)
+  let rebuilt = ""
+  let offset = 0
+  do {
+    const part = JSON.parse(await read({ path: largeFile, offset, bytes: 4096 }))
+    rebuilt += part.text
+    offset = part.nextOffset
+  } while (offset !== null)
+  assert.equal(rebuilt, largeText)
+
+  const outside = path.join(f.directory, path.basename(file))
+  fs.copyFileSync(file, outside)
+  await assert.rejects(() => read({ path: outside }), /Invalid artifact arguments/)
+  const link = path.join(outputDir, "00000000-0000-0000-0000-000000000000.json")
+  fs.symlinkSync(file, link)
+  await assert.rejects(() => read({ path: link }))
+  fs.chmodSync(file, 0o644)
+  await assert.rejects(() => read({ path: file }), /private regular file/)
 })
 
 test("the installed review skill body fits the normal OpenCode tool budget", async (t) => {
@@ -530,12 +588,12 @@ test("simplification regression: skills fit the existing full-output ceiling", a
 
   const shell = { content: [{ type: "text", text }] }
   await f.after("shell", { command: "cat output.log" }, shell)
-  assert.match(f.notice(shell), /full_result=.*harness_read_result/)
+  assert.match(f.notice(shell), /full_result=.*harness_read_artifact/)
   assert.ok(Buffer.byteLength(shell.content.map((part) => part.text).join("")) <= 6 * 1024)
 
   const oversized = { content: [{ type: "text", text: `${text}!` }] }
   await f.after("skill", { id: "external" }, oversized)
-  assert.match(f.notice(oversized), /full_result=.*harness_read_result/)
+  assert.match(f.notice(oversized), /full_result=.*harness_read_artifact/)
   assert.ok(Buffer.byteLength(oversized.content.map((part) => part.text).join("")) <= 6 * 1024)
 })
 
@@ -563,18 +621,23 @@ test("an explicit full artifact read passes the execute bound up to the hard cei
   )
 
   const huge = "y".repeat(25 * 1024)
+  const original = { content: [{ type: "text", text: huge }] }
+  await f.after("webfetch", { url: "https://example.test/" }, original)
+  const file = original._meta.harnessFullResult
   const over = {
     content: [
       {
         type: "text",
-        text: JSON.stringify({ harnessArtifact: true, full: true, text: huge })
+        text: JSON.stringify({ harnessArtifact: true, full: true, path: file, text: huge })
       }
     ]
   }
   await f.after("execute", { code: "return artifactOver" }, over)
   const kept = over.content.map((part) => part.text).join("")
   assert.ok(Buffer.byteLength(kept) <= 6 * 1024 + 1024)
-  assert.match(kept, /full_result=.*harness_read_result/)
+  assert.match(kept, /full_result=.*harness_read_artifact/)
+  assert.equal(over._meta.harnessFullResult, file)
+  assert.deepEqual(fs.readdirSync(outputDir), [path.basename(file)])
 
   const plain = {
     content: [
@@ -584,7 +647,7 @@ test("an explicit full artifact read passes the execute bound up to the hard cei
   await f.after("execute", { code: "return rows" }, plain)
   const plainKept = plain.content.map((part) => part.text).join("")
   assert.ok(Buffer.byteLength(plainKept) <= 6 * 1024 + 1024)
-  assert.match(plainKept, /full_result=.*harness_read_result/)
+  assert.match(plainKept, /full_result=.*harness_read_artifact/)
 })
 
 test("mixed non-text execute results are never bounded or rewritten", async (t) => {

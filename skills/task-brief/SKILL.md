@@ -1,6 +1,6 @@
 ---
 name: task-brief
-description: "Load before requested planning, substantial analysis, architecture, complex audits, contract or multi-component work, and defects with failed fixes or uncertain cause or impact. Open a managed brief for high-risk implementation such as substantial refactors or migrations, even without an explicit request. Skip routine local work."
+description: "Load for requested planning, substantial analysis, architecture, complex audits, contract changes, and uncertain or failed debugging. Open a managed brief on explicit request or for authorized implementation with established material risk. Skip routine local work."
 ---
 
 # task-brief
@@ -9,7 +9,7 @@ Load before substantive investigation or implementation when the task needs arch
 
 Skip routine local changes with a known solution, factual explanations, mechanical commands and execution of an adequate existing plan. An ordinary review uses the review workflow; add this skill when it needs an investigation plan or architectural decisions. Reassess when new evidence invalidates the plan, requirements change materially, or diagnosis stalls; continue from recorded decisions instead of restarting the brief on every turn.
 
-Open a managed brief on explicit request or before authorized implementation with material risk to existing behavior, including implicit contracts, downstream consumers or dependent steps. Judge a change by the behavior at risk, even within one module and regardless of the user's wording. Investigation and analysis alone stay in the conversation unless the user requests a managed brief. Reuse an adequate existing plan.
+Opening a managed brief is a separate decision from loading this skill. Open one when the user explicitly requests a managed brief or before authorized implementation when you can identify existing behavior at material risk, including implicit contracts, downstream consumers or dependent steps. A one-line change to a shared contract can qualify. Uncertainty alone, file count and diff size do not determine risk. Keep routine fixes and diagnosis in the conversation unless the user requests a managed brief or the investigation establishes material risk for authorized implementation. Reuse an adequate existing plan.
 
 Discover `brief_transition` in the active catalog (via `execute` in Code Mode). For `stage=plan` put the objective, authorization and constraints in `handoff`; set `trackAcceptance=true` if implementation is intended. End the turn after a successful transition. If the tool is unavailable, apply the same inventory and acceptance workflow in the conversation. In planning, investigate and edit only the bound plan. Once implementation is authorized and material choices are resolved, call `stage=implement` with only the plan path in `handoff` and end the turn. During implementation, update the bound plan in place for authorized scope changes.
 

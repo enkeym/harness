@@ -175,7 +175,7 @@ test('a full proxy artifact over the ceiling keeps the original file for ranged 
     assert.equal(event.result._meta.originalTextBytes, 40000);
     const text = event.result.content.map(block => block.text).join('');
     assert.ok(Buffer.byteLength(text) <= 6 * 1024);
-    assert.match(text, /harness_read_result\(path, offset, bytes\)/);
+    assert.match(text, /harness_read_artifact\(path, offset, bytes\)/);
     assert.doesNotMatch(text, /or full=true/);
   }
 

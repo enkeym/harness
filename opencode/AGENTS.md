@@ -8,4 +8,6 @@ Browser work follows `rules/core.md`; load `test-browser` for browser QA. Use `c
 
 Delegate independent questions that could change the diagnosis, affected callers or tests. Give each child a distinct question and pass verified findings as `path:line` references with the fact each establishes. Ask the child to read only what can resolve its question. Run independent investigations in parallel when practical. In the parent, verify disputed or decision-critical anchors before editing. Keep routine local work local.
 
+Include results the answer depends on before sending a final response. If a late result triggers a new turn, address its impact or confirm the previous conclusion in a visible reply.
+
 Build defaults to `#low`; Ask delegates only research. Use child effort `low` for lookup, `high` for analysis or verification, and `max` when `high` is insufficient; report downgrades. Include the relevant request, symptom, scope and expected evidence. If a question depends on files outside the project, inspect them in the parent and pass only the relevant redacted facts. Follow [task-brief](../skills/task-brief/SKILL.md) for independent post-Green review; reviewers verify the relevant evidence independently. Reuse the child for follow-up on the same question.

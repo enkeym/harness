@@ -7,6 +7,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { boundTextResult, contextOutputDir } from '../bin/context-state.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const proxy = path.resolve(here, '../bin/mcp-proxy.mjs');
@@ -76,6 +77,29 @@ test('catalog discovery and ping do not launch the lazy backend; concurrent call
   const results = await Promise.all([c.rpc('tools/call', { name: 'read' }), c.rpc('tools/call', { name: 'read' })]);
   assert.equal(fs.readFileSync(c.starts, 'utf8'), 'start\n');
   for (const response of results) assert.equal(response.result.content[0].text, 'file content once');
+});
+
+test('the MCP artifact reader preserves full content, UTF-8 ranges, and error replies', async (t) => {
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-artifact-'));
+  t.after(() => fs.rmSync(state, { recursive: true, force: true }));
+  const c = client(t, { lazy: true, environment: { XDG_STATE_HOME: state } });
+  const text = 'aя🌿'.repeat(100);
+  const result = { content: [{ type: 'text', text }] };
+  const bounded = boundTextResult(result, 400, contextOutputDir(state));
+  const file = bounded._meta.harnessFullResult;
+  const read = (args) => c.rpc('tools/call', { name: 'harness_read_result', arguments: { path: file, ...args } });
+
+  const full = (await read({ full: true })).result;
+  assert.deepEqual(full.content, result.content);
+  assert.deepEqual(full.structuredContent, { harnessArtifact: true, full: true, path: file, text });
+  const range = (await read({ offset: 2, bytes: 4 })).result;
+  assert.deepEqual(range.content, [{ type: 'text', text: '🌿' }]);
+  assert.deepEqual(range.structuredContent, { offset: 3, nextOffset: 7, totalBytes: 700, text: '🌿' });
+  const end = (await read({ offset: 700 })).result;
+  assert.deepEqual(end.structuredContent, { offset: 700, nextOffset: 700, totalBytes: 700, text: '' });
+  assert.deepEqual((await read({ offset: 701 })).error, { code: -32602, message: 'offset must be within the artifact' });
+  assert.deepEqual((await read({ offset: 2, bytes: 1 })).error, { code: -32602, message: 'bytes must fit at least one UTF-8 character' });
+  assert.equal(fs.existsSync(c.starts), false);
 });
 
 test('a catalog tool call before initialize uses the pinned handshake instead of crashing', async (t) => {

@@ -39,10 +39,17 @@ export async function registerEmptyResponseGuard(context, notify = () => {}) {
     const origin = turn.findLast(({ type }) =>
       type === "user" || type === "synthetic" || type === "compaction"
     )
-    const recovered = turn.some(message =>
+    const isRecovery = (message) =>
       message.type === "synthetic" && message.metadata?.source === recoverySource && message.text === NOTICE
+    const previousIdle = turn.findLastIndex(({ type }, index) =>
+      type === "idle" && index < turn.length - 1
     )
-    const resume = origin.type === "user" && !recovered
+    const attempt = turn.slice(previousIdle + 1)
+    const lateSubagent = origin.type === "synthetic" && origin.metadata?.source === "subagent" &&
+      turn[previousIdle]?.outcome === "succeeded" &&
+      !attempt.some(({ type }) => type === "compaction")
+    const recovered = (lateSubagent ? attempt : turn).some(isRecovery)
+    const resume = !recovered && (origin.type === "user" || lateSubagent)
     const failure = `${noAnswer}${recovered ? " и после повторной попытки" : ""}.`
 
     handled.set(sessionID, empty)

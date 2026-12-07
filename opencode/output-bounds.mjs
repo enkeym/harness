@@ -1,5 +1,26 @@
 import { boundTextResult, contextOutputDir } from "../ai-hooks/bin/context-state.mjs"
 import { contextPolicy } from "../ai-hooks/bin/context-policy.mjs"
+import { artifactInput, artifactReaderName, readArtifactResult } from "../ai-hooks/bin/context-artifact.mjs"
+
+export async function registerArtifactReader(context, dir = contextOutputDir()) {
+  const { toolOutputBytes, artifactFullOutputBytes } = contextPolicy.opencode
+  await context.tool.transform(editor => editor.add({
+    name: artifactReaderName,
+    description: "Read a full_result artifact from a Harness preview. Use full=true for a complete result within the output limit; otherwise read UTF-8 byte ranges and follow nextOffset until it is null.",
+    input: artifactInput,
+    options: { codemode: false },
+    execute: async (input) => {
+      const artifact = readArtifactResult(input, dir, toolOutputBytes, toolOutputBytes)
+      if (input.full) {
+        if (Buffer.byteLength(artifact.text) > artifactFullOutputBytes)
+          throw new Error("Artifact exceeds the full output limit; read ranges with offset and bytes.")
+        return { content: artifact.text }
+      }
+      const nextOffset = artifact.nextOffset === artifact.totalBytes ? null : artifact.nextOffset
+      return { content: JSON.stringify({ ...artifact, nextOffset }) }
+    }
+  }))
+}
 
 const boundedTools = new Set([
   "read",
@@ -76,7 +97,12 @@ export function boundToolResult(
       budget,
       dir,
       undefined,
-      { anyText: true, suggestFullRead: !artifact }
+      {
+        anyText: true,
+        artifactReader: artifactReaderName,
+        suggestFullRead: !artifact,
+        fullReadMaxBytes: contextPolicy.opencode.artifactFullOutputBytes
+      }
     )
   } catch (error) {
     process.stderr.write(`Harness output bounds skipped: ${error.message}\n`)
