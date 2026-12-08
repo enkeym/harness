@@ -4,6 +4,7 @@
   "explorer.confirmDelete": false,
   "js/ts.updateImportsOnFileMove.enabled": "always",
   "explorer.compactFolders": false,
+  "files.autoSave": "afterDelay",
   "editor.formatOnSave": true,
   "editor.tabSize": 2,
   "editor.wordWrap": "on",
