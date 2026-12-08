@@ -140,6 +140,32 @@ export function resolveCard(board, key) {
   return matches[0];
 }
 
+export function readCardContext(config, key) {
+  const identity = verifyIdentity(config);
+  const board = fetchBoard(config);
+  return { identity, board, card: resolveCard(board, key) };
+}
+
+export function confirmCardWrite(read, message) {
+  try {
+    const result = read();
+    if (result) return result;
+  } catch (error) {
+    if (error instanceof GantusError) message += `: ${error.message}`;
+  }
+  const error = new GantusError(`${message}; результат записи неизвестен, не повторяй запрос`, 'protocol');
+  error.ambiguous = true;
+  throw error;
+}
+
+export function confirmNewCardItem(before, fetchItems, matches, message) {
+  const previousIds = new Set(before.map(({ id }) => id));
+  return confirmCardWrite(() => {
+    const added = fetchItems().filter((item) => !previousIds.has(item.id) && matches(item));
+    return added.length === 1 ? added[0] : null;
+  }, message);
+}
+
 export function statusColumn(board, status, label) {
   const matches = board.columns.filter((column) => column.status === status);
   if (matches.length === 0) {

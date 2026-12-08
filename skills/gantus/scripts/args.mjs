@@ -1,4 +1,4 @@
-import { GantusError } from './config.mjs';
+import { GantusError, isId } from './config.mjs';
 
 const COMMAND_FLAGS = new Map([
   ['get', ['key']],
@@ -6,6 +6,17 @@ const COMMAND_FLAGS = new Map([
   ['start', ['key']],
   ['edit', ['key', 'name', 'desc', 'priority']],
   ['comment', ['key', 'body']],
+  ['comments', ['key']],
+  ['activity', ['key']],
+  ['attachments', ['key']],
+  ['attach', ['key', 'file']],
+  ['download-attachment', ['key', 'id', 'out']],
+  ['remove-attachment', ['key', 'id', 'confirm']],
+  ['checklist', ['key']],
+  ['checklist-add', ['key', 'text']],
+  ['checklist-update', ['key', 'id', 'text', 'done']],
+  ['columns', []],
+  ['list-cards', ['column']],
   ['move', ['key', 'column', 'to']],
   ['preflight', ['key']],
   ['review-lookup', ['branch']],
@@ -31,6 +42,20 @@ const COMMAND_FLAGS = new Map([
   ]],
   ['rename-branch', ['key', 'branch']]
 ]);
+
+export function requiredValue(flags, name) {
+  const value = flags[name];
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new GantusError(`не указан --${name}`, 'usage');
+  }
+  return value;
+}
+
+export function idFlag(flags) {
+  const id = requiredValue(flags, 'id');
+  if (!isId(id)) throw new GantusError('некорректный --id', 'usage');
+  return id;
+}
 
 export function parseArgs(argv) {
   const [command, ...rest] = argv;
