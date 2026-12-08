@@ -42,8 +42,8 @@ function taskKey(task, department) {
   return `${department.tag}-${task.taskNumber}`;
 }
 
-export function fetchBoard(config, { withTasks = true } = {}) {
-  const bootstrap = withTasks ? fetchBootstrap(config) : null;
+export function fetchBoard(config) {
+  const bootstrap = fetchBootstrap(config);
   const payload = request(config, {
     method: 'GET',
     path: `/api/kanban/boards/${encodeURIComponent(config.teamId)}`
@@ -80,11 +80,11 @@ export function fetchBoard(config, { withTasks = true } = {}) {
     throw new GantusError('сервер вернул повторяющиеся колонки', 'protocol');
   }
 
-  const department = bootstrap?.departments.find((item) => item?.id === rawBoard.deptId);
+  const department = bootstrap.departments.find((item) => item?.id === rawBoard.deptId);
   const comments = department?.teamComments;
   const commentsEnabled = Object.hasOwn(comments ?? {}, rawBoard.teamName) && comments[rawBoard.teamName] === true;
   const tasks = new Map();
-  for (const task of bootstrap?.tasks ?? []) {
+  for (const task of bootstrap.tasks) {
     if (!task || typeof task !== 'object' || typeof task.id !== 'string') continue;
     if (task.dept !== rawBoard.deptId || task.team !== rawBoard.teamName) continue;
     if (tasks.has(task.id)) throw new GantusError('сервер вернул несколько задач с одним id', 'protocol');
@@ -120,7 +120,6 @@ export function fetchBoard(config, { withTasks = true } = {}) {
   return {
     id: safeId(rawBoard.id, 'доска'),
     deptId: rawBoard.deptId,
-    teamId: rawBoard.teamId,
     teamName: rawBoard.teamName,
     columns,
     cards

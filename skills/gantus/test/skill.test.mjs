@@ -41,15 +41,32 @@ test('commands, variables, disable and removal are documented', () => {
     assert.match(reference, new RegExp(`\\b${command}\\b`));
   }
   for (const name of [
-    'GANTUS_BASE_URL', 'GANTUS_TEAM_ID', 'GANTUS_SESSION_COOKIE',
+    'GANTUS_BASE_URL', 'GANTUS_ALLOW_HTTP_ORIGIN', 'GANTUS_TEAM_ID', 'GANTUS_SESSION_COOKIE',
     'GANTUS_USER_ID', 'GANTUS_GIT_REMOTE', 'GANTUS_REVIEW_COLUMN_ID',
     'GANTUS_REVIEW_FROM_COLUMN_IDS', 'GANTUS_TESTING_COLUMN_ID'
   ]) {
     assert.match(reference, new RegExp(name));
     assert.match(example, new RegExp(`^${name}=`, 'm'));
   }
-  assert.match(skillText, /delete\s+`skills\/gantus\/`/i);
+  assert.match(skillText, /\(reference\/workflow\.md#disable-and-remove\)/);
   assert.match(reference, /Disable and remove/);
+  assert.match(reference, /delete\s+`skills\/gantus\/`/i);
+});
+
+test('direct and branch-only card creation use the same category rules', () => {
+  const skillText = read('SKILL.md');
+  const cards = skillText.slice(skillText.indexOf('## Cards'), skillText.indexOf('## GitLab'));
+  const reference = read('reference/workflow.md');
+  const branchFlow = reference.slice(reference.indexOf('## Independent fixes outside the branch'));
+  const mr = fs.readFileSync(path.join(root, 'skills/git-flow/reference/mr.md'), 'utf8');
+  const branchOnly = mr.slice(mr.indexOf('## Branch-only work'));
+
+  assert.match(cards, /Pass `--category` for every new card/);
+  assert.match(cards, /Obey an explicit type/);
+  assert.match(cards, /use `bug` when [^;]*restores expected behaviour[^;]*;\s+use `task` for new behaviour/);
+  assert.match(cards, /expected behaviour is unclear[^.]*ask before creating/);
+  assert.match(branchFlow, /\(\.\.\/SKILL\.md#cards\)/);
+  assert.match(branchOnly, /\(\.\.\/\.\.\/gantus\/SKILL\.md#cards\)/);
 });
 
 test('configuration adds named assignments without replacing the shared env file', () => {
@@ -134,7 +151,7 @@ test('selected MR pins metadata and a read-only task lookup before fetch, diff o
 test('a single MR procedure keeps classification, read-only intake and checks before push and writes', () => {
   const mr = fs.readFileSync(path.join(root, 'skills/git-flow/reference/mr.md'), 'utf8');
   const procedure = mr.slice(mr.indexOf('## Procedure'), mr.indexOf('## Format'));
-  assertOrder(procedure, [
+  assertOrder(procedure.replace(/\s+/g, ' '), [
     '1. Classify and prohibit',
     '2. Read-only intake before any push or MR write',
     'run `preflight`',

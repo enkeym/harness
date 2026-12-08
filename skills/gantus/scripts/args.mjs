@@ -2,7 +2,7 @@ import { GantusError } from './config.mjs';
 
 const COMMAND_FLAGS = new Map([
   ['get', ['key']],
-  ['create', ['name', 'desc', 'priority', 'start', 'end']],
+  ['create', ['name', 'desc', 'priority', 'start', 'end', 'category']],
   ['start', ['key']],
   ['edit', ['key', 'name', 'desc', 'priority']],
   ['comment', ['key', 'body']],
