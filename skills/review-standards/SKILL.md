@@ -10,11 +10,11 @@ are run, not re-done by hand; a finding is what they cannot see.
 
 ## Procedure
 
-Before a commit, use commit mode in the shared review pass: apply this checklist
-to changed logic and direct consumers, reusing evidence from implementation.
+For the short pass, apply this checklist to changed logic and direct consumers,
+reusing evidence from implementation.
 Use the full procedure for an explicitly requested review. When `task-brief`
 calls for Impact or the read-only counterexample pass, use only that step.
-Expand a commit check only for a concrete risk; style alone does not block it.
+Expand a short check only for a concrete risk; style alone does not block it.
 
 1. Establish scope and evidence through [../shared/review-pass.md](../shared/review-pass.md).
    Reuse a diff or file already held in context; refresh only changed paths.
@@ -111,7 +111,7 @@ applied unasked);
 
 ## Output
 
-Before a commit: the short result required by `review-pass.md` commit mode.
+For a short pass: the result required by `review-pass.md`.
 
 Requested review (someone's diff, branch, MR) — spec first, then quality; readable
 in one pass, quoting only the lines a finding hinges on:

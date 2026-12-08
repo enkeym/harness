@@ -111,6 +111,50 @@ async function fixture(
   }
 }
 
+test("the guard adds a short review reminder once per turn after a successful source edit", async (t) => {
+  const f = await fixture(t)
+  const after = f.toolHooks.get("execute.after")
+  const edit = { tool: "edit", input: { path: "src/source.mjs" }, agent: "build" }
+  const cases = [
+    { ...edit, tool: "read" },
+    { ...edit, status: "error", error: { message: "edit failed" } },
+    { ...edit, result: { isError: true } },
+    { ...edit, input: { path: "docs/checks.md" } },
+    { ...edit, input: { path: ".opencode/plans/workflow.md" } },
+    { ...edit, agent: "ask" },
+    { ...edit, agent: "plan" },
+    { ...edit, agent: "harness-explore-high" },
+    { ...edit, sessionID: undefined }
+  ]
+  const reminder = /review-pass\.md/
+
+  await f.contextHook()
+  for (const event of cases) {
+    const result = { output: "tool result", ...event.result }
+    await after({ sessionID: "session", status: "completed", ...event, result })
+    assert.equal(result.output, "tool result", JSON.stringify(event))
+    assert.doesNotMatch(f.notice(result), reminder)
+  }
+
+  const patch = { patchText: "*** Begin Patch\n*** Update File: docs/checks.md\n*** Add File: src/new.ts\n*** End Patch" }
+  const first = { output: "patched" }
+  await f.after("patch", patch, first)
+  assert.match(first.output, /^patched\n\n.*review-pass\.md/)
+
+  const second = { output: "edited again" }
+  await f.after("edit", edit.input, second)
+  assert.equal(second.output, "edited again")
+
+  const otherSession = { content: [{ type: "text", text: "edited" }] }
+  await f.after("edit", edit.input, otherSession, "other")
+  assert.match(f.notice(otherSession), /^edited\n.*review-pass\.md/)
+
+  f.guard.finishTurn("session")
+  const nextTurn = {}
+  await f.after("write", { path: "src/next.py" }, nextTurn)
+  assert.match(f.notice(nextTurn), reminder)
+})
+
 test("the guard leaves read-digest substitution to the MCP proxy", async (t) => {
   const f = await fixture(t)
   assert.equal(

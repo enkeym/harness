@@ -1,30 +1,54 @@
 # Standards and security checks
 
-Read by `review`, `commit` and `git-flow`. Use commit mode for ordinary commits;
-full review requires an explicit user request. Both use `review-standards` and
-`review-security`. The main session keeps its selected model. Commit mode
-does not launch reviewers; `/review` delegates through
-[its independent pass](../review/reference/pass.md).
+The short pass covers the task delta before staging or reporting changed
+behavior, including ordinary commits and `/commit`. Full `/review` requires an
+explicit request. The main session keeps its selected model in both modes.
 
-## Commit mode
+## Short pass
 
-1. Inspect the intended diff and new source files once; reuse task context,
-   loaded rules, callers and successful checks with unchanged inputs. Generated
-   artifacts use `--stat`; inspect the final staged diff before committing.
-2. Apply standards and security checks to changed logic. Verify correctness,
-   direct consumers of changed contracts, types, established reuse patterns,
-   error handling and secrets; check security categories touched by the diff.
-   Read an additional caller or dependency only to resolve a concrete risk.
-3. Fix confirmed in-scope defects. Failed required checks, actual secrets,
-   vulnerabilities, broken behavior and mandatory project-rule violations block
-   the commit. Taste, cosmetic suggestions and optional refactors do not block it.
-4. Run required project checks and meaningful focused tests; reuse valid passing
-   evidence. Follow the shared verification rules for a full suite.
-   Do not automatically audit coverage, trace every dependency, inspect history,
-   build guarantee tables or repeat a full review. After a fix, check changed
-   hunks and affected behavior, retaining valid evidence for unchanged code.
-5. Report one short line with standards/security results and executed checks.
-   Then commit and push according to `git-flow` and the user's authorization.
+1. Scope the task paths with separate `git diff --cached -- <paths>` and
+   `git diff -- <paths>`, plus `git ls-files --others --exclude-standard -- <paths>`.
+   Read new files in scope; use `--stat` for generated artifacts. Keep HEAD,
+   index and worktree versions distinct: an unstaged edit can hide a staged
+   hunk from `git diff HEAD`. Separate unrelated hunks even within a task
+   file. For an empty or docs-only delta, skip steps 2–3. Scan
+   added text for credentials and honor applicable project checks and the
+   commit step if committing. A confirmed secret blocks commit and publication.
+2. Load `review-standards` and `review-security` once. For changed logic, search
+   for an existing implementation or named domain rule; record what was reused
+   or the contract difference that requires separate logic. Check changed
+   behavior with its direct consumers. Check for secrets and affected security
+   controls: establish the input source, control, operation and observable
+   result on the touched boundary. Follow another caller only for a concrete gap.
+3. If a changed invariant involves access or ownership, sensitive data, a
+   public contract, or shared logic with multiple affected consumers, first
+   reuse any completed or in-progress independent review of the same question
+   and inputs. Otherwise launch one read-only `explore` (low in OpenCode).
+   Give it only the relevant hunks, expected invariant, direct callers and
+   observed checks using the
+   [independent review brief](../review/reference/pass.md#brief). Verify findings
+   in the source; escalate to `explore-high` only for a named unresolved risk.
+   If delegation is unavailable, check the boundary locally and state any gap.
+4. Run applicable project checks and focused tests, overlapping independent
+   checks with the reviewer when possible. Fix confirmed in-scope defects and
+   recheck affected hunks and behavior.
+   Reuse evidence only while the reviewed hunks, file versions, material
+   callers and check inputs still match. A worktree check does not verify a
+   different staged version. Briefly report verified reuse, changed boundaries
+   and checks, marking any unverified result. Failed required checks,
+   vulnerabilities, broken behavior and mandatory project rule violations
+   block the commit; optional refactors do not.
+5. For an ordinary commit, stage only authorized paths or hunks, then read
+   the entire `git diff --cached` in a separate step. Recheck new or different
+   hunks, then commit exactly that index, without paths or options that stage
+   additional content. If unrelated staged work would enter the commit and
+   cannot safely be excluded, stop and preserve the user's index. For an
+   authorized operation that creates or rewrites commits outside that staged
+   snapshot (such as amend, merge, cherry-pick, revert or rebase), review each
+   intended result against its actual parent(s) first. An empty staged diff
+   does not verify it. If a hook changed the resulting commit, recheck the
+   affected hunks before publishing. Follow `git-flow` and the user's
+   authorization for delivery.
 
 ## Full review — only on request
 
