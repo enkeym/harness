@@ -192,6 +192,12 @@ Attachments section; images embedded in comments use a separate web operation.
 
 ## Checklist
 
+For acceptance criteria, use the confirmed card key and read the current
+checklist. Preserve existing items and their completion state. Add each
+missing criterion in order with MCP `checklist_add` or CLI `checklist-add`.
+Verify the items with `checklist` before reporting completion. If only some
+items were added, report which are still missing.
+
 `checklist --key STR-12` returns item IDs, text, completion and position.
 `checklist-add --key STR-12 --text TEXT` adds a new item. Use its confirmed
 ID or an ID from the same card with `checklist-update` to change the text or
