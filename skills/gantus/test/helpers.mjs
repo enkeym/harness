@@ -89,6 +89,12 @@ export function boardFixture(tasks = [task(12), task(123)]) {
   };
 }
 
+export function temporaryDirectory(t) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'gantus-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  return directory;
+}
+
 export async function apiFixture(t, options = {}) {
   const tasks = options.tasks ?? [task(12), task(123)];
   const board = options.board ?? boardFixture(tasks);
@@ -100,6 +106,8 @@ export async function apiFixture(t, options = {}) {
     ...options.bootstrap
   };
   const server = await startServer(async (req, res, body) => {
+    const handler = options.routes?.[`${req.method} ${req.url}`];
+    if (handler) return handler(res, body);
     if (req.method === 'GET') {
       if (req.url === '/api/auth/me') return sendJson(res, 200, options.identity ?? identity);
       if (req.url === boardPath) {

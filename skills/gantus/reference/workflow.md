@@ -10,7 +10,8 @@ assignments below through the environment setup you already use — append them
 to `~/.config/harness/env` or export them in the shell — without replacing that
 shared file or overwriting unrelated variables. `../.env.example` lists the
 names with empty values as a template; it is not sourced. Never commit a real
-cookie. The CLI reads the process environment and never the file itself.
+cookie. The CLI and MCP server read the process environment and never the
+file itself.
 
 | Variable | Meaning |
 |---|---|
@@ -24,16 +25,40 @@ cookie. The CLI reads the process environment and never the file itself.
 | `GANTUS_REVIEW_FROM_COLUMN_IDS` | Comma-separated unique ids of the source columns from which `sync` may move a card. Required when the review column is set. A later column is not rolled back. |
 | `GANTUS_TESTING_COLUMN_ID` | Optional exact id of the one testing column for `review-merge` and its `move-to-testing` recovery; absent falls back to the single board column whose observed status is `testing`. The source is always the review column, so no separate source list exists. `post-merge` only reads the board and reports the actual card column. |
 
-Validation happens before any request. Missing or invalid values exit 2 and
-send nothing. HTTP redirects are not followed, proxies are disabled, and the
-cookie travels only in the request header. The HTTP opt-in permits that exact
-origin but never encrypts traffic, so trust the whole network path.
+Validation happens before any request. Missing or invalid values return a
+configuration error (CLI exit 2). HTTP redirects are not followed, proxies
+are disabled, and the cookie travels only in the request header. The HTTP
+opt-in permits that exact origin but never encrypts traffic, so trust the
+whole network path.
 
 Read column IDs from `GET /api/kanban/boards/:teamId` before changing the
 environment. For example, `sync` targets the review column 144 from source
 columns 142 and 143 on board 827; `review-merge` merges the reviewed MR and then
 considers the move from 144 to testing (145). The board response and validated
 configuration are authoritative.
+
+## OpenCode MCP
+
+The project entry in `.opencode/opencode.json` starts `gantus-mcp` from
+`PATH` with the workspace as its working directory. The server source, tests
+and installation instructions are in the separate
+[gantus-mcp repository](https://github.com/enkeym/gantus-mcp).
+
+Give the OpenCode service the four required Gantus variables above and
+`GANTUS_ALLOW_HTTP_ORIGIN` only if applicable. The stdio process inherits
+them; no values need to be written in project configuration. Use
+`opencode mcp list` from the workspace to verify the connection. Node and
+`curl` must be available to the process.
+
+For a different OpenCode project, copy the local `mcp.servers.gantus` entry and
+use the installed `gantus` skill as the source for team rules. This checkout
+links the whole skill into `.opencode/skills/gantus` so its CLI and references
+resolve from the same directory.
+
+MCP attach and download accept a filename in the workspace root. Uploads
+require an ordinary file without symbolic or hard links; downloads refuse
+existing files. If a tool reports `ambiguous: true`, verify the outcome before
+doing anything that might repeat the write.
 
 ## Commands
 
@@ -217,7 +242,7 @@ strict key from the current named branch, never from a title. A supplied
   strict key, one card exists and is assigned to the current employee, comments
   are enabled, and a configured review target exists.
 
-For publication routing, follow [git-flow](../../git-flow/reference/mr.md#procedure).
+For publication routing, see [GitLab](../SKILL.md#gitlab).
 Several keys or cards, a mismatched key, a foreign assignee, disabled comments
 or an unknown configured review target block publication. A card in a later
 column permits publication and reports a skipped move. A former creator is not sufficient:
@@ -225,7 +250,7 @@ recheck the authenticated `employeeId` against the current `assignee` before dep
 
 ## Review lookup
 
-Follow [the selected MR procedure](../../review/reference/mr-scope.md). The
+Follow the selected MR procedure under [GitLab](../SKILL.md#gitlab). The
 read-only lookup uses the exact key from the confirmed `source_branch`, never
 the title or local `HEAD`. It needs no local branch, assignee, comments or
 review column. Missing or ambiguous keys/cards, unavailable access and
@@ -523,10 +548,14 @@ history.
 
 ## Disable and remove
 
-Without the environment, the skill does nothing. To remove the integration,
-delete `skills/gantus/` and its installed skill link, then delete the optional
-Gantus paragraphs in `skills/git-flow/reference/mr.md` and
-`skills/review/SKILL.md`. No OpenCode or harness runtime setting is involved.
+To disable MCP in this workspace, set `mcp.servers.gantus.disabled` to `true`
+in `.opencode/opencode.json`. The CLI remains available.
+
+To remove the integration, delete the project MCP entry and the
+`.opencode/skills/gantus` link. Uninstall the npm package if no other
+workspace uses it. To remove the harness CLI integration as well, delete
+`skills/gantus/` and its installed skill link, then delete the optional
+Gantus paragraphs in `skills/git-flow/reference/mr.md` and `skills/review/SKILL.md`.
 
 ## Open live boundary
 

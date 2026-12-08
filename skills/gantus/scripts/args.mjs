@@ -1,4 +1,4 @@
-import { GantusError, isId } from './config.mjs';
+import { GantusError } from './config.mjs';
 
 const COMMAND_FLAGS = new Map([
   ['get', ['key']],
@@ -42,20 +42,6 @@ const COMMAND_FLAGS = new Map([
   ]],
   ['rename-branch', ['key', 'branch']]
 ]);
-
-export function requiredValue(flags, name) {
-  const value = flags[name];
-  if (typeof value !== 'string' || value.trim() === '') {
-    throw new GantusError(`не указан --${name}`, 'usage');
-  }
-  return value;
-}
-
-export function idFlag(flags) {
-  const id = requiredValue(flags, 'id');
-  if (!isId(id)) throw new GantusError('некорректный --id', 'usage');
-  return id;
-}
 
 export function parseArgs(argv) {
   const [command, ...rest] = argv;

@@ -1,11 +1,9 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import {
-  boardFixture, boardPath, bootstrapPath, gantusEnv, identity, runCli, sendJson,
-  startServer, task
+  apiFixture, boardFixture, sendJson, task, temporaryDirectory
 } from './helpers.mjs';
 
 const attachmentsPath = '/api/attachments/12';
@@ -20,36 +18,16 @@ const attachment = {
 };
 
 async function fixture(t, routes, { tasks = [task(12)], comments = true } = {}) {
-  const server = await startServer((req, res, body) => {
-    if (req.method === 'GET') {
-      if (req.url === '/api/auth/me') return sendJson(res, 200, identity);
-      if (req.url === boardPath) return sendJson(res, 200, boardFixture(tasks));
-      if (req.url === bootstrapPath) {
-        return sendJson(res, 200, {
-          departments: [{ id: 'dept-1', tag: 'STR', teamComments: { Команда: comments } }],
-          tasks
-        });
-      }
-    }
-    const handler = routes[`${req.method} ${req.url}`];
-    return handler ? handler(res, body) : sendJson(res, 404);
-  });
-  t.after(() => server.close());
+  const api = await apiFixture(t, { routes, tasks, comments, write: () => [404] });
   return {
-    requests: server.requests,
-    run: (...args) => runCli(args, { env: gantusEnv(server.url) })
+    requests: api.server.requests,
+    run: (...args) => api.run(args)
   };
 }
 
 function resultOf(result) {
   assert.equal(result.status, 0, result.stderr);
   return JSON.parse(result.stdout);
-}
-
-function temporaryDirectory(t) {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'gantus-'));
-  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
-  return directory;
 }
 
 test('attach uploads one multipart file and confirms the new item on the exact card', async (t) => {

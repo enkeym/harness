@@ -66,7 +66,7 @@ test('direct and branch-only card creation use the same category rules', () => {
   const mr = fs.readFileSync(path.join(root, 'skills/git-flow/reference/mr.md'), 'utf8');
   const branchOnly = mr.slice(mr.indexOf('## Branch-only work'));
 
-  assert.match(cards, /Pass `--category` for every new card/);
+  assert.match(cards, /Set `category` \(`--category` on CLI\) for every new card/);
   assert.match(cards, /Obey an explicit type/);
   assert.match(cards, /use `bug` when [^;]*restores expected behaviour[^;]*;\s+use `task` for new behaviour/);
   assert.match(cards, /expected behaviour is unclear[^.]*ask before creating/);
@@ -94,6 +94,20 @@ test('the CLI runs through an installed skill symlink', () => {
 
   assert.equal(result.status, 2);
   assert.match(result.stderr, /GANTUS_BASE_URL/);
+});
+
+test('the project skill resolves its CLI and markdown links from the OpenCode base', () => {
+  const projectBase = path.join(root, '.opencode/skills/gantus');
+  assert.equal(fs.realpathSync(projectBase), skill);
+  assert.ok(fs.statSync(path.join(projectBase, 'scripts/gantus.mjs')).isFile());
+
+  for (const relative of ['SKILL.md', 'reference/workflow.md']) {
+    const file = path.join(projectBase, relative);
+    const contents = fs.readFileSync(file, 'utf8');
+    for (const [, target] of contents.matchAll(/\]\(([^)#:\s]+\.md)(?:#[^)]*)?\)/g)) {
+      assert.ok(fs.existsSync(path.resolve(path.dirname(file), target)), `${relative}: ${target}`);
+    }
+  }
 });
 
 test('both entry points gate on the catalog, exact id and installed base path', () => {
