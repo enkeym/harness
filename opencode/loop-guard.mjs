@@ -3,12 +3,13 @@ import fs from "node:fs/promises"
 import path from "node:path"
 import { createInterface } from "node:readline"
 import { contextPolicy } from "../ai-hooks/bin/context-policy.mjs"
-import { isFileEdit } from "./brief-edits.mjs"
+import { briefEditTargets, isFileEdit } from "./brief-edits.mjs"
 import { deduplicateContext } from "./context-cache.mjs"
 import { boundToolResult, registerArtifactReader } from "./output-bounds.mjs"
 import { sanitizeMessageTexts } from "./dsml.mjs"
 import { inside } from "./local-state.mjs"
 import { isUnchangedRead, nativeReadContinuation, readTexts, repeatNoticePrefix, tokenSaveReadRange } from "./read-results.mjs"
+import { canonicalProfile, researchProfiles } from "./subagent-profiles.mjs"
 
 const repeatTools = new Set([
   "read",
@@ -45,6 +46,13 @@ const appendNotice = (event, text) => {
     result.output = `${result.output}\n\n${text}`
   else result.content = [{ type: "text", text }]
 }
+
+const reviewSourceExtension = /^\.(?:[cm]?[jt]sx?|py|rb|go|rs|java|kt|cs|php|swift|cpp|cc|c|h|sh|bash|sql|vue|svelte|css|scss|html)$/i
+const hasReviewSource = (event) =>
+  briefEditTargets(event.tool, event.input).some((target) =>
+    reviewSourceExtension.test(path.extname(target)) &&
+    !/(?:^|\/)\.opencode\/plans\//.test(path.normalize(target))
+  )
 
 const researchTools = new Set(["read", "grep", "glob", "ragsave_rag_search"])
 const tokenSaveResearch = /^tokensave_tokensave_(?:read|search|context|body|callers|callees|files|impact)$/
@@ -226,7 +234,8 @@ export async function registerLoopGuard(
         repeats: new Map(),
         compacting: false,
         resume: null,
-        dsmlLoopWarned: false
+        dsmlLoopWarned: false,
+        reviewReminded: false
       })
     return sessions.get(sessionID)
   }
@@ -325,8 +334,13 @@ export async function registerLoopGuard(
         )
       else if (!previous) s.repeats.set(key, event.id ?? key)
     }
-    if (event.status === "completed" && !event.error && isFileEdit(event.tool, event.input))
-      s.repeats.clear()
+    if (event.status !== "completed" || event.error || !isFileEdit(event.tool, event.input)) return
+    s.repeats.clear()
+    if (!event.sessionID || s.reviewReminded || !event.result || event.result.isError ||
+        event.agent === "ask" || event.agent === "plan" ||
+        researchProfiles.includes(canonicalProfile(event.agent)) || !hasReviewSource(event)) return
+    appendNotice(event, "Harness: use the short pass in skills/shared/review-pass.md before staging or reporting source changes.")
+    s.reviewReminded = true
   })
 
   return {
@@ -343,7 +357,9 @@ export async function registerLoopGuard(
       sessions.delete(sessionID)
     },
     finishTurn(sessionID) {
-      state(sessionID ?? currentSession).repeats.clear()
+      const s = state(sessionID ?? currentSession)
+      s.repeats.clear()
+      s.reviewReminded = false
     }
   }
 }

@@ -10,8 +10,8 @@ or leaks. "Not best practice" without a scenario = *Info*, one line.
 
 ## Procedure
 
-Before a commit, use commit mode in the shared review pass. Always check secrets
-and affected security boundaries; follow a caller or guard for a concrete risk.
+In the short pass, check secrets and affected security boundaries; follow a
+caller or guard for a concrete risk.
 The exhaustive module/caller audit below belongs to explicitly requested reviews.
 Confirmed vulnerabilities and secrets still block publication.
 
@@ -117,8 +117,8 @@ Confirmed vulnerabilities and secrets still block publication.
 
 ## Output
 
-Before a commit: fixes one line each, secret/Critical first; the checked
-categories go into the short result required by `review-pass.md` commit mode.
+In the short pass: fixes one line each, secret/Critical first; include the
+checked categories in the result required by `review-pass.md`.
 
 Requested review — readable in one pass, quoting only the lines a finding hinges on:
 

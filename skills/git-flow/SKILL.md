@@ -20,9 +20,9 @@ Resolve the base branch, ticket, commit style, remote and project restrictions v
 - Never commit red tests or secrets.
 - Keep unrelated user changes out of the task commit; mention them briefly in
   the result. Do not ask to include them unless they block the requested work.
-- Before every commit, follow the commit mode in ../shared/review-pass.md on
-  that commit's diff. Full review runs only when the user requests it, on the
-  selected model; do not launch a reviewer or switch models automatically.
+- Before staging and committing, follow the
+  [short pass](../shared/review-pass.md#short-pass), including its exact staged
+  diff check. Full review runs only on user request, on the selected model.
 - Message style = the user's own recent commits, not the loudest style in the
   repo: same form, same language, same scope names.
   - Header: one line, ~72 chars.
@@ -39,9 +39,6 @@ Resolve the base branch, ticket, commit style, remote and project restrictions v
     - <bullet>
     EOF
     ```
-- Committing named paths only (`git add <paths> && git commit`) →
-  `git diff --cached --name-only` first: whatever an earlier step staged goes
-  into the commit too.
 - A pre-commit hook fails on a file outside the commit (husky runs
   `prettier --check` or a linter over the whole tree, not the staged files) →
   that change is the user's: never `git checkout`/`restore`/`stash`/`clean`

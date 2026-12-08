@@ -3599,6 +3599,43 @@ test("installed OpenCode research reuses verified results without compaction thr
   }
 })
 
+test("installed OpenCode delivers the short review reminder on the next model request", async (t) => {
+  const source = "answer.mjs"
+  const observed = []
+  const { directory, api, session } = await installedOpenCodeFixture(t, {
+    compaction: { auto: false },
+    answer(input) {
+      const start = input.input.findLastIndex((item) => item.role === "user")
+      const lastResult = input.input.slice(start + 1).findLast((item) => item.type === "function_call_output")
+      observed.push(lastResult)
+      if (lastResult) return "Edited the answer."
+      const [, answer] = JSON.stringify(input.input[start]).match(/Change the answer to ([23])\./)
+      return {
+        name: "edit",
+        args: {
+          path: path.join(directory, source),
+          oldString: `export const answer = ${Number(answer) - 1}`,
+          newString: `export const answer = ${answer}`
+        }
+      }
+    }
+  })
+  const file = path.join(directory, source)
+  fs.writeFileSync(file, "export const answer = 1\n")
+
+  const id = await session("Edit source")
+  for (const answer of [2, 3]) {
+    const before = observed.length
+    await api(`/session/${id}/prompt`, { text: `Change the answer to ${answer}.` })
+    await api(`/experimental/session/${id}/wait`, {})
+
+    assert.equal(fs.readFileSync(file, "utf8"), `export const answer = ${answer}\n`)
+    assert.equal(observed.length - before, 2)
+    assert.equal(observed[before], undefined)
+    assert.match(JSON.stringify(observed[before + 1]), /review-pass\.md/)
+  }
+})
+
 test("installed OpenCode resolves a TokenSave read missing its Code Mode namespace", async (t) => {
   const source = "file: source.mjs\nmode: lines\n\n     1\texport const answer = 42\n"
   const { api, session, wait } = await installedOpenCodeFixture(t, {
