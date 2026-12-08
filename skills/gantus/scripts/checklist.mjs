@@ -1,5 +1,5 @@
 import { assertEditAllowed, confirmCardWrite, confirmNewCardItem, readCardContext, taskId } from './api.mjs';
-import { idFlag, requiredValue } from './args.mjs';
+import { idFlag, requiredValue } from './inputs.mjs';
 import { GantusError, isId } from './config.mjs';
 import { request } from './http.mjs';
 
