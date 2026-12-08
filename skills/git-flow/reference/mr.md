@@ -297,3 +297,6 @@ committed fix on base or a foreign branch is moved only after an unambiguous
 check, otherwise ask one targeted question. If the changes are already on the
 target branch, do not create an empty MR or reset. An ordinary branch request
 with an exact user-supplied name creates no card by itself.
+
+When creating a Gantus card, load `gantus` by exact id and apply its
+[card type rules](../../gantus/SKILL.md#cards) to each group.

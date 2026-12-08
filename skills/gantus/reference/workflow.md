@@ -1,9 +1,7 @@
 # Gantus workflow reference
 
-Optional integration for one configured board. Load only for an explicit user
-request (including branch/card creation for completed local changes) or the
-post-MR sync/legacy review step. Everything is local: no live Gantus run is
-part of the test suite.
+Details for [branch/card creation and GitLab operations](../SKILL.md). The test
+suite uses local fixtures and never sends writes to a live board.
 
 ## Configuration
 
@@ -21,7 +19,7 @@ cookie. The CLI reads the process environment and never the file itself.
 | `GANTUS_TEAM_ID` | Exact id of the single configured board. |
 | `GANTUS_SESSION_COOKIE` | Owner-provided authorized session cookie, one `name=value` pair. Never captured from a browser and never replaced by a Bearer key. On 401 ask the owner to refresh it. |
 | `GANTUS_USER_ID` | Expected numeric `/api/auth/me.id`; a different account stops before board data. |
-| `GANTUS_GIT_REMOTE` | Exact `git remote get-url origin` for this repository. Required by `sync`, `review-lookup`, `review-ready` and `rename-branch`; another project cannot feed its STR into them. |
+| `GANTUS_GIT_REMOTE` | Exact `git remote get-url origin` for the integrated repository. Scopes preflight, branch linking and all MR operations to that project. |
 | `GANTUS_REVIEW_COLUMN_ID` | Optional exact id of the one review column on the configured board. Set together with the source list; absent means `sync` updates text and QA but skips the move. |
 | `GANTUS_REVIEW_FROM_COLUMN_IDS` | Comma-separated unique ids of the source columns from which `sync` may move a card. Required when the review column is set. A later column is not rolled back. |
 | `GANTUS_TESTING_COLUMN_ID` | Optional exact id of the one testing column for `review-merge` and its `move-to-testing` recovery; absent falls back to the single board column whose observed status is `testing`. The source is always the review column, so no separate source list exists. `post-merge` only reads the board and reports the actual card column. |
@@ -31,32 +29,11 @@ send nothing. HTTP redirects are not followed, proxies are disabled, and the
 cookie travels only in the request header. The HTTP opt-in permits that exact
 origin but never encrypts traffic, so trust the whole network path.
 
-## Board column ids
-
-Ids of the configured board (827, «Веб Гроза»), read from
-`GET /api/kanban/boards/:teamId`:
-
-| id  | name             | status     |
-| --- | ---------------- | ---------- |
-| 142 | К выполнению     | todo       |
-| 147 | На паузе         | paused     |
-| 146 | Заблокировано    | blocked    |
-| 272 | Ошибки           | paused     |
-| 143 | В работе         | inprogress |
-| 144 | На ревью         | review     |
-| 145 | Тестирование     | testing    |
-| 148 | Готово к релизу  | done       |
-| 271 | Обновлено        | done       |
-
-`sync` targets the review column 144 from the source columns 142 and 143;
-`review-merge` merges the reviewed MR and then moves 144 → 145, while
-`post-merge` only reconciles that move by reading GitLab and the board. When the
-merge outcome is ambiguous or the run restarted, `move-to-testing` performs the
-same move only after a separate explicit request and a read-only proof. If the
-board is changed, take the new ids from a board read and update this table and
-the environment together. A local fixture may report the testing column with a
-`null` status, so tests and a board without the machine status use the explicit
-ids; neither the table nor a fixture proves live placement.
+Read column IDs from `GET /api/kanban/boards/:teamId` before changing the
+environment. For example, `sync` targets the review column 144 from source
+columns 142 and 143 on board 827; `review-merge` merges the reviewed MR and then
+considers the move from 144 to testing (145). The board response and validated
+configuration are authoritative.
 
 ## Commands
 
@@ -68,7 +45,7 @@ directory stays the repository under work:
 get --key STR-12
 preflight [--key STR-12]
 review-lookup --branch feature/STR-12
-create --name TEXT --desc TEXT --start YYYY-MM-DD --end YYYY-MM-DD --priority P0|P1|P2|P3
+create --name TEXT --desc TEXT --start YYYY-MM-DD --end YYYY-MM-DD --priority P0|P1|P2|P3 [--category task|bug]
 start --key STR-12
 edit --key STR-12 [--name TEXT] [--desc TEXT] [--priority P0|P1|P2|P3]
 comment --key STR-12 --body TEXT
@@ -81,36 +58,25 @@ review-ready --key STR-12 --mr RECEIPT_FILE_OR_JSON
 rename-branch --key STR-12 --branch EXACT_BRANCH_NAME
 ```
 
-Text values that start with `---`, `--` or trailing spaces use `--flag=value`
-or the matching `--flag-file <path>`; both preserve the bytes exactly. A file
-is read once, must be a regular file no larger than 1 MiB, and cannot be
-combined with the direct flag.
+Use `--flag=value` for text starting with `--`. For `sync` text inputs the
+matching `--flag-file <path>` also preserves the bytes. A file must be regular,
+at most 1 MiB, and cannot be combined with the direct flag.
 
 Success prints one JSON object without raw API responses, bootstrap data,
 personal data or error bodies. Errors go to stderr with a non-zero status.
 
 ## Wire contract and lookup
 
-1. `GET /api/auth/me` → compare `id` with `GANTUS_USER_ID`; keep `employeeId`
-   and `role` only in memory.
-2. `GET /api/kanban/boards/:teamId` → `{board, columns, cards}`. `board` has
-   `id`, `deptId`, `teamId`, `teamName`; `columns` has `boardId`, `id`,
-   `status`; `cards` has `id`, `columnId`, `order`.
-3. `GET /api/data/bootstrap` → `departments` and `tasks`. Join `card.id` with
-   `task.id`, then require the board's `deptId` and `teamName`. The key is
-   `task.taskKey`, otherwise `${department.tag}-${task.taskNumber}` from the
-   department whose `id` is `task.dept`.
-4. Match the requested key exactly. A missing key or several matches on the
-   configured board block every write. Cards without a joined task stay only
-   for target-column ordering and never match a key.
-5. `GET /api/data/tasks/:id/comments` → a bare array. Each comment has a string
-   `body` and an optional numeric or string `authorId`; `empId` is not the
-   authenticated identity. A malformed payload blocks before any write. The QA
-   dedupe compares that exact body and `authorId` with `/api/auth/me.id`.
+After `GET /api/auth/me` verifies `id`, use `employeeId` and `role` for the
+existing ACL. Join the board's cards to `GET /api/data/bootstrap` tasks by `id`,
+within the board's `deptId` and `teamName`. Use `task.taskKey` or
+`${department.tag}-${task.taskNumber}` from the matching department. Resolve
+exactly one matching key; cards without joined tasks are only used for column
+ordering. Derive write guards and bodies from a fresh board/bootstrap snapshot.
 
-The board endpoint and the bootstrap join are read as one snapshot
-immediately before a write. Every guard and the request body are derived from
-that snapshot; no earlier board read is reused.
+`GET /api/data/tasks/:id/comments` returns a bare array; QA dedupe compares
+`body` and `authorId` with `/api/auth/me.id`. A malformed comments payload blocks
+writes that depend on it.
 
 ## Create
 
@@ -118,20 +84,17 @@ One `POST /api/data/tasks` with `Content-Type: application/json` and exactly:
 
 ```
 name, desc, dept = board.deptId, team = board.teamName, planned: true,
-status: "todo", priority: P0..P3, start, end, category: "task",
+status: "todo", priority: P0..P3, start, end, category: "task" | "bug",
 assignee = identity.employeeId
 ```
 
-`desc` and both dates are explicit non-empty input; no dates are invented. The
-assignee is always the authenticated account: `employeeId` comes from
-`/api/auth/me`, whose `id` was already checked against `GANTUS_USER_ID`. A
-missing `employeeId` blocks the create instead of leaving the task unassigned.
-The POST is the only write: it sends no card or column id and makes no follow-up
-card PATCH. A 2xx response must contain a safe `taskKey` and `id`. A 2xx without
-them, a 5xx or a timeout is an ambiguous write: report it, never repeat the
-POST. `status:"todo"` is the task field observed in this contract; the live
-board's physical placement of a newly created card in column 142 is not proven
-by the request or by a fixture, so do not promise it without a live read.
+Choose `--category` using the [card rules](../SKILL.md#cards). The CLI defaults
+to `task` for older callers and rejects other values before the network.
+`desc` and both dates are required. The verified account must have an
+`employeeId`; it is always the assignee. Create sends one POST and no column
+PATCH. A 2xx without a safe `taskKey` and `id`, a 5xx or a timeout is ambiguous:
+report it and never repeat the POST. `status:"todo"` does not prove the actual
+board column.
 
 ## Start
 
@@ -173,11 +136,9 @@ board is never moved.
 
 ## Preflight and applicability
 
-`preflight` is read-only and runs before any GitLab or Gantus write. It derives
-the exact single strict key from the current named branch when `--key` is
-omitted; a supplied `--key` is only an equality check and is never invented. It
-never sends board credentials before applicability is known and never moves or
-edits anything. Its JSON distinguishes:
+`preflight` is read-only and runs before publication writes. It derives one
+strict key from the current named branch, never from a title. A supplied
+`--key` must equal that key; on a keyless branch it is a mismatch. Results:
 
 - `{configured:false}` — none of `GANTUS_BASE_URL`, `GANTUS_TEAM_ID`,
   `GANTUS_SESSION_COOKIE` or `GANTUS_USER_ID` is set. `GANTUS_GIT_REMOTE`
@@ -188,51 +149,32 @@ edits anything. Its JSON distinguishes:
   This is an active configuration error, not absence.
 - `{configured:true, applicable:false, reason}` — the base configuration is
   valid but this request is outside its scope: `remote-not-configured` or
-  `remote-mismatch`. No board request is made, and the output never echoes
-  either remote value, because a URL can contain credentials.
+  `remote-mismatch`. No board request is made and remote URLs are never echoed.
 - `{configured:true, applicable:true, ready:false, reason:"no-key",
   needsLink:true, branch}` — the current `origin` matches the configured remote
-  but the named branch has no strict key. This is an explicit link gate, not a
-  plain-MR pass: run the scoped branch-only workflow (reuse or create one linked
-  card, name the branch `<prefix>/<key>`) and repeat preflight, or ask one
-  targeted question and stop. Preflight itself makes no board request.
+   but the named branch has no strict key. This is an explicit link gate.
+   Use the [branch-only workflow](#independent-fixes-outside-the-branch) and
+   repeat preflight, or ask one targeted question and stop. Preflight itself
+   makes no board request.
 - `{configured:true, applicable:true, ready:true, taskKey, card, review}` —
   the current `origin` equals `GANTUS_GIT_REMOTE`, the branch has exactly one
   strict key, one card exists and is assigned to the current employee, comments
   are enabled, and a configured review target exists.
 
-A plain MR in another repository with a globally configured
-`GANTUS_GIT_REMOTE` treats `applicable:false` as “Gantus does not apply here”
-and continues ordinary GitLab delivery without a board call. An explicit
-Gantus request treats any `configured:false`, `applicable:false` or non-zero
-exit as a blocker; it never degrades into a plain publication. A matching
-remote with a fatal known reason — several keys or cards, a mismatched key, a
-foreign current assignee, disabled team comments or an unknown configured
-review target — also blocks before the MR write. A card already in a later
-column is not fatal; preflight reports the skip reason.
-
-The branch key is authoritative and strict, never a title substring. A supplied
-`--key` must equal it; a keyless branch with `--key` is a mismatch, not a board
-lookup. A former creator is not sufficient: the current `assignee` must equal
-the authenticated `employeeId` before publication, and again before any later
-write.
+For publication routing, follow [git-flow](../../git-flow/reference/mr.md#procedure).
+Several keys or cards, a mismatched key, a foreign assignee, disabled comments
+or an unknown configured review target block publication. A card in a later
+column permits publication and reports a skipped move. A former creator is not sufficient:
+recheck the authenticated `employeeId` against the current `assignee` before dependent writes.
 
 ## Review lookup
 
-`review-lookup --branch <source_branch>` is the one read-only board read for an
-explicitly selected MR. Run it after that MR's authoritative metadata pins the
-confirmed `source_branch`, before `git fetch`, discussions, diff or the review
-pass. It reuses the configured origin, `/api/auth/me` identity, bootstrap board
-and strict branch key. It does not require the local branch, current assignee,
-team comments or a review column, and it never writes.
-
-The key comes only from the confirmed source branch, never from the MR title or
-local `HEAD`. `no-key`, `several-keys`, `no-card` and `several-cards` are
-reported separately. `configured:false`, `remote-not-configured`,
-`remote-mismatch`, a configuration error or a failed identity check sends no
-board request. A missing card or access leaves the code review valid but
-reports `соответствие задаче не проверено`; it never becomes a task-level ✅.
-An ordinary review without a selected MR does not call this command.
+Follow [the selected MR procedure](../../review/reference/mr-scope.md). The
+read-only lookup uses the exact key from the confirmed `source_branch`, never
+the title or local `HEAD`. It needs no local branch, assignee, comments or
+review column. Missing or ambiguous keys/cards, unavailable access and
+inapplicable config leave the code review valid but report
+`соответствие задаче не проверено`.
 
 ## Sync description, QA and review
 
@@ -506,8 +448,8 @@ no card by itself.
 2. A branch that already has the correct task or key keeps it. A distinguishable
    independent fix on base or without a key reuses an existing confirmed key
    only when the goal and criteria match; otherwise create exactly one card per
-   unit. After a confirmed create, reuse the returned key even if branch
-   creation fails; never create a duplicate.
+   unit using the [card type rules](../SKILL.md#cards). After a confirmed create,
+   reuse the returned key even if branch creation fails; never create a duplicate.
 3. A fix already committed on base or on a foreign branch is not moved by
    guessing. Inspect the commits, author and diff, isolate only the proven
    change, and move it only after an unambiguous check; otherwise ask one
@@ -532,8 +474,5 @@ Gantus paragraphs in `skills/git-flow/reference/mr.md` and
 
 ## Open live boundary
 
-Local loopback fixtures prove the documented web contract and safety guards.
-They do not prove a live Gantus instance, its session/CSRF behaviour, ACL
-answers, the comments read used for QA dedupe, review-column metadata, or the
-exact create response. A live read/create/edit/comment/move/sync on a separately
-provided test board remains open and must not be replaced by fixture results.
+Local fixtures check request payloads and guards. Use a test board to verify
+live writes, ACL, response shape and resulting placement.

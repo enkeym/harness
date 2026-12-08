@@ -73,6 +73,23 @@ test('create posts the description and planned team fields once and returns the 
   });
 });
 
+test('create sends the bug category and rejects unknown categories before network', async (t) => {
+  const api = await apiFixture(t, { write: () => [201, { id: '15', taskKey: 'STR-15' }] });
+
+  const invalid = await api.run([...createArgs, '--category', 'other']);
+  assert.equal(invalid.status, 2);
+  assert.match(invalid.stderr, /--category.*task.*bug/);
+  assert.equal(api.server.requests.length, 0);
+
+  assert.equal(resultOf(await api.run([...createArgs, '--category', 'bug'])).taskKey, 'STR-15');
+
+  const [post] = api.writes();
+  assert.equal(api.writes().length, 1);
+  assert.equal(post.method, 'POST');
+  assert.equal(post.url, taskPath);
+  assert.equal(JSON.parse(post.body).category, 'bug');
+});
+
 test('create refuses an identity without employeeId and does not POST', async (t) => {
   const api = await apiFixture(t, { identity: { id: 7, employeeId: null, role: 'user' } });
 

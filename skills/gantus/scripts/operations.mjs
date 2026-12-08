@@ -302,7 +302,11 @@ export function createTask(config, flags) {
   const start = requiredValue(flags, "start")
   const end = requiredValue(flags, "end")
   const priority = requiredValue(flags, "priority")
-  for (const unsupported of ["status", "assignee", "category", "planned"]) {
+  const category = flags.category ?? "task"
+  if (category !== "task" && category !== "bug") {
+    throw new GantusError("--category: ожидается task или bug", "usage")
+  }
+  for (const unsupported of ["status", "assignee", "planned"]) {
     if (flags[unsupported] !== undefined) {
       throw new GantusError(
         `--${unsupported} не принимается при создании`,
@@ -334,7 +338,7 @@ export function createTask(config, flags) {
       priority,
       start,
       end,
-      category: "task",
+      category,
       assignee: identity.employeeId
     },
     mutation: true
@@ -578,12 +582,6 @@ function expectedMrUrl(remote, iid) {
 
 export function reviewReady(config, flags, cwd) {
   const key = requiredValue(flags, "key")
-  if (flags.branch !== undefined) {
-    throw new GantusError(
-      "review-ready принимает подтверждённую квитанцию --mr, а не --branch",
-      "usage"
-    )
-  }
   const receipt = readMrReceipt(requiredValue(flags, "mr"))
   const current = currentBranch(cwd)
   if (!current || current !== receipt.source_branch) {
