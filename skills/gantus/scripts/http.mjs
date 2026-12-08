@@ -26,7 +26,7 @@ function failure(message, code, ambiguous) {
 }
 
 export function request(config, {
-  method, path: requestPath, json, mutation = false, maxBytes = MAX_RESPONSE_BYTES
+  method, path: requestPath, json, formFile, output, mutation = false, maxBytes = MAX_RESPONSE_BYTES
 }) {
   if (typeof requestPath !== 'string' || !requestPath.startsWith('/') || requestPath.startsWith('//')) {
     throw new GantusError('внутренний некорректный путь запроса', 'protocol');
@@ -50,7 +50,6 @@ export function request(config, {
       '--silent',
       '--show-error',
       '--globoff',
-      '--compressed',
       '--connect-timeout',
       String(CONNECT_TIMEOUT_SECONDS),
       '--max-time',
@@ -70,20 +69,27 @@ export function request(config, {
       '--write-out',
       '\n%{http_code}'
     ];
+    if (output === undefined) args.push('--compressed');
+    else args.push('--output', output);
     if (bodyFile !== null) {
       args.push('--header', 'Content-Type: application/json', '--data-binary', `@${bodyFile}`);
+    }
+    if (formFile !== undefined) {
+      const name = formFile.name.replace(/[\\"]/g, '\\$&');
+      args.push('--form', `files=@/dev/fd/3;filename="${name}";type=${formFile.mime}`);
     }
     args.push(url.toString());
 
     const headers = [
       `Cookie: ${config.cookie}`,
-      'Accept: application/json',
+      output === undefined ? 'Accept: application/json' : 'Accept: */*',
       `X-Client-Id: ${randomUUID()}`
     ].join('\n');
     const result = spawnSync('curl', args, {
       encoding: 'utf8',
       timeout: (MAX_TIME_SECONDS + 10) * 1000,
-      maxBuffer: maxBytes + 65536,
+      maxBuffer: (output === undefined ? maxBytes : 0) + 65536,
+      stdio: formFile === undefined ? undefined : ['pipe', 'pipe', 'pipe', formFile.fd],
       input: `${headers}\n`
     });
 
@@ -108,8 +114,6 @@ export function request(config, {
     if (split < 0 || !Number.isInteger(status)) {
       throw failure('сервер вернул некорректный HTTP-статус', 'network', mutation);
     }
-    const text = result.stdout.slice(0, split);
-
     if (status < 200 || status >= 300) {
       if (status === 401) {
         throw new GantusError('HTTP 401: сессия не принята; обнови GANTUS_SESSION_COOKIE', 'auth');
@@ -123,6 +127,11 @@ export function request(config, {
       throw new GantusError(`HTTP ${status}: запрос не выполнен`, 'http');
     }
 
+    if (output !== undefined) {
+      if (status !== 200) throw new GantusError('сервер не вернул полный файл', 'protocol');
+      return null;
+    }
+    const text = result.stdout.slice(0, split);
     if (text.trim() === '') return null;
     try {
       return JSON.parse(text);

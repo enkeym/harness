@@ -43,12 +43,23 @@ directory stays the repository under work:
 
 ```
 get --key STR-12
+columns
+list-cards [--column COLUMN_ID]
 preflight [--key STR-12]
 review-lookup --branch feature/STR-12
 create --name TEXT --desc TEXT --start YYYY-MM-DD --end YYYY-MM-DD --priority P0|P1|P2|P3 [--category task|bug]
 start --key STR-12
 edit --key STR-12 [--name TEXT] [--desc TEXT] [--priority P0|P1|P2|P3]
 comment --key STR-12 --body TEXT
+comments --key STR-12
+activity --key STR-12
+attach --key STR-12 --file PATH
+attachments --key STR-12
+download-attachment --key STR-12 --id ATTACHMENT_ID --out PATH
+remove-attachment --key STR-12 --id ATTACHMENT_ID --confirm yes
+checklist --key STR-12
+checklist-add --key STR-12 --text TEXT
+checklist-update --key STR-12 --id ITEM_ID [--text TEXT] [--done true|false]
 move --key STR-12 (--column COLUMN_ID | --to review)
 sync --key STR-12 --mr RECEIPT_FILE_OR_JSON --desc TEXT --qa TEXT --gitlab-user-id ID --expected-desc TEXT --expected-card-id ID [--expected-mr-desc TEXT] [--replaced-desc TEXT]
 review-merge --mr-url URL --project-id PROJECT_ID --key STR-12 --card-id ID --source-branch BRANCH --target-branch BRANCH --base-sha SHA --start-sha SHA --head-sha SHA --name-sha256 SHA256 --desc-sha256 SHA256 --gitlab-user-id ID
@@ -62,8 +73,9 @@ Use `--flag=value` for text starting with `--`. For `sync` text inputs the
 matching `--flag-file <path>` also preserves the bytes. A file must be regular,
 at most 1 MiB, and cannot be combined with the direct flag.
 
-Success prints one JSON object without raw API responses, bootstrap data,
-personal data or error bodies. Errors go to stderr with a non-zero status.
+Success prints one JSON object with the requested fields, without raw API
+responses, bootstrap payloads, account details or error bodies. Errors go to
+stderr with a non-zero status.
 
 ## Wire contract and lookup
 
@@ -120,7 +132,51 @@ creator or the assignee may write; an open task is not restricted beyond that.
 
 `comment` sends one `POST /api/data/tasks/:id/comments` with `{body}`. It is
 allowed only when the task passes the same edit guard and the department's
-`teamComments[task.team]` is true. Attachments are out of scope.
+`teamComments[task.team]` is true. Files added with `attach` appear in the card's
+Attachments section; images embedded in comments use a separate web operation.
+
+## Board and card reads
+
+- `columns` returns the configured board's column IDs, names and machine
+  statuses. Use its IDs with `move --column` and `list-cards --column`.
+- `list-cards` returns exact keys, names, column IDs and priorities of cards
+  with keys on this board. `--column` limits results to one board column.
+- `comments --key` returns comment text when the card's team has comments
+  enabled. `activity --key` returns recorded action codes and timestamps.
+
+## Attachments
+
+- `attach --key STR-12 --file PATH` uploads one explicitly selected regular
+  file to the card via `POST /api/attachments/:taskId` (`multipart/form-data`,
+  field `files`). Confirm success from the returned `attachmentId`, name and
+  size. If the CLI cannot confirm the write, use `attachments` to reconcile
+  before any further upload; do not repeat the ambiguous POST.
+- Use a file up to 150 MiB in a format accepted by the board: JPG/JPEG, PNG,
+  WebP, MP4, WebM, MOV, DOC, DOCX, XLS, XLSX, MBTiles, KMZ, KML, SQTILEDB, LDK,
+  PGD or GRZL. PDF and Markdown are not on the allowlist. If the requested file
+  is unsupported, ask which accepted format to use before uploading another
+  file. The web client advertises 30 days of retention; the list shows the
+  server's expiry for each file.
+- `attachments --key STR-12` lists IDs, names, sizes, kinds and expiry times.
+  Use an ID from this exact card with `download-attachment --out PATH`. The
+  output path must be new; only a complete download is saved there.
+- Run `remove-attachment --key STR-12 --id ATTACHMENT_ID --confirm yes` only
+  after the user explicitly confirms deletion of that attachment. Upload and
+  removal use the card edit ACL. After removal, report success only once the
+  attachment ID is absent from the card.
+
+## Checklist
+
+`checklist --key STR-12` returns item IDs, text, completion and position.
+`checklist-add --key STR-12 --text TEXT` adds a new item. Use its confirmed
+ID or an ID from the same card with `checklist-update` to change the text or
+set completion explicitly (`--done true` or `--done false`). Updates that
+already match the requested state send no write. Adding and updating use the
+card edit ACL. If a write cannot be confirmed, check the current state with
+`checklist --key STR-12` and do not repeat the ambiguous write.
+
+Use the web interface for checklist deletion or reordering, subtasks, changing
+dates or assignees, and deleting cards.
 
 ## Move
 

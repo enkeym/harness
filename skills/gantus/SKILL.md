@@ -1,6 +1,6 @@
 ---
 name: gantus
-description: "Optional Gantus board integration: read, create tasks and bugs, edit, comment, move or start cards, link branches, and run Gantus steps for explicitly requested GitLab publication or selected MR review, merge and recovery."
+description: "Optional Gantus board integration: find, create, edit, comment on, start or move cards, manage attachments and checklist items, read activity, link branches, and run Gantus steps for explicitly requested GitLab publication or selected MR review, merge and recovery."
 ---
 
 # Gantus
@@ -19,6 +19,8 @@ start --key STR-12
 
 - Pass `--category` for every new card, including one created to link a branch. Obey an explicit type. Otherwise use `bug` when the work restores expected behaviour that is wrong, broken or regressed; use `task` for new behaviour, improvements and maintenance. Decide from the request and facts, never from a word or branch prefix alone. If the expected behaviour is unclear and would change the type, ask before creating.
 - Use the confirmed key returned by `create`. Ask for missing dates rather than guessing. A branch-only card stays in todo until the user asks to start work.
+- Use `attach --key STR-12 --file PATH` to add a requested local file to a card. See [attachments](reference/workflow.md#attachments) for supported formats, listing, downloading and confirmed deletion.
+- Find keys and destination columns with [`list-cards` and `columns`](reference/workflow.md#board-and-card-reads). That section also covers `comments` and `activity`. Use [checklist commands](reference/workflow.md#checklist) to list, add or update items.
 - For other operations, see [edit/comment](reference/workflow.md#edit-and-comment), [move](reference/workflow.md#move), [branch rename](reference/workflow.md#branch-rename) or [branch-only work](reference/workflow.md#independent-fixes-outside-the-branch).
 
 ## GitLab

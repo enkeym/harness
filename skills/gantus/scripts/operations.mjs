@@ -1,5 +1,8 @@
 import { createHash } from "node:crypto"
 import fs from "node:fs"
+import { requiredValue } from "./args.mjs"
+import { attachFile, downloadAttachment, listAttachments, removeAttachment } from "./attachments.mjs"
+import { addChecklistItem, listChecklist, updateChecklistItem } from "./checklist.mjs"
 import { GantusError, isId } from "./config.mjs"
 import { request } from "./http.mjs"
 import {
@@ -10,6 +13,7 @@ import {
   fetchBoard,
   fetchComments,
   isOwned,
+  readCardContext,
   resolveCard,
   statusColumn,
   taskId,
@@ -48,14 +52,6 @@ const FORBIDDEN_EDIT = new Set([
   "planned"
 ])
 const PRIORITIES = new Set(["P0", "P1", "P2", "P3"])
-
-function requiredValue(flags, name) {
-  const value = flags[name]
-  if (typeof value !== "string" || value.trim() === "") {
-    throw new GantusError(`не указан --${name}`, "usage")
-  }
-  return value
-}
 
 function textFlag(flags, name, { required = false, allowEmpty = false } = {}) {
   const direct = flags[name]
@@ -137,9 +133,51 @@ function cardView(board, card, identity) {
 
 export function getTask(config, flags) {
   const key = requiredValue(flags, "key")
-  const identity = verifyIdentity(config)
+  const { identity, board, card } = readCardContext(config, key)
+  return cardView(board, card, identity)
+}
+
+function listColumns(config) {
+  verifyIdentity(config)
   const board = fetchBoard(config)
-  return cardView(board, resolveCard(board, key), identity)
+  return { columns: board.columns.map(({ id, name, status }) => ({ id, name, status })) }
+}
+
+function listCards(config, flags) {
+  const column = flags.column === undefined ? null : requiredValue(flags, "column")
+  verifyIdentity(config)
+  const board = fetchBoard(config)
+  if (column !== null) columnById(board, column, "колонка")
+  const cards = board.cards
+    .filter((card) => card.taskKey !== null && (column === null || card.columnId === column))
+    .map(({ taskKey, name, columnId, priority }) => ({ taskKey, name, columnId, priority }))
+  return { cards }
+}
+
+function listComments(config, flags) {
+  const key = requiredValue(flags, "key")
+  const { card } = readCardContext(config, key)
+  assertCommentAllowed(card)
+  const comments = fetchComments(config, card).map(({ body }) => ({ body }))
+  return { taskKey: key, comments }
+}
+
+function listActivity(config, flags) {
+  const key = requiredValue(flags, "key")
+  const { card } = readCardContext(config, key)
+  const data = request(config, {
+    method: "GET", path: `/api/data/tasks/${encodeURIComponent(taskId(card))}/activity`
+  })
+  if (!Array.isArray(data)) {
+    throw new GantusError("сервер не вернул историю активности карточки", "protocol")
+  }
+  const activity = data.map((item) => {
+    if (typeof item?.action !== "string" || typeof item.at !== "string") {
+      throw new GantusError("сервер вернул некорректную запись истории", "protocol")
+    }
+    return { action: item.action, at: item.at }
+  })
+  return { taskKey: key, activity }
 }
 
 export function preflightTask(config, flags, cwd) {
@@ -1714,6 +1752,17 @@ export function dispatch({ command, flags }, config, cwd) {
   if (command === "start") return startTask(config, flags)
   if (command === "edit") return editTask(config, flags)
   if (command === "comment") return commentTask(config, flags)
+  if (command === "comments") return listComments(config, flags)
+  if (command === "activity") return listActivity(config, flags)
+  if (command === "attachments") return listAttachments(config, flags)
+  if (command === "attach") return attachFile(config, flags)
+  if (command === "download-attachment") return downloadAttachment(config, flags)
+  if (command === "remove-attachment") return removeAttachment(config, flags)
+  if (command === "checklist") return listChecklist(config, flags)
+  if (command === "checklist-add") return addChecklistItem(config, flags)
+  if (command === "checklist-update") return updateChecklistItem(config, flags)
+  if (command === "columns") return listColumns(config)
+  if (command === "list-cards") return listCards(config, flags)
   if (command === "move") return moveTask(config, flags)
   if (command === "preflight") return preflightTask(config, flags, cwd)
   if (command === "review-lookup") return reviewLookup(config, flags, cwd)

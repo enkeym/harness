@@ -37,8 +37,13 @@ test('commands, variables, disable and removal are documented', () => {
   const skillText = read('SKILL.md');
   const reference = read('reference/workflow.md');
   const example = read('.env.example');
-  for (const command of ['get', 'preflight', 'review-lookup', 'create', 'start', 'edit', 'comment', 'move', 'sync', 'review-merge', 'post-merge', 'review-ready', 'rename-branch']) {
-    assert.match(reference, new RegExp(`\\b${command}\\b`));
+  for (const command of [
+    'get', 'columns', 'list-cards', 'preflight', 'review-lookup', 'create', 'start', 'edit',
+    'comment', 'comments', 'activity', 'attach', 'attachments', 'download-attachment',
+    'remove-attachment', 'checklist', 'checklist-add', 'checklist-update', 'move', 'sync',
+    'review-merge', 'post-merge', 'move-to-testing', 'review-ready', 'rename-branch'
+  ]) {
+    assert.match(reference, new RegExp(`^${command}(?: |$)`, 'm'));
   }
   for (const name of [
     'GANTUS_BASE_URL', 'GANTUS_ALLOW_HTTP_ORIGIN', 'GANTUS_TEAM_ID', 'GANTUS_SESSION_COOKIE',
