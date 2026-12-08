@@ -45,24 +45,6 @@
         }
       }
     },
-    "kimi-for-coding-oauth": {
-      "settings": { "reasoningEffort": "low" },
-      "models": {
-        "k3": { "disabled": true },
-        "k3-256k": { "disabled": true },
-        "k3.1-pro": { "disabled": true },
-        "k3.1-pro-highspeed": { "disabled": true },
-        "kimi-for-coding": { "disabled": true },
-        "kimi-for-coding-highspeed": { "disabled": true }
-      }
-    },
-    "qwen": {
-      "models": {
-        "qwen3.8-flash": { "disabled": true },
-        "qwen3.8-max": { "disabled": true },
-        "qwen4-max": { "disabled": true }
-      }
-    },
     "openai": {
       "settings": { "reasoningEffort": "low" },
       "models": {
@@ -356,9 +338,6 @@
     "background_compaction": false
   },
   "plugins": [
-    "./plugins/harness/qwen-oauth",
-    "opencode-kimi-v2",
-    "./plugins/harness/kimi-tuning",
     "./plugins/harness/opencode-go-tuning"
   ]
 }

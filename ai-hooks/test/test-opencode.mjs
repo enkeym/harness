@@ -88,7 +88,7 @@ function instructionText(value) {
 
 test("MCP sync rejects removed and unknown client flags without writing", (t) => {
   const directory = sandbox(t)
-  for (const args of [["--qwen"], ["--unknown"]]) {
+  for (const args of [["--legacy"], ["--unknown"]]) {
     const result = spawnSync(
       process.execPath,
       [path.resolve(import.meta.dirname, "../../bin/mcp-sync.mjs"), ...args],
@@ -170,7 +170,12 @@ test("OpenCode installer preserves both configs and reports conflicting skills",
    "~/.config/harness/repo/rules/core.md",
    absoluteHarnessCore
  ])},
- "plugins": ["custom-plugin", "opencode-kimi-v2"],
+ "plugins": [
+   "custom-plugin",
+   "./plugins/harness/qwen-oauth",
+   "./plugins/harness/kimi-tuning",
+   "opencode-kimi-v2"
+ ],
  "commands": {"handoff": {"template": "Personal handoff"}},
  "agents": {"plan": {"disable": true}},
 }`
@@ -236,9 +241,6 @@ test("OpenCode installer preserves both configs and reports conflicting skills",
     "~/.config/harness/repo/opencode/AGENTS.md"
   ])
   assert.deepEqual(loadConfig(directory).current.plugins, [
-    "./plugins/harness/qwen-oauth",
-    "opencode-kimi-v2",
-    "./plugins/harness/kimi-tuning",
     "./plugins/harness/opencode-go-tuning",
     "custom-plugin"
   ])
@@ -2495,7 +2497,7 @@ test("OpenCode warns about #high in build for any provider", async (t) => {
     const toasts = [];
     const switched = [];
     const events = [
-      { type: "session.model.selected", data: { sessionID: "ses_kimi", agent: "build", model: { providerID: "kimi", id: "kimi-k2.5", variant: "high" } } },
+      { type: "session.model.selected", data: { sessionID: "ses_custom", agent: "build", model: { providerID: "custom", id: "custom-1", variant: "high" } } },
       { type: "session.model.selected", data: { sessionID: "ses_openai", agent: "plan", model: { providerID: "openai", id: "gpt-5.2", variant: "high" } } },
       { type: "session.model.selected", data: { sessionID: "ses_flash", agent: "build", model: { providerID: "deepseek", id: "deepseek-flash", variant: "high" } } },
       { type: "session.model.selected", data: { sessionID: "ses_low", agent: "build", model: { providerID: "deepseek", id: "deepseek-flash", variant: "low" } } },

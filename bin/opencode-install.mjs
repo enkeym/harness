@@ -138,15 +138,17 @@ desired.compaction = {
   buffer: contextPolicy.opencode.maxTokens - contextPolicy.opencode.startTokens
 }
 desired.experimental = { ...current.experimental, background_compaction: false }
-const legacyHarnessPlugin = new URL(
-  "../opencode/harness.mjs",
-  import.meta.url
-).href
+const retiredHarnessPlugins = new Set([
+  new URL("../opencode/harness.mjs", import.meta.url).href,
+  "./plugins/harness/qwen-oauth",
+  "./plugins/harness/kimi-tuning",
+  "opencode-kimi-v2"
+])
 desired.plugins = [
   ...new Set([
     ...(defaults.plugins ?? []),
     ...(current.plugins ?? []).filter(
-      (plugin) => plugin !== legacyHarnessPlugin
+      (plugin) => !retiredHarnessPlugins.has(plugin)
     )
   ])
 ]

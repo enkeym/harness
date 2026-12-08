@@ -130,7 +130,7 @@ test("/cost recomputes the open session from message time and tariffs", async ()
 test("/cost reports messages without a known tariff instead of a zero total", async () => {
   const notifications = []
   const f = context(
-    [{ role: "assistant", modelID: "qwen", time: { created: Date.now() }, tokens: { input: 1, output: 1, cache: { read: 0 } } }],
+    [{ role: "assistant", modelID: "unknown-model", time: { created: Date.now() }, tokens: { input: 1, output: 1, cache: { read: 0 } } }],
     notifications
   )
   await plugin.setup(f.value)
