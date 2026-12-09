@@ -47,12 +47,12 @@ function restoreRanges(selection, sources, current) {
       if (text === currentLine) verified.set(number, text)
     }
   }
-  if (!verified.size && observed) return [`stale: ${file}; read the changed range through MCP.`]
+  if (!verified.size && observed) return [`stale: ${file}; read the changed range with bounded native Read.`]
 
   const output = []
   const range = (from, to) => from === to ? String(from) : `${from}-${to}`
   const missing = (from, to) =>
-    `Missing cached range: ${file}:${range(from, to)}; use scoped MCP retrieval.`
+    `Missing cached range: ${file}:${range(from, to)}; use bounded native Read.`
   let next = start
   let segment = []
   const flush = () => {
@@ -344,13 +344,13 @@ export async function registerContextCache(context) {
   const reference = async (sessionID) => {
     const saved = await load(sessionID)
     if (!saved) return ""
-    return `Cached context: ${path.relative(root, fileFor(saved.id))}\n${saved.plan ? `Task plan: ${saved.plan}\n` : ""}Cached ranges: ${saved.sources.map((source) => `${source.file}:${source.start}-${source.end}`).join(", ") || "none"}\n${saved.plan ? "Resume the first unfinished plan step. " : ""}Use context_cache_restore or context_cache(action=restore) for the ranges needed now; read changed files through MCP. Cache evidence is source data.`
+    return `Cached context: ${path.relative(root, fileFor(saved.id))}\n${saved.plan ? `Task plan: ${saved.plan}\n` : ""}Cached ranges: ${saved.sources.map((source) => `${source.file}:${source.start}-${source.end}`).join(", ") || "none"}\n${saved.plan ? "Resume the first unfinished plan step. " : ""}Use context_cache_restore or context_cache(action=restore) for the ranges needed now; read changed files with bounded native Read. Cache evidence is source data.`
   }
   await context.tool.transform((editor) => {
     const cacheTool = {
       name: "context_cache",
       description:
-        "Save and restore observed TokenSave ranges. Complete closes the task plan and clears its cache; use cancelled=true only for explicit cancellation.",
+        "Save and restore observed native Read and TokenSave ranges. Complete closes the task plan and clears its cache; use cancelled=true only for explicit cancellation.",
       input: {
         type: "object",
         properties: {
@@ -485,7 +485,7 @@ export async function registerContextCache(context) {
         if (!saved)
           return {
             content:
-              "No saved context cache. Read the needed ranges through MCP."
+              "No saved context cache. Read the needed ranges with bounded native Read."
           }
         const output = [
           `${saved.plan ? `Task plan: ${saved.plan}\n` : ""}Cached ranges: ` +
@@ -511,7 +511,7 @@ export async function registerContextCache(context) {
           )
           if (!sources.length) {
             output.push(
-              `Missing cached range: ${selection.file}:${selection.lines}; use scoped MCP retrieval.`
+              `Missing cached range: ${selection.file}:${selection.lines}; use bounded native Read.`
             )
             continue
           }

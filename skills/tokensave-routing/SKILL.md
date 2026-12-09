@@ -80,6 +80,7 @@ actual schema and availability:
 | Signature, inheritance or interface change | `signature`, `type_hierarchy` |
 | Missing related tests or uncertain coverage | `test_map`, `test_risk`, `test_coverage` |
 | Potential duplicated implementation | `similar` |
+| Named unsafe-pattern or security risk | `unsafe_patterns` |
 
 Use only the tool needed to resolve the gap; discover optional areas through
 `tokensave_more` when available. Verify results in source and actual tests;
@@ -132,11 +133,13 @@ a local edit, but recheck changed boundaries and newly affected consumers.
   requires it. If an error says `graph_root selects the same project already
   served`, retry once without both selectors; this is an argument error,
   not a missing index or permission to fall back to shell reads.
-- Before the first TokenSave graph lookup, confirm the served `project_root` with
+- Before the first TokenSave query, confirm the served `project_root` with
   `tokensave_status`; reuse that result until the server or target changes.
   If the requested path belongs to another project, select its verified,
   initialized root through `graph_root`. Do not guess the root or interpret
   empty results from the wrong project as missing code or a broken index.
+- For a RAG-only query, verify the RAG index with `rag_status`; do not call
+  TokenSave solely because `.ragsave/rag.db` exists.
 - For graph or semantic queries, state the failed call or coverage limitation
   once and use scoped native search when MCP cannot answer the question.
   Missing one optional tool does not disable the others. Refresh existing

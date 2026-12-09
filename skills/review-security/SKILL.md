@@ -29,11 +29,13 @@ Confirmed vulnerabilities and secrets still block publication.
    authentication, ownership, input validation, size and rate limits,
    idempotency, response mapping. Find each in code or in a guard it passes
    through; an absent control is a finding, as much as a wrong one. A changed
-   query, `select`, response DTO or mapper counts too: walk `tokensave_callers`
+   query, `select`, response DTO or mapper counts too: trace callers
    up to every entry point that returns it, unchanged ones included — a field
    added below an old route reaches whoever its guard lets in.
-4. Checklist for the categories the diff touches; walk callers of touched
-   symbols (`tokensave_callers`) — the vulnerable path is often the caller.
+4. Checklist for the categories the diff touches; reuse verified Impact
+   evidence from `review-standards`, extend it for any unresolved security
+   boundary using the same graph or native fallback. The vulnerable path
+   is often the caller.
 5. High stakes (auth, sessions, payments, secrets/config, upload, outbound
    HTTP, docker, CI) → read the whole handler/module, every caller, and write
    the attack scenario tried per item before calling it clean.

@@ -328,6 +328,36 @@ test("native compaction persists observed evidence without an agent save and res
   assert.doesNotMatch(restored.content, /Continue step 2/)
 })
 
+test("native Read evidence survives compaction without requiring MCP for stale ranges", async t => {
+  const f = await fixture(t)
+  f.context.session.context = async () => [{
+    type: "assistant",
+    content: [{
+      type: "tool",
+      name: "read",
+      state: {
+        status: "completed",
+        content: [{ type: "text", text: "Read file source.mjs, lines 1-3\n1: first\n2: second\n3: third" }]
+      }
+    }]
+  }]
+  const event = { sessionID: "source", system: [] }
+  await f.hooks.get("compaction")(event)
+
+  assert.match(f.tools.get("context_cache").description, /observed native Read and TokenSave/)
+  assert.match(event.messages[0].content[0].text, /read changed files with bounded native Read/)
+  const restored = await f.run({ action: "restore", sources: [{ file: "source.mjs", lines: "2" }] })
+  assert.match(restored.content, /2\tsecond/)
+  fs.writeFileSync(path.join(f.directory, "source.mjs"), "first\nchanged\nthird\n")
+  const stale = await f.run({ action: "restore", sources: [{ file: "source.mjs", lines: "2" }] })
+  assert.match(stale.content, /stale: source\.mjs; read the changed range with bounded native Read/)
+  assert.doesNotMatch(stale.content, /2\tsecond/)
+  const partial = await f.run({ action: "restore", sources: [{ file: "source.mjs", lines: "1-3" }] })
+  assert.match(partial.content, /Missing cached range: source\.mjs:2; use bounded native Read/)
+  const empty = await f.run({ action: "restore" }, "other")
+  assert.match(empty.content, /Read the needed ranges with bounded native Read/)
+})
+
 test("native compaction caches evidence without a second checkpoint", async t => {
   const f = await fixture(t)
   await f.save()

@@ -39,7 +39,7 @@ Close an open brief with `context_cache(action=complete)` once the checks finish
 
 Use the existing plan as the durable record of the objective, decisions, checks and remaining steps. Keep the current unfinished step and its evidence at the top. Update the relevant notes when a step finishes or a decision changes. Handoff, summary and context cache reference the plan path. On resume, read only what you need for the next step.
 
-When `context_cache` is available, save only already-observed TokenSave ranges needed for the next step. Omit `sources` to retain the selection or pass an empty array to clear it. After compaction, restore only the needed ranges; changed files require fresh bounded source reads.
+When `context_cache` is available, save only already-observed native Read or TokenSave ranges needed for the next step. Omit `sources` to retain the selection or pass an empty array to clear it. After compaction, restore only the needed ranges; changed files require fresh bounded source reads.
 
 Loading this skill does not itself switch models, clear context or launch another agent. Use only supported client integration and an explicitly configured routing policy for such transitions. When same-session compaction is configured, use handoff to keep the plan path, constraints and evidence; recover applicable instructions and verify the working tree after compaction. Do not treat a summary as proof that skill contents are loaded.
 

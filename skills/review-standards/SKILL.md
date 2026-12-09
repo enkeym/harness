@@ -1,6 +1,6 @@
 ---
 name: review-standards
-description: "Cross-stack TypeScript and Python review of a diff — broken callers, edge cases, architecture drift, types, reuse, naming, duplication, error handling, leftovers. Loaded once as the quality check by the review, commit and git-flow workflows, or for a standalone quality question on a diff; not a trigger for ordinary code reading or every commit step."
+description: "Cross-stack TypeScript and Python review of a diff — broken callers, edge cases, architecture drift, types, reuse, naming, duplication, error handling, leftovers. Load for pre-edit Impact when behavior changes, as the quality check in review/commit/git-flow, or for a standalone quality question on a diff; not for ordinary code reading. Reuse while retained."
 ---
 
 # Standards review
@@ -12,7 +12,8 @@ are run, not re-done by hand; a finding is what they cannot see.
 
 For the short pass, apply this checklist to changed logic and affected consumers,
 reusing evidence from implementation. Run the Impact step before behavior-changing
-implementation and refresh invalidated findings at review. Use the full procedure
+implementation and refresh invalidated findings at review. Use only step 4
+when loaded for pre-edit Impact under the core rules. Use the full procedure
 for an explicitly requested review. When `task-brief` calls for Impact or the
 read-only counterexample pass, use only that step. Style alone does not block a
 short pass.
@@ -29,10 +30,10 @@ short pass.
    when useful; do not introduce a library or public API change silently.
 4. Impact: trace each behavior from real entry points and events through its
    state owner, transitions and boundaries to direct and indirect consumers.
-   Include shared state, caches, async order and public effects. Apply the
-   [structural impact routing](../tokensave-routing/SKILL.md#structural-impact)
-   with a current TokenSave graph, otherwise trace consumers by scoped native
-   search. Check the [implicit-links map](../shared/impact-map.md) and verify
+   Include shared state, caches, async order and public effects. If `.tokensave/`
+   exists, load `tokensave-routing`, verify the graph and follow its
+   [structural impact procedure](../tokensave-routing/SKILL.md#structural-impact).
+   Without a usable graph, trace consumers by scoped native search. Check the [implicit-links map](../shared/impact-map.md) and verify
    candidate paths in current source. Record affected branches and regression
    scenarios for TDD, unaffected branches with evidence, and unresolved branches
    with the missing fact. Follow propagation until the changed invariant no
