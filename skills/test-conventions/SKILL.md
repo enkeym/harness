@@ -68,12 +68,9 @@ needs: `test-coverage`.
   to run or check specs.
 
 ## Running
-- While writing: only the touched file with the package's runner (Jest:
-  `path -t 'name'`, Vitest: `run path`, Playwright: `path -g 'name'
-  --project=<one>`). Broaden only when project rules, failures or impact require it.
-  Run necessary checks autonomously. Reuse the result for the same command,
-  directory and unchanged inputs; rerun only for changed inputs, a specific
-  gap in the previous evidence, or an explicit stability check.
+- While writing run touched specs (Jest path -t 'name', Vitest run path,
+  Playwright path -g 'name' --project=<one>). Broaden for impact/failures;
+  follow core's check reuse and full-suite policy.
 - Clean output: no `console.error`, no `act` warnings, no open handles.
 - Flakiness fixed with determinism (fake timers, explicit `await`), never retries.
 

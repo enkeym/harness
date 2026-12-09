@@ -6,10 +6,7 @@ Read by `review-standards` and `test-coverage` before the impact pass, and by
 "who calls this". This file answers the rest: links that exist at runtime but
 not in any call edge, and that a change silently breaks.
 
-Check relevant implicit links during every impact pass, even without an index.
-With a current `.tokensave/` graph use graph candidates; use scoped native
-search for non-graph links and when the graph is unavailable. A RAG-only index
-is not a call graph.
+Check relevant implicit links during Impact even without an index; use tokensave-routing for retrieval.
 
 ## Where it lives
 
@@ -26,9 +23,9 @@ is not a call graph.
   its own checker) → its sections, line format and checker replace *Shape*,
   *What goes in*, *Line format* and the checker below; the impact pass and
   *Keeping it honest* still hold.
-- No map at all → `/impact-map` creates and seeds it (user-invoked). Until
-  then, a link the pass finds still gets its line: the first line creates the
-  file.
+- No map → explicit /impact-map creates/seeds it. During ordinary Impact,
+  record discovered links in task evidence; update an existing map only when
+  edits are authorized. Do not create a map implicitly.
 
 ## Shape: an index plus one file per domain
 
@@ -127,8 +124,7 @@ paths:
 
 ## Keeping it honest
 
-- Add a line the moment the impact pass finds a link the graph missed — not
-  later, and only that line.
+- Add a verified missing link to an existing map only during authorized edits.
 - Touched a link this change? Re-read its line first; wrong → fix it in the
   same commit as the code.
 - Moved or renamed a directory → the glob in `paths:` moves in the same
@@ -139,5 +135,4 @@ paths:
   already keeps it.
 - The project's checker, or `node ~/.ai-hooks/bin/check-impact-map.mjs <project>`
   without one, resolves every `path:symbol`, every `paths:` glob and the index
-  against the working tree. Run it in the impact pass before the review
-  skills; a broken line is a deleted module whose line outlived it.
+  against the working tree. Run it for affected map changes; a broken line needs verification, not automatic deletion.

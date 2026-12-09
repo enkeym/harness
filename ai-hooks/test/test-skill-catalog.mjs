@@ -38,3 +38,13 @@ test("every skill declares one single-line description", () => {
     assert.equal(/^[|>]$/.test(description), false, `${entry.directory}: description must stay on one line`)
   }
 })
+
+test("graph protocol has one owner outside the global instructions", () => {
+  const core = fs.readFileSync(path.join(root, "rules/core.md"), "utf8")
+  const routing = fs.readFileSync(path.join(skillsDirectory, "tokensave-routing/SKILL.md"), "utf8")
+  assert.match(core, /load `tokensave-routing`/)
+  for (const contract of ["tokensave_status({})", "project_root", "graph_root", "graph_branch", "last_sync_at", "HEAD commit time"]) {
+    assert.ok(routing.includes(contract), contract)
+    assert.ok(!core.includes(contract), `global instructions duplicate ${contract}`)
+  }
+})

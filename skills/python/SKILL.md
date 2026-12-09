@@ -5,9 +5,8 @@ description: "Python conventions — interpreter and checks, data shapes, except
 
 # Python conventions
 
-The project outranks this list: copy a neighbouring module first. The
-language-neutral sections of [../shared/code-rules.md](../shared/code-rules.md)
-(reuse order, constants and config, naming, KISS/DRY, errors) apply as written —
+Follow project conventions and the language-neutral sections of [../shared/code-rules.md](../shared/code-rules.md)
+(reuse, constants/config, naming, KISS/DRY, errors) —
 `dependencies` there means `requirements.txt`/`pyproject.toml`, `node_modules`
 the environment's `site-packages`, `npm view` → `pip index versions`. This file
 adds what those rules miss.
@@ -16,10 +15,7 @@ adds what those rules miss.
 - Run with the interpreter and runner the project's docs or CI name (a venv,
   a Windows `python.exe` from WSL, `uv run`), never a system `python3` that
   differs — other packages, other OS.
-- Checks before a commit, in `review-standards` step 9: the full `pytest` once,
-  plus the linter and type checker the project configures (`pyproject.toml`,
-  `setup.cfg`, CI). None configured → `ruff check` on the touched files if
-  installed, else `python -m pyflakes`, else one line saying so.
+- Use focused pytest and configured lint/type checks per core and test-conventions. No configured linter → ruff check on touched files if installed, else python -m pyflakes, else report unavailable.
 - No type checker run on unannotated code — its output is noise, not findings.
 - A pinned requirement stays pinned; a bump comes with the check its comment
   names.

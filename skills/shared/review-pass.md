@@ -11,18 +11,13 @@ explicit request. The main session keeps its selected model in both modes.
    Read new files in scope; use `--stat` for generated artifacts. Keep HEAD,
    index and worktree versions distinct: an unstaged edit can hide a staged
    hunk from `git diff HEAD`. Separate unrelated hunks even within a task
-   file. For an empty or docs-only delta, skip steps 2–3. Scan
+   file. For an empty or non-behavioral docs-only delta, skip steps 2–3. Scan
    added text for credentials and honor applicable project checks and the
    commit step if committing. A confirmed secret blocks commit and publication.
-2. Load `review-standards` and `review-security` once. For changed logic, search
-   for an existing implementation or named domain rule; record what was reused
-   or the contract difference that requires separate logic. Check changed
-   behavior using the Impact step in `review-standards`, including indirect
-   consumers of the changed invariant. Reuse the pre-edit impact inventory;
-   refresh changed inputs and trace missing or newly affected paths before
-   accepting the result. Check for secrets and affected security controls:
-   establish the input source, control, operation and observable result on the
-   touched boundary.
+2. Load `review-standards` and `review-security` once. Apply standards reuse,
+   Impact and applicable project/code rules to changed behavior, plus security
+   secrets and affected boundaries. Reuse pre-edit evidence; refresh only
+   invalidated or missing paths.
 3. If a changed invariant involves access or ownership, sensitive data, a
    public contract, shared logic with multiple affected consumers, or an
    unresolved cross-boundary regression risk, first
@@ -34,8 +29,8 @@ explicit request. The main session keeps its selected model in both modes.
    in the source; escalate to `explore-high` only for a named unresolved risk.
    If delegation is unavailable, check the boundary locally and state any gap.
 4. Run applicable project checks and focused tests, overlapping independent
-   checks with the reviewer when possible. Fix confirmed in-scope defects and
-   recheck affected hunks and behavior.
+   checks with the reviewer when possible. Fix confirmed in-scope defects (including duplicated logic, hardcoding,
+   prohibited comments and unused scaffolding); recheck affected behavior.
    Reuse evidence only while the reviewed hunks, file versions, material
    callers and check inputs still match. A worktree check does not verify a
    different staged version. Briefly report verified reuse, changed boundaries

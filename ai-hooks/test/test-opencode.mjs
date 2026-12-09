@@ -1145,18 +1145,11 @@ export default { id: "harness", setup: async context => {
     assert.match(system, /OpenCode: `\{"id":"opencode"\}`/, agent)
     assert.match(system, /repeat an unchanged invalid ID/, agent)
     assert.match(system, /load `tokensave-routing`/, agent)
-    assert.match(system, /call `tokensave_status\(\{\}\)`/, agent)
-    assert.match(system, /verify the returned `project_root`/, agent)
-    assert.match(system, /omit `graph_root` and `graph_branch`/, agent)
-    assert.match(
-      system,
-      /compare `last_sync_at` with the HEAD commit time/,
-      agent
-    )
-    assert.match(system, /Without an index, use local tools/, agent)
+    assert.match(system, /without an index, use local tools/i, agent)
     assert.match(system, /Use bounded native grep\/glob\/read for exact text, paths and current source ranges, including indexed files/, agent)
     assert.match(system, /load `review-standards` for its Impact step before the first implementation edit/, agent)
-    assert.match(system, /Explore otherwise uses exposed direct tools/, agent)
+    assert.match(system, /Without execute use exposed direct tools/, agent)
+    assert.doesNotMatch(system, /call `?tokensave_status\(\{\}\)/, agent)
     const summaryStart = requests.length
     await api(`/session/${session.data.id}/compact`, {})
     await wait(() =>

@@ -88,7 +88,5 @@ what crosses the boundary. Components, hooks, forms, a11y stay in
 
 ## Checks
 
-- `npx tsc --noEmit`, the project's lint script, `next build` for the touched
-  routes — build errors catch boundary and cache mistakes `tsc` misses.
-- Focused tests for changed behaviour run autonomously by `test-conventions`; Server Actions tested
-  as functions with mocked session and DAL.
+- Include project typecheck/lint and Next build when needed to verify server/client or cache boundaries; honor core's focused-check and full-suite policy.
+- Server Actions: test as functions with mocked session and DAL boundaries.

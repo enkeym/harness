@@ -36,7 +36,7 @@ For pre-edit or task-brief Impact use only step 4.
    [implicit links](../shared/impact-map.md) and verify candidate edges in
    current source. For pre-edit, resolve uncertainties that could change the
    fix, record affected/unaffected paths, testable counterexamples and gaps;
-   add map links only when edits are authorized. Reuse evidence for unchanged
+   update existing map links only when edits are authorized. Reuse evidence for unchanged
    inputs; refresh only invalidated boundaries. Empty graph/green tests are
    not proof of no impact.
 5. Apply the [counterexample pass](#read-only-counterexample-pass) to each
@@ -45,7 +45,7 @@ For pre-edit or task-brief Impact use only step 4.
    quality risks. Do not repeat Impact as a separate review.
 6. Triage by [severity](../shared/review-pass.md#finding-severity).
    Review-only reports without edits. Authorized certain in-scope fixes may
-   be applied; choices, new dependencies or wider scope require authorization.
+   be applied; material choices or wider scope require authorization. Dependencies follow code-rules.
    Run applicable non-duplicated checks through the invoking workflow; failed
    required checks block commit.
 
@@ -76,9 +76,8 @@ expected/actual effects and evidence. Revisit only affected paths after fixes.
   behavior. For a missing meaningful contract test (Important), name the
   unprotected invariant and counterexample, not just missing coverage. Changed public
   commands/config/endpoints/hooks need corresponding docs.
-- Apply project rules including types, naming, tokens, imports, forbidden
-  added comments, debug output, dead code and unrelated changes. Explicit
-  prohibited additions remain violations; do not restore user deletions.
+- Apply core, code and project rules; check debug output, dead code,
+  unrelated changes and prohibited additions. Preserve user deletions.
   Do not report formatting, taste, or unrelated legacy issues as regressions.
 
 ## Output

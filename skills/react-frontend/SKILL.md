@@ -5,12 +5,7 @@ description: "React client conventions — components, hooks, state, data fetchi
 
 # React frontend conventions
 
-The project outranks this list: copy neighbouring components first
-(scoped native search and bounded source reads on the client). Read
-[../shared/code-rules.md](../shared/code-rules.md) (types, reuse order, tokens,
-KISS/SOLID/DRY) before the first edit; this file adds only React structure.
-`next` in `package.json` → load `nextjs-app` too. Run focused checks and add
-meaningful regression tests autonomously, following project rules and test-conventions.
+Apply project conventions and [code rules](../shared/code-rules.md); this skill adds React-specific structure.
 
 ## Components
 - Function components, named exports, one per file, file named after it.
@@ -46,8 +41,6 @@ meaningful regression tests autonomously, following project rules and test-conve
   visible focus.
 - User-facing strings where the project keeps them (i18n or constants).
 
-## Tests
-- How: `test-conventions`, including its React lines.
 
 ## Types
 - API responses typed by interfaces shared with the server when the project
