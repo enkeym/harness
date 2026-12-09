@@ -95,6 +95,13 @@ Require the exact revision, covered paths and ranges, checks or categories,
 and gaps. Each finding needs severity, `path:line`, a reachable trigger,
 expected and actual effects, and evidence.
 
+In each brief, cap the reviewer's final report at about 4,000 characters and
+require one reply: coverage, then Critical and Important findings, then Minor
+and Info one line each. Cite `path:line` and the deciding evidence instead of
+quoting diffs, and do not recap the checks. A report continued after an
+output-limit stop can reach the coordinator without its first part; compress
+the evidence instead of continuing.
+
 ### Reconcile
 
 Accept «no findings» only with coverage. Recover truncated child reports
