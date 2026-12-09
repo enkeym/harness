@@ -40,15 +40,18 @@ The segment after `tools` is the MCP server name from `mcp/servers.json`
 `tools.tokensave_read` and `tools.tokensave.status` do not exist. If a path is
 missing from this table, discover the exact callable and schema using the
 active interface. With `execute` permission, use `search({ namespace })` and
-copy the returned `path` verbatim. Read-only Explore uses its exposed direct
-MCP tools and their schemas, not `execute` or shell. If a necessary tool is
-not exposed, report the limitation and trace the risk using scoped native
-search; request only missing evidence from the coordinator when necessary.
+copy the returned `path` verbatim. Explore without `execute` uses exposed
+read-only direct MCP tools and their schemas. If experimental Code Mode is
+exposed, use it for discovery, permitted read-only calls and in-memory
+aggregation only; never raw fetch, shell or mutation. If a necessary tool is
+not exposed or permission is denied, do not retry that route. Trace the risk
+using scoped native search; request only missing evidence from the coordinator.
 An `Unknown tool` error is not proof of a missing index: distinguish an
 incorrect name from an unavailable tool or denied permission.
 
 On an argument/schema error, refresh only the affected tool's schema and make
-one corrected retry. If it still fails, preserve the error and diagnose that
+one corrected retry with a changed valid payload. Permission denied and absent
+catalog entries are not schema errors and must not trigger that retry. If it still fails, preserve the error and diagnose that
 boundary with doctor within the current profile's permissions. Then use the
 bounded fallback for the unresolved question; do not repeat the same payload,
 restart the plan or request a new dialogue as a substitute for diagnosis.

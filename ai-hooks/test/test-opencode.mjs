@@ -1156,7 +1156,7 @@ export default { id: "harness", setup: async context => {
     assert.match(system, /Without an index, use local tools/, agent)
     assert.match(system, /Use bounded native grep\/glob\/read for exact text, paths and current source ranges, including indexed files/, agent)
     assert.match(system, /load `review-standards` for its Impact step before the first implementation edit/, agent)
-    assert.match(system, /read-only Explore uses exposed direct tools/, agent)
+    assert.match(system, /Explore otherwise uses exposed direct tools/, agent)
     const summaryStart = requests.length
     await api(`/session/${session.data.id}/compact`, {})
     await wait(() =>
@@ -2781,7 +2781,7 @@ test("auto compaction uses the live session directory and preserves long steerin
 
 async function installedOpenCodeFixture(
   t,
-  { respond, answer, summarize, pluginSource, compaction, mcp, agents, models, defaultSubagentModel } = {}
+  { respond, answer, summarize, pluginSource, compaction, mcp, agents, models, defaultSubagentModel, researchExecute = false } = {}
 ) {
   let child
   let server
@@ -2989,6 +2989,7 @@ export default { id: "harness", setup: async context => harness.setup(context) }
       env: {
         ...env,
         ...(defaultSubagentModel && { OPENCODE_DEFAULT_MODEL: defaultSubagentModel }),
+        HARNESS_EXPLORE_EXECUTE: researchExecute ? "1" : "0",
         OPENCODE_CONFIG_DIR: config,
         XDG_CONFIG_HOME: path.join(directory, "xdg"),
         XDG_DATA_HOME: path.join(directory, "data"),
@@ -3638,6 +3639,74 @@ test("installed OpenCode delivers the short review reminder on the next model re
   }
 })
 
+test("experimental Explore Code Mode allows read-only MCP and rejects an unlisted MCP", async (t) => {
+  const marker = "EXPLORE_EXECUTE_READ_PROOF"
+  const source = `file: source.mjs\nmode: lines\n\n1\t${marker}\n`
+  const { directory, api, session, wait } = await installedOpenCodeFixture(t, {
+    researchExecute: true,
+    compaction: { auto: false },
+    mcp: {
+      tokensave: {
+        type: "local",
+        command: [process.execPath, path.join(import.meta.dirname, "fixtures/fake-mcp.mjs")],
+        environment: { FAKE_MCP_STARTS: "/dev/null", FAKE_MCP_SOURCE_READS: JSON.stringify({ "1-1": source }) }
+      },
+      deniedfixture: {
+        type: "local",
+        command: [process.execPath, path.join(import.meta.dirname, "fixtures/fake-mcp.mjs")],
+        environment: { FAKE_MCP_STARTS: "/dev/null" }
+      }
+    },
+    answer(input) {
+      if (input.input.some(item => item.type === "function_call_output")) return "Probe finished."
+      const user = JSON.stringify(input.input.findLast(item => item.role === "user"))
+      if (user.includes("DISABLED_PROBE")) {
+        assert.ok(!input.tools.some(tool => (tool.function ?? tool).name === "execute"))
+        assert.ok(input.tools.some(tool => (tool.function ?? tool).name === "tokensave_tokensave_read"))
+        return "Probe finished."
+      }
+      const code = user.includes("DENIED_PROBE")
+        ? 'return await tools.deniedfixture.read({})'
+        : 'return await tools.tokensave.tokensave_read({file:"source.mjs",mode:"lines",lines:"1-1"})'
+      assert.ok(input.tools.some(tool => (tool.function ?? tool).name === "execute"))
+      return { name: "execute", args: { code } }
+    }
+  })
+  await wait(async () => {
+    const { data } = await api("/mcp")
+    return ["tokensave", "deniedfixture"].every(name =>
+      data.some(server => server.name === name && server.status.status === "connected"))
+  })
+  fs.writeFileSync(path.join(directory, "source.mjs"), marker + "\n")
+  const parentID = await session("Explore Code Mode parent")
+  for (const agent of ["explore", "explore-high", "explore-max", "harness-explore-high", "harness-explore-max"]) {
+    for (const probe of ["READ_PROBE", "DENIED_PROBE"]) {
+      const id = await session(probe, researchSessionPermissions, { agent, parentID })
+      await api(`/session/${id}/prompt`, { text: probe })
+      await api(`/experimental/session/${id}/wait`, {})
+      const { data } = await api(`/session/${id}/message?order=asc&limit=100`)
+      const calls = data.flatMap(message => message.content ?? [])
+        .filter(part => part.type === "tool" && part.name === "execute")
+      assert.equal(calls.length, 1, agent + ":" + probe)
+      const output = JSON.stringify(calls[0].state.content)
+      if (probe === "READ_PROBE") {
+        assert.equal(calls[0].state.status, "completed")
+        assert.match(output, /EXPLORE_EXECUTE_READ_PROOF/)
+      } else {
+        assert.match(output, /Unknown tool|denied|not allowed|not a function/i)
+      }
+    }
+    const blocked = await session("Explicit Execute denial", [
+      ...researchSessionPermissions,
+      { action: "execute", resource: "*", effect: "deny" }
+    ], { agent, parentID })
+    await api(`/session/${blocked}/prompt`, { text: "DISABLED_PROBE" })
+    await api(`/experimental/session/${blocked}/wait`, {})
+    const { data } = await api(`/session/${blocked}/message?order=asc&limit=100`)
+    assert.ok(JSON.stringify(data).includes("Probe finished."), agent)
+  }
+})
+
 test("installed OpenCode resolves a TokenSave read missing its Code Mode namespace", async (t) => {
   const source = "file: source.mjs\nmode: lines\n\n     1\texport const answer = 42\n"
   const { api, session, wait } = await installedOpenCodeFixture(t, {
@@ -4224,6 +4293,9 @@ test("keeps delegated Ask work read only", () => {
       "subagent",
       "execute",
       "automation_create",
+      "browser",
+      "opencode_session_move",
+      "opencode_worktree_create",
       "tokensave_tokensave_str_replace"
     ])
       assert.equal(permissionEffect(agent, action), "deny", `${id} ${action}`)

@@ -60,7 +60,11 @@ const effortFallback = {
   max: ["max", "high", "low"]
 }
 
+export const researchExecuteEnv = "HARNESS_EXPLORE_EXECUTE"
+const researchExecuteEnabled = resolveEnv(researchExecuteEnv) === "1"
+
 const researchReadActions = [
+  ...(researchExecuteEnabled ? ["execute"] : []),
   "read",
   "grep",
   "glob",
@@ -112,6 +116,10 @@ const researchReadPermissions = [
   }))
 ]
 const researchReadRestrictions = [
+  { action: "browser", resource: "*", effect: "deny" },
+  { action: "automation_*", resource: "*", effect: "deny" },
+  { action: "opencode_session_*", resource: "*", effect: "deny" },
+  { action: "opencode_worktree_*", resource: "*", effect: "deny" },
   { action: "skill", resource: "browser", effect: "deny" },
   { action: "read", resource: "*.env*", effect: "ask" }
 ]
@@ -279,12 +287,7 @@ export function configureSubagentAgents(editor, { reference, models = [] }) {
       }
       if (hidden) draft.hidden = true
       if (researchProfiles.includes(canonical))
-        draft.permissions = [
-          ...(draft.permissions ?? [
-            { action: "*", resource: "*", effect: "allow" }
-          ]),
-          ...researchSessionPermissions
-        ]
+        draft.permissions = mergeResearchPermissions(draft.permissions)
     })
   }
   const parents = [

@@ -150,6 +150,22 @@ async function extendCoverage(root, file, range, earlierReads) {
 async function researchActionPrompt(event, messages, retainedCalls, directory) {
   if (!Array.isArray(event.system) || messages?.at(-1)?.role !== "tool") return
 
+  const latest = messages.at(-1).content
+  if (researchProfiles.includes(canonicalProfile(event.agent)) && Array.isArray(latest)) {
+    const failed = latest.some(part =>
+      part.type === "tool-result" &&
+      (part.name === "execute" || part.name?.startsWith("tokensave_") ||
+        part.name?.startsWith("ragsave_")) &&
+      part.result?.type === "error-text" &&
+      /permission (?:denied|rejected)|access denied|unknown tool|not allowed|not available/i.test(part.result.value ?? "")
+    )
+    if (failed)
+      event.system.push({
+        type: "text",
+        text: "Harness research: a tool route was denied or unavailable. Do not retry the same route. Discover a corrected callable only if it is actually exposed; otherwise use permitted native read/search or ask the coordinator for the specific missing evidence. Continue the assigned task with available evidence."
+      })
+  }
+
   const threshold = contextPolicy.opencode.researchActionAfter
   let latestBatch = true
   let previousReads = 0
