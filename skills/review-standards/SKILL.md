@@ -33,13 +33,16 @@ short pass.
    Include shared state, caches, async order and public effects. If `.tokensave/`
    exists, load `tokensave-routing`, verify the graph and follow its
    [structural impact procedure](../tokensave-routing/SKILL.md#structural-impact).
-   Without a usable graph, trace consumers by scoped native search. Check the [implicit-links map](../shared/impact-map.md) and verify
+   Without a usable graph, trace consumers by scoped native search. Check the
+   [implicit-links map](../shared/impact-map.md) and verify
    candidate paths in current source. Record affected branches and regression
    scenarios for TDD, unaffected branches with evidence, and unresolved branches
    with the missing fact. Follow propagation until the changed invariant no
    longer affects downstream behavior; an empty graph or green tests do not
-   prove this. Reuse evidence for unchanged inputs and refresh only affected
-   boundaries after edits. Add map links only when edits are authorized.
+   prove this. Resolve uncertainties that can change the fix before editing;
+   if a material boundary cannot be verified, record the gap and do not claim
+   its compatibility. Reuse evidence for unchanged inputs and refresh only
+   affected boundaries after edits. Add map links only when edits are authorized.
 5. Regression: inspect history of removed or rewritten logic with
    git log -L when it may undo an earlier fix; confirm the replacement retains
    that protection.
