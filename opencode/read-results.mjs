@@ -155,3 +155,25 @@ export function nativeCacheCompletion(part) {
     value: content
   })
 }
+
+
+// Compare only complete text evidence. Never treat a preview or a digest stub as a complete result.
+export function researchEvidence(result) {
+  const blocks = readResultBlocks(result)
+  if (!blocks.length) return null
+  const values = blocks.map(text => text.replace(tokenSaveVersion, "").replace(tokenSaveMetrics, ""))
+  if (values.some(text => !text.trim() || /full_result=|\[Output truncated\./.test(text)) ||
+      isUnchangedRead(result)) return null
+  return values
+}
+
+export const isIndexedResearchTool = name =>
+  /^tokensave_tokensave_(?:read|search|context|body|callers|callees|files|impact|branch_search|branch_diff|diff|log|ambiguous_calls|call_chain|signature|type_hierarchy|test_map|test_risk|test_coverage|similar|unsafe_patterns|file_dependents|implementations|find_exact_symbol|dependencies|dependency_depth|node|module_api|imports|dead_code|unused_imports)$/.test(name) ||
+  name === "ragsave_rag_search"
+
+export function isResearchExecute(input) {
+  if (typeof input?.code !== "string") return false
+  // A hint about the intended route, not evidence that an inner call ran.
+  return [...input.code.matchAll(/\btools\.(tokensave|ragsave)\.([a-z_]+)\s*\(/g)]
+    .some(([, namespace, name]) => isIndexedResearchTool(`${namespace}_${name}`))
+}

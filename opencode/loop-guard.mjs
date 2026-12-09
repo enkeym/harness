@@ -1,4 +1,5 @@
 import { constants } from "node:fs"
+import { createHash } from "node:crypto"
 import fs from "node:fs/promises"
 import path from "node:path"
 import { createInterface } from "node:readline"
@@ -9,7 +10,7 @@ import { projectedTextLines } from "./instructions.mjs"
 import { boundToolResult, registerArtifactReader } from "./output-bounds.mjs"
 import { sanitizeMessageTexts } from "./dsml.mjs"
 import { inside } from "./local-state.mjs"
-import { cacheCompletion, isUnchangedRead, nativeReadContinuation, readTexts, repeatNoticePrefix, tokenSaveReadRange } from "./read-results.mjs"
+import { cacheCompletion, isIndexedResearchTool, isResearchExecute, isUnchangedRead, nativeReadContinuation, readTexts, repeatNoticePrefix, researchEvidence, tokenSaveReadRange } from "./read-results.mjs"
 import { canonicalProfile, researchProfiles } from "./subagent-profiles.mjs"
 
 const repeatTools = new Set([
@@ -56,8 +57,7 @@ const hasReviewSource = (event) =>
   )
 
 const researchTools = new Set(["read", "grep", "glob", "ragsave_rag_search"])
-const tokenSaveResearch = /^tokensave_tokensave_(?:read|search|context|body|callers|callees|files|impact)$/
-const isResearchResult = (part) => {
+const isResearchResult = (part, call) => {
   if (part.type !== "tool-result" || part.providerExecuted || !part.id)
     return false
   const { type, value } = part.result ?? {}
@@ -68,13 +68,13 @@ const isResearchResult = (part) => {
         typeof entry.text === "string" && entry.text.trim())
   if (!hasText) return false
   if (part.name === "tokensave_tokensave_read" && isUnchangedRead(part.result)) return false
-  if (part.name === "execute") return readTexts(value).length > 0 || Boolean(tokenSaveReadRange(part.result))
-  return researchTools.has(part.name) || tokenSaveResearch.test(part.name)
+  if (part.name === "execute") return !isFileEdit("execute", call?.input) && (readTexts(value).length > 0 || Boolean(tokenSaveReadRange(part.result)) || isResearchExecute(call?.input))
+  return researchTools.has(part.name) || isIndexedResearchTool(part.name)
 }
 
 const isResearchAction = (part) =>
   part.type === "tool-call" &&
-      (isFileEdit(part.name, part.input) || part.name === "shell" || part.name === "bash")
+      (isFileEdit(part.name, part.input) || part.name === "shell" || part.name === "bash" || part.name === "subagent")
 
 function researchRange(part, includeComplete) {
   if (part.name === "read") return nativeReadContinuation(part.result, includeComplete)
@@ -160,16 +160,21 @@ async function researchActionPrompt(event, messages, retainedCalls, directory) {
       part.result?.type === "error-text" &&
       /permission (?:denied|rejected)|access denied|unknown tool|not allowed|not available/i.test(part.result.value ?? "")
     )
-    if (failed)
-      event.system.push({
-        type: "text",
-        text: "Harness research: a tool route was denied or unavailable. Do not retry the same route. Discover a corrected callable only if it is actually exposed; otherwise use permitted native read/search or ask the coordinator for the specific missing evidence. Continue the assigned task with available evidence."
-      })
+    const text = "Harness research: a tool route was denied or unavailable. Do not retry the same route. Discover a corrected callable only if it is actually exposed; otherwise use permitted native read/search or ask the coordinator for the specific missing evidence. Continue the assigned task with available evidence."
+    if (failed && !event.system.some(part => part.text === text)) event.system.push({ type: "text", text })
   }
 
   const threshold = contextPolicy.opencode.researchActionAfter
+  const calls = new Map()
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index]
+    if (message.role === "user") break
+    if (message.role !== "assistant" || !Array.isArray(message.content)) continue
+    for (const part of message.content)
+      if (part.type === "tool-call" && part.id) calls.set(part.id, part)
+    if (message.content.some(isResearchAction)) break
+  }
   let latestBatch = true
-  let previousReads = 0
   const latestReads = []
   const earlierReads = []
   for (let index = messages.length - 1; index >= 0; index--) {
@@ -178,21 +183,37 @@ async function researchActionPrompt(event, messages, retainedCalls, directory) {
     if (!Array.isArray(content)) continue
     if (role === "assistant") {
       latestBatch = false
-      if (!latestReads.length) return
       if (content.some(isResearchAction)) break
     }
     if (role !== "tool") continue
-    const reads = content.filter(isResearchResult)
+    const reads = content.filter(part => isResearchResult(part, calls.get(part.id)))
     if (latestBatch) latestReads.unshift(...reads)
-    else {
-      previousReads += reads.length
-      earlierReads.push(...reads)
-    }
-    if (previousReads >= threshold) return
+    else earlierReads.unshift(...reads)
   }
-  if (!latestReads.length || previousReads + latestReads.length < threshold) return
+  if (!latestReads.length) return
+  const fingerprint = part => {
+    if (part.name !== "execute" && !calls.get(part.id)?.input) return null
+    const blocks = researchEvidence(part.result)
+    return blocks && createHash("sha256").update(JSON.stringify([part.namespace, part.name, part.name === "execute" ? null : calls.get(part.id)?.input, blocks])).digest("hex")
+  }
+  const seen = new Map()
+  for (const part of earlierReads) {
+    const key = fingerprint(part)
+    if (key && !seen.has(key)) seen.set(key, part.id)
+  }
+  const repeated = latestReads.flatMap(part => {
+    const key = fingerprint(part)
+    if (!key) return []
+    const previous = seen.get(key)
+    if (!previous) seen.set(key, part.id)
+    return previous && previous !== part.id ? [{part, previous}] : []
+  })
+  const total = earlierReads.length + latestReads.length
+  // Keep the cadence, but do not go silent after the first boundary.
+  const due = Math.floor(total / threshold) > Math.floor(earlierReads.length / threshold)
+  if (!due && !repeated.length) return
 
-  let evidence = latestReads.at(-1)
+  let evidence = repeated.at(-1)?.part ?? latestReads.at(-1)
   let range
   for (let index = latestReads.length - 1; index >= 0; index--) {
     const read = latestReads[index]
@@ -230,10 +251,12 @@ async function researchActionPrompt(event, messages, retainedCalls, directory) {
         instruction += " The full_result marker names the reader for the saved result."
     }
   }
-  event.system.push({
-    type: "text",
-    text: `Harness research: ${instruction} ${action} Search again only for a specific missing fact that could change the next action.`
-  })
+  if (repeated.length) {
+    const { part, previous } = repeated.at(-1)
+    instruction = `Tool call ${part.id} returned the same complete evidence as ${retainedCalls.get(previous) ?? previous}. No additional text evidence was returned; reuse the result if the scope and inputs match. ${instruction}`
+  }
+  const text = `Harness research: ${instruction} ${action} Search again only for a specific missing fact that could change the next action.`
+  if (!event.system.some(part => part.text === text)) event.system.push({ type: "text", text })
 }
 
 export async function registerLoopGuard(
@@ -345,7 +368,8 @@ export async function registerLoopGuard(
     if (event.tool === "skill" && event.status === "completed") s.skillVersions.clear()
     if (
       event.status === "completed" &&
-      repeatTools.has(event.tool) &&
+      !event.error && !event.result?.isError &&
+      (repeatTools.has(event.tool) || isIndexedResearchTool(event.tool)) &&
       event.input &&
       typeof event.input === "object"
     ) {
@@ -358,7 +382,7 @@ export async function registerLoopGuard(
         )
       else if (!previous) s.repeats.set(key, event.id ?? key)
     }
-    if (event.status !== "completed" || event.error || !isFileEdit(event.tool, event.input)) return
+    if (event.status !== "completed" || event.error || event.result?.isError || !isFileEdit(event.tool, event.input)) return
     s.repeats.clear()
     s.skillVersions.clear()
     if (!event.sessionID || s.reviewReminded || !event.result || event.result.isError ||
