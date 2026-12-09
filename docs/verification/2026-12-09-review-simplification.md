@@ -26,8 +26,8 @@
 
 | ID | Критерий | Статическая проверка | Live |
 | --- | --- | --- | --- |
-| RV-01 | Явное ревью ветки от dev включает все коммиты и отдельные локальные слои | local-scope, command | PENDING |
-| RV-02 | staged/unstaged/uncommitted и soft-reset не теряют скрытый staged hunk; другой ref не смешан с worktree | local-scope | PENDING |
+| RV-01 | Ревью по имени ветки выбирает базу по истории (dev/main) и проверяет committed delta без локальных слоёв | local-scope, command | PENDING |
+| RV-02 | Обычный review проверяет staged/unstaged/untracked и soft-reset, не теряет скрытый staged hunk; clean tree не расширяет scope | local-scope | PENDING |
 | RV-03 | Нет обязательного повторного полного обхода; маленький scope один reviewer, большой параллельно с distinct owners | pass | PENDING |
 | RV-04 | Скрытая регрессия в транзитивном consumer найдена до мелких замечаний, даже при green suite | standards, shared severity | PENDING |
 | RV-05 | Структурный/смысловой дубль вне diff найден и подтвержден сравнением контрактов; native fallback при недоступном MCP | standards, existing routing | PENDING |
@@ -41,7 +41,7 @@
 
 В изолированном проекте: (1) feature с несколькими коммитами от dev и
 локальными тремя строками; staged defect маскируется unstaged правкой;
-проверить explicit branch, staged, unstaged и обычный review отдельно.
+проверить `/review <имя ветки>` и обычный `/review` отдельно; повторить с активной main и отставшей dev, без remote refs, с чистым деревом и другой веткой. Проверить явную просьбу проверить модуль без diff через тот же pass.
 (2) новый helper дублирует старый под другим именем в другом модуле;
 общий state owner имеет транзитивного consumer с пустым/повторным входом.
 (3) измененный mapper открывает чувствительное поле через неизмененный
@@ -87,3 +87,7 @@ findings, provider tokens/cache, времени и повторным вызов
 Статическая перепроверка: core загружает только назначенные domain checks; post-Green сохраняет scope вызывающего workflow. Изолированный Git fixture успешно обнаружил два коммита относительно dev, staged-правку, отменённую unstaged-правкой (невидимую в `git diff HEAD`), и untracked-файл. Это проверка Git-команд, не поведения модели. Все live-критерии PENDING.
 
 Проверены относительные ссылки и anchors изменённых файлов, совпадение имён с каталогом и сохранение short pass byte-for-byte; ошибок не найдено. В core отдельно запрещён запуск глобального review дочерним domain reviewer; severity security требует достижимого сценария, а не одного совпадения с шаблоном. Уточнено, что явная база не требует повторного выбора, локальный-only scope не разрешает базу.
+
+2026-12-09 — уточнение интерфейса после 5cda0a6aaef7c45cd8773b061af536be9a6ca497: только `/review`, `/review <имя ветки>`, `/review mr` (и существующие MR selectors). Убраны отдельные branch/from/staged/unstaged/uncommitted/audit режимы; локальный review никогда не расширяется на коммиты автоматически, named branch не включает локальные слои. Общий project-facts определяет базу по фактическому target и истории; при равном merge-base diff одинаков. Явная проверка существующего модуля остаётся естественным запросом того же workflow. RV-01/RV-02/RV-09 остаются PENDING; проверить также Git Flow с общей логикой базы. Остальные критерии не изменены.
+
+Локальный изолированный Git fixture (без OpenCode): dev-fork дал расстояния main=2/dev=1, main-fork при отставшей dev — main=1/dev=2; отдельные staged/unstaged/untracked слои обнаружены даже при пустом `git diff HEAD` для файла. PASS. Это проверка Git-команд, не поведения агента. Выбор базы при неоднозначной истории и доставка инструкций остаются PENDING.

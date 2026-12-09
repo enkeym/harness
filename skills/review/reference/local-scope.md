@@ -1,73 +1,36 @@
 # /review — local scope
 
-Explicit intent wins over worktree status. Interpret natural language and
-arguments equivalently; focus words prioritize risks without narrowing scope.
+- No target: review only local uncommitted changes (staged, unstaged,
+  untracked), including soft-reset. Clean tree → say there are no local
+  changes; do not silently review commits or launch an audit.
+- Named branch: review its committed delta from the base resolved by
+  [project facts](../../shared/project-facts.md#base-branch), regardless
+  of dirty worktree. Current branch uses local HEAD; other branches use
+  local or origin ref, choosing the containing tip when both exist;
+  diverged → ask. Local changes are not part of named-branch review.
+- Natural language can specify a module/path, commit range or whole existing
+  code without a diff. Honor that explicit scope using the same review pass;
+  for existing code inspect actual contracts/entry points, not an invented
+  regression baseline. Focus words prioritize risks, not scope.
+- MR requests use [MR scope](mr-scope.md). Do not substitute an open MR
+  for a named branch.
 
-| Arguments | Scope |
-|---|---|
-| empty | uncommitted if dirty; otherwise current branch against resolved base |
-| path | default scope restricted to path |
-| branch / current branch / whole current branch | committed delta from base plus separate local layers |
-| branch from <base> | same, explicit base |
-| named branch | committed delta against resolved base; if checked out include local layers and label them |
-| staged / unstaged / uncommitted | requested local layers only |
-| mr / !<iid> / MR URL | [MR scope](mr-scope.md) |
-| audit <area> | [Audit](#audit) |
+Pin target once. Local review uses `git diff --cached`, `git diff` and
+`git ls-files --others --exclude-standard` separately; read untracked source
+in bounded ranges. Preserve index/worktree versions: a later edit may mask
+a staged defect. Report at the affected layer, deduplicate root causes.
+During a merge inspect resolution against HEAD and MERGE_HEAD on paths
+changed on both sides since their merge-base; new/dropped lines are
+resolution candidates. Unresolved merge → no approval.
 
-1. Resolve the target once. The checked-out branch targets local HEAD. For another named branch use
-   the local or origin ref; if both exist choose the one containing the
-   other, diverged → ask. A
-   colleague's open MR on another branch may be offered, not silently
-   substituted. Detached HEAD: dirty → default local scope, clean → offer
-   pinned commit/range or audit; no inferred branch. For branch review resolve base by
-   [project facts](../../shared/project-facts.md) for the actual target
-   (not unrelated HEAD), explicit base first; use existing refs only (local
-   base, else origin/<base>). Name the actual ref; missing ref → name it and stop.
-   If an implicit base is ambiguous, target is itself a base branch or no
-   distinct implicit base can be established, ask one scope question:
-   ticket commits, last commit, explicit range/base, audit, available open MR.
-   Never substitute an uncommitted-only pass for an explicit branch request.
-   If the selected delta is empty, say so; for an implicit clean request
-   offer last commit or audit instead of implying code coverage.
-2. For branch mode pin base, merge-base and target SHAs; use
-   `git diff <merge-base> <target>` and list commits in that range once.
-   Include local layers only for the checked-out target at HEAD; local-only
-   modes pin HEAD and requested snapshots without resolving a base. Layers:
-   `git diff --cached`, `git diff` and
-   `git ls-files --others --exclude-standard` as separate layers. Uncommitted
-   mode uses those three, staged only the first, unstaged only the second
-   (untracked only when requested or uncommitted/branch scope). Read untracked
-   source whole in bounded ranges. Preserve index and worktree distinctions;
-   a later edit may mask a staged or committed defect. Report findings at
-   the layer where they exist; do not duplicate or claim fixed worktree
-   findings still exist there. Soft-reset staged changes remain in scope.
-3. Merge in progress: do not approve an unresolved snapshot. For implicit
-   local scope preserve ticket commits (if any) and inspect conflict
-   resolution against both HEAD and MERGE_HEAD on paths changed on both
-   sides since their merge-base; new/dropped lines are resolution candidates.
-   For explicit branch scope retain the pinned committed delta and report
-   merge resolution as a distinct layer/gap; never silently narrow.
-4. For a requested ticket/commit range: ticket key from branch or top
-   subject; walk first-parent history (bounded 100) to first other key,
-   include keyless commits above oldest matching key. No merge →
-   `git diff <oldest>^ <target>`; merge → inspect non-merge commits and
-   both merge parents for resolution, judge against final target. Explicit
-   SHA includes that commit, N means last N; root uses empty tree.
-   Offer only scopes supported by observed refs/history. Open MR option only
-   after successful nonempty list. Use interactive question when available;
-   otherwise say it is unavailable and ask in chat.
-5. Header before dispatch: exact mode, base/target, inventory and +/-
-   totals by included layer, reviewed commits or explicitly no commits.
-   Name excluded layers. Pin source by `git show <sha>:<path>` and
-   `git grep -n <name> <sha>` for historical refs; do not read worktree in
-   their place. Use graph only when it represents target contents. If local
-   inputs change, refresh affected evidence, not the entire scope.
-   Ordinary local review does not fetch Gantus; explicit request only uses
-   `get --key <STR>` with unchanged repository cwd.
+Branch review pins base, merge-base and target SHAs; use
+`git diff <merge-base> <target>` and list included commits once.
+Use `git show <sha>:<path>` and `git grep -n <name> <sha>` for pinned
+sources, never substitute worktree/index. Graph must represent that snapshot.
+Missing ref, genuinely ambiguous base or empty branch delta → report it;
+ask only if a different scope is needed. No checkout or fetch.
 
-## Audit
-
-Area files at HEAD, no diff. Without area ask one question (top-level areas
-or whole app). Apply Standards to existing contracts and Security to
-entry points; prioritize auth, payments, upload, webhooks, outbound calls
-and config. No invented regression baseline. Report per module.
+Before dispatch state scope, target, base when applicable, inventory and
++/- totals, included commits or no commits, and excluded local layers.
+Refresh only invalidated evidence. Local review does not fetch Gantus
+unless explicitly requested (`get --key <STR>`, unchanged cwd).

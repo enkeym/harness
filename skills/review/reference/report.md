@@ -167,7 +167,7 @@ chat list alone is not a question and is the fallback only without such a tool.
 For local scope, the branch is the user's when every reviewed commit is
 authored by `git config user.email`. For uncommitted changes use the commits
 of `git log HEAD..@{u}` (the soft-reset flow); no commits or no upstream →
-the user's. Audit → the user's. Anything else is a colleague's.
+the user's. An explicit existing-code review uses the current project; preserve the same ownership and checkout restrictions. Anything else is a colleague's.
 
 The user's branch:
 

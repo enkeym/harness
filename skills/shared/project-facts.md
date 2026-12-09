@@ -28,21 +28,22 @@ acted on.
 
 ## Base branch
 
-The default branch (`origin/HEAD`) is not the base: many repos develop on
-`dev` and release to `main`. Take the candidate with the fewest commits
-between its merge-base and `HEAD`:
+Resolve for the actual target (HEAD only when it is the target). Explicit
+user/project base wins; otherwise use observed fork history. The default
+branch is not necessarily the base. Consider existing dev/develop/main/master
+and the remote default, or another branch supported by fork evidence.
+Exclude the target branch itself (including its tracking ref). Use existing
+local/remote refs; prefer the containing tip if both versions exist, and
+do not assume a diverged ref is authoritative.
 
-```bash
-for b in dev develop main master; do
-  git rev-parse -q --verify "origin/$b" >/dev/null || continue
-  echo "$b $(git rev-list --count "$(git merge-base "origin/$b" HEAD)"..HEAD)"
-done | sort -k2 -n
-```
-
-- Tie → `dev`/`develop` over `main`/`master`.
-- No candidate exists → `git symbolic-ref --short refs/remotes/origin/HEAD`.
-- The branch was forked from a feature branch (the user says so, or the log
-  shows it) → that branch.
+For each candidate compare `git merge-base <base> <target>` and
+`git rev-list --count <merge-base>..<target>`. Prefer the closest fork
+(fewest target commits), not the branch with the most total commits or
+a fixed dev/main preference. Ignore unrelated histories. Equivalent
+merge-bases give the same review delta; prefer the known project
+integration branch, else dev/develop in a tie. If competing histories
+give different plausible deltas and history/rules cannot settle them,
+ask once. State chosen base and fork before review. No automatic fetch.
 
 ## When a source is silent
 
