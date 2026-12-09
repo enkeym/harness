@@ -6,7 +6,7 @@ description: "NestJS server conventions — modules, DI, DTOs and validation, ex
 # NestJS backend conventions
 
 The project outranks this list: copy a neighbouring module first
-(scoped search, then `tokensave_read` mode="lines" on the server). Read
+(scoped native search and bounded source reads on the server). Read
 [../shared/code-rules.md](../shared/code-rules.md) (types, reuse order,
 KISS/SOLID/DRY) before the first edit; this file adds only Nest structure.
 Run focused checks and add meaningful regression tests for changed behaviour
