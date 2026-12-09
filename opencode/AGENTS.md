@@ -1,7 +1,7 @@
 # OpenCode harness
 
 Load a skill by its exact, case-sensitive `id` from the available-skills catalog; the display `name` is not an ID (OpenCode: `{"id":"opencode"}` for built-in OpenCode). Do not lowercase IDs, repeat an unchanged invalid ID, or infer one from a display name. If the exact registered ID fails, report it and continue only with work that does not need that skill.
-Resolve skill links against the returned `Base directory`, including after compaction. Follow `rules/core.md` for indexed retrieval and `tokensave-routing` for callable paths, arguments and read sizing; in OpenCode discover MCP schemas with `search` in `execute`, then call `tools.<server>.<tool>` without guessing names.
+Resolve skill links against the returned `Base directory`, including after compaction. Follow `rules/core.md` for hybrid retrieval and `tokensave-routing` for MCP callable paths and schemas. Use Code Mode discovery only in profiles with `execute`; read-only Explore uses exposed direct tools. Never grant or bypass permissions to discover a tool.
 Browser work follows `rules/core.md`; load `test-browser` for browser QA. Use `context_cache` only for observed ranges the next step needs; only an open managed brief needs explicit completion.
 
 ## Subagent delegation

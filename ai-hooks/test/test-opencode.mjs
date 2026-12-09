@@ -1155,7 +1155,8 @@ export default { id: "harness", setup: async context => {
     )
     assert.match(system, /Without an index, use local tools/, agent)
     assert.match(system, /Use bounded native grep\/glob\/read for exact text, paths and current source ranges, including indexed files/, agent)
-    assert.match(system, /use the Impact step in `review-standards` before the first implementation edit/, agent)
+    assert.match(system, /load `review-standards` for its Impact step before the first implementation edit/, agent)
+    assert.match(system, /read-only Explore uses exposed direct tools/, agent)
     const summaryStart = requests.length
     await api(`/session/${session.data.id}/compact`, {})
     await wait(() =>
