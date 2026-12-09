@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import fs from "node:fs"
 import { test } from "node:test"
 import { deduplicateContext } from "../../opencode/context-cache.mjs"
-import { harnessInstructionFiles } from "../../opencode/instructions.mjs"
+import { harnessInstructionFiles, projectHarnessInstructions } from "../../opencode/instructions.mjs"
 import { continuationSummaryPrompt } from "../bin/context-policy.mjs"
 
 const source = `file: source.mjs\nmode: lines\ndigest: ${"a".repeat(64)}\n\n${"source evidence\n".repeat(60)}`
@@ -160,4 +160,64 @@ test("the continuation prompt stays policy owned", () => {
     continuationSummaryPrompt,
     /Base directory for this skill|name: handoff/
   )
+})
+
+
+const skillPair = (id, body, base = "/fixture/skills/demo", suffix = "") => [
+  { role: "assistant", content: [{ type: "tool-call", name: "skill", id, input: { id: "demo" } }] },
+  result(id, '<skill_content name="demo">\n# Skill: demo\n\n' + body + '\n\nBase directory for this skill: ' + base + '\n</skill_content>' + suffix, "skill")
+]
+
+test("skill projection keeps the latest complete version and preserves calls and history", () => {
+  const messages = [...skillPair("old", "old"), ...skillPair("new", "current"),
+    ...skillPair("repeat", "current", "/fixture/skills/demo", "\n\nHarness repeat guard: this exact skill call already ran as tool call new. Use the current result. Reuse earlier findings only where the evidence still matches."),
+    ...skillPair("other", "other", "/other/skills/demo")]
+  const original = structuredClone(messages)
+  const projected = deduplicateContext(messages)
+  assert.match(projected[1].content[0].result.value, /tool call new/)
+  assert.equal(projected[3].content[0].result.value, messages[3].content[0].result.value)
+  assert.match(projected[5].content[0].result.value, /tool call new/)
+  assert.deepEqual(projected[7], messages[7])
+  assert.deepEqual(projected[0], messages[0])
+  assert.deepEqual(messages, original)
+  assert.deepEqual(deduplicateContext(messages.slice(2, 4)), messages.slice(2, 4))
+})
+
+test("completed task skill bodies retire only after a new user request", () => {
+  const close = [
+    { role: "assistant", content: [{ type: "tool-call", name: "context_cache", id: "close", input: { action: "complete" } }] },
+    result("close", "Context cache cleared. Plan marked complete: task-1. Other tasks and plan files were preserved.", "context_cache")
+  ]
+  const messages = [...skillPair("old", "old"), ...close]
+  assert.deepEqual(deduplicateContext(messages), messages)
+  const user = { role: "user", content: [{ type: "text", text: "Harness skill instructions:\nmy actual request" }] }
+  const projected = deduplicateContext([...messages, user])
+  assert.match(projected[1].content[0].result.value, /completed task/)
+  assert.deepEqual(projected.at(-1), user)
+  assert.deepEqual(projected[3], close[1])
+})
+
+test("system projection removes only known managed duplicates and stale versions", () => {
+  const file = harnessInstructionFiles[0]
+  const current = { type: "text", text: "Instructions from: " + file + "\n" + fs.readFileSync(file, "utf8") }
+  const old = { type: "text", text: "Instructions from: " + file + "\nold version" }
+  const unknown = { type: "text", text: "Instructions from: /other/AGENTS.md\nkeep" }
+  const legacy = { type: "text", text: "Harness skill instructions:\nold" }
+  const parts = [old, current, unknown, current, legacy, unknown]
+  assert.deepEqual(projectHarnessInstructions(parts), [current, unknown, unknown])
+  assert.deepEqual(projectHarnessInstructions([old, unknown]), [old, unknown])
+})
+
+test("managed skill freshness follows the actual source, not a stored body", () => {
+  const base = new URL("../../skills/skill-authoring/", import.meta.url)
+  const source = fs.readFileSync(new URL("SKILL.md", base), "utf8").replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "")
+  const pair = (id, body) => skillPair(id, body, base.href).map(message => ({
+    ...message, content: message.content.map(part => part.type === "tool-call"
+      ? { ...part, input: { id: "skill-authoring" } }
+      : { ...part, result: { ...part.result, value: part.result.value.replace('name="demo"', 'name="skill-authoring"').replace("# Skill: demo", "# Skill: skill-authoring") } })
+  }))
+  const old = pair("old", "stale body")
+  assert.match(deduplicateContext(old)[1].content[0].result.value, /managed skill has changed/)
+  const current = pair("current", source.trim())
+  assert.deepEqual(deduplicateContext(current), current)
 })

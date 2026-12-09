@@ -3,7 +3,7 @@ import path from "node:path"
 import { randomUUID } from "node:crypto"
 import { cachePolicy } from "./cache-policy.mjs"
 import { hash } from "../ai-hooks/bin/context-state.mjs"
-import { nativeReadContinuation, readTexts } from "./read-results.mjs"
+import { nativeCacheCompletion, nativeReadContinuation, readTexts } from "./read-results.mjs"
 import {
   atomicWriteSuffix,
   ensureProjectIgnore,
@@ -104,7 +104,23 @@ function* observedSources(messages, files) {
   }
 }
 
-export async function registerContextCache(context) {
+const projectedCompactions = new WeakSet()
+
+function activeEvidenceMessages(messages, plan) {
+  const closed = messages.findLastIndex(message =>
+    message.content?.some(part => {
+      const receipt = nativeCacheCompletion(part)
+      return receipt && (!plan?.completedAt || receipt.planID === plan.id)
+    })
+  )
+  const active = messages.slice(closed + 1)
+  if (!plan?.completedAt || closed >= 0) return active
+  return active.filter(message =>
+    Number.isFinite(message.time?.created) && message.time.created > plan.completedAt
+  )
+}
+
+export async function registerContextCache(context, projectCompaction) {
   const root = await fs.realpath(context.location.directory)
   const directory = path.join(root, ".opencode", "context-cache")
   const legacyDirectory = path.join(root, ".opencode", "task-context")
@@ -580,7 +596,8 @@ export async function registerContextCache(context) {
       const selectedCount = sources.length
       const keepExplicit = explicit && selectedCount > 0
       if (!keepExplicit) {
-        const observedRanges = [...observedSources(messages)].reverse()
+        const plan = await optionalPlan(sessionID)
+        const observedRanges = [...observedSources(activeEvidenceMessages(messages, plan))].reverse()
         for (const source of saved?.sources ?? []) {
           if (source.automatic && typeof source.text === "string") {
             observedRanges.push({ file: source.file, lines: numberedLines(source.text) })
@@ -687,18 +704,22 @@ export async function registerContextCache(context) {
     }
   }
   await context.session.hook("compaction", async event => {
-    const messages = await context.session.context({ sessionID: event.sessionID })
-    const reference = await memory.prepare(event.sessionID, messages)
-    if (!reference) return
-    const text = [
-      reference,
-      "Keep verified findings with their source anchors, the unresolved question and the next authorized action in the summary. If there is no written finding, carry forward the observed tool evidence and the unresolved input without inventing a conclusion."
-    ].join("\n")
-    event.messages ??= []
-    event.messages.push({
-      role: "user",
-      content: [{ type: "text", text }]
-    })
+    if (projectedCompactions.has(event)) return
+    projectedCompactions.add(event)
+    try {
+      const messages = await context.session.context({ sessionID: event.sessionID })
+      const reference = await memory.prepare(event.sessionID, messages)
+      await projectCompaction?.(event, reference, messages)
+      if (event.result || !reference) return
+      event.messages ??= []
+      event.messages.push({
+        role: "user",
+        content: [{ type: "text", text: reference }]
+      })
+    } catch (error) {
+      projectedCompactions.delete(event)
+      throw error
+    }
   })
   await prune()
   return memory

@@ -69,6 +69,8 @@ export const planTarget = (plan, directory) => {
   return root === plan.root ? planPath(plan) : plan.file
 }
 
+export const continuationPrompt = "Harness continuation: continue the active task plan."
+
 export const planReference = (plan, directory) =>
   `Task plan: ${planTarget(plan, directory)}\nHarness continuation under the existing user instructions. The plan file is the single source of the objective, decisions, checkpoint and remaining steps. ${plan.stage === "planning" ? "Read it. Stay in planning until the plan is ready and implementation is already authorized; then call brief_transition(stage=implement)." : "Read it and continue the first unfinished step there."} Do not restate its content in this message.`
 
@@ -229,6 +231,9 @@ export async function completePlan(context, sessionID, { cancelled = false } = {
   const completed = { ...plan, completedAt, ...(cancelled ? { cancelledAt: completedAt } : {}), updatedAt: completedAt }
   await context.storage.set(planKey(sessionID), completed)
   await indexPlan(context, completed)
+  const steering = await context.storage.get(steeringKey(sessionID))
+  if (steering?.planID === completed.id)
+    await setSteeringDelivery(context, sessionID, steering, true)
   return completed
 }
 

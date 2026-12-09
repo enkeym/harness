@@ -15,8 +15,8 @@ a plan just for handoff.
   writes. Keep completed evidence as command, directory, inputs, result/log;
   no copied source or full logs. Keep current step at the top; update on a
   completed step/decision, replacing the checkpoint, not the whole plan.
-- Transfer only unfinished steps; do not replay uncertain operations or
-  completed checks. Do not create/refresh a handoff for finished or blocked tasks.
+- Transfer unfinished work and durable decisions/results only; never copy rules,
+  old summaries or completed checks. Do not restart finished/blocked tasks.
 - Use native supported compaction, preserving history, model and variant.
   OpenCode /handoff continues the same session only for an open plan.
   Preserve user-owned plan paths. Manual handoff closes no criterion.

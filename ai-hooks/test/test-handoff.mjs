@@ -1054,3 +1054,17 @@ test("A7 a compaction deadline stops delivery and a late event cannot revive it"
   assert.equal(f.prompts.length, 0)
   assert.equal(f.events.at(-1).data.status, "error")
 })
+
+
+test("manual handoff reuses the plan reference already retained in native summary", async t => {
+  const f = fixture(t)
+  const plan = await createPlan(f.context, { sessionID: "source", directory: f.directory, objective: "continue", stage: "implementation" })
+  const history = []
+  f.context.session.context = async () => history
+  f.setCompact(async () => history.push({ type: "compaction", status: "completed", summary: planReference(plan, f.directory) }))
+  await registerHandoff(f.context)
+  await f.run()
+  assert.equal(f.prompts.length, 1)
+  assert.match(f.prompts[0].text, /^Harness continuation:/)
+  assert.doesNotMatch(f.prompts[0].text, /Task plan:/)
+})

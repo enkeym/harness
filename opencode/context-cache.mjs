@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto"
 import { isFileEdit } from "./brief-edits.mjs"
 import { cachePolicy } from "./cache-policy.mjs"
-import { readResultBlocks, readTexts, tokenSaveMetrics, tokenSaveReadRange } from "./read-results.mjs"
+import { instructionPath, managedSkillVersion, skillBodyDigest } from "./instructions.mjs"
+import { cacheCompletion, readResultBlocks, readTexts, tokenSaveMetrics, tokenSaveReadRange } from "./read-results.mjs"
 
 const incompleteRead = /full_result=|unchanged: true|\[Output truncated\./
 
@@ -46,7 +47,72 @@ function projectReadBatch(part, blocks, earlierCall) {
   return { ...part, result }
 }
 
-export function deduplicateContext(messages, retainedCalls) {
+function skillIdentity(part, call) {
+  if (part.name !== "skill" || call?.name !== "skill" ||
+      part.namespace !== call.namespace) return null
+  const blocks = readResultBlocks(part.result)
+  if (blocks.length !== 1 || incompleteRead.test(blocks[0])) return null
+  const text = blocks[0].trim().replace(/\n\nHarness repeat guard: this exact skill call already ran as tool call [^\r\n]+\. Use the current result\. Reuse earlier findings only where the evidence still matches\.$/, "")
+  const name = /^<skill_content name="([^"\r\n]+)">\r?\n/.exec(text)?.[1]
+  if (!name || name !== (call.input?.id ?? call.input?.name) ||
+      !text.endsWith("</skill_content>")) return null
+  const bases = [...text.matchAll(/^Base directory for this skill: ([^\r\n]+)$/gm)]
+  if (bases.length !== 1) return null
+  const base = instructionPath(bases[0][1].trim())
+  if (!base) return null
+  const header = `# Skill: ${name}\n\n`
+  const body = text.replace(/\r\n/g, "\n").split("\n").slice(1).join("\n")
+  const boundary = body.indexOf("\n\nBase directory for this skill: ")
+  return { key: JSON.stringify([part.namespace, name, base]), name, base, text,
+    digest: body.startsWith(header) && boundary >= header.length ? skillBodyDigest(body.slice(header.length, boundary)) : null }
+}
+
+function skillProjection(messages, versions) {
+  const calls = new Map()
+  const results = []
+  const lastUser = messages.findLastIndex(message => message.role === "user")
+  let closed = -1
+  for (const [index, message] of messages.entries()) {
+    if (!Array.isArray(message.content)) continue
+    for (const part of message.content) {
+      if (message.role === "assistant" && part.type === "tool-call" && part.id)
+        calls.set(part.id, part)
+      if (message.role !== "tool" || part.type !== "tool-result" ||
+          part.providerExecuted || !part.id) continue
+      const call = calls.get(part.id)
+      if (index < lastUser && call?.name === "context_cache" &&
+          part.name === "context_cache" && cacheCompletion(call.input, part.result))
+        closed = index
+      const skill = skillIdentity(part, call)
+      if (skill) results.push({ index, part, ...skill })
+    }
+  }
+  const current = new Map()
+  for (const item of results) {
+    if (item.index <= closed) continue
+    const digest = item.digest && managedSkillVersion(item.name, item.base, versions)
+    if (digest && digest !== item.digest) continue
+    const previous = current.get(item.key)
+    if (!previous || previous.text !== item.text) current.set(item.key, item)
+  }
+  const projected = new Map()
+  for (const item of results) {
+    const retained = current.get(item.key)
+    if (retained?.part.id === item.part.id) {
+      projected.set(item.part, null)
+      continue
+    }
+    projected.set(item.part, retained
+      ? { callID: retained.part.id, text: "[harness: current skill instructions retained in tool call " + retained.part.id + "; use that version.]" }
+      : { text: item.index <= closed
+          ? "[harness: skill belongs to a completed task; load the current skill only if this request needs it.]"
+          : "[harness: managed skill has changed; reload its current text if relevant.]" })
+  }
+  return projected
+}
+
+export function deduplicateContext(messages, retainedCalls, versions = new Map()) {
+  const skills = skillProjection(messages, versions)
   const held = new Map()
   const edits = new Set()
   let readEpoch = 0
@@ -62,6 +128,12 @@ export function deduplicateContext(messages, retainedCalls) {
         }
         if (part.type !== "tool-result" || part.providerExecuted || !part.id)
           return part
+        if (skills.has(part)) {
+          const selected = skills.get(part)
+          if (!selected) return part
+          if (selected.callID) retainedCalls?.set(part.id, selected.callID)
+          return { ...part, result: { type: "text", value: selected.text } }
+        }
         if (edits.has(part.id)) {
           readEpoch++
           return part
@@ -87,7 +159,7 @@ export function deduplicateContext(messages, retainedCalls) {
         const nativeRead = part.name === "read" && /^Read file .+, lines \d+-\d+\r?\n/.test(text)
         if (
           (!indexedRead && !nativeRead && part.name !== "skill") ||
-          Buffer.byteLength(text) < cachePolicy.readResultMinBytes
+          (part.name !== "skill" && Buffer.byteLength(text) < cachePolicy.readResultMinBytes)
         )
           return part
         if (indexedRead) blocks[blocks.length - 1] = blocks.at(-1).replace(tokenSaveMetrics, "")
