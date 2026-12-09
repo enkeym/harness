@@ -53,6 +53,10 @@ workflow determines what must be reviewed and which checks may run.
   parallel. Large or high-risk scope → up to three concurrent reviewers, in
   waves if needed. Assign overlap only for a named cross-boundary scenario
   involving shared state, permissions, data flow or a contract between groups.
+- Add one dedicated standards/security reviewer to the same wave. It applies
+  both checklists across the whole inventory as the named cross-boundary pass
+  and counts toward the existing concurrency limit, joining the first wave with
+  room.
 - Use fresh read-only research subagents. In OpenCode use `explore-high` for
   analysis and `explore-max` when high is insufficient; keep their configured
   models and report actual effort downgrades.
