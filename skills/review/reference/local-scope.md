@@ -1,8 +1,10 @@
 # /review — local scope
 
-- No target: review only local uncommitted changes (staged, unstaged,
-  untracked), including soft-reset. Clean tree → say there are no local
-  changes; do not silently review commits or launch an audit.
+- No target: review local uncommitted changes (staged, unstaged, untracked),
+  including soft-reset. Clean tree → announce that there are no local changes
+  and continue with the current branch using the named-branch procedure below.
+  Detached HEAD, ambiguous base or empty branch delta → ask once for the
+  intended branch or commit range; never invent a baseline.
 - Named branch: review its committed delta from the base resolved by
   [project facts](../../shared/project-facts.md#base-branch), regardless
   of dirty worktree. Current branch uses local HEAD; other branches use
