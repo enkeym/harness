@@ -17,11 +17,15 @@ explicit request. The main session keeps its selected model in both modes.
 2. Load `review-standards` and `review-security` once. For changed logic, search
    for an existing implementation or named domain rule; record what was reused
    or the contract difference that requires separate logic. Check changed
-   behavior with its direct consumers. Check for secrets and affected security
-   controls: establish the input source, control, operation and observable
-   result on the touched boundary. Follow another caller only for a concrete gap.
+   behavior using the Impact step in `review-standards`, including indirect
+   consumers of the changed invariant. Reuse the pre-edit impact inventory;
+   refresh changed inputs and trace missing or newly affected paths before
+   accepting the result. Check for secrets and affected security controls:
+   establish the input source, control, operation and observable result on the
+   touched boundary.
 3. If a changed invariant involves access or ownership, sensitive data, a
-   public contract, or shared logic with multiple affected consumers, first
+   public contract, shared logic with multiple affected consumers, or an
+   unresolved cross-boundary regression risk, first
    reuse any completed or in-progress independent review of the same question
    and inputs. Otherwise launch one read-only `explore` (low in OpenCode).
    Give it only the relevant hunks, expected invariant, direct callers and

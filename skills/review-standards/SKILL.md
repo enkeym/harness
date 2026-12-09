@@ -10,11 +10,12 @@ are run, not re-done by hand; a finding is what they cannot see.
 
 ## Procedure
 
-For the short pass, apply this checklist to changed logic and direct consumers,
-reusing evidence from implementation.
-Use the full procedure for an explicitly requested review. When `task-brief`
-calls for Impact or the read-only counterexample pass, use only that step.
-Expand a short check only for a concrete risk; style alone does not block it.
+For the short pass, apply this checklist to changed logic and affected consumers,
+reusing evidence from implementation. Run the Impact step before behavior-changing
+implementation and refresh invalidated findings at review. Use the full procedure
+for an explicitly requested review. When `task-brief` calls for Impact or the
+read-only counterexample pass, use only that step. Style alone does not block a
+short pass.
 
 1. Establish scope and evidence through [../shared/review-pass.md](../shared/review-pass.md).
    Reuse a diff or file already held in context; refresh only changed paths.
@@ -28,13 +29,16 @@ Expand a short check only for a concrete risk; style alone does not block it.
    when useful; do not introduce a library or public API change silently.
 4. Impact: trace each behavior from real entry points and events through its
    state owner, transitions and boundaries to direct and indirect consumers.
-   Include shared state, caches, async order and public effects. Use callers,
-   impact and the [implicit-links map](../shared/impact-map.md) to find leads;
-   verify each path in source. Record affected branches and their regression
-   scenarios, unaffected branches with evidence, and unresolved branches with
-   the missing fact. Graph depth, green tests and an empty index prove no
-   absence of impact. No current graph → scoped search. Add map links only
-   when edits are authorized.
+   Include shared state, caches, async order and public effects. Apply the
+   [structural impact routing](../tokensave-routing/SKILL.md#structural-impact)
+   with a current TokenSave graph, otherwise trace consumers by scoped native
+   search. Check the [implicit-links map](../shared/impact-map.md) and verify
+   candidate paths in current source. Record affected branches and regression
+   scenarios for TDD, unaffected branches with evidence, and unresolved branches
+   with the missing fact. Follow propagation until the changed invariant no
+   longer affects downstream behavior; an empty graph or green tests do not
+   prove this. Reuse evidence for unchanged inputs and refresh only affected
+   boundaries after edits. Add map links only when edits are authorized.
 5. Regression: inspect history of removed or rewritten logic with
    git log -L when it may undo an earlier fix; confirm the replacement retains
    that protection.

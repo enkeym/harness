@@ -13,7 +13,7 @@ Opening a managed brief is a separate decision from loading this skill. Open one
 
 Discover `brief_transition` in the active catalog (via `execute` in Code Mode). For `stage=plan` put the objective, authorization and constraints in `handoff`; set `trackAcceptance=true` if implementation is intended. End the turn after a successful transition. If the tool is unavailable, apply the same inventory and acceptance workflow in the conversation. In planning, investigate and edit only the bound plan. Once implementation is authorized and material choices are resolved, call `stage=implement` with only the plan path in `handoff` and end the turn. During implementation, update the bound plan in place for authorized scope changes.
 
-Load only the domain and stack skills the work needs. Use `tokensave-routing` in an indexed project, otherwise scoped local search and reads. Reuse project decisions and compare the strongest design alternatives with evidence. Ask only about unresolved choices that materially affect the result; existing authorization is enough.
+Load only the domain and stack skills the work needs. Use the Impact step in `review-standards` for structural questions and bounded native search/read for exact source; load `tokensave-routing` for indexed graph/semantic analysis. Reuse project decisions and compare the strongest design alternatives with evidence. Ask only about unresolved choices that materially affect the result; existing authorization is enough.
 
 Before tracing every branch yourself, identify separable unknowns that could change the diagnosis, affected contracts or tests. Follow the client's delegation rules when assigning them. Keep the initial investigation local if none qualify. The post-Green pass has its own trigger.
 
@@ -39,7 +39,7 @@ Close an open brief with `context_cache(action=complete)` once the checks finish
 
 Use the existing plan as the durable record of the objective, decisions, checks and remaining steps. Keep the current unfinished step and its evidence at the top. Update the relevant notes when a step finishes or a decision changes. Handoff, summary and context cache reference the plan path. On resume, read only what you need for the next step.
 
-When `context_cache` is available, save only already-observed TokenSave ranges needed for the next step. Omit `sources` to retain the selection or pass an empty array to clear it. After compaction, restore only the needed ranges; changed files require scoped MCP reads.
+When `context_cache` is available, save only already-observed TokenSave ranges needed for the next step. Omit `sources` to retain the selection or pass an empty array to clear it. After compaction, restore only the needed ranges; changed files require fresh bounded source reads.
 
 Loading this skill does not itself switch models, clear context or launch another agent. Use only supported client integration and an explicitly configured routing policy for such transitions. When same-session compaction is configured, use handoff to keep the plan path, constraints and evidence; recover applicable instructions and verify the working tree after compaction. Do not treat a summary as proof that skill contents are loaded.
 

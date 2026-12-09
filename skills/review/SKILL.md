@@ -16,7 +16,7 @@ after continuation. Read only the reference or section needed for the current
 step, once per session while retained. Read long references by section range;
 after compaction restore only missing guidance needed for the next step.
 Never search `/` or the home tree.
-Follow `tokensave-routing` for indexed project files; otherwise use local tools.
+Use bounded native source reads and follow `tokensave-routing` for indexed structural or semantic questions.
 
 1. **Start** with `git status --short -uall` and `git branch --show-current`.
    No checkout, stash, switch, pull or remote update. The pinned MR path is

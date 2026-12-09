@@ -34,9 +34,10 @@ write. Base branch and test runner: resolve by
 1. **Inventory.** From the diff, list behaviours, not files: an exported
    function or method, an endpoint (method + route + guard), a component state,
    a hook result, a DTO rule, a migration, a query with new filters. Changed
-   behaviour, not just a changed signature → `tokensave_callers` plus the
-   project's [../shared/impact-map.md](../shared/impact-map.md): a caller or an
-   implicit consumer whose behaviour changed is in the inventory too. A caller
+   behaviour, not just a changed signature → reuse the Impact step in
+   [review-standards](../review-standards/SKILL.md#procedure) and its verified
+   graph and implicit-link evidence: a caller or an implicit consumer whose
+   behaviour changed is in the inventory too. A caller
    the diff only adapted to a new signature is not — the changed function's
    own rows cover it.
 2. **Case matrix** per behaviour — only the rows that apply:
@@ -51,8 +52,9 @@ write. Base branch and test runner: resolve by
    | state (UI) | loading, empty, error, disabled while submitting |
    | side effect | event emitted, row written, cache invalidated — or not on failure |
    | regression | the bug a `fix` commit names, reproduced first |
-3. **Match.** Search existing specs for each row (`tokensave_search` on the
-   symbol inside `*.spec.ts`/`*.test.tsx`, then grep the route or text). Covered
+3. **Match.** Search existing specs for each row (native grep of the symbol,
+   route or text inside relevant test files). If related tests are uncertain,
+   use the optional test tools in structural impact routing. Covered
    → mark it, don't duplicate. Partly covered → extend that `describe`.
 4. **Pick the level** — the lowest that proves the row: pure logic → unit;
    DI, guards, pipes, DB query → Nest e2e with `supertest`; component state →
