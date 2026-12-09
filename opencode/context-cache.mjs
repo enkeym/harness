@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import { isFileEdit } from "./brief-edits.mjs"
 import { cachePolicy } from "./cache-policy.mjs"
 import { instructionPath, managedSkillVersion, skillBodyDigest } from "./instructions.mjs"
-import { cacheCompletion, readResultBlocks, readTexts, tokenSaveMetrics, tokenSaveReadRange } from "./read-results.mjs"
+import { cacheCompletion, isIndexedResearchTool, researchEvidence, readResultBlocks, readTexts, tokenSaveMetrics, tokenSaveReadRange } from "./read-results.mjs"
 
 const incompleteRead = /full_result=|unchanged: true|\[Output truncated\./
 
@@ -115,12 +115,14 @@ export function deduplicateContext(messages, retainedCalls, versions = new Map()
   const skills = skillProjection(messages, versions)
   const held = new Map()
   const edits = new Set()
+  const calls = new Map()
   let readEpoch = 0
   return messages.map((message) => {
     if (!Array.isArray(message.content)) return message
     return {
       ...message,
       content: message.content.map((part) => {
+        if (part.type === "tool-call" && part.id) calls.set(part.id, part)
         if (part.type === "tool-call" && isFileEdit(part.name, part.input)) {
           if (part.id) edits.add(part.id)
           readEpoch++
@@ -156,14 +158,18 @@ export function deduplicateContext(messages, retainedCalls, versions = new Map()
         if (batch) return batch
 
         const indexedRead = part.name !== "read" && readTexts(text).length > 0
+        const call = calls.get(part.id)
+        const indexedResearch = isIndexedResearchTool(part.name) && call?.name === part.name && call.namespace === part.namespace
         const nativeRead = part.name === "read" && /^Read file .+, lines \d+-\d+\r?\n/.test(text)
         if (
-          (!indexedRead && !nativeRead && part.name !== "skill") ||
+          (!indexedRead && !indexedResearch && !nativeRead && part.name !== "skill") ||
           (part.name !== "skill" && Buffer.byteLength(text) < cachePolicy.readResultMinBytes)
         )
           return part
         if (indexedRead) blocks[blocks.length - 1] = blocks.at(-1).replace(tokenSaveMetrics, "")
-        const previous = earlierCall(blocks)
+        const evidence = indexedResearch ? researchEvidence(part.result) : blocks
+        if (!evidence) return part
+        const previous = earlierCall(indexedResearch ? [call.input, evidence] : evidence)
         if (!previous) return part
         retainedCalls?.set(part.id, previous)
         return {

@@ -221,3 +221,24 @@ test("managed skill freshness follows the actual source, not a stored body", () 
   const current = pair("current", source.trim())
   assert.deepEqual(deduplicateContext(current), current)
 })
+
+
+test("direct structural result projection preserves distinct scopes and incomplete evidence", () => {
+  const name = "tokensave_tokensave_call_chain"
+  const full = "Observed graph evidence ".repeat(80)
+  const pair = (id, value, input = { symbol: "x", graph_root: "/project" }) => [
+    { role: "assistant", content: [{ type: "tool-call", name, id, input }] },
+    result(id, value, name)
+  ]
+  const a = pair("a", full)
+  const b = pair("b", full)
+  const projected = deduplicateContext([...a, ...b])
+  assert.match(projected[3].content[0].result.value, /tool call a/)
+  assert.equal(b[1].content[0].result.value, full)
+  const changed = pair("changed", full + "new edge")
+  assert.deepEqual(deduplicateContext([...a, ...changed])[3], changed[1])
+  const scope = pair("scope", full, { symbol: "x", graph_root: "/other" })
+  assert.deepEqual(deduplicateContext([...a, ...scope])[3], scope[1])
+  const partial = pair("partial", full + "\n[Output truncated. Continue reading with offset: 4]")
+  assert.deepEqual(deduplicateContext([...partial, ...partial])[3], partial[1])
+})

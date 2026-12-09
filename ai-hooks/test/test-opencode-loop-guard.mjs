@@ -898,3 +898,57 @@ test("reused child does not accumulate skill hints from previous assignments", a
   assert.match(resumed, /Active skills before compaction: review-security/)
   assert.doesNotMatch(resumed, /Active skills before compaction: review,/)
 })
+
+
+test("research guidance remains active after the first threshold without stopping unique work", async t => {
+  const f = await fixture(t)
+  const messages = [{ role: "user", content: "Investigate." }]
+  for (let i = 1; i <= 24; i++) {
+    messages.push(
+      { role: "assistant", content: [{ type: "tool-call", name: "tokensave_tokensave_call_chain", id: "c" + i, input: { symbol: i } }] },
+      { role: "tool", content: [{ type: "tool-result", name: "tokensave_tokensave_call_chain", id: "c" + i, result: {type:"text",value:"Distinct graph " + i} }] }
+    )
+    const projected = await f.contextHook({ messages })
+    assert.equal(projected.system.filter(p => p.text.startsWith("Harness research:")).length, i % contextPolicy.opencode.researchActionAfter === 0 ? 1 : 0)
+    assert.ok(projected.tools.execute)
+  }
+})
+
+test("repeated returned MCP evidence triggers guidance despite changed execute wrappers", async t => {
+  const f = await fixture(t)
+  const messages = [{role:"user", content:"Trace callers."}]
+  for (const [id, code] of [["a", "return await tools.tokensave.tokensave_callers({name:'x'})"], ["b", "const r=await tools.tokensave.tokensave_callers({name:'x'}); return r"]]) {
+    messages.push({role:"assistant",content:[{type:"tool-call",name:"execute",id,input:{code}}]},
+      {role:"tool",content:[{type:"tool-result",name:"execute",id,result:{type:"text",value:"Same observed caller evidence"}}]})
+  }
+  const event = await f.contextHook({messages})
+  assert.match(event.system[0].text, /Tool call b returned the same complete evidence as a/)
+  assert.match(event.system[0].text, /next authorized action/)
+  assert.equal(event.messages.at(-1).content[0].result.value,"Same observed caller evidence")
+  const repeated = await f.contextHook(event)
+  assert.equal(repeated.system.filter(p=>p.text.startsWith("Harness research:")).length, 1)
+})
+
+test("direct indexed repeat and failed calls do not hide new evidence", async t => {
+  const f = await fixture(t)
+  const name = "tokensave_tokensave_call_chain"
+  await f.after(name, {symbol:"x"}, {isError:true}, "session","completed","failed")
+  const first = {content:"chain"}
+  await f.after(name,{symbol:"x"},first,"session","completed","first")
+  assert.equal(first.content,"chain")
+  const next = {content:"new chain"}
+  await f.after(name,{symbol:"x"},next,"session","completed","next")
+  assert.match(f.notice(next), /tool call first/)
+  assert.match(f.notice(next), /new chain/)
+})
+
+test("same text from different direct MCP inputs does not imply a repeated lookup", async t => {
+  const f = await fixture(t)
+  const name = "tokensave_tokensave_call_chain"
+  const messages = [{role:"user", content:"Compare graphs."}]
+  for (const id of ["a", "b"]) {
+    messages.push({role:"assistant",content:[{type:"tool-call",name,id,input:{graph_root:"/"+id}}]},
+      {role:"tool",content:[{type:"tool-result",name,id,result:{type:"text",value:"No callers"}}]})
+  }
+  assert.deepEqual((await f.contextHook({messages})).system, [])
+})
