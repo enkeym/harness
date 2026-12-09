@@ -14,6 +14,6 @@ Build defaults to `#low`; use high only for explicitly requested deep analysis. 
 
 - Start with `low` for bounded, checkable work, such as finding a definition or direct caller.
 - Use `high` when tracing several paths, testing competing explanations, or checking interacting components could change a decision or result.
-- Use `max` when `high` is insufficient and a wrong conclusion or change would have significant consequences. Report downgrades.
+- Use `max` directly for consequential, difficult uncertainty; escalate unresolved high-effort work when justified. Report downgrades.
 
-Include the relevant request, symptom, scope and expected evidence. If a question depends on files outside the project, inspect them in the parent and pass only the relevant redacted facts. Follow [task-brief](../skills/task-brief/SKILL.md) for independent post-Green review; reviewers verify the relevant evidence independently. Reuse the child for follow-up on the same question.
+Include the relevant request, symptom, scope and expected evidence. If a question depends on files outside the project, inspect them in the parent and pass only the relevant redacted facts. Follow [task-brief](../skills/task-brief/SKILL.md) for independent post-Green review; reviewers verify the relevant evidence independently. Reuse the child only for the same question and profile; use a fresh child to change effort. Runtime selects the default model or parent session model; never supply a model override.

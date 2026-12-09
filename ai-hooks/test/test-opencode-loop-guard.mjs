@@ -884,3 +884,17 @@ test("successful completion retires skills without restarting a closed task", as
   assert.match(resumed, /Active skills before compaction: build/)
   assert.doesNotMatch(resumed, /review/)
 })
+
+
+test("reused child does not accumulate skill hints from previous assignments", async t => {
+  const f = await fixture(t)
+  await f.after("skill", { id: "review" }, {}, "session")
+  f.guard.finishTurn("session")
+  f.guard.startTurn("session", { child: true })
+  await f.after("skill", { id: "review-security" }, {}, "session")
+  await f.sessionHooks.get("compaction")({ sessionID: "session" })
+  f.guard.finishCompaction("session", true)
+  const resumed = JSON.stringify((await f.contextHook()).messages)
+  assert.match(resumed, /Active skills before compaction: review-security/)
+  assert.doesNotMatch(resumed, /Active skills before compaction: review,/)
+})

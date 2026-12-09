@@ -369,9 +369,10 @@ export async function registerLoopGuard(
   })
 
   return {
-    startTurn(sessionID) {
+    startTurn(sessionID, { child = false } = {}) {
       const s = state(sessionID)
       s.taskClosed = false
+      if (child) s.skills.clear()
       s.skillVersions.clear()
     },
     finishCompaction(sessionID, completed) {

@@ -40,7 +40,7 @@ const profileDefaults = {
   "explore-max": {
     name: "Explore Max",
     description:
-      "Maximum-effort read-only research when high effort is insufficient to resolve consequential uncertainty."
+      "Maximum-effort read-only research for consequential uncertainty requiring deep analysis."
   },
   "general-high": {
     name: "General High",
@@ -50,7 +50,7 @@ const profileDefaults = {
   "general-max": {
     name: "General Max",
     description:
-      "Maximum-effort worker when high effort is insufficient and a wrong implementation or verification result would have significant consequences."
+      "Maximum-effort worker for difficult implementation or verification with significant consequences."
   }
 }
 
@@ -169,8 +169,8 @@ export async function applyResearchPermissions(context, sessionID, agent) {
 export const subagentModelEnv = "OPENCODE_DEFAULT_MODEL"
 
 export function subagentModelReference({ env = process.env, ...options } = {}) {
-  const { [subagentModelEnv]: configured, ...rest } = env
-  return configured?.trim() || resolveEnv(subagentModelEnv, { ...options, env: rest })?.trim()
+  if (Object.hasOwn(env, subagentModelEnv)) return env[subagentModelEnv]?.trim() || undefined
+  return resolveEnv(subagentModelEnv, { ...options, env })?.trim() || undefined
 }
 
 export function parseModelReference(reference) {
@@ -200,41 +200,33 @@ export function resolveSubagentModel({ reference, models = [], effort }) {
   }
 }
 
-export async function routeSubagentLaunch(context, event, listModels) {
-  const { agent, sessionID, model } = event.input ?? {}
-  const effort = requestedEffortFor(agent)
-  if (!effort || sessionID || model) return
-
-  try {
-    const getAgent = async (agentID) => {
-      const entry = await context.agent.get({ agentID })
-      return entry?.data ?? entry
-    }
-    const profile = await getAgent(agent)
-    if (!profile || profile.model) return
-
-    const canonical = canonicalProfile(agent)
-    let selected = canonical === agent ? undefined : (await getAgent(canonical))?.model
-    if (!selected) {
-      const parent = await context.session.get({ sessionID: event.sessionID })
-      const { providerID, id } = parent?.model ?? {}
-      if (!providerID || !id) return
-      selected = resolveSubagentModel({
-        reference: `${providerID}/${id}`,
-        models: await listModels(),
-        effort
-      })?.model
-    }
-    if (!selected) return
-    const { providerID, id, variant } = selected
-    const reference = `${providerID}/${id}`
-    event.input = {
-      ...event.input,
-      model: variant && variant !== "default" ? `${reference}#${variant}` : reference
-    }
-  } catch {
+export async function routeSubagentLaunch(context, event, listModels, reference) {
+  const { agent, sessionID } = event.input ?? {}
+  if (!requestedEffortFor(agent) && !sessionID) return
+  if (sessionID) {
+    const child = await context.session.get({ sessionID })
+    if (!requestedEffortFor(agent) && !requestedEffortFor(child?.agent)) return
+    if (!child || child.parentID !== event.sessionID)
+      throw new Error("Continue only a direct child session.")
+    if (agent && canonicalProfile(agent) !== canonicalProfile(child.agent))
+      throw new Error("Changing child effort requires a fresh subagent profile.")
+    const { model, ...input } = event.input
+    event.input = input
     return
   }
+  const effort = requestedEffortFor(agent)
+  const parent = reference ? null : await context.session.get({ sessionID: event.sessionID })
+  const source = reference || (parent?.model?.providerID && parent?.model?.id
+    ? `${parent.model.providerID}/${parent.model.id}` : null)
+  const selected = resolveSubagentModel({ reference: source, models: await listModels(), effort })
+  if (!selected)
+    throw new Error(`Subagent model unavailable: ${source ?? "parent model unknown"}.`)
+  const { providerID, id, variant } = selected.model
+  event.input = {
+    ...event.input,
+    model: `${providerID}/${id}${variant && variant !== "default" ? "#" + variant : ""}`
+  }
+  return selected
 }
 
 function effortNote(description, resolved) {
@@ -278,12 +270,11 @@ export function configureSubagentAgents(editor, { reference, models = [] }) {
       if (resolved) {
         draft.model = resolved.model
         draft.description = effortNote(defaults.description, resolved)
-      } else if (draft.model) {
-        const variant = draft.model.variant
-        const configured = variant ? `configured model (#${variant})` : "configured model"
-        draft.description = `${defaults.description} Uses its ${configured}.`
       } else {
-        draft.description = `${defaults.description} Uses the parent model family with the profile's effort where supported.`
+        delete draft.model
+        draft.description = reference
+          ? `${defaults.description} Configured default model unavailable; launch will report an error.`
+          : `${defaults.description} Uses the parent model family with the profile's effort where supported.`
       }
       if (hidden) draft.hidden = true
       if (researchProfiles.includes(canonical))

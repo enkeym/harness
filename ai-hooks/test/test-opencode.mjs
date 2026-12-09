@@ -2982,7 +2982,7 @@ export default { id: "harness", setup: async context => harness.setup(context) }
       cwd: directory,
       env: {
         ...env,
-        ...(defaultSubagentModel && { OPENCODE_DEFAULT_MODEL: defaultSubagentModel }),
+        ...(defaultSubagentModel !== undefined && { OPENCODE_DEFAULT_MODEL: defaultSubagentModel }),
         HARNESS_EXPLORE_EXECUTE: researchExecute ? "1" : "0",
         OPENCODE_CONFIG_DIR: config,
         XDG_CONFIG_HOME: path.join(directory, "xdg"),
@@ -3040,7 +3040,7 @@ export default { id: "harness", setup: async context => harness.setup(context) }
   return { directory, api, session, wait, requests }
 }
 
-test("installed OpenCode routes fresh subagent effort without changing the parent", async (t) => {
+for (const fixedDefault of [false, true]) test(`installed OpenCode routes subagent effort without changing the parent (default model ${fixedDefault ? "set" : "unset"})`, async (t) => {
   const fixtureModel = (id, efforts) => ({
     modelID: id,
     settings: { api: "chat" },
@@ -3055,10 +3055,11 @@ test("installed OpenCode routes fresh subagent effort without changing the paren
       "harness-general-max": { model: "fixture/high-only#high" }
     },
     models: {
-      model: fixtureModel("model", ["low", "high"]),
-      "high-only": fixtureModel("high-only", ["high"])
+      model: fixtureModel("model", ["low", "high", "max"]),
+      "high-only": fixtureModel("high-only", ["high"]),
+      "worker": fixtureModel("worker", ["low", "high", "max"])
     },
-    defaultSubagentModel: "fixture/not-registered",
+    defaultSubagentModel: fixedDefault ? "fixture/worker" : "",
     answer(input) {
       if (!pending || !input.tools?.some(({ name }) => name === "subagent"))
         return "Fixture step complete."
@@ -3077,13 +3078,15 @@ test("installed OpenCode routes fresh subagent effort without changing the paren
     { title: "explore under high", parentID: high, parentEffort: "high", agent: "explore", effort: "low" },
     { title: "explore-high under low", parentID: low, parentEffort: "low", agent: "explore-high", effort: "high" },
     { title: "research alias under low", parentID: low, parentEffort: "low", agent: "harness-explore-high", effort: "high" },
-    { title: "explore-max without max", parentID: low, parentEffort: "low", agent: "explore-max", effort: "high" },
-    { title: "explore without low", parentID: highOnly, parentEffort: "high", agent: "explore", effort: "default", modelID: "high-only" },
-    { title: "explicit tool model", parentID: low, parentEffort: "low", agent: "explore", effort: "high", model: "fixture/model#high" },
-    { title: "explicit tool model without a variant", parentID: low, parentEffort: "low", agent: "explore-high", effort: "default", model: "fixture/model" },
-    { title: "configured profile model", parentID: high, parentEffort: "high", agent: "general-high", effort: "low" },
-    { title: "alias of a configured profile", parentID: high, parentEffort: "high", agent: "harness-general-high", effort: "low" },
-    { title: "alias with its own configured model", parentID: low, parentEffort: "low", agent: "harness-general-max", effort: "high", modelID: "high-only" },
+    { title: "explore-max", parentID: low, parentEffort: "low", agent: "explore-max", effort: "max" },
+    { title: "explore under high-only parent", parentID: highOnly, parentEffort: "high", agent: "explore", effort: fixedDefault ? "low" : "default", modelID: "high-only" },
+    { title: "explicit tool model", parentID: low, parentEffort: "low", agent: "explore", effort: "low", model: "fixture/model#high" },
+    { title: "explicit tool model without a variant", parentID: low, parentEffort: "low", agent: "explore-high", effort: "high", model: "fixture/model" },
+    { title: "general under high", parentID: high, parentEffort: "high", agent: "general", effort: "low" },
+    { title: "configured profile model", parentID: high, parentEffort: "high", agent: "general-high", effort: "high" },
+    { title: "general-max", parentID: low, parentEffort: "low", agent: "general-max", effort: "max" },
+    { title: "alias of a configured profile", parentID: high, parentEffort: "high", agent: "harness-general-high", effort: "high" },
+    { title: "alias with its own configured model", parentID: low, parentEffort: "low", agent: "harness-general-max", effort: "max" },
     { title: "continued explore", parentID: high, parentEffort: "high", agent: "explore", effort: "low", resume: true }
   ]
   for (const { title, parentID, parentEffort, agent, effort, modelID = "model", model, resume } of cases) {
@@ -3130,9 +3133,9 @@ test("installed OpenCode routes fresh subagent effort without changing the paren
           wire: { id: childWire[0].model, effort: childWire[0].input.reasoning?.effort }
         },
         {
-          session: { providerID: "fixture", id: modelID, variant: effort },
-          assistant: { providerID: "fixture", id: modelID, variant: effort },
-          wire: { id: modelID, effort: effort === "default" ? undefined : effort }
+          session: { providerID: "fixture", id: fixedDefault ? "worker" : modelID, variant: effort },
+          assistant: { providerID: "fixture", id: fixedDefault ? "worker" : modelID, variant: effort },
+          wire: { id: fixedDefault ? "worker" : modelID, effort: effort === "default" ? undefined : effort }
         }
       )
       assert.equal(turns.length, resume ? 2 : 1)

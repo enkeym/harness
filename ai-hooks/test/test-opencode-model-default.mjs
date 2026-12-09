@@ -15,6 +15,7 @@ import {
   researchSessionPermissions,
   routeSubagentLaunch,
   subagentProfiles,
+  subagentModelReference,
   workerProfiles
 } from "../../opencode/subagent-routing.mjs"
 
@@ -250,10 +251,10 @@ test("falls back to supported subagent efforts", () => {
     models: []
   })
   assert.equal(missing.explore.model, undefined)
-  assert.match(missing["explore-max"].description, /parent model family with the profile's effort where supported/)
+  assert.match(missing["explore-max"].description, /Configured default model unavailable/)
 })
 
-test("defers unset profile models until launch and keeps explicit agent models", () => {
+test("defers unset profile models until launch and removes stale profile models", () => {
   const unset = agents()
   unset.general.model = { providerID: "user", id: "configured" }
   unset["general-high"].model = { ...unset.general.model, variant: "low" }
@@ -270,11 +271,11 @@ test("defers unset profile models until launch and keeps explicit agent models",
   assert.equal(unset.explore.model, undefined)
   assert.equal(unset["harness-explore-max"].model, undefined)
   assert.equal(effect(unset["explore-max"].permissions, "edit"), "deny")
-  assert.deepEqual(unset.general.model, { providerID: "user", id: "configured" })
-  assert.match(unset["general-high"].description, /configured model \(#low\)/)
+  assert.equal(unset.general.model, undefined)
+  assert.match(unset["general-high"].description, /parent model family/)
 })
 
-test("routes a legacy profile at launch and leaves native resolution available when lookup fails", async () => {
+test("routes a legacy profile at launch and reports catalog failure", async () => {
   const context = {
     agent: { get: async () => ({ data: { id: "harness-explore-max" } }) },
     session: { get: async () => ({ model: { providerID: "custom", id: "default" } }) }
@@ -282,9 +283,9 @@ test("routes a legacy profile at launch and leaves native resolution available w
   const input = { agent: "harness-explore-max" }
   const launch = { sessionID: "parent", input }
 
-  await routeSubagentLaunch(context, launch, async () => {
+  await assert.rejects(routeSubagentLaunch(context, launch, async () => {
     throw new Error("model catalog unavailable")
-  })
+  }), /model catalog unavailable/)
   assert.equal(launch.input, input)
 
   await routeSubagentLaunch(context, launch, async () => [model(["high", "low"])])
@@ -388,4 +389,48 @@ test("research permissions follow an existing child session by id", async () => 
     assert.equal(await applyResearchPermissions(context, "ses_existing"), true)
     assert.equal(updates[0].sessionID, "ses_existing")
   }
+})
+
+test("all six profiles use the default or parent model independently of parent effort", async () => {
+  const parent = { model: { providerID: "custom", id: "parent", variant: "high" } }
+  const context = { session: { get: async () => parent } }
+  const catalog = [model(["low", "high", "max"]), { ...model(["low", "high", "max"]), id: "parent" }]
+  for (const reference of [undefined, "custom/default#high"]) {
+    for (const agent of subagentProfiles) {
+      const event = { sessionID: "parent", input: { agent, model: "other/override#high" } }
+      await routeSubagentLaunch(context, event, async () => catalog, reference)
+      assert.equal(event.input.model, `custom/${reference ? "default" : "parent"}#${requestedEffortFor(agent)}`)
+    }
+  }
+  await assert.rejects(routeSubagentLaunch(context, { sessionID: "parent", input: { agent: "explore" } }, async () => catalog, "custom/missing"), /unavailable/)
+  assert.equal(parent.model.variant, "high")
+})
+
+test("reuse preserves child model and rejects profile change or unrelated child", async () => {
+  const child = { parentID: "parent", agent: "explore", model: { providerID: "custom", id: "old", variant: "low" } }
+  const context = { session: { get: async ({sessionID}) => sessionID === "child" ? child : {} } }
+  const event = { sessionID: "parent", input: { agent: "explore", sessionID: "child", model: "custom/new#max" } }
+  await routeSubagentLaunch(context, event, async () => assert.fail("reuse must not resolve a new model"), "custom/new")
+  assert.equal(event.input.model, undefined)
+  assert.equal(child.model.variant, "low")
+  await assert.rejects(routeSubagentLaunch(context, { ...event, input: { ...event.input, agent: "explore-max" } }, async () => []), /fresh subagent/)
+  await assert.rejects(routeSubagentLaunch(context, { ...event, sessionID: "other" }, async () => []), /direct child/)
+})
+
+test("an explicitly empty default model uses the parent instead of the env file", () => {
+  assert.equal(subagentModelReference({ env: { OPENCODE_DEFAULT_MODEL: "" } }), undefined)
+  assert.equal(subagentModelReference({ env: { OPENCODE_DEFAULT_MODEL: " custom/default " } }), "custom/default")
+})
+
+test("unsupported effort is explicit and never silently switches model families", async () => {
+  const parent = { model: { providerID: "custom", id: "default", variant: "max" } }
+  const context = { session: { get: async () => parent } }
+  const event = { sessionID: "parent", input: { agent: "explore-max" } }
+  const route = await routeSubagentLaunch(context, event, async () => [model(["low", "high"])])
+  assert.equal(event.input.model, "custom/default#high")
+  assert.equal(route.requested, "max")
+  assert.equal(route.variant, "high")
+  assert.equal(route.downgraded, true)
+  const other = { session: { get: async () => ({ parentID: "parent", agent: "custom-agent" }) } }
+  await assert.rejects(routeSubagentLaunch(other, {sessionID: "parent", input: { agent: "explore", sessionID: "custom" }}, async () => []), /fresh subagent/)
 })
