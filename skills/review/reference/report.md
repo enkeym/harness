@@ -34,7 +34,7 @@ never flatten findings into a single list without severity labels.
 <сводка>
 ~~~
 
-A severity with no findings — its title dropped.
+A severity with no findings — its title dropped. Use [shared severity](../../shared/review-pass.md#finding-severity); do not promote lint/style or unverified suspicions. Show the real impact first.
 
 ## Task compliance
 
@@ -131,6 +131,7 @@ One block per finding, Critical and Important:
   action shows (race, type hole, dead branch) → a static check: the
   `path:line` and what to compare, or a command and its expected output.
   "Убедитесь, что …" without the how is not a step.
+- Label a proposed manual reproduction as not run unless actually observed.
 - The fix covers every line it changes; multi-file or a design choice → the
   key part plus one line on the rest.
 - The MR comment is not repeated here.

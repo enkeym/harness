@@ -75,3 +75,5 @@
 
 - [2026-12-09 — TokenSave и анализ регрессий](2026-12-09-tokensave-impact.md).
 - [2026-12-09 — Explore Execute и завершение ошибок доступа](2026-12-09-explore-execute.md).
+
+- [2026-12-09 — Review: глубина, scope и упрощение](2026-12-09-review-simplification.md).

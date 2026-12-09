@@ -1,48 +1,41 @@
 ---
 name: review-security
-description: "Security checklist for a diff or module — secrets, env fallbacks, input validation, auth and ownership, injection, SSRF, webhooks, data in logs and bundles, dependencies, docker and CI. Loaded once after review-standards by the review, commit and git-flow workflows, or for a standalone security question or module audit; not a trigger for ordinary code reading or every commit step."
+description: "Review actual security boundaries and exploitable paths: secrets, access, validation, injection, exposure and infrastructure; delegated or standalone, not ordinary reading."
 ---
 
 # Security review
 
-Review code meaning and actual security boundaries. A finding is exploitable
-or leaks. "Not best practice" without a scenario = *Info*, one line.
+Start with the highest-impact reachable exposure or bypass, not stylistic
+hardening. Reuse the pinned scope, Impact evidence and checks; extend only
+unresolved trust boundaries through [structural impact](../tokensave-routing/SKILL.md#structural-impact)
+or native fallback. In delegated review the coordinator owns scope, tests,
+triage and report.
 
 ## Procedure
 
-In the short pass, check secrets and affected security boundaries; follow a
-caller or guard for a concrete risk.
-The exhaustive module/caller audit below belongs to explicitly requested reviews.
-Confirmed vulnerabilities and secrets still block publication.
-
-1. Reuse scope, diff and loaded rules from [../shared/review-pass.md](../shared/review-pass.md); do not reread the same evidence.
-2. Secrets pass, always. Grep diff and new files for: high-entropy strings,
-   `-----BEGIN`, `AKIA`, `sk_`, `ghp_`, `xox`, `eyJ`,
-   `password|secret|token|api[_-]?key|private[_-]?key` next to a literal,
-   `user:pass@` URLs, real infrastructure hosts/ports, real-looking emails and
-   phones in fixtures. A regex hit is a candidate: verify whether it is an
-   actual credential without exposing its value. Confirmed secret → block
-   publication, report the path and continue safe diagnosis/remediation.
-   A secret in an earlier published commit requires rotation, not just deletion.
-3. Missing controls. For every new or changed entry point — route, action,
-   handler, webhook, job, upload, bot or CLI command — list what it needs:
-   authentication, ownership, input validation, size and rate limits,
-   idempotency, response mapping. Find each in code or in a guard it passes
-   through; an absent control is a finding, as much as a wrong one. A changed
-   query, `select`, response DTO or mapper counts too: trace callers
-   up to every entry point that returns it, unchanged ones included — a field
-   added below an old route reaches whoever its guard lets in.
-4. Checklist for the categories the diff touches; reuse verified Impact
-   evidence from `review-standards`, extend it for any unresolved security
-   boundary using the same graph or native fallback. The vulnerable path
-   is often the caller.
-5. High stakes (auth, sessions, payments, secrets/config, upload, outbound
-   HTTP, docker, CI) → read the whole handler/module, every caller, and write
-   the attack scenario tried per item before calling it clean.
-6. Critical blocks the commit. Triage as in `review-standards` step 8:
-   certain fix inside the diff → applied; a fix with a choice, a behaviour
-   change or outside the diff → ask only when the user's scope leaves the
-   choice unresolved. Info: one line.
+1. Always scan added text/new files for credentials: private-key markers,
+   common token prefixes, high-entropy literals, credential URLs, config
+   secrets and sensitive fixture data. Verify candidates without exposing
+   values. Confirmed secrets block publication; previously published secrets
+   require rotation. Continue safe review.
+2. Trace changed data/control from untrusted input through every affected
+   entry (including unchanged callers, DTO/mapper/query consumers) to the
+   actual guard, sensitive operation and observable output. Verify missing
+   controls, not just existing controls. Prioritize auth/ownership,
+   cross-tenant access, sessions, payments, secrets/config, injection, upload,
+   outbound requests and CI. Inspect the complete relevant handler/control and callers for
+   high-risk boundaries; use structural call paths or unsafe-pattern search
+   when relevant and available. A scanner hit is not proof; a missing hit is
+   not safety.
+3. Try a reachable denied/alternate-role, invalid input, replay or failure
+   scenario appropriate to the boundary. Compare effective permissions and
+   tests, not just declarations. Apply remaining relevant checklist categories.
+   Record trigger, control or missing control, impact, source and verification
+   gap. Use harmless isolated checks; never production or credentials.
+4. Report by [severity](../shared/review-pass.md#finding-severity); confirmed
+   vulnerabilities and secrets block publication. Short pass checks secrets
+   and affected boundaries only; no full repeat. Authorized fixes follow
+   standards triage.
 
 ## Checklist
 
@@ -81,7 +74,7 @@ Confirmed vulnerabilities and secrets still block publication.
 - Cookie-authenticated state change → CSRF protection the project's way.
 - Login, reset, one-time codes, sign-up, expensive endpoints → rate limit or
   lockout.
-- Signatures, tokens and hashes compared in constant time.
+- Secret-bearing signatures, tokens and hashes compared in constant time.
 
 **Injection**
 - SQL/ORM: parameters or QueryBuilder bindings; raw queries only parameterised;
@@ -89,15 +82,16 @@ Confirmed vulnerabilities and secrets still block publication.
 - Shell: no `exec`/`spawn` with a string from input; args as array.
 - Path: `path.join` against a fixed root + inside-root check.
 - HTML: no `dangerouslySetInnerHTML`/`innerHTML` with user data.
-- Regex from input, `eval`, `new Function`, `vm` — finding until proven otherwise.
+- Regex from input, `eval`, `new Function`, `vm`: trace untrusted input and
+  execution/resource impact; mere presence is not an exploitable finding.
 - Deep merge or dynamic key assignment from input → key allowlist or a
   null-prototype object.
 - Untrusted data deserialised only by a format that cannot run code.
 - Redirect target from input → relative path or allowlist.
 
 **Outbound and integrations**
-- URL from input = SSRF until an allowlist says otherwise. Timeouts, bounded
-  retries, TLS verification on.
+- URL from input: verify destination controls, including redirects/resolution,
+  for reachable SSRF. Timeouts, bounded retries, TLS verification on.
 - Webhooks/payment provider callbacks: signature or source verified;
   amount/currency from the server-side order; idempotency by key; status
   changes only from a confirmed event, never from the redirect.
@@ -119,21 +113,6 @@ Confirmed vulnerabilities and secrets still block publication.
 
 ## Output
 
-In the short pass: fixes one line each, secret/Critical first; include the
-checked categories in the result required by `review-pass.md`.
-
-Requested review — readable in one pass, quoting only the lines a finding hinges on:
-
-```
-Verdict: pass | findings
-
-Critical:  <path:line — vulnerability — attack scenario — fix>
-Important: <…>
-Info:      <hardening, one line each>
-
-Checked, no issues: <categories>
-```
-
-Empty section = "нет". Outside competence (cryptography, protocol specifics) →
-say so, don't guess. In a `review` run these map to the report's
-Critical/Important/Minor/Info blocks, and `Info` is reported, never dropped.
+Use the invoking report; standalone: verdict, findings in severity order,
+checked categories and unverified boundaries. Unproven hardening is Info;
+do not guess on cryptographic/protocol specifics.
