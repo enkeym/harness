@@ -280,6 +280,28 @@ test("research guidance joins verified ranges and keeps changed lines unresolved
   assert.doesNotMatch(missing.system[0].text, /already shows|continue at line/)
 })
 
+test("Explore receives a non-blocking alternative after a denied or unavailable tool", async (t) => {
+  const f = await fixture(t)
+  const messages = (value, name = "execute") => [
+    { role: "user", content: "Trace the affected consumers." },
+    { role: "assistant", content: [{ type: "tool-call", name, id: "probe" }] },
+    { role: "tool", content: [{ type: "tool-result", name, id: "probe", result: { type: "error-text", value } }] }
+  ]
+  for (const agent of ["explore", "explore-high", "explore-max", "harness-explore-high"]) {
+    for (const error of ["Permission denied", "Unknown tool 'tokensave.tokensave_callers'"]) {
+      const event = await f.contextHook({ agent, messages: messages(error) })
+      assert.match(event.system[0]?.text ?? "", /Do not retry the same route/)
+      assert.match(event.system[0]?.text ?? "", /Continue the assigned task/)
+      assert.ok(event.tools.read)
+      assert.ok(event.tools.execute)
+    }
+  }
+  const direct = await f.contextHook({ agent: "explore", messages: messages("Unknown tool", "tokensave_tokensave_call_chain") })
+  assert.match(direct.system[0]?.text ?? "", /Do not retry the same route/)
+  assert.deepEqual((await f.contextHook({ agent: "explore", messages: messages("Invalid arguments") })).system, [])
+  assert.deepEqual((await f.contextHook({ agent: "build", messages: messages("Permission denied") })).system, [])
+})
+
 test("research guidance skips empty results and preserves a worker's next action", async (t) => {
   const f = await fixture(t)
   const messages = [{ role: "user", content: "Investigate and fix the issue." }]
