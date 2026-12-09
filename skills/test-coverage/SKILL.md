@@ -5,16 +5,11 @@ description: "Coverage analysis for an explicit request or MR: behaviour invento
 
 # Test coverage
 
-Every changed behaviour ends with a test that fails without it, or with a
-stated reason it has none. How a test is written (structure, mocks, Playwright
-config, runs) is `test-conventions` — load it first; this skill decides what to
-write. Base branch and test runner: resolve by
+Load test-conventions for test writing, Red/Green and runs; this skill selects missing behavior cases. Base branch and test runner: resolve by
 [../shared/project-facts.md](../shared/project-facts.md).
 
 ## Scope
 
-- Run focused checks for changed behaviour autonomously. The full coverage
-  procedure is for an explicit coverage request or MR preparation.
 - Before an MR, or asked to test the change as a whole: the full procedure on
   `git diff <base>...HEAD`, base resolved. Commit the new tests when commits
   are allowed; restricted by memory → leave them in the working tree and list
@@ -60,20 +55,17 @@ write. Base branch and test runner: resolve by
    DI, guards, pipes, DB query → Nest e2e with `supertest`; component state →
    Testing Library; a flow across pages → Playwright spec. One row, one level.
 5. **Write** the missing rows by `test-conventions`, beside the neighbours' specs.
-6. **Regression check.** For a bug fix, verify the test reproduces the original
-   failure when practical. Do not mutate every implementation merely to prove
-   assertions; use meaningful public behaviour and failure cases.
-7. **Coverage of changed lines** with the resolved runner — Jest:
+6. **Coverage of changed lines** with the resolved runner — Jest:
    `--coverage --changedSince=<base>`; Vitest: `run --coverage --changed <base>`;
    through the package's test script when it sets config or env. No runner in
    the package → say so, skip the step. An uncovered changed branch →
    back to step 2 or a reason in the report. Coverage percent is not the goal.
-8. **Run** the touched spec files. Follow the shared verification rules for a full suite.
+7. **Run** the touched spec files. Follow the shared verification rules for a full suite.
    Red on existing tests → report, never bend the expectation (`test-conventions`).
 
 ## Not tested
 
-- Types, interfaces, re-exports, constants, config, generated code, styles.
+- Pure types, re-exports, constants, config, generated code and styles with no changed observable contract.
 - Library behaviour: `class-validator` rejecting an email, router matching.
 - Private helpers already exercised through a tested public path.
 - Code the diff only moved, renamed or adapted to a new signature with no

@@ -15,8 +15,8 @@ the map invokes the same workflow; use the project named in that request.
 
 ## Steps
 
-1. `rag_search` for a map under another name — "неявные связи", "скрытые
-   связи", "тронул X → обнови Y" — across `AGENTS.md`, `docs/`, ADR folders.
+1. Search for an existing map under another name across AGENTS.md/docs/ADRs;
+   use native search and indexed semantic retrieval per tokensave-routing.
    Found → stop and name the file: a second place for the same links is worse
    than none.
 2. `node ~/.ai-hooks/bin/init-impact-map.mjs <project>`. Its line decides:
@@ -33,8 +33,7 @@ the map invokes the same workflow; use the project named in that request.
    The output is the whole candidate list, one `path:symbol` per line
    (`path` alone from `git grep` when tokensave is absent), grouped under
    the literal both sides share; `одна сторона` marks a literal with one
-   line. No `tokensave_search` by hand for these kinds: its default limit
-   hid two thirds of the events on the first run. Each section pairs
+   line. Reuse script results rather than repeat broad searches. Each section pairs
    differently:
 
    | Section | One line is | Its other side |
@@ -57,8 +56,7 @@ the map invokes the same workflow; use the project named in that request.
    domain a diff would start in, both sides of the boundary in the same file,
    `paths:` frontmatter first, then a section per kind, sides as exact
    `path:symbol`, the consequence in the same line. A candidate belongs to the
-   domain of the side a change starts from; a hit that names only one side is
-   not a link: drop it, don't guess the other side. Then one index line per
+   domain of the side a change starts from; a one-sided candidate is not a link unless it is an external trigger; do not guess missing sides. Then one index line per
    domain file, no trigger words.
 5. `node ~/.ai-hooks/bin/check-impact-map.mjs <project>`. Every reported line
    is fixed or deleted before the report — a seed with a broken reference

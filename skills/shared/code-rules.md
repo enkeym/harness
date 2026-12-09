@@ -41,8 +41,7 @@ the contract rather than stopping at a name match:
    number/currency formatting, retries, file-type detection, sanitising) →
    propose one in one line before writing: name, latest version
    (`npm view <pkg> version`), why it beats hand-rolling. Prefer maintained,
-   typed, tree-shakable. A necessary dependency within the authorized task can
-   be installed autonomously; follow project constraints.
+   typed, tree-shakable. Install a necessary dependency autonomously only within authorized scope and project constraints; do not silently expand a review fix.
 4. **Write it.** Domain logic, a few lines, or the library would be the only
    use of a large dependency → write it beside the neighbours, in their form.
 
@@ -80,10 +79,10 @@ the contract rather than stopping at a name match:
 - Explicit over implicit: no hidden magic, no side effect a reader cannot see
   from the call site.
 - One responsibility per module, class, component, hook.
-- A copied block becomes the existing util or one new util used from both
-  places; a similar component/service → parameterise the existing one. Two
-  that must stay separate get a one-line reason in chat. Merge only what changes
-  together; look-alike loops with different rules stay.
+- Repeated data-only JSX renders from one constant with map; no duplicate markup.
+- Share equivalent logic at its second use; update both callers within module
+  boundaries. Parameterize existing components/services where appropriate.
+  Keep distinct contracts separate; explain the difference briefly.
 - The simplest thing that meets the task; "could be more generic" with no
   second caller yet is not a reason.
 

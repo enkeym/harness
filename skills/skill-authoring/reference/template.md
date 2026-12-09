@@ -1,29 +1,15 @@
 # Skill template
 
-Starting shape for a new `SKILL.md`. Keep only sections needed to apply the skill.
-
-````markdown
+```markdown
 ---
-name: <name>
-description: <What it covers — key terms>. Load before <task> or when <trigger>.
+name: <id>
+description: <Scope and trigger>
 ---
 
 # <Subject>
 
-<Governing rule and scope. Link to existing requirements where needed.>
-
-## <Task or category>
-
-- <Directive.>
-- <Directive — reason only if counter-intuitive.>
-
-## <Procedure>
-
-1. <Step using the active client's supported capabilities.>
-
-## Output
-
+- <Required behavior>
+- <Constraint or acceptance criterion>
 ```
-<fixed shape with placeholders>
-```
-````
+
+Add sections, references or output formats only when necessary.

@@ -1,10 +1,14 @@
 ---
 name: skill-authoring
-description: "Audit or change agent instructions. Load before work that can change what instructions an agent receives or when, including features that generate, inject or route them."
+description: "Audit or change agent instructions or their delivery."
 ---
 
 # skill-authoring
 
-Trace the active instruction and its delivery before editing. A catalog entry exposes a skill; routing tells the agent when to load it. Find the existing owner of each requirement. Amend, merge or remove its text before adding a directive; keep the behavior, exceptions and authorization boundaries that still apply. Add a rule only for a decision the agent cannot already make from the existing instructions.
-
-Keep cross-client procedure in the skill, client-specific delivery in the integration, and substantial conditional detail in linked references. Refer to the owner instead of repeating its procedure. Use the [template](reference/template.md) for a new skill. Review the diff for semantic losses and duplicate obligations, then verify both a triggering and a nearby non-triggering task when routing changes.
+- Trace active delivery and find the existing owner of each requirement.
+- Write concrete imperative behavior, constraints and acceptance; leave routine implementation choices to the model.
+- Replace, merge or remove before adding. One authoritative rule per responsibility; no repeated checks, obsolete exceptions or explanatory padding.
+- Add a directive only for a decision not covered by existing rules. Preserve necessary tool contracts, permissions and behavior.
+- Minimize total active instructions, including references; do not move duplication elsewhere. Compare before/after size and justify unavoidable growth.
+- Keep shared behavior in skills, client details in integration; new skills use [template](reference/template.md).
+- Verify semantic preservation, conflicts, source names, references, installed links and active catalog; run the client installer check and verify triggering/non-triggering tasks. Report unavailable checks.
