@@ -138,3 +138,20 @@ export function tokenSaveReadRange(result) {
   }
   return null
 }
+
+export function cacheCompletion(input, result) {
+  if (input?.action !== "complete") return null
+  const text = readResultBlocks(result).join("\n").trim()
+  const match = /^(?:Context cache cleared\.|No context cache file was removed\.)(?: Plan marked (complete|cancelled): ([^\r\n]+?)\.)? Other tasks and plan files were preserved\.$/.exec(text)
+  return match ? { planID: match[2] ?? null, cancelled: match[1] === "cancelled" || input.cancelled === true } : null
+}
+
+export function nativeCacheCompletion(part) {
+  if (part?.type !== "tool" || part.name !== "context_cache" ||
+      part.state?.status !== "completed" || part.state.isError) return null
+  const content = part.state.content
+  return cacheCompletion(part.state.input, {
+    type: typeof content === "string" ? "text" : "content",
+    value: content
+  })
+}

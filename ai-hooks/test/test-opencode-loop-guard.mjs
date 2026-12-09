@@ -867,3 +867,20 @@ test("two context hooks add one resume receipt to the same projection", async (t
   assert.deepEqual(combined.messages[0], prompt)
   assert.deepEqual((await second.contextHook()).messages, [])
 })
+
+
+test("successful completion retires skills without restarting a closed task", async t => {
+  const f = await fixture(t)
+  await f.after("skill", { id: "review" }, {})
+  await f.after("context_cache", { action: "complete" }, { content: "Context cache cleared. Plan marked complete: task-1. Other tasks and plan files were preserved." })
+  await f.sessionHooks.get("compaction")({ sessionID: "session" })
+  f.guard.finishCompaction("session", true)
+  assert.equal((await f.contextHook()).messages.length, 0)
+  f.guard.startTurn("session")
+  await f.after("skill", { id: "build" }, {})
+  await f.sessionHooks.get("compaction")({ sessionID: "session" })
+  f.guard.finishCompaction("session", true)
+  const resumed = JSON.stringify((await f.contextHook()).messages)
+  assert.match(resumed, /Active skills before compaction: build/)
+  assert.doesNotMatch(resumed, /review/)
+})

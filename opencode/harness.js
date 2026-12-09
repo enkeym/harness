@@ -19,7 +19,8 @@ import {
 } from "./session-compaction.mjs"
 import { registerBrief } from "./brief.mjs"
 import { isFileEdit } from "./brief-edits.mjs"
-import { taskCheckpoint } from "./task-checkpoint.mjs"
+import { completedTaskBoundary, taskCheckpoint } from "./task-checkpoint.mjs"
+import { projectHarnessInstructions } from "./instructions.mjs"
 import { registerContextCache } from "./evidence-cache.mjs"
 import { planTarget, readPlan } from "./plan-store.mjs"
 import { registerLoopGuard } from "./loop-guard.mjs"
@@ -57,22 +58,27 @@ export async function handleSuccessfulTurn({
   questionGuard,
   emptyResponseGuard,
   readContext,
-  settle
+  settle,
+  afterSettled
 }) {
   if (!source) return settle()
   let messages
   const readOnce = readContext && (() => (messages ??= readContext()))
+  let pending = false
   try {
-    await questionGuard.check(sessionID, source, readOnce)
+    pending = Boolean(await questionGuard.check(sessionID, source, readOnce))
   } catch (error) {
+    pending = true
     process.stderr.write(`Harness question guard failed: ${error.message}\n`)
   }
   try {
-    await emptyResponseGuard.check(sessionID, source, readOnce)
+    pending = Boolean(await emptyResponseGuard.check(sessionID, source, readOnce)) || pending
   } catch (error) {
+    pending = true
     process.stderr.write(`Harness empty response guard failed: ${error.message}\n`)
   }
-  await settle()
+  const transferred = await settle()
+  if (!pending && !transferred) await afterSettled?.(readOnce)
 }
 
 const claimed = (globalThis[Symbol.for("harness.events.claimed")] ??= new Set())
@@ -300,7 +306,36 @@ export default {
       pendingObservations.set(sessionID, pending)
       return pending
     }
-    const contextCache = await registerContextCache(context)
+    const contextCache = await registerContextCache(context, async (event, cacheReference, history) => {
+      void observe(event.sessionID)
+      if (event.result) return
+      const checkpoint = await taskCheckpoint(context, event.sessionID, cacheReference, history)
+      if (checkpoint) {
+        const manual = activeCompaction(event.sessionID)?.planID === checkpoint.plan.id
+        const instruction = checkpoint.instruction && !manual
+          ? `\nNew user instruction: ${checkpoint.instruction}`
+          : ""
+        event.result = { summary: `${checkpoint.summary}${instruction}` }
+        return
+      }
+      if (Array.isArray(event.messages)) sanitizeMessageTexts(event.messages)
+      if (!Array.isArray(event.system)) return
+      event.system = projectHarnessInstructions(event.system)
+      let planReference
+      if (!cacheReference.split("\n").some(line => line.startsWith("Task plan: "))) {
+        const plan = await readPlan(context, event.sessionID).catch(error => {
+          if (error.code !== "ERR_MISSING_PLAN") throw error
+          return null
+        })
+        if (plan && !plan.completedAt) {
+          const session = await context.session.get({ sessionID: event.sessionID }).catch(() => undefined)
+          planReference = `Task plan: ${planTarget(plan, session?.location?.directory)}`
+        }
+      }
+      const text = planReference ? `${continuationSummaryPrompt}\n\n${planReference}` : continuationSummaryPrompt
+      if (!event.system.some(part => part.text === text))
+        event.system.push({ type: "text", text })
+    })
     const loopGuard = await registerLoopGuard(context, contextCache)
     const handoff = await registerHandoff(context)
     const brief = await registerBrief(context, handoff)
@@ -314,6 +349,7 @@ export default {
       if (session?.agent === "ask") throw new Error("Ask mode does not allow file edits.")
     })
     await context.session.hook("prompt", async (event) => {
+      loopGuard.startTurn(event.sessionID)
       const session = await context.session.get({ sessionID: event.sessionID }).catch(() => undefined)
       if (session?.parentID)
         await contextCache.share(session.parentID, event.sessionID).catch((error) => {
@@ -346,58 +382,6 @@ export default {
     }
     await context.session.hook("http.response", sanitizeHttpResponse, {
       providerID: deepseekModels.flash.providerID
-    })
-    const isHarnessInstructions = (message) =>
-      message.role === "user" &&
-      message.content?.[0]?.type === "text" &&
-      message.content[0].text?.startsWith("Harness skill instructions:\n")
-    const isHarnessSystemPart = (part) =>
-      part?.text?.startsWith("Harness skill instructions:\n") ||
-      part?.text?.startsWith("DeepSeek model routing:")
-    await context.session.hook("compaction", async (event) => {
-      void observe(event.sessionID)
-      const cacheReference = await contextCache.reference(event.sessionID)
-      const checkpoint = await taskCheckpoint(
-        context,
-        event.sessionID,
-        cacheReference
-      )
-      if (checkpoint) {
-        const manual = activeCompaction(event.sessionID)?.planID === checkpoint.plan.id
-        const instruction = checkpoint.instruction && !manual
-          ? `\nNew user instruction: ${checkpoint.instruction}`
-          : ""
-        event.result = { summary: `${checkpoint.summary}${instruction}` }
-        return
-      }
-      if (event.result) return
-      if (Array.isArray(event.messages)) {
-        event.messages = event.messages.filter(
-          (message) => !isHarnessInstructions(message)
-        )
-        sanitizeMessageTexts(event.messages)
-      }
-      let planReference
-      if (!cacheReference.split("\n").some((line) => line.startsWith("Task plan: "))) {
-        const plan = await readPlan(context, event.sessionID).catch((error) => {
-          if (error.code !== "ERR_MISSING_PLAN") throw error
-          return null
-        })
-        if (plan && !plan.completedAt) {
-          const session = await context.session.get({ sessionID: event.sessionID }).catch(() => undefined)
-          planReference = `Task plan: ${planTarget(plan, session?.location?.directory)}`
-        }
-      }
-      if (!Array.isArray(event.system)) return
-      event.system = event.system.filter(
-        (part) => !isHarnessSystemPart(part)
-      )
-      event.system.push({
-        type: "text",
-        text: planReference
-          ? `${continuationSummaryPrompt}\n\n${planReference}`
-          : continuationSummaryPrompt
-      })
     })
     const abort = new AbortController()
     const events = await context.event.subscribe({
@@ -602,7 +586,26 @@ export default {
                 questionGuard,
                 emptyResponseGuard,
                 readContext: () => context.session.context({ sessionID }),
-                settle: settleTurn
+                settle: settleTurn,
+                afterSettled: async readContext => {
+                  if (!readContext || source?.parentID) return
+                  const plan = await readPlan(context, sessionID).catch(() => null)
+                  if (!plan?.completedAt || plan.cancelledAt) return
+                  const minimum = contextPolicy.opencode.keepTokens
+                  const boundary = completedTaskBoundary(plan, await readContext(), minimum)
+                  if (!boundary) return
+                  await handoff({
+                    sessionID,
+                    kind: "completed-task",
+                    continueAfterCompaction: false,
+                    isCurrent: async ({ afterCompaction = false } = {}) => {
+                      const current = await readPlan(context, sessionID).catch(() => null)
+                      if (current?.id !== plan.id || current.completedAt !== plan.completedAt) return false
+                      if (afterCompaction) return true
+                      return completedTaskBoundary(current, await context.session.context({ sessionID }), minimum) === boundary
+                    }
+                  })
+                }
               })
             else await settleTurn()
             try {
@@ -634,17 +637,7 @@ export default {
         )
     })
     await context.session.hook("context", (event) => {
-      for (let i = event.system.length - 1; i >= 0; i--) {
-        const text = event.system[i].text
-        if (
-          text?.startsWith("Harness skill instructions:\n") ||
-          text?.startsWith("DeepSeek model routing:")
-        )
-          event.system.splice(i, 1)
-      }
-      event.messages = event.messages.filter(
-        (message) => !isHarnessInstructions(message)
-      )
+      event.system = projectHarnessInstructions(event.system)
       if (budgetReached()) {
         event.options ??= {}
         event.options.maxTokens = Math.min(

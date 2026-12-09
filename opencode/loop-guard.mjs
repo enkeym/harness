@@ -5,10 +5,11 @@ import { createInterface } from "node:readline"
 import { contextPolicy } from "../ai-hooks/bin/context-policy.mjs"
 import { briefEditTargets, isFileEdit } from "./brief-edits.mjs"
 import { deduplicateContext } from "./context-cache.mjs"
+import { projectedTextLines } from "./instructions.mjs"
 import { boundToolResult, registerArtifactReader } from "./output-bounds.mjs"
 import { sanitizeMessageTexts } from "./dsml.mjs"
 import { inside } from "./local-state.mjs"
-import { isUnchangedRead, nativeReadContinuation, readTexts, repeatNoticePrefix, tokenSaveReadRange } from "./read-results.mjs"
+import { cacheCompletion, isUnchangedRead, nativeReadContinuation, readTexts, repeatNoticePrefix, tokenSaveReadRange } from "./read-results.mjs"
 import { canonicalProfile, researchProfiles } from "./subagent-profiles.mjs"
 
 const repeatTools = new Set([
@@ -247,11 +248,13 @@ export async function registerLoopGuard(
     if (!sessions.has(sessionID))
       sessions.set(sessionID, {
         skills: new Set(),
+        skillVersions: new Map(),
         repeats: new Map(),
         compacting: false,
         resume: null,
         dsmlLoopWarned: false,
-        reviewReminded: false
+        reviewReminded: false,
+        taskClosed: false
       })
     return sessions.get(sessionID)
   }
@@ -273,7 +276,7 @@ export async function registerLoopGuard(
       }
       const { messages } = event
       const retainedCalls = new Map()
-      event.messages = deduplicateContext(messages, retainedCalls)
+      event.messages = deduplicateContext(messages, retainedCalls, s.skillVersions)
       await researchActionPrompt(event, messages, retainedCalls, context.location?.directory)
       if (repeated.length && !s.dsmlLoopWarned) {
         s.dsmlLoopWarned = true
@@ -291,15 +294,8 @@ export async function registerLoopGuard(
     if (s.resume && Array.isArray(event.messages)) {
       const skills = s.resume
       s.resume = null
-      const projectedLines = new Set()
-      for (const message of event.messages) {
-        if (message.role !== "user" || !Array.isArray(message.content)) continue
-        for (const part of message.content) {
-          if (resumeParts.has(part)) return
-          if (part.type !== "text" || typeof part.text !== "string") continue
-          for (const line of part.text.split("\n")) projectedLines.add(line)
-        }
-      }
+      if (event.messages.some(message => message.content?.some?.(part => resumeParts.has(part)))) return
+      const projectedLines = projectedTextLines(event.messages)
       const reference = await contextCache.reference(sessionOf(event))
       const cacheInstructions = reference
         ? reference.split("\n").filter((line) => !projectedLines.has(line)).join("\n")
@@ -310,7 +306,7 @@ export async function registerLoopGuard(
           "Harness resume after compaction:",
           cacheInstructions,
           skills.size
-            ? `Active skills before compaction: ${[...skills].join(", ")}. Reload only a skill whose text is missing from the current context or has changed; a name alone does not prove its text is loaded.`
+            ? `Active skills before compaction: ${[...skills].join(", ")}. Select only skills relevant to the current step. Reload only a skill whose text is missing from the current context or has changed; a name alone does not prove its text is loaded.`
             : "",
           "Resume protocol: continue the next unfinished step authorized by the plan or user request. Prefer named ranges; read a whole file only when you need the entire contract of a small file."
         ]
@@ -329,12 +325,24 @@ export async function registerLoopGuard(
         outputDir === undefined ? undefined : { dir: outputDir }
       )
     const s = state(sessionOf(event))
+    if (event.tool === "context_cache" && event.status === "completed" &&
+        !event.error && !event.result?.isError &&
+        cacheCompletion(event.input, {
+          type: typeof event.result?.content === "string" ? "text" : "content",
+          value: event.result?.content
+        })) {
+      s.skills.clear()
+      s.resume = null
+      s.repeats.clear()
+      s.taskClosed = true
+    }
     if (
       event.tool === "skill" &&
       event.status === "completed" &&
       typeof event.input?.id === "string"
     )
       s.skills.add(event.input.id)
+    if (event.tool === "skill" && event.status === "completed") s.skillVersions.clear()
     if (
       event.status === "completed" &&
       repeatTools.has(event.tool) &&
@@ -352,6 +360,7 @@ export async function registerLoopGuard(
     }
     if (event.status !== "completed" || event.error || !isFileEdit(event.tool, event.input)) return
     s.repeats.clear()
+    s.skillVersions.clear()
     if (!event.sessionID || s.reviewReminded || !event.result || event.result.isError ||
         event.agent === "ask" || event.agent === "plan" ||
         researchProfiles.includes(canonicalProfile(event.agent)) || !hasReviewSource(event)) return
@@ -360,13 +369,19 @@ export async function registerLoopGuard(
   })
 
   return {
+    startTurn(sessionID) {
+      const s = state(sessionID)
+      s.taskClosed = false
+      s.skillVersions.clear()
+    },
     finishCompaction(sessionID, completed) {
       const s = sessions.get(sessionID)
       if (!s?.compacting) return
       s.compacting = false
       if (!completed) return
-      s.resume = new Set([...(s.resume ?? []), ...s.skills])
+      s.resume = s.taskClosed ? null : new Set([...(s.resume ?? []), ...s.skills])
       s.skills.clear()
+      s.skillVersions.clear()
       s.repeats.clear()
     },
     forgetSession(sessionID) {

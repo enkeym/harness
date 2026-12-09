@@ -5,6 +5,7 @@ import {
   briefDeliveredKey,
   briefKey,
   clearHarnessPrompt,
+  continuationPrompt,
   markHarnessPrompt,
   planReference,
   setSteeringDelivery,
@@ -133,7 +134,7 @@ export async function registerHandoff(context, onTransfer, options = {}) {
         await notify(sessionID, "error", message)
         throw new Error(message)
       }
-      if (isCurrent && !await isCurrent()) return false
+      if (isCurrent && !await isCurrent({ afterCompaction: true })) return false
       const currentSource = await context.session.get({ sessionID })
       if (currentSource.location?.directory !== directory) {
         await notify(
@@ -168,18 +169,24 @@ export async function registerHandoff(context, onTransfer, options = {}) {
       const instruction = transfer || newSteering || (savedInstruction && steering.retryDelivery)
         ? savedInstruction
         : instructionBefore
-      const history = instruction && continueAfterCompaction && activePlan
+      const history = continueAfterCompaction && activePlan && (instruction || !result.text?.includes?.(reference.split("\n")[0]))
         ? await context.session.context?.({ sessionID }).catch(() => undefined)
         : undefined
-      const recent = history?.findLast((message) =>
+      const compacted = history?.findLast((message) =>
         message.type === "compaction" && message.status === "completed"
-      )?.metadata?.recent
-      const retained = typeof recent === "string" && recent
-        .split(/\n\n(?=\[(?:User|Assistant|Tool)\]: )/)
-        .includes(`[User]: ${instruction}`)
+      )
+      const summary = compacted?.summary ?? (typeof result.text === "string" ? result.text : "")
+      const recent = compacted?.metadata?.recent
+      const retained = instruction && (
+        summary.endsWith("\nNew user instruction: " + instruction) ||
+        (typeof recent === "string" && recent
+          .split(/\n\n(?=\[(?:User|Assistant|Tool)\]: )/)
+          .includes(`[User]: ${instruction}`))
+      )
+      const referenceRetained = reference && summary.split("\n").includes(reference.split("\n")[0])
       const continuation = activePlan
         ? [
-            reference,
+            referenceRetained ? continuationPrompt : reference,
             instruction && !retained ? `New user instruction: ${instruction}` : ""
           ]
             .filter(Boolean)

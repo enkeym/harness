@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto"
 import { readBriefPolicy, planningInstructions } from "../ai-hooks/bin/brief-policy.mjs"
 import { briefDeliveredKey, briefKey, createPlan, isHarnessPrompt, planTarget, readPlan, recordSteering, updatePlan } from "./plan-store.mjs"
 import { hasRawConfiguration } from "./handoff.mjs"
+import { projectedTextLines } from "./instructions.mjs"
 import { recordLifecycle } from "./lifecycle-metrics.mjs"
 import { briefEditTargets, isFileEdit, isPlanTarget, verificationOrder } from "./brief-edits.mjs"
 
@@ -96,10 +97,12 @@ export async function registerBrief(context, handoff, policy = readBriefPolicy("
     if (phase !== "planning" && phase !== "implementation") return
     const { location } = await context.session.get({ sessionID: event.sessionID })
     const target = planTarget(plan, location?.directory)
+    const line = `Task plan: ${target}`
+    const pointer = projectedTextLines(event.messages).has(line) ? "" : ` ${line}.`
     if (phase === "planning") {
-      event.system.push({ type: "text", text: `${planningInstructions} Task plan: ${target}. Call stage=implement only when implementation is authorized. Pass only the plan path in the Handoff; do not repeat the objective, decisions, checkpoint and remaining steps in the Handoff.` })
+      event.system.push({ type: "text", text: `${planningInstructions}${pointer} Call stage=implement only when implementation is authorized. Pass only the plan path in the Handoff; do not repeat the objective, decisions, checkpoint and remaining steps in the Handoff.` })
     } else {
-      event.system.push({ type: "text", text: `Implementation is authorized. Task plan: ${target}. ${noImplementationTransfer} Read the plan and continue its next unfinished step. Record scope changes, completed checks and the next step there. When work is finished, use context_cache(action=complete) to mark the plan complete and release its cached context.` })
+      event.system.push({ type: "text", text: `Implementation is authorized.${pointer} ${noImplementationTransfer} Read the plan and continue its next unfinished step. Record scope changes, completed checks and the next step there. When work is finished, use context_cache(action=complete) to mark the plan complete and release its cached context.` })
       event.system.push({ type: "text", text: verificationOrder })
     }
   })

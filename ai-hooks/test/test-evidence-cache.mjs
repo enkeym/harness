@@ -1447,3 +1447,32 @@ test("A12 complete, prune, expiry and legacy migration stay scoped to their own 
   assert.ok(legacy.stored.has(contextCacheKey("source")))
   assert.equal(fs.existsSync(path.join(root, ".opencode/plans")), false)
 })
+
+
+test("completed evidence cannot be resurrected by later compaction", async t => {
+  const f = await fixture(t)
+  const earlier = await f.context.session.context()
+  const receipt = await f.run({ action: "complete" })
+  const history = [...earlier, { type: "assistant", content: [{
+    type: "tool", name: "context_cache", state: { status: "completed", input: { action: "complete" }, content: receipt.content }
+  }] }]
+  assert.equal(await f.memory.prepare("source", history), "")
+  assert.equal(await f.memory.prepare("source", history), "")
+})
+
+test("one compaction snapshot and no duplicate reference for deterministic summary", async t => {
+  const f = await fixture(t)
+  let reads = 0
+  const get = f.context.session.context
+  f.context.session.context = async () => { reads++; return get() }
+  await registerContextCache(f.context, async (event, reference) => {
+    assert.match(reference, /Cached context:/)
+    event.result = { summary: reference }
+  })
+  const event = { sessionID: "source", system: [] }
+  await f.hooks.get("compaction")(event)
+  await f.hooks.get("compaction")(event)
+  assert.equal(reads, 1)
+  assert.equal(event.messages, undefined)
+  assert.match(event.result.summary, /Cached context:/)
+})

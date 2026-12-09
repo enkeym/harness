@@ -28,7 +28,7 @@ import {
 import { observationDirectory } from "../../opencode/observations.mjs"
 import { createPlan, recordSteering } from "../../opencode/plan-store.mjs"
 import { registerContextCache } from "../../opencode/evidence-cache.mjs"
-import { taskCheckpoint } from "../../opencode/task-checkpoint.mjs"
+import { completedTaskBoundary, taskCheckpoint } from "../../opencode/task-checkpoint.mjs"
 import { cachePolicy } from "../../opencode/cache-policy.mjs"
 import { boundToolResult } from "../../opencode/output-bounds.mjs"
 
@@ -2327,7 +2327,8 @@ test("OpenCode never injects a handoff instruction into model messages", async (
     const native = await compact();
     assert.equal(native.result, undefined);
     assert.match(native.system.at(-1).text, /Summarize this conversation for continuation/);
-    assert.doesNotMatch(JSON.stringify(native.messages), /Harness skill instructions|handoff instruction/);
+    assert.match(JSON.stringify(native.messages), /Harness skill instructions:/);
+    assert.doesNotMatch(JSON.stringify(native.messages), /handoff instruction/);
     assert.doesNotMatch(JSON.stringify(native.system), /Harness skill instructions/);
     assert.equal(handlers.generate, undefined);
     assert.equal(handlers["model.request"], undefined);
@@ -2402,7 +2403,7 @@ test("compaction injects the continuation prompt into the native request without
       assert.deepEqual(event.system.slice(0, -1), [{ type: "text", text: "COMPACTION SYSTEM PREFIX" }]);
       assert.match(event.system.at(-1).text, /Summarize this conversation for continuation/);
       assert.match(JSON.stringify(event.messages), /PREPARED TRANSCRIPT EVIDENCE/);
-      assert.doesNotMatch(JSON.stringify(event.messages), /Harness skill instructions/);
+      assert.match(JSON.stringify(event.messages), /Harness skill instructions:/);
     }
     assert.equal(handlers.generate, undefined);
     assert.equal(handlers["model.request"], undefined);
@@ -4303,4 +4304,19 @@ test("keeps delegated Ask work read only", () => {
     ])
       assert.equal(permissionEffect(agent, action), "allow", `${id} ${action}`)
   }
+})
+
+
+test("completed task cleanup requires a receipt and observed context growth", () => {
+  const model = { providerID: "fixture", id: "model" }
+  const assistant = (id, created, input) => ({ type: "assistant", id, agent: "build", model, time: { created }, finish: "stop", tokens: { input, cache: { read: 100 } }, content: [{ type: "text", text: "answer" }] })
+  const plan = { id: "task-1", completedAt: 4 }
+  const receipt = { type: "assistant", time: { created: 3 }, content: [{ type: "tool", name: "context_cache", state: { status: "completed", input: { action: "complete" }, content: "Context cache cleared. Plan marked complete: task-1. Other tasks and plan files were preserved." } }] }
+  const history = [assistant("baseline", 1, 20000), { type: "user", time: { created: 2 } }, receipt, assistant("final", 5, 31000), { type: "idle", outcome: "succeeded" }]
+  assert.equal(completedTaskBoundary(plan, history, 10000), "final")
+  assert.equal(completedTaskBoundary(plan, history, 12000), null)
+  assert.equal(completedTaskBoundary({ ...plan, cancelledAt: 4 }, history, 10000), null)
+  assert.equal(completedTaskBoundary(plan, history.filter(message => message !== receipt), 10000), null)
+  assert.equal(completedTaskBoundary(plan, [...history, { type: "user" }], 10000), null)
+  assert.equal(completedTaskBoundary(plan, history.slice(1), 10000), null)
 })

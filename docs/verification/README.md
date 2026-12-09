@@ -79,3 +79,5 @@
 - [2026-12-09 — Review: глубина, scope и упрощение](2026-12-09-review-simplification.md).
 
 - [2026-12-09 — Упрощение общих инструкций](2026-12-09-instruction-simplification.md).
+
+- [2026-12-09 — Проекция активного контекста](2026-12-09-context-projection.md).
