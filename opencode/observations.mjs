@@ -6,6 +6,7 @@ import { billingPolicy, deepseekPricingWindowAt } from "./cost-policy.mjs"
 import { numeric } from "../ai-hooks/bin/cache-metrics.mjs"
 import { hash } from "../ai-hooks/bin/context-state.mjs"
 import { readJSON, writePrivateJSON } from "./local-state.mjs"
+import { requestedEffortFor } from "./subagent-profiles.mjs"
 import { contextCacheKey, legacyContextCacheKey } from "./evidence-cache.mjs"
 
 const counterKeys = ["input", "output", "reasoning", "cacheRead", "cacheWrite"]
@@ -40,6 +41,10 @@ export function describeRequest(
     taskId,
     model: modelId ? `${step.model.providerID ?? "unknown"}/${modelId}` : null,
     reasoningVariant: step.model?.variant ?? null,
+    ...(requestedEffortFor(step.agent) && step.type === "assistant" ? {
+      requestedEffort: requestedEffortFor(step.agent),
+      effortMatch: step.model?.variant == null ? null : step.model.variant === requestedEffortFor(step.agent)
+    } : {}),
     inputTokens: tokens?.input ?? null,
     cacheReadTokens: tokens?.cacheRead ?? null,
     cacheMissTokens: tokens?.input ?? null,
@@ -160,6 +165,12 @@ function toolSummary(tool) {
         ? tool.time.completed - tool.time.created
         : null,
     inputFingerprint: input ? hash(JSON.stringify(input)) : null,
+    ...(tool.name === "subagent" ? {
+      delegation: { profile: requestedEffortFor(input?.agent) ? input.agent : null,
+        requestedEffort: requestedEffortFor(input?.agent),
+        routedVariant: typeof input?.model === "string" ? input.model.split("#")[1] || "default" : null,
+        resumed: Boolean(input?.sessionID) }
+    } : {}),
     outputBytes: Array.isArray(content)
       ? Buffer.byteLength(JSON.stringify(content))
       : null,

@@ -507,3 +507,14 @@ test("compaction steps expose an explicit compaction event", () => {
   assert.equal(request.compactionEvent, true)
   assert.equal(request.toolCalls, 0)
 })
+
+test("subagent observations distinguish requested effort from observed variant", () => {
+  const messages = ["high", "max", undefined].map((variant, index) => ({
+    ...message(`msg_child_${index}`), agent: "explore-max",
+    model: { providerID: "deepseek", id: "deepseek-flash", variant }
+  }))
+  const record = summarizeSession({ info: info("ses_child"), messages }, "2.4.0")
+  assert.deepEqual(record.sequence.map(({ request }) => [request.requestedEffort, request.reasoningVariant, request.effortMatch]), [
+    ["max", "high", false], ["max", "max", true], ["max", null, null]
+  ])
+})
