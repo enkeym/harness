@@ -22,9 +22,8 @@ Use bounded native source reads and follow `tokensave-routing` for indexed struc
    No checkout, stash, switch, pull or remote update. The pinned MR path is
    the only fetch. Use the selected scope and resolved base only.
    A missing ref → name it and stop.
-2. **Choose scope once.** Local arguments, including explicit branch/base or local layers →
-   [local scope](reference/local-scope.md). `mr`, `!<iid>`, an MR URL or an MR
-   selected from the local scope menu → [MR scope](reference/mr-scope.md).
+2. **Choose scope once.** Local changes, named branch or explicit natural-language scope →
+   [local scope](reference/local-scope.md). `mr`, `!<iid>`, an MR URL → [MR scope](reference/mr-scope.md).
    Pin and review exactly one MR, then report it. Start another only on a
    fresh user request, even if they named several. For a selected MR the
    main session owns Gantus lookup, task compliance and existing discussions.
