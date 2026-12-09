@@ -1,9 +1,10 @@
 ---
-description: Review a change without editing it — uncommitted changes, the branch's ticket commits, a chosen scope or open GitLab merge requests
+description: Review without editing — local changes, whole branch against base, selected scope or GitLab MR
 ---
 
-Load the `review` skill by its exact id and follow it. The arguments below are
-the skill's scope: empty for the current `HEAD`, a path, a branch, `mr`,
-`!<iid>`, an MR URL or `audit <area>`.
+Load `review` by exact id. Interpret arguments as scope and focus: empty,
+path, branch, branch from <base>, named branch, staged, unstaged,
+uncommitted, mr, !<iid>, MR URL or audit <area>. Explicit scope wins over
+dirty worktree status.
 
 $ARGUMENTS

@@ -1,84 +1,73 @@
 # /review — local scope
 
+Explicit intent wins over worktree status. Interpret natural language and
+arguments equivalently; focus words prioritize risks without narrowing scope.
+
 | Arguments | Scope |
 |---|---|
-| empty | steps 1–4 on `HEAD` |
-| a path | steps 1–4, limited to that path |
-| `<branch>` | steps 2–4 on local `<branch>`, else `origin/<branch>`; both exist and differ → the one containing the other, diverged → ask; not checked out and with a colleague's open MR → [GitLab scope](gitlab.md#scope-of-one-mr) |
-| `mr`, `!<iid>`, or MR URL | [GitLab scope](gitlab.md#list-and-pick) |
-| `audit <area>` | [Audit](#audit) |
+| empty | uncommitted if dirty; otherwise current branch against resolved base |
+| path | default scope restricted to path |
+| branch / current branch / whole current branch | committed delta from base plus separate local layers |
+| branch from <base> | same, explicit base |
+| named branch | committed delta against resolved base; if checked out include local layers and label them |
+| staged / unstaged / uncommitted | requested local layers only |
+| mr / !<iid> / MR URL | [MR scope](mr-scope.md) |
+| audit <area> | [Audit](#audit) |
 
-Detached `HEAD` with no branch argument → step 1 on `HEAD`. An explicit
-branch argument uses that branch. Free words after the target give priority
-to that focus; they do not narrow the pass.
-
-1. **Uncommitted.** A dirty current branch, whether named explicitly or
-   implicit → `git diff HEAD` (staged and unstaged together) plus every
-   untracked file read whole; commits are outside the scope. This includes
-   the soft-reset flow, where the branch's changes sit staged on its base.
-   - A merge in progress (`git rev-parse -q --verify MERGE_HEAD` succeeds) →
-     skip `git diff HEAD`, no menu. Scope: the ticket commits of step 2
-     on `HEAD` (no key → none), plus conflict resolution — files changed on
-     both sides since `git merge-base HEAD MERGE_HEAD`, each read as
-     `git diff HEAD -- <path>` and `git diff MERGE_HEAD -- <path>`.
-     Resolution lines are what matches neither side: a new line or one
-     side's change dropped.
-2. **Ticket commits.** Clean tree → key from the branch name first
-   (`feature/ABC-123-login` → `ABC-123`; project format, else
-   `[A-Z][A-Z0-9]+-[0-9]+`), then the top commit's subject. Walk
-   `git log --first-parent --format='%h %p %s' -100 <ref>` until the first
-   commit carrying another key. `-100` is a safety stop; the bottom is the
-   oldest commit with the key. Keyless commits above the bottom belong to
-   the run.
-   - No merge commit in the run → `git diff <bottom>^ <ref>`.
-   - A merge in the run → `git show <sha>` per non-merge commit plus
-     `git diff <sha>^1 <sha>` and `git diff <sha>^2 <sha>` for conflict
-     resolution. Judge the hunks against the file at `<ref>` and drop what
-     a later commit fixed.
-3. **Base branch** — `<ref>` is `main`, `master`, `dev`, `develop` or the
-   base from project memory → one scope question. With a key, offer
-   `Коммиты <KEY> (<n>: <oldest>..<newest>)` (Recommended, вся задача),
-   `Последний коммит <sha> <subject>` (только верхний слой),
-   `Аудит` (текущий код без диффа), `Открытые MR (<n>)` (чужая работа).
-   No key → step 4.
-4. **Nothing** — clean tree, no commit with the key → one scope question:
-
-```
-<Ключа задачи нет>. До какого коммита смотреть? В «Other» — sha, число коммитов или ветка.
-- Последний коммит <sha> <subject> (Recommended) — самый узкий обзор
-- Коммиты от <base> (<n>) — вся работа на ветке
-- Аудит — текущий код без диффа
-- Открытые MR (<n>) — чужие MR
-```
-
-- Use the client's interactive question tool within its option limits. Only
-  without it, show a numbered list, say so, and accept numbers.
-- `Открытые MR` only after a successful [list](gitlab.md#list-and-pick) with
-  `<n>` ≥ 1. `Коммиты от <base>` only off a base branch with `<n>` ≥ 1, then
-  first as Recommended. Resolve the base through
-  [project facts](../../shared/project-facts.md) over local refs and use
-  `git diff <base>...<ref>`.
-- «Other»: a sha → `git diff <sha>^ <ref>` (inclusive); a number N → last
-  N commits; branch → the `<branch>` row. A root commit has no `^`:
-  `git diff $(git hash-object -t tree /dev/null) <ref>`. A merge inside →
-  per-commit rule of step 2.
-- Header before the pass: mode (`незакоммиченные` / `мерж <sha>` /
-  `коммиты <KEY>` / `последние <n>` / `от <base>` / `аудит <area>`), files
-  and `+/-` totals, reviewed commits as `--oneline` or `коммиты не смотрел`.
-  This is the scope record. Do not repeat `git branch -vv`, the log walk or MR
-  listing. Correct it on a failing range (`fatal: bad revision`). On a dirty
-  current branch, name the unreviewed commits and do not widen the pass.
-- Other ref → `git show <ref>:<path>` and `git grep -n <name> <ref>` with
-  a literal sha or branch, never `$var`. Use the graph only if current and
-  it represents the target contents.
-- With `gantus` in the active skill catalog, an ordinary local review never
-  fetches a card automatically; only an explicit request uses `get --key <STR>`
-  with the reviewed repository as the unchanged cwd.
+1. Resolve the target once. The checked-out branch targets local HEAD. For another named branch use
+   the local or origin ref; if both exist choose the one containing the
+   other, diverged → ask. A
+   colleague's open MR on another branch may be offered, not silently
+   substituted. Detached HEAD: dirty → default local scope, clean → offer
+   pinned commit/range or audit; no inferred branch. For branch review resolve base by
+   [project facts](../../shared/project-facts.md) for the actual target
+   (not unrelated HEAD), explicit base first; use existing refs only (local
+   base, else origin/<base>). Name the actual ref; missing ref → name it and stop.
+   If an implicit base is ambiguous, target is itself a base branch or no
+   distinct implicit base can be established, ask one scope question:
+   ticket commits, last commit, explicit range/base, audit, available open MR.
+   Never substitute an uncommitted-only pass for an explicit branch request.
+   If the selected delta is empty, say so; for an implicit clean request
+   offer last commit or audit instead of implying code coverage.
+2. For branch mode pin base, merge-base and target SHAs; use
+   `git diff <merge-base> <target>` and list commits in that range once.
+   Include local layers only for the checked-out target at HEAD; local-only
+   modes pin HEAD and requested snapshots without resolving a base. Layers:
+   `git diff --cached`, `git diff` and
+   `git ls-files --others --exclude-standard` as separate layers. Uncommitted
+   mode uses those three, staged only the first, unstaged only the second
+   (untracked only when requested or uncommitted/branch scope). Read untracked
+   source whole in bounded ranges. Preserve index and worktree distinctions;
+   a later edit may mask a staged or committed defect. Report findings at
+   the layer where they exist; do not duplicate or claim fixed worktree
+   findings still exist there. Soft-reset staged changes remain in scope.
+3. Merge in progress: do not approve an unresolved snapshot. For implicit
+   local scope preserve ticket commits (if any) and inspect conflict
+   resolution against both HEAD and MERGE_HEAD on paths changed on both
+   sides since their merge-base; new/dropped lines are resolution candidates.
+   For explicit branch scope retain the pinned committed delta and report
+   merge resolution as a distinct layer/gap; never silently narrow.
+4. For a requested ticket/commit range: ticket key from branch or top
+   subject; walk first-parent history (bounded 100) to first other key,
+   include keyless commits above oldest matching key. No merge →
+   `git diff <oldest>^ <target>`; merge → inspect non-merge commits and
+   both merge parents for resolution, judge against final target. Explicit
+   SHA includes that commit, N means last N; root uses empty tree.
+   Offer only scopes supported by observed refs/history. Open MR option only
+   after successful nonempty list. Use interactive question when available;
+   otherwise say it is unavailable and ask in chat.
+5. Header before dispatch: exact mode, base/target, inventory and +/-
+   totals by included layer, reviewed commits or explicitly no commits.
+   Name excluded layers. Pin source by `git show <sha>:<path>` and
+   `git grep -n <name> <sha>` for historical refs; do not read worktree in
+   their place. Use graph only when it represents target contents. If local
+   inputs change, refresh affected evidence, not the entire scope.
+   Ordinary local review does not fetch Gantus; explicit request only uses
+   `get --key <STR>` with unchanged repository cwd.
 
 ## Audit
 
-The area's files at `HEAD`, no diff. `Аудит` without an area → a second
-question: three of the repo's top-level areas and `Всё приложение`, others
-through «Other». `review-security` in full, step 5 on every entry point;
-the `review-standards` checklist without the regression pass. Whole app →
-auth, payments, upload, webhooks, outbound calls, config first; report per module.
+Area files at HEAD, no diff. Without area ask one question (top-level areas
+or whole app). Apply Standards to existing contracts and Security to
+entry points; prioritize auth, payments, upload, webhooks, outbound calls
+and config. No invented regression baseline. Report per module.

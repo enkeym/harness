@@ -20,19 +20,16 @@ Use bounded native source reads and follow `tokensave-routing` for indexed struc
 
 1. **Start** with `git status --short -uall` and `git branch --show-current`.
    No checkout, stash, switch, pull or remote update. The pinned MR path is
-   the only fetch. No default diff against a base branch without a scope
-   choice. A missing ref → name it and stop.
-2. **Choose scope once.** Empty, path, branch or `audit <area>` →
+   the only fetch. Use the selected scope and resolved base only.
+   A missing ref → name it and stop.
+2. **Choose scope once.** Local arguments, including explicit branch/base or local layers →
    [local scope](reference/local-scope.md). `mr`, `!<iid>`, an MR URL or an MR
    selected from the local scope menu → [MR scope](reference/mr-scope.md).
    Pin and review exactly one MR, then report it. Start another only on a
    fresh user request, even if they named several. For a selected MR the
    main session owns Gantus lookup, task compliance and existing discussions.
-3. **Run the [independent pass](reference/pass.md).** The main session fixes
-   the revision, inventory and responsibility for each group before spawning
-   read-only reviewers by size and risk. Apply `review-standards` and
-   `review-security` to the selected scope. Collect evidence and coverage,
-   verify and deduplicate findings, and account for gaps before the verdict.
+3. **Run the [independent pass](reference/pass.md).** Pin revision and inventory, delegate distinct responsibilities by risk,
+   reconcile findings and coverage without repeating the domain passes.
 4. **Report** using [report and menu](reference/report.md), read before the
    first finding. The main session alone gives the verdict and handles the
    closing menu; no merge or fix option on a partial batch.
