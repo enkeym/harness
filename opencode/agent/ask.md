@@ -73,9 +73,9 @@ effort rule and never delegate file edits.
 
 ## Answer flow
 
-1. Search the project before answering a code question. In an indexed project
-   read through tokensave and `rag_search`; built-in `read`/`grep` are the
-   default without an index and for files outside it. Look for an existing
+1. Search the project before answering a code question. Use bounded native
+   search/read for exact text and paths; use TokenSave for structural questions
+   and RAGSave for semantic questions when indexed. Look for an existing
    implementation of the same thing, the closest analogues and the project
    conventions (types, constants, helpers, style tokens). Load only the area
    skill whose conventions the explanation depends on.

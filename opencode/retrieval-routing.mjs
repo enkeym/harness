@@ -1,4 +1,4 @@
-const retrieval = "For indexed project files, follow the TokenSave/RAGSave route in the harness instructions."
+const retrieval = "Use bounded native search/read for exact text and paths; use TokenSave for structural impact and RAGSave for semantic retrieval when indexed."
 const pathGuidance = "Locate unknown file paths before reading. Resolve skill links from the skill's Base directory, not the project root."
 const logicalTools = {
   tokensave: new Set(["read", "search", "status", "context", "files", "callers", "callees", "impact", "more", "diff"]),
@@ -113,7 +113,7 @@ const guidance = {
   read: retrieval,
   grep: retrieval,
   glob: retrieval,
-  shell: `${retrieval} Do not use a shell for known indexed paths; resolve skill links from the skill base and never scan / or the home tree. Run only a concrete needed command, never a placeholder or background shell.`,
+  shell: `${retrieval} Prefer bounded native tools to shell reads; resolve skill links from the skill base and never scan / or the home tree. Run only a concrete needed command, never a placeholder or background shell.`,
   skill: "Load only a skill whose described scope this task actually touches. Resolve relative links against the returned Base directory.",
   execute: `${retrieval} Discover MCP schemas with search before calling them. ${pathGuidance} Narrow paths, ranges and limits before the call; do not slice serialized MCP results.`,
   tokensave_tokensave_read: pathGuidance

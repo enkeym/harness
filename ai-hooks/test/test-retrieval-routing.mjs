@@ -12,12 +12,12 @@ test("retrieval guidance reaches native tools without changing execution or sche
   for (const name of ["read", "grep", "glob", "shell", "execute"]) {
     const { description } = tools.get(name)
     assert.doesNotMatch(description, /call tokensave_status|demonstrated MCP\/coverage limitation/, name)
-    assert.match(description, /^For indexed project files, follow the TokenSave\/RAGSave route/)
+    assert.match(description, /^Use bounded native search\/read for exact text and paths; use TokenSave for structural impact and RAGSave for semantic retrieval when indexed\./)
     assert.ok(description.endsWith(`\n\nOriginal ${name}`))
   }
   assert.match(tools.get("shell").description, /never scan \/ or the home tree/)
   assert.match(tools.get("shell").description, /never a placeholder or background shell/)
-  assert.match(tools.get("shell").description, /Do not use a shell for known indexed paths/)
+  assert.match(tools.get("shell").description, /Prefer bounded native tools to shell reads/)
   assert.match(tools.get("skill").description, /Load only a skill whose described scope this task actually touches/)
   assert.equal(tools.get("skill").description.includes("before project exploration"), false)
   assert.match(tools.get("skill").description, /returned Base directory/)

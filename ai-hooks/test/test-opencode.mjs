@@ -1096,7 +1096,7 @@ export default { id: "harness", setup: async context => {
         if (["read", "grep", "glob"].includes(name))
           assert.match(
             description,
-            /^For indexed project files, follow the TokenSave\/RAGSave route/
+            /^Use bounded native search\/read for exact text and paths; use TokenSave for structural impact and RAGSave for semantic retrieval when indexed\./
           )
       }
       assert.ok(
@@ -1154,7 +1154,8 @@ export default { id: "harness", setup: async context => {
       agent
     )
     assert.match(system, /Without an index, use local tools/, agent)
-    assert.match(system, /Use MCP for indexed project files/, agent)
+    assert.match(system, /Use bounded native grep\/glob\/read for exact text, paths and current source ranges, including indexed files/, agent)
+    assert.match(system, /use the Impact step in `review-standards` before the first implementation edit/, agent)
     const summaryStart = requests.length
     await api(`/session/${session.data.id}/compact`, {})
     await wait(() =>
@@ -1491,7 +1492,7 @@ export default { id: "harness", setup: async context => {
   for (const name of ["read", "grep", "glob", "shell"]) {
     assert.match(
       nativeTools.find((tool) => tool.name === name)?.description ?? "",
-      /^For indexed project files, follow the TokenSave\/RAGSave route/
+      /^Use bounded native search\/read for exact text and paths; use TokenSave for structural impact and RAGSave for semantic retrieval when indexed\./
     )
   }
   assert.match(

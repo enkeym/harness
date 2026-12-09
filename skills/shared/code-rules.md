@@ -28,9 +28,9 @@ Before new logic (including inline blocks), functions, hooks, components,
 types or constants, in this order; read a candidate and its callers to verify
 the contract rather than stopping at a name match:
 
-1. **The project.** `tokensave_search` by the likely name and the verb
-   (`format`, `parse`, `debounce`, `useFetch`), `rag_search` by meaning ("where
-   dates are formatted"). Found something close → call it, or parameterise it;
+1. **The project.** Scoped native search by the likely name and verb
+   (`format`, `parse`, `debounce`, `useFetch`); use indexed semantic or structural
+   search only when exact search cannot settle reuse. Found something close → call it, or parameterise it;
    never a sibling copy.
 2. **Installed packages.** `dependencies` of the touched package and the
    workspace root: a dependency that already does it (`date-fns`, `lodash-es`,

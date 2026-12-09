@@ -6,9 +6,10 @@ Read by `review-standards` and `test-coverage` before the impact pass, and by
 "who calls this". This file answers the rest: links that exist at runtime but
 not in any call edge, and that a change silently breaks.
 
-Only in a project with an index — `.tokensave/` or `.ragsave/rag.db`: the
-candidates come from it. Without one, do the impact pass with
-`rg` over the changed names and say so in one line.
+Check relevant implicit links during every impact pass, even without an index.
+With a current `.tokensave/` graph use graph candidates; use scoped native
+search for non-graph links and when the graph is unavailable. A RAG-only index
+is not a call graph.
 
 ## Where it lives
 
