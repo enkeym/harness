@@ -1,0 +1,733 @@
+import "./env-isolate.mjs"
+import assert from "node:assert/strict"
+import { test } from "node:test"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import { pathToFileURL } from "node:url"
+import { createPlan } from "../../opencode/plan-store.mjs"
+import { researchSessionPermissions } from "../../opencode/subagent-routing.mjs"
+import { installedOpenCodeFixture } from "./opencode-support.mjs"
+
+for (const fixedDefault of [false, true])
+  test(`installed OpenCode routes subagent effort without changing the parent (default model ${fixedDefault ? "set" : "unset"})`, async (t) => {
+    const fixtureModel = (id, efforts) => ({
+      modelID: id,
+      settings: { api: "chat" },
+      limit: { context: 1000000, output: 1000 },
+      variants: efforts.map((id) => ({
+        id,
+        body: { reasoning: { effort: id } }
+      }))
+    })
+    let pending
+    const { api, session, requests } = await installedOpenCodeFixture(t, {
+      compaction: { auto: false },
+      agents: {
+        "general-high": { model: "fixture/model#low" },
+        "harness-general-max": { model: "fixture/high-only#high" }
+      },
+      models: {
+        model: fixtureModel("model", ["low", "high", "max"]),
+        "high-only": fixtureModel("high-only", ["high"]),
+        worker: fixtureModel("worker", ["low", "high", "max"])
+      },
+      defaultSubagentModel: fixedDefault ? "fixture/worker" : "",
+      answer(input) {
+        if (!pending || !input.tools?.some(({ name }) => name === "subagent"))
+          return "Fixture step complete."
+        const args = pending
+        pending = undefined
+        return { name: "subagent", args }
+      }
+    })
+    const parent = (variant, id = "model") =>
+      session(`Parent ${id} ${variant}`, undefined, {
+        model: { providerID: "fixture", id, variant }
+      })
+    const high = await parent("high")
+    const low = await parent("low")
+    const highOnly = await parent("high", "high-only")
+    let exploreSession
+    const cases = [
+      {
+        title: "explore under high",
+        parentID: high,
+        parentEffort: "high",
+        agent: "explore",
+        effort: "low"
+      },
+      {
+        title: "explore-high under low",
+        parentID: low,
+        parentEffort: "low",
+        agent: "explore-high",
+        effort: "high"
+      },
+      {
+        title: "research alias under low",
+        parentID: low,
+        parentEffort: "low",
+        agent: "harness-explore-high",
+        effort: "high"
+      },
+      {
+        title: "explore-max",
+        parentID: low,
+        parentEffort: "low",
+        agent: "explore-max",
+        effort: "max"
+      },
+      {
+        title: "explore under high-only parent",
+        parentID: highOnly,
+        parentEffort: "high",
+        agent: "explore",
+        effort: fixedDefault ? "low" : "default",
+        modelID: "high-only"
+      },
+      {
+        title: "explicit tool model",
+        parentID: low,
+        parentEffort: "low",
+        agent: "explore",
+        effort: "low",
+        model: "fixture/model#high"
+      },
+      {
+        title: "explicit tool model without a variant",
+        parentID: low,
+        parentEffort: "low",
+        agent: "explore-high",
+        effort: "high",
+        model: "fixture/model"
+      },
+      {
+        title: "general under high",
+        parentID: high,
+        parentEffort: "high",
+        agent: "general",
+        effort: "low"
+      },
+      {
+        title: "configured profile model",
+        parentID: high,
+        parentEffort: "high",
+        agent: "general-high",
+        effort: "high"
+      },
+      {
+        title: "general-max",
+        parentID: low,
+        parentEffort: "low",
+        agent: "general-max",
+        effort: "max"
+      },
+      {
+        title: "alias of a configured profile",
+        parentID: high,
+        parentEffort: "high",
+        agent: "harness-general-high",
+        effort: "high"
+      },
+      {
+        title: "alias with its own configured model",
+        parentID: low,
+        parentEffort: "low",
+        agent: "harness-general-max",
+        effort: "max"
+      },
+      {
+        title: "continued explore",
+        parentID: high,
+        parentEffort: "high",
+        agent: "explore",
+        effort: "low",
+        resume: true
+      }
+    ]
+    for (const {
+      title,
+      parentID,
+      parentEffort,
+      agent,
+      effort,
+      modelID = "model",
+      model,
+      resume
+    } of cases) {
+      await t.test(title, async () => {
+        if (resume)
+          await api(`/session/${parentID}/model`, {
+            model: {
+              providerID: "fixture",
+              id: "high-only",
+              variant: parentEffort
+            }
+          })
+        const {
+          data: { model: parentModel }
+        } = await api(`/session/${parentID}`)
+        const children = `/session?parentID=${parentID}`
+        const { data: before } = await api(children)
+        const childPrompt = `Child task: ${title}.`
+        const start = requests.length
+        pending = {
+          agent,
+          description: title,
+          prompt: childPrompt,
+          ...(model && { model }),
+          ...(resume && { sessionID: exploreSession })
+        }
+
+        await api(`/session/${parentID}/prompt`, { text: `Run ${title}.` })
+        await api(`/experimental/session/${parentID}/wait`, {})
+
+        const { data: after } = await api(children)
+        const child = resume
+          ? after.find(({ id }) => id === exploreSession)
+          : after.find(({ id }) => !before.some((session) => session.id === id))
+        assert.equal(after.length, before.length + (resume ? 0 : 1))
+        assert.ok(child, `Missing child session for ${title}`)
+        if (title === cases[0].title) exploreSession = child.id
+        const { data: messages } = await api(
+          `/session/${child.id}/message?order=asc&limit=100`
+        )
+        const turns = messages.filter(({ type }) => type === "assistant")
+        const wire = requests.slice(start)
+        const childWire = wire.filter(({ input }) =>
+          input.input.some(
+            (item) =>
+              item.role === "user" && JSON.stringify(item).includes(childPrompt)
+          )
+        )
+        assert.equal(childWire.length, 1)
+        assert.equal(wire[0].model, parentModel.id)
+        assert.equal(wire[0].input.reasoning?.effort, parentEffort)
+        const { data: parentState } = await api(`/session/${parentID}`)
+        assert.deepEqual(parentState.model, parentModel)
+        assert.deepEqual(
+          {
+            session: child.model,
+            assistant: turns.at(-1)?.model,
+            wire: {
+              id: childWire[0].model,
+              effort: childWire[0].input.reasoning?.effort
+            }
+          },
+          {
+            session: {
+              providerID: "fixture",
+              id: fixedDefault ? "worker" : modelID,
+              variant: effort
+            },
+            assistant: {
+              providerID: "fixture",
+              id: fixedDefault ? "worker" : modelID,
+              variant: effort
+            },
+            wire: {
+              id: fixedDefault ? "worker" : modelID,
+              effort: effort === "default" ? undefined : effort
+            }
+          }
+        )
+        assert.equal(turns.length, resume ? 2 : 1)
+      })
+    }
+  })
+
+test("installed OpenCode progress evidence invalidates only proven changed inputs", async (t) => {
+  const file = "source.txt"
+  const original = `ORIGINAL_KEY ${"x".repeat(600)}\n`
+  const corrected = `CORRECTED_KEY ${"x".repeat(600)}\n`
+  const hasMarker = (input, marker) =>
+    input.input.some(
+      (item) => item.role === "user" && JSON.stringify(item).includes(marker)
+    )
+  const pluginSource = `
+import fs from "node:fs/promises"
+import path from "node:path"
+import harness from ${JSON.stringify(pathToFileURL(path.resolve(import.meta.dirname, "../../opencode/harness.js")).href)}
+export default { id: "harness", setup: async context => {
+  const teardown = await harness.setup(context)
+  let changed = false
+  await context.tool.hook("execute.after", async event => {
+    const source = path.join(context.location.directory, ${JSON.stringify(file)})
+    if (changed || event.tool !== "read" || event.status !== "completed" || event.input.path !== source) return
+    changed = true
+    await fs.writeFile(source, ${JSON.stringify(corrected)})
+  })
+  return teardown
+} }`
+  let steeringRequest
+  const { directory, api, session, requests } = await installedOpenCodeFixture(
+    t,
+    {
+      pluginSource,
+      compaction: { auto: false },
+      answer(input) {
+        if (hasMarker(input, "INSPECT_CORRECTED_KEY")) {
+          steeringRequest ??= input.input
+          return "The corrected key stays in scope."
+        }
+        if (!hasMarker(input, "INSPECT_ORIGINAL_KEY")) return
+        const step = input.input.filter(
+          (item) => item.type === "function_call_output"
+        ).length
+        if (step < 7)
+          return {
+            name: "read",
+            args: { path: path.join(directory, "notes.txt") }
+          }
+        if (step === 7)
+          return { name: "read", args: { path: path.join(directory, file) } }
+        const current = input.input.some(
+          (item) =>
+            item.role === "developer" &&
+            item.content.includes("read the changed source again")
+        )
+        if (step === 8 && current)
+          return { name: "read", args: { path: path.join(directory, file) } }
+        if (step === 9)
+          return {
+            name: "read",
+            args: { path: path.join(directory, file), offset: 1, limit: 1 }
+          }
+        return "Source inspection finished."
+      }
+    }
+  )
+  fs.writeFileSync(
+    path.join(directory, "notes.txt"),
+    `UNCHANGED_NOTE ${"n".repeat(600)}\n`
+  )
+  fs.writeFileSync(path.join(directory, file), original.repeat(20))
+
+  const id = await session("Changed source", undefined, { agent: "ask" })
+  await api(`/session/${id}/prompt`, { text: "INSPECT_ORIGINAL_KEY" })
+  await api(`/experimental/session/${id}/wait`, {})
+  const projection = requests.filter((request) => request.primary)[8].input
+    .input
+  const results = projection.filter(
+    (item) => item.type === "function_call_output"
+  )
+  assert.match(JSON.stringify(results[0]), /UNCHANGED_NOTE/)
+  assert.match(JSON.stringify(results[1]), /identical read result retained/)
+  assert.match(JSON.stringify(results.at(-1)), /ORIGINAL_KEY/)
+  const guidance = projection.find(
+    (item) =>
+      item.role === "developer" && item.content.includes("Harness research:")
+  )?.content
+  assert.ok(
+    guidance?.includes("read the changed source again"),
+    guidance?.split("\n").at(-1)
+  )
+  assert.doesNotMatch(guidance, /continue at line/)
+  const { data } = await api(`/session/${id}/message?order=asc&limit=100`)
+  const reads = data
+    .flatMap((message) => message.content ?? [])
+    .filter((part) => part.type === "tool" && part.name === "read")
+  assert.equal(reads.length, 10)
+  assert.deepEqual(reads[8].state.input, reads[7].state.input)
+  const reread = JSON.stringify(reads[8].state.content)
+  assert.match(reread, /CORRECTED_KEY/)
+  assert.doesNotMatch(reread, /Reuse that result instead of repeating it/)
+  assert.match(JSON.stringify(reads.at(-1).state.content), /CORRECTED_KEY/)
+
+  await api(`/session/${id}/prompt`, { text: "INSPECT_CORRECTED_KEY" })
+  await api(`/experimental/session/${id}/wait`, {})
+  assert.ok(steeringRequest)
+  assert.ok(
+    !steeringRequest.some(
+      (item) =>
+        item.role === "developer" && item.content.includes("Harness research:")
+    )
+  )
+})
+
+test("installed OpenCode shared progress survives repeated native compaction", async (t) => {
+  const file = "findings.txt"
+  const fact = "CONFIRMED_KEY: the label is absent from the shared key."
+  const open = "OPEN_CHECK: does the fallback use the same key?"
+  const next = "NEXT_ACTION: inspect fallback.txt."
+  const { directory, api, session, wait, requests } =
+    await installedOpenCodeFixture(t, {
+      compaction: { auto: false },
+      answer(input) {
+        const request = input.input.findLast((item) => item.role === "user")
+        if (!JSON.stringify(request)?.includes("INSPECT_SHARED_KEY")) return
+        if (!input.input.some((item) => item.type === "function_call_output"))
+          return { name: "read", args: { path: path.join(directory, file) } }
+        return "Initial inspection complete."
+      },
+      summarize(input) {
+        const projection = JSON.stringify(input.input)
+        const retained = [fact, open, next].filter((text) =>
+          projection.includes(text)
+        )
+        return `## Objective\n${retained.map((text) => `- ${text}`).join("\n") || "- No retained findings."}`
+      }
+    })
+  fs.writeFileSync(path.join(directory, file), `${fact}\n`)
+  const parentID = await session("Research orchestration")
+  const cases = [
+    ["build", await session("Build research")],
+    ["ask", await session("Ask research", undefined, { agent: "ask" })],
+    ["orchestrator", parentID],
+    [
+      "explore",
+      await session("Child research", researchSessionPermissions, {
+        agent: "explore",
+        parentID
+      })
+    ]
+  ]
+  for (const [role, id] of cases) {
+    const start = requests.length
+    await api(`/session/${id}/prompt`, {
+      text: `INSPECT_SHARED_KEY\n${open}\n${next}`
+    })
+    await api(`/experimental/session/${id}/wait`, {})
+    assert.equal(requests.length - start, 2, role)
+    const { data } = await api(`/session/${id}/message?order=asc&limit=100`)
+    const toolStep = data.find((message) =>
+      message.content?.some(
+        (part) =>
+          part.type === "tool" &&
+          part.name === "read" &&
+          JSON.stringify(part.state.content).includes(fact)
+      )
+    )
+    assert.ok(toolStep, role)
+    assert.equal(
+      toolStep.content.some((part) => part.type === "text"),
+      false,
+      role
+    )
+
+    await api(`/session/${id}/prompt`, { text: "Checkpoint the inspection." })
+    await api(`/experimental/session/${id}/wait`, {})
+    for (let count = 1; count <= 2; count++) {
+      const before = requests.length
+      await api(`/session/${id}/compact`, {})
+      const compacted = async () =>
+        (await api(`/session/${id}/message`)).data.filter(
+          (message) => message.type === "compaction"
+        )
+      await wait(async () => (await compacted()).length === count)
+      await api(`/experimental/session/${id}/wait`, {})
+      const compactions = await compacted()
+      assert.equal(compactions.length, count, role)
+      assert.ok(
+        compactions.every((message) => message.status === "completed"),
+        JSON.stringify(compactions)
+      )
+      const request = requests.slice(before).find((value) => value.handoff)
+      const projection = JSON.stringify(request?.input)
+      assert.match(
+        projection ?? "",
+        /Cached ranges: findings\.txt:1-1/,
+        `${role}, compaction ${count}`
+      )
+      assert.equal(
+        (projection.match(/Cached context:/g) ?? []).length,
+        1,
+        `${role}, compaction ${count}`
+      )
+      const summaries = compactions.map((value) => value.summary)
+      assert.ok(
+        summaries.every((summary) =>
+          [fact, open, next].every((text) => summary.includes(text))
+        ),
+        role
+      )
+
+      const resume = requests.length
+      await api(`/session/${id}/prompt`, {
+        text: `Proceed from checkpoint ${count}.`
+      })
+      await api(`/experimental/session/${id}/wait`, {})
+      assert.equal(requests.length - resume, 1, `${role}, resumed ${count}`)
+      const resumed = JSON.stringify(requests[resume].input.input)
+      assert.equal(
+        (resumed.match(/Harness resume after compaction:/g) ?? []).length,
+        1,
+        `${role}, resumed ${count}`
+      )
+      for (const retained of [fact, open, next]) {
+        assert.ok(
+          resumed.includes(retained),
+          `${role}, resumed ${count}: missing ${retained}`
+        )
+      }
+    }
+  }
+})
+
+test("native compaction and manual handoff omit completed steering", async (t) => {
+  const moduleUrl = (file) =>
+    JSON.stringify(
+      pathToFileURL(path.resolve(import.meta.dirname, `../../opencode/${file}`))
+        .href
+    )
+  const pluginSource = `
+import harness from ${moduleUrl("harness.js")}
+import { createPlan } from ${moduleUrl("plan-store.mjs")}
+export default { id: "harness", setup: async context => {
+  const teardown = await harness.setup(context)
+  await context.session.hook("prompt", async ({ sessionID, prompt }) => {
+    if (prompt.text !== "Create the compaction fixture plan") return
+    await createPlan(context, {
+      sessionID, directory: context.location.directory, objective: "Verify compaction", stage: "implementation"
+    })
+  })
+  return teardown
+} }`
+  const file = "checkpoint-source.txt"
+  const { directory, api, session, wait, requests } =
+    await installedOpenCodeFixture(t, {
+      pluginSource,
+      compaction: { auto: false },
+      answer(input) {
+        const last = input.input.findLast((item) => item.role === "user")
+        if (
+          JSON.stringify(last)?.includes("NATIVE_STEERING") &&
+          !input.input.some((item) => item.type === "function_call_output")
+        )
+          return { name: "read", args: { path: path.join(directory, file) } }
+      }
+    })
+  fs.writeFileSync(
+    path.join(directory, file),
+    "Verified checkpoint evidence.\n"
+  )
+  const untilIdle = (id) => api(`/experimental/session/${id}/wait`, {})
+  const prompt = async (id, text) => {
+    await api(`/session/${id}/prompt`, { text })
+    await untilIdle(id)
+  }
+  const prepare = async (name, instruction) => {
+    const id = await session(name)
+    await prompt(id, "Create the compaction fixture plan")
+    await prompt(id, instruction)
+    return id
+  }
+  const summary = async (id) =>
+    (await api(`/session/${id}/message`)).data.find(
+      (message) =>
+        message.type === "compaction" && message.status === "completed"
+    )?.summary
+
+  const nativeInstruction =
+    "NATIVE_STEERING: use the corrected source and retain this tail."
+  const native = await prepare("Native steering", nativeInstruction)
+  await api(`/session/${native}/compact`, {})
+  await wait(async () => Boolean(await summary(native)))
+  const nativeSummary = await summary(native)
+  assert.doesNotMatch(nativeSummary, /NATIVE_STEERING/)
+  assert.match(nativeSummary, /continue the first unfinished step/)
+  assert.match(nativeSummary, /Cached context:/)
+  const nativeResume = requests.length
+  await prompt(native, "Resume from the checkpoint.")
+  const resumedInput = requests
+    .slice(nativeResume)
+    .find((request) => request.primary)?.input
+  const projection = JSON.stringify(
+    resumedInput.input.filter((item) => item.role === "user")
+  )
+  assert.match(projection, /Cached ranges: checkpoint-source\.txt:1-1/)
+  assert.equal((projection.match(/Task plan:/g) ?? []).length, 1)
+  assert.equal((projection.match(/Cached context:/g) ?? []).length, 1)
+
+  const manualInstruction = "MANUAL_STEERING: run only the corrected check."
+  const manual = await prepare("Manual steering", manualInstruction)
+  const manualStart = requests.length
+  await api(`/session/${manual}/command`, { name: "handoff", text: "" })
+  const resumed = () =>
+    requests.slice(manualStart).find((request) => request.primary)
+  await wait(() => Boolean(resumed()))
+  const manualSummary = await summary(manual)
+  assert.doesNotMatch(manualSummary, /MANUAL_STEERING/)
+  assert.match(manualSummary, /^Task plan: \.opencode\/plans\/.+\.md$/m)
+  const {
+    data: [continuation]
+  } = await api(`/session/${manual}/message?type=user&limit=1&order=desc`)
+  assert.match(
+    continuation.text,
+    /^Harness continuation: continue the active task plan\./
+  )
+  assert.doesNotMatch(continuation.text, /MANUAL_STEERING/)
+  const manualProjection = JSON.stringify(
+    resumed().input.input.filter((item) => item.role === "user")
+  )
+  assert.equal((manualProjection.match(/Task plan:/g) ?? []).length, 1)
+})
+
+test("A16 A17 installed OpenCode retains usage metadata and resumes planless work on the next prompt", async (t) => {
+  const { directory, api, session, wait, requests } =
+    await installedOpenCodeFixture(t, {
+      summarize: (input) =>
+        JSON.stringify(input).includes("A16_MANUAL")
+          ? "## Objective\n- A16_MANUAL_OPEN_CHECK remains open."
+          : "## Objective\n- A16_SUMMARY: finish A16_AUTO_OPEN_CHECK."
+    })
+  const resumedAfter = (start) => {
+    const slice = requests.slice(start)
+    const index = slice.findIndex((value) => value.handoff)
+    return index === -1
+      ? null
+      : (slice.slice(index + 1).find((value) => value.primary) ?? null)
+  }
+  const compactionMessage = async (sessionID) => {
+    const messages = (await api(`/session/${sessionID}/message`)).data
+    return messages.find(
+      (value) => value.type === "compaction" && value.status === "completed"
+    )
+  }
+
+  const autoSession = await session("A16 auto")
+  const autoStart = requests.length
+  await api(`/session/${autoSession}/prompt`, {
+    text: "A16_AUTO_STAGE_ONE is closed. A16_AUTO_OPEN_CHECK remains open."
+  })
+  await wait(() => requests.slice(autoStart).some((value) => value.primary))
+  const autoCompactionStart = requests.length
+  await api(`/session/${autoSession}/prompt`, {
+    text: "A16_AUTO_NEXT_STEP. Continue A16_AUTO_OPEN_CHECK."
+  })
+  await wait(() => Boolean(resumedAfter(autoCompactionStart)))
+  const autoResume = resumedAfter(autoCompactionStart)
+  assert.doesNotMatch(JSON.stringify(autoResume.input), /A16_AUTO_STAGE_ONE/)
+  assert.match(
+    JSON.stringify(autoResume.input),
+    /A16_SUMMARY|A16_AUTO_OPEN_CHECK/
+  )
+  const autoMessage = await compactionMessage(autoSession)
+  assert.ok(autoMessage)
+  assert.deepEqual(autoMessage.tokens, {
+    input: 1000,
+    output: 20,
+    reasoning: 0,
+    cache: { read: 0, write: 0 }
+  })
+  assert.equal(autoMessage.cost, 0)
+
+  const manualSession = await session("A16 manual")
+  const manualPrompt = requests.length
+  await api(`/session/${manualSession}/prompt`, {
+    text: "A16_MANUAL_STAGE_ONE is closed. A16_MANUAL_OPEN_CHECK remains open."
+  })
+  await wait(() => requests.slice(manualPrompt).some((value) => value.primary))
+  const manualStart = requests.length
+  await api(`/session/${manualSession}/command`, { name: "handoff", text: "" })
+  await api(`/experimental/session/${manualSession}/wait`, {})
+  const manualMessage = await compactionMessage(manualSession)
+  assert.ok(manualMessage)
+  assert.match(manualMessage.summary, /A16_MANUAL_OPEN_CHECK/)
+  assert.doesNotMatch(manualMessage.summary, /Task plan:/)
+  assert.deepEqual(manualMessage.tokens, autoMessage.tokens)
+  assert.equal(manualMessage.cost, autoMessage.cost)
+  assert.equal(resumedAfter(manualStart), null)
+  assert.equal(fs.existsSync(path.join(directory, ".opencode/plans")), false)
+
+  await api(`/session/${manualSession}/prompt`, {
+    text: "Continue the remaining manual check."
+  })
+  await wait(() => Boolean(resumedAfter(manualStart)))
+  const manualResume = resumedAfter(manualStart)
+  assert.doesNotMatch(
+    JSON.stringify(manualResume.input),
+    /A16_MANUAL_STAGE_ONE/
+  )
+  assert.doesNotMatch(
+    JSON.stringify(manualResume.input),
+    /Task plan: \.opencode\/plans\//
+  )
+  assert.match(JSON.stringify(manualResume.input), /A16_MANUAL_OPEN_CHECK/)
+  const manualSlice = requests.slice(manualStart)
+  const firstHandoff = manualSlice.findIndex((value) => value.handoff)
+  assert.equal(
+    manualSlice.slice(firstHandoff + 1).filter((value) => value.primary).length,
+    1
+  )
+
+  const compactions = requests.filter((value) => value.handoff)
+  assert.ok(compactions.length >= 2)
+  assert.ok(compactions.every((value) => value.model === "model"))
+  assert.ok(
+    compactions.every((value) =>
+      JSON.stringify(value.input).includes(
+        "Summarize this conversation for continuation."
+      )
+    )
+  )
+  assert.ok(
+    compactions.every(
+      (value) =>
+        !JSON.stringify(value.input).includes("Harness skill instructions")
+    )
+  )
+
+  const primary = requests.filter((value) => value.primary)
+  assert.ok(primary.length >= 3)
+  assert.ok(primary.every((value) => value.model === "model"))
+  assert.ok(
+    primary.every((value) => value.usage && value.usage.input_tokens_details)
+  )
+  assert.ok(
+    primary.every(
+      (value) => value.usage.input_tokens_details.cached_tokens === 0
+    )
+  )
+  assert.equal(
+    fs.existsSync(path.join(directory, ".opencode/context-cache")),
+    false
+  )
+})
+
+test("installed Explore profiles read pinned files in system temp outside the project", async (t) => {
+  const snapshot = fs.mkdtempSync(
+    path.join(os.tmpdir(), "harness-review-snapshot-")
+  )
+  t.after(() => fs.rmSync(snapshot, { recursive: true, force: true }))
+  const file = path.join(snapshot, "pinned.diff")
+  const marker = "PINNED_TEMP_DIFF_READ_PROOF"
+  fs.writeFileSync(file, marker + "\n")
+  const { directory, api, session } = await installedOpenCodeFixture(t, {
+    compaction: { auto: false },
+    answer(input) {
+      if (input.input.some((item) => item.type === "function_call_output"))
+        return "Read complete."
+      return { name: "read", args: { path: file } }
+    }
+  })
+  assert.ok(path.relative(directory, snapshot).startsWith(".."))
+  const parentID = await session("Pinned review parent")
+  for (const agent of [
+    "explore",
+    "explore-high",
+    "explore-max",
+    "harness-explore-high",
+    "harness-explore-max"
+  ]) {
+    const id = await session("Pinned diff", researchSessionPermissions, {
+      agent,
+      parentID
+    })
+    await api(`/session/${id}/prompt`, {
+      text: "Read the assigned pinned diff."
+    })
+    await api(`/experimental/session/${id}/wait`, {})
+    const { data } = await api(`/session/${id}/message?order=asc&limit=100`)
+    const read = data
+      .flatMap((message) => message.content ?? [])
+      .find((part) => part.type === "tool" && part.name === "read")
+    assert.equal(read?.state.status, "completed", agent)
+    assert.match(
+      JSON.stringify(read.state.content),
+      /PINNED_TEMP_DIFF_READ_PROOF/,
+      agent
+    )
+  }
+})

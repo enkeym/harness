@@ -19,9 +19,9 @@ paths:
 ## Реестр и запуск MCP
 - OpenCode — `bin/opencode-install.mjs` подключает `opencode/AGENTS.md`, навыки и RAG hooks;
   `bin/mcp-sync.mjs:syncOpenCode` переносит общий реестр в opencode.jsonc.
-  `ai-hooks/test/test-opencode.mjs` и `ai-hooks/test/test-mcp-serve.mjs` проверяют
+  `ai-hooks/test/test-opencode-mcp.mjs` и `ai-hooks/test/test-mcp-serve.mjs` проверяют
   сохранение настроек и выбор проекта.
-`mcp/servers.json` — общий источник списка серверов: `bin/mcp-sync.mjs:syncOpenCode` регистрирует его через `bin/opencode-install.mjs`; `ai-hooks/test/test-opencode.mjs` проверяет регистрацию и сохранение пользовательских настроек. `ai-hooks/bin/mcp-serve.sh` выбирает ближайший проект с нужным индексом и запускает один сервер; `ai-hooks/test/test-mcp-serve.mjs` проверяет выбор корня, команду запуска и коды отказа. При смене транспорта или правил выбора обновлять документацию и соответствующие проверки.
+`mcp/servers.json` — общий источник списка серверов: `bin/mcp-sync.mjs:syncOpenCode` регистрирует его через `bin/opencode-install.mjs`; `ai-hooks/test/test-opencode-mcp.mjs` проверяет регистрацию и сохранение пользовательских настроек. `ai-hooks/bin/mcp-serve.sh` выбирает ближайший проект с нужным индексом и запускает один сервер; `ai-hooks/test/test-mcp-serve.mjs` проверяет выбор корня, команду запуска и коды отказа. При смене транспорта или правил выбора обновлять документацию и соответствующие проверки.
 
 `mcp-proxy.mjs` сокращает описания TokenSave и запускает Playwright при первом
 браузерном вызове. Без `PLAYWRIGHT_MCP_EXTENSION_TOKEN` такой вызов сразу получает
@@ -43,7 +43,7 @@ paths:
 - `PLAYWRIGHT_MCP_EXTENSION_TOKEN` — берётся из `~/.config/harness/env`;
   `bin/mcp-sync.mjs:syncOpenCode` передаёт ссылку `{env:...}`. `mcp/playwright-tools.json` не должен закреплять путь, профиль
   или токен в аргументах.
-- Ссылки на переменные окружения в env OpenCode сохраняет `bin/mcp-sync.mjs:syncOpenCode`; `ai-hooks/test/test-opencode.mjs` проверяет, что локальное значение не заменяет ссылку в opencode.jsonc.
+- Ссылки на переменные окружения в env OpenCode сохраняет `bin/mcp-sync.mjs:syncOpenCode`; `ai-hooks/test/test-opencode-mcp.mjs` проверяет, что локальное значение не заменяет ссылку в opencode.jsonc.
 - `project` у RAG и `graph_root` у TokenSave — `ai-hooks/bin/mcp-proxy.mjs:prepareCall`
   выбирает по ним БД для снятия защиты ошибок; отслеживание cwd вместо явно
   выбранного проекта задерживает восстановление до истечения circuit.
