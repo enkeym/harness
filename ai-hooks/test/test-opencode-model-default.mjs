@@ -5,6 +5,7 @@ import os from "node:os"
 import path from "node:path"
 import { test } from "node:test"
 import { harnessEnvFile } from "../../bin/env.mjs"
+import { contextOutputDir } from "../bin/context-state.mjs"
 import { registerSetupOffers } from "../../opencode/setup-offers.mjs"
 import {
   applyResearchPermissions,
@@ -337,6 +338,7 @@ test("research sessions keep the closed policy after global rules", async () => 
   ])
     assert.equal(effect(effective, action), "deny", action)
   assert.equal(effect(effective, "shell", "git push origin main"), "deny")
+  assert.equal(effect(effective, "execute"), "allow")
   assert.equal(effect(effective, "read"), "allow")
   assert.equal(effect(effective, "read", ".env.local"), "ask")
   assert.equal(effect(effective, "tokensave_tokensave_read"), "allow")
@@ -439,12 +441,30 @@ test("unsupported effort is explicit and never silently switches model families"
 test("research external read permits temporary files and installed skills but preserves restrictions", () => {
   const tmp = fs.realpathSync(os.tmpdir()).replaceAll("\\", "/")
   const repo = fs.realpathSync(new URL("../..", import.meta.url)).replaceAll("\\", "/")
+  const configSkills = path
+    .join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"), "opencode/skills")
+    .replaceAll("\\", "/")
+  const artifacts = contextOutputDir().replaceAll("\\", "/")
   const permissions = mergeResearchPermissions()
-  for (const resource of [tmp + "/opencode/*", repo + "/skills/review/reference/*"]) {
+  for (const resource of [
+    tmp + "/opencode/*",
+    ...(process.platform !== "win32" ? ["/tmp/opencode/verify/file.mjs"] : []),
+    repo + "/skills/review/reference/*",
+    configSkills + "/*",
+    artifacts + "/*"
+  ]) {
     assert.equal(effect(permissions, "external_directory", resource), "allow")
     assert.equal(effect(permissions, "read", resource + "sample.diff"), "allow")
   }
   assert.equal(effect(permissions, "external_directory", "/unrelated/private/*"), "ask")
+  assert.equal(
+    effect(
+      permissions,
+      "external_directory",
+      path.join(os.homedir(), ".config/opencode/keys") + "/*"
+    ),
+    "ask"
+  )
   for (const action of ["edit", "shell", "subagent", "tokensave_tokensave_create_file", "future_write"])
     assert.equal(effect(permissions, action), "deny")
   assert.equal(effect(permissions, "read", tmp + "/.env.local"), "ask")

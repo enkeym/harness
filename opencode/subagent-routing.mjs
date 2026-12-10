@@ -4,6 +4,7 @@ import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { resolveEnv } from "../bin/env.mjs"
 import { artifactReaderName } from "../ai-hooks/bin/context-artifact.mjs"
+import { contextOutputDir } from "../ai-hooks/bin/context-state.mjs"
 import {
   canonicalProfile,
   profileAliases,
@@ -63,11 +64,8 @@ const effortFallback = {
   max: ["max", "high", "low"]
 }
 
-export const researchExecuteEnv = "HARNESS_EXPLORE_EXECUTE"
-const researchExecuteEnabled = resolveEnv(researchExecuteEnv) === "1"
-
 const researchReadActions = [
-  ...(researchExecuteEnabled ? ["execute"] : []),
+  "execute",
   "read",
   "grep",
   "glob",
@@ -110,10 +108,18 @@ const researchReadActions = [
   "ragsave_rag_status"
 ]
 
+const configDirectories = [
+  process.env.OPENCODE_CONFIG_DIR,
+  process.env.XDG_CONFIG_HOME && path.join(process.env.XDG_CONFIG_HOME, "opencode"),
+  path.join(os.homedir(), ".config/opencode")
+].filter(Boolean)
+
 const externalReadRoots = [...new Set([
   os.tmpdir(),
   ...(process.platform !== "win32" ? ["/tmp"] : []),
-  fileURLToPath(new URL("..", import.meta.url))
+  fileURLToPath(new URL("..", import.meta.url)),
+  contextOutputDir(),
+  ...configDirectories.map((directory) => path.join(directory, "skills"))
 ].flatMap(directory => {
   const resolved = path.resolve(directory)
   if (resolved === path.parse(resolved).root) return []
