@@ -12,19 +12,7 @@ function frontmatter(name) {
   assert.ok(match, `${name}: SKILL.md must open with frontmatter`)
   const keys = [...match[1].matchAll(/^([\w-]+):/gm)].map(([, key]) => key)
   assert.equal(new Set(keys).size, keys.length, `${name}: duplicate frontmatter key`)
-  const field = key => new RegExp(`^${key}:\\s*(.+)import assert from "node:assert/strict"
-import fs from "node:fs"
-import path from "node:path"
-import { test } from "node:test"
-
-const root = path.resolve(import.meta.dirname, "../..")
-const skillsDirectory = path.join(root, "skills")
-
-function frontmatter(name) {
-  const text = fs.readFileSync(path.join(skillsDirectory, name, "SKILL.md"), "utf8")
-  const match = /^---\n([\s\S]*?)\n---\n/.exec(text)
-  assert.ok(match, `${name}: SKILL.md must open with frontmatter`)
-, "m").exec(match[1])?.[1]
+  const field = key => new RegExp(`^${key}:[ \\t]*(.+)$`, "m").exec(match[1])?.[1]
   return { field }
 }
 
@@ -81,7 +69,7 @@ const instructionPaths = () => [
   ...instructionFiles(skillsDirectory)
 ]
 
-const instructionLimits = {"global":7830,"skills":89848,"reference":123624,"other":7126}
+const instructionLimits = {"global":7830,"skills":89743,"reference":123624,"other":7126}
 const maxSkillBytes = 6306
 
 function instructionGroup(file) {
