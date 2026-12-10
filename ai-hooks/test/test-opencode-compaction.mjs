@@ -1,0 +1,157 @@
+import "./env-isolate.mjs"
+import assert from "node:assert/strict"
+import { test } from "node:test"
+import fs from "node:fs"
+import path from "node:path"
+import { createPlan, recordSteering } from "../../opencode/plan-store.mjs"
+import { registerContextCache } from "../../opencode/evidence-cache.mjs"
+import { taskCheckpoint } from "../../opencode/task-checkpoint.mjs"
+import { cachePolicy } from "../../opencode/cache-policy.mjs"
+import { sandbox } from "./opencode-support.mjs"
+
+function checkpointFixture(t) {
+  const directory = sandbox(t)
+  const stored = new Map()
+  const prompts = []
+  const tools = new Map()
+  const hooks = new Map()
+  const file = path.join(directory, "fixture.mjs")
+  fs.writeFileSync(file, "first\nsecond\nthird\n")
+  const context = {
+    location: { directory },
+    storage: {
+      get: async (key) => stored.get(key),
+      set: async (key, value) => stored.set(key, structuredClone(value)),
+      remove: async (key) => stored.delete(key)
+    },
+    session: {
+      hook: async (name, callback) => {
+        hooks.set(name, callback)
+      },
+      context: async () => [
+        {
+          type: "assistant",
+          content: [
+            {
+              type: "tool",
+              name: "execute",
+              state: {
+                status: "completed",
+                content: [
+                  {
+                    type: "text",
+                    text: `file: fixture.mjs\nmode: lines\ndigest: ${"a".repeat(64)}\n\n1\tfirst\n2\tsecond\n3\tthird`
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      prompt: async (value) => {
+        prompts.push(value)
+      },
+      wait: async () => {},
+      get: async () => ({
+        location: { directory },
+        model: { providerID: "fixture", id: "model" }
+      })
+    },
+    tool: {
+      transform: async (edit) =>
+        edit({ add: (value) => tools.set(value.name, value) }),
+      hook: async () => {}
+    }
+  }
+  const plan = async (
+    rows,
+    { stage = "implementation", complete = false } = {}
+  ) => {
+    const value = await createPlan(context, {
+      sessionID: "source",
+      directory,
+      objective: "Checkpoint fixture",
+      stage
+    })
+    fs.appendFileSync(value.file, `\n## Checks\n\n${rows.join("\n")}\n`)
+    if (complete) {
+      await import("../../opencode/plan-store.mjs").then(({ completePlan }) =>
+        completePlan(context, "source")
+      )
+    }
+    return value
+  }
+  const cache = async () => {
+    const memory = await registerContextCache(context)
+    return memory.prepare("source", await context.session.context())
+  }
+  return {
+    context,
+    directory,
+    stored,
+    prompts,
+    tools,
+    hooks,
+    plan,
+    cache,
+    file
+  }
+}
+
+test("A1 auto compaction keeps one plan and cache reference", async (t) => {
+  const f = checkpointFixture(t)
+  await f.plan(["- [x] OLD-STAGE-SHOULD-NOT-REPEAT", "- [ ] NEW-RESULT-OPEN"])
+  const reference = await f.cache()
+  const noisy = `${reference}\nOld summary: OLD-STAGE-SHOULD-NOT-REPEAT\nlog: 120 earlier lines`
+  const checkpoint = await taskCheckpoint(f.context, "source", noisy)
+  const repeated = await taskCheckpoint(f.context, "source", noisy)
+
+  assert.ok(checkpoint)
+  assert.match(checkpoint.summary, /Task plan: \.opencode\/plans\//)
+  assert.match(
+    checkpoint.summary,
+    /Cached context: \.opencode\/context-cache\//
+  )
+  assert.equal((checkpoint.summary.match(/Task plan:/g) ?? []).length, 1)
+  assert.equal((checkpoint.summary.match(/Cached context:/g) ?? []).length, 1)
+  assert.match(checkpoint.summary, /continue the first unfinished step/)
+  assert.doesNotMatch(checkpoint.summary, /OLD-STAGE-SHOULD-NOT-REPEAT/)
+  assert.doesNotMatch(checkpoint.summary, /Old summary|earlier lines/)
+  assert.doesNotMatch(checkpoint.summary, /Fixture step completed|## Objective/)
+  assert.ok(checkpoint.summary.length <= cachePolicy.taskCheckpointChars)
+  assert.equal(repeated.summary, checkpoint.summary)
+})
+
+test("auto compaction keeps the current user request and drops completed steering", async (t) => {
+  const f = checkpointFixture(t)
+  const plan = await f.plan(["- Push the verified change."])
+  const old = "Extract the predicate."
+  const current = "Push the verified change."
+  await recordSteering(f.context, "source", old, plan.id)
+  const history = [{ type: "user", text: old, time: { created: 1 } }]
+  f.context.session.context = async () => history
+
+  assert.equal((await taskCheckpoint(f.context, "source")).instruction, old)
+
+  history.push({ type: "idle", outcome: "succeeded", time: { created: 2 } })
+  assert.equal((await taskCheckpoint(f.context, "source")).instruction, "")
+
+  history.push({ type: "user", text: current, time: { created: 3 } })
+  assert.equal((await taskCheckpoint(f.context, "source")).instruction, current)
+  assert.equal((await taskCheckpoint(f.context, "source")).instruction, current)
+})
+
+test("auto compaction uses the live session directory and preserves long steering", async (t) => {
+  const f = checkpointFixture(t)
+  const plan = await f.plan(["- Verify the result."])
+  const moved = sandbox(t)
+  f.context.session.get = async () => ({ location: { directory: moved } })
+  const text = "New requirement. "
+    .repeat(cachePolicy.taskCheckpointChars)
+    .trimEnd()
+  f.context.session.context = async () => [{ type: "user", text }]
+
+  const checkpoint = await taskCheckpoint(f.context, "source")
+  assert.ok(checkpoint.summary.startsWith(`Task plan: ${plan.file}\n`))
+  assert.equal(checkpoint.instruction, text)
+})
