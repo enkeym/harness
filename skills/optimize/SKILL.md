@@ -33,7 +33,7 @@ a comparable validation workload and rollback. Apply changes within the user's
 authorized scope. Remove duplicate instructions only after measuring them;
 load details lazily without dropping required rules.
 
-Compare against the main branch by mechanism: scoped retrieval, bounded logs,
+Compare equivalent observed workloads by mechanism: scoped retrieval, bounded logs,
 batching, evidence reuse, lazy skill/tool loading, compact handoff and RAG sync.
 Check hooks through the active client's supported diagnostics: configured files do not prove trust or execution.
 Use a fixed synthetic workload to compare full_log bytes with emitted bytes;

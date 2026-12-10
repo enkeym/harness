@@ -12,4 +12,4 @@ description: <Scope and trigger>
 - <Constraint or acceptance criterion>
 ```
 
-Add sections, references or output formats only when necessary.
+One decision per bullet. Add sections or references only when needed; check the existing catalog size budgets.

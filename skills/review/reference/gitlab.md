@@ -50,12 +50,8 @@ node ~/.config/harness/repo/bin/gitlab-api.mjs --hostname <host> 'projects/<enco
    unresolved origin project skips `review-lookup`: report `соответствие задаче
    не проверено` with that reason and continue the standard code review. Never
    guess a link.
-3. From the confirmed `source_branch`, run exactly one read-only
-   `review-lookup --branch <source_branch>` before fetch, discussions, diff or
-   pass. The key comes only from that branch, never the title or local `HEAD`.
-   Missing configuration, no/several keys, no/several cards or lost access →
-   continue the code review and report `соответствие задаче не проверено` with
-   that reason; no Spec ✅ and no board write.
+3. Follow [selected MR task lookup](mr-scope.md) before fetch, discussions, diff or
+   pass; do not repeat it here. No proven task means no Spec ✅ and no board write.
 4. `git fetch origin <source> <target>`; a fork MR (source not on origin) →
    `git fetch origin refs/merge-requests/<iid>/head`. Check
    `git rev-parse -q --verify <head_sha>^{commit}` and the same for `base_sha`.

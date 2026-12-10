@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import fs from "node:fs"
 import path from "node:path"
-import { loadConfig, readConfig, writeConfig } from "../../opencode/config.mjs"
+import { loadConfig, readBundledConfig, readConfig, writeConfig } from "../../opencode/config.mjs"
 import { contextPolicy } from "../bin/context-policy.mjs"
 import {
   configureModelRouting,
@@ -419,9 +419,7 @@ test("model routing removes legacy overrides and preserves user configuration", 
 })
 
 test("stale DeepSeek aliases migrate to bundled model ids and pricing", () => {
-  const defaults = readConfig(
-    path.resolve(import.meta.dirname, "../../opencode/opencode.jsonc")
-  )
+  const defaults = readBundledConfig()
   const config = {
     model: "deepseek/deepseek-flash-offpeak#high",
     providers: {
@@ -470,9 +468,7 @@ test("stale DeepSeek aliases migrate to bundled model ids and pricing", () => {
 })
 
 test("base openai models cap output with the Responses API field", () => {
-  const defaults = readConfig(
-    path.resolve(import.meta.dirname, "../../opencode/opencode.jsonc")
-  )
+  const defaults = readBundledConfig()
   for (const id of ["gpt-6-sol", "gpt-6.1-sol"]) {
     const model = defaults.providers.openai.models[id]
     const bodies = [
@@ -488,9 +484,7 @@ test("base openai models cap output with the Responses API field", () => {
 })
 
 test("installer trims reasoning effort unsupported by a bundled model", () => {
-  const defaults = readConfig(
-    path.resolve(import.meta.dirname, "../../opencode/opencode.jsonc")
-  )
+  const defaults = readBundledConfig()
   const config = {
     providers: {
       deepseek: {
@@ -546,9 +540,7 @@ test("installer trims reasoning effort unsupported by a bundled model", () => {
 })
 
 test("every bundled DeepSeek model carries the working input limit", () => {
-  const config = readConfig(
-    path.resolve(import.meta.dirname, "../../opencode/opencode.jsonc")
-  )
+  const config = readBundledConfig()
   const models = config.providers.deepseek.models
   for (const [name, model] of Object.entries(models)) {
     assert.equal(
@@ -570,9 +562,7 @@ test("every bundled DeepSeek model carries the working input limit", () => {
 })
 
 test("subscription providers preset low reasoning without inventing token costs", () => {
-  const config = readConfig(
-    path.resolve(import.meta.dirname, "../../opencode/opencode.jsonc")
-  )
+  const config = readBundledConfig()
   for (const id of ["openai"]) {
     const provider = config.providers[id]
     assert.ok(provider, `${id} preset is missing`)
@@ -854,4 +844,24 @@ test("completed task cleanup requires a receipt and observed context growth", ()
     null
   )
   assert.equal(completedTaskBoundary(plan, history.slice(1), 10000), null)
+})
+
+test("bundled OpenAI defaults expand independently and preserve all four model identities", () => {
+  const models = readBundledConfig().providers.openai.models
+  for (const id of ["gpt-6-luna","gpt-6-sol","gpt-6.1-sol","gpt-6.1-terra"]) {
+    const model = models[id]
+    assert.equal(model.name, id)
+    assert.equal(model.modelID, id)
+    assert.deepEqual(model.limit, { input: 250000, output: 8192 })
+    assert.deepEqual(model.capabilities.reasoning, { supported: true, effort: ["low", "high"] })
+    assert.deepEqual(model.variants.map(variant => variant.id), ["low", "high"])
+    assert.equal(model.settings.body.reasoning.effort, "low")
+    for (const variant of model.variants) {
+      assert.equal(variant.body.reasoning.effort, variant.id)
+      assert.equal(variant.body.max_output_tokens, 8192)
+    }
+  }
+  models["gpt-6-luna"].variants[0].body.reasoning.effort = "changed"
+  assert.equal(models["gpt-6-sol"].variants[0].body.reasoning.effort, "low")
+  assert.equal(readBundledConfig().providers.openai.models["gpt-6-luna"].variants[0].body.reasoning.effort, "low")
 })

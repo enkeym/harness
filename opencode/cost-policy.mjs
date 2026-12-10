@@ -19,10 +19,10 @@ export const deepseekPricing = {
   checkedAt: "2026-11-03",
   peakWindowsUTC: [[1, 4], [6, 10]],
   holidayCalendar: {
-    year: 2026,
+    year: 2027,
     timezone: "Asia/Shanghai",
-    source: "https://www.gov.cn/zhengce/zhengceku/202511/content_7047091.htm",
-    checkedAt: "2026-11-03",
+    source: "https://english.www.gov.cn/policies/latestreleases/202611/06/content_WS6aed74dcc6d00ca5f9a0e22e.html",
+    checkedAt: "2026-12-10",
     days: [
       ["2026-01-01", "2026-01-03"],
       ["2026-02-15", "2026-02-23"],
@@ -30,7 +30,14 @@ export const deepseekPricing = {
       ["2026-05-01", "2026-05-05"],
       ["2026-06-19", "2026-06-21"],
       ["2026-09-25", "2026-09-27"],
-      ["2026-10-01", "2026-10-07"]
+      ["2026-10-01", "2026-10-07"],
+      ["2027-01-01", "2027-01-03"],
+      ["2027-02-05", "2027-02-13"],
+      ["2027-04-03", "2027-04-05"],
+      ["2027-05-01", "2027-05-05"],
+      ["2027-06-09", "2027-06-09"],
+      ["2027-09-15", "2027-09-15"],
+      ["2027-10-01", "2027-10-07"]
     ]
   },
   validatedForBilling: true
@@ -137,7 +144,7 @@ export function billingPolicy() {
 export function billingCalendarAge(now = new Date()) {
   const { pricing } = billingPolicy()
   const year = pricing.holidayCalendar?.year
-  const currentYear = now.getUTCFullYear()
+  const currentYear = Number(new Date(now.getTime() + beijingOffsetMs).toISOString().slice(0, 4))
   return {
     year: Number.isInteger(year) ? year : null,
     currentYear,

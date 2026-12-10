@@ -5,7 +5,7 @@ description: "Optional Gantus board integration: find, create, edit, comment on,
 
 # Gantus
 
-Load for an explicit Gantus request, an explicit request to create working branches or cards for completed changes, the mandatory pre-publication preflight for an explicit MR create/update, or the Gantus step of an explicitly selected MR review, merge or recovery.
+Load for an explicit Gantus request or working branches/cards for completed changes. For ordinary MR operations use the [read-only MR entry](reference/workflow.md#read-only-mr-entry) before loading this skill; mandatory pre-publication preflight and selected MR review still apply.
 
 Read only the reference section for the current operation. For ordinary board operations in a project with the `gantus` MCP server enabled, use its named tools. Take argument names from the tool schema. The tools use underscores in place of CLI command hyphens.
 

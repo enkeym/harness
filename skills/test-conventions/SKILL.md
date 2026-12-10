@@ -70,7 +70,7 @@ needs: `test-coverage`.
 ## Running
 - While writing run touched specs (Jest path -t 'name', Vitest run path,
   Playwright path -g 'name' --project=<one>). Broaden for impact/failures;
-  follow core's check reuse and full-suite policy.
+  follow the [verification policy](../shared/review-pass.md#verification-policy).
 - Clean output: no `console.error`, no `act` warnings, no open handles.
 - Flakiness fixed with determinism (fake timers, explicit `await`), never retries.
 

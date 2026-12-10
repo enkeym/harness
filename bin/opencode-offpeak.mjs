@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process"
 import { setTimeout } from "node:timers/promises"
-import { billingPolicy, nextOffPeakAt } from "../opencode/cost-policy.mjs"
+import { billingCalendarAge, billingPolicy, nextOffPeakAt } from "../opencode/cost-policy.mjs"
 
 const args = process.argv.slice(2)
 const check = args[0] === "--check"
@@ -14,11 +14,13 @@ if (args.shift() !== "--" || args.length === 0) {
     process.stderr.write("Off-peak scheduling supports DeepSeek models only.\n")
     process.exitCode = 2
   } else {
+    const calendar = billingCalendarAge()
+    if (calendar.stale) process.stderr.write(`DeepSeek holiday calendar is stale (${calendar.year}); off-peak start is an estimate.\n`)
     const scheduledAt = nextOffPeakAt()
     if (!models.length) args.unshift("--model", "deepseek/deepseek-flash#high")
     if (check) {
       const selected = args.flatMap((arg, index) => arg === "--model" || arg === "-m" ? [args[index + 1] ?? ""] : arg.startsWith("--model=") ? [arg.slice(8)] : [])
-      process.stdout.write(`${JSON.stringify({ scheduledAt: scheduledAt.toISOString(), pricing: billingPolicy().pricing, scope: "start-time-only", model: selected[0] ?? null })}\n`)
+      process.stdout.write(`${JSON.stringify({ scheduledAt: scheduledAt.toISOString(), pricing: billingPolicy().pricing, calendar, scope: "start-time-only", model: selected[0] ?? null })}\n`)
     } else {
       const abort = new AbortController()
       const cancel = () => abort.abort()

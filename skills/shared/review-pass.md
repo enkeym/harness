@@ -4,6 +4,10 @@ The short pass covers the task delta before staging or reporting changed
 behavior, including ordinary commits and `/commit`. Full `/review` requires an
 explicit request. The main session owns both passes and keeps its selected model. Workers return focused checks and evidence for their assigned delta; do not launch a second review pass.
 
+## Verification policy
+
+Run focused checks. Full suite only on explicit user/project requirement, once on final inputs after review/fixes. Reuse observed results for identical command, directory and relevant inputs; recover saved evidence before rerunning. Rerun only changed inputs, a named gap/failure or requested stability check. For noisy commands use `bash ~/.ai-hooks/bin/brief-output.sh <command> [args...]`; retain errors, never wrap interactive commands.
+
 ## Short pass
 
 1. Scope the task paths with separate `git diff --cached -- <paths>` and

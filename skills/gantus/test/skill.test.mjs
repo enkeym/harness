@@ -113,20 +113,25 @@ test('the project skill resolves its CLI and markdown links from the OpenCode ba
 test('both entry points gate on the catalog, exact id and installed base path', () => {
   const mr = fs.readFileSync(path.join(root, 'skills/git-flow/reference/mr.md'), 'utf8');
   const review = fs.readFileSync(path.join(root, 'skills/review/reference/mr-scope.md'), 'utf8');
+  const reference = read('reference/workflow.md');
+  const entry = reference.slice(reference.indexOf('### Read-only MR entry'), reference.indexOf('`preflight` is read-only'));
   for (const text of [mr, review]) {
-    assert.match(text, /active\s+skill catalog/);
-    assert.match(text, /load\s+(?:it|`gantus`)\s+by exact id/);
-    assert.match(text, /<gantus-base>\/scripts\/gantus\.mjs/);
-    assert.match(text, /unchanged cwd/);
+    assert.match(text, /workflow\.md#read-only-mr-entry/);
     assert.doesNotMatch(text, /from\s+`skills\/gantus`/);
   }
-  assert.match(mr, /MR \*\*create\*\* POST/);
-  assert.match(mr, /never for PUT\/update, draft,\s+dry run or failure/);
+  assert.match(entry, /active skill catalog/);
+  assert.match(entry, /load `gantus` by exact id/);
+  assert.match(entry, /<gantus-base>\/scripts\/gantus\.mjs/);
+  assert.match(entry, /unchanged cwd/);
+  assert.match(entry, /load the skill only when the result applies/);
+  assert.match(entry, /never repeat the lookup/);
+  assert.match(reference, /MR \*\*create\*\* POST/);
+  assert.match(reference, /never for PUT\/update, draft,\s+dry run or failure/);
   assert.match(mr, /`source_branch`/);
   assert.match(mr, /never\s+from the title or local `HEAD`/);
-  assert.match(mr, /reuse the same POST stdout/);
-  assert.match(mr, /no\s+second MR request/);
-  assert.match(mr, /review-ready --key <STR> --mr <json>/);
+  assert.match(reference, /Reuse that POST stdout/);
+  assert.match(reference, /without another MR\s+request/);
+  assert.match(reference, /review-ready --key STR-12 --mr/);
   assert.match(review, /review-lookup --branch <source_branch>/);
   assert.match(review, /first substantive step/);
   assert.doesNotMatch(review, /Never fetch it implicitly/);
@@ -158,7 +163,7 @@ test('selected MR pins metadata and a read-only task lookup before fetch, diff o
     'source_project_id',
     'target_project_id',
     'project.id',
-    'review-lookup --branch <source_branch>',
+    '[selected MR task lookup](mr-scope.md)',
     '`git fetch origin <source> <target>`',
     'Scope = `git diff <base_sha> <head_sha>`'
   ]);
@@ -240,7 +245,7 @@ test('MR sync documents ownership, the shared body, QA and testing rules', () =>
   assert.match(flow, /never degraded into a plain publication/);
   assert.match(flow, /separate branch-only flow/);
   assert.match(flow, /creates no card by itself/);
-  assert.match(skillText, /create working branches or cards/);
+  assert.match(skillText, /working branches\/cards for completed changes/);
   assert.match(reference, /branch\/card creation/);
   assert.match(reference, /sync --key STR-12/);
   assert.match(reference, /GANTUS_REVIEW_COLUMN_ID/);
@@ -270,21 +275,21 @@ test('MR sync documents ownership, the shared body, QA and testing rules', () =>
   assert.match(reference, /resume read-first|Resume after an unconfirmed write/i);
   assert.match(mr, /sync --key <STR>/);
   assert.match(mr, /same body/);
-  assert.match(mr, /GANTUS_REVIEW_COLUMN_ID/);
-  assert.match(mr, /source-not-allowed/);
+  assert.match(reference, /GANTUS_REVIEW_COLUMN_ID/);
+  assert.match(reference, /source-not-allowed/);
   assert.match(mr, /never retry an ambiguous/i);
-  assert.match(mr, /never run it together with step 8/);
-  assert.match(mr, /confirmed extras are reflected/);
+  assert.match(reference, /Never run it together with step 8/);
+  assert.match(mr, /Confirmed extras are\s+reflected/);
   assert.match(mr, /independent fix stays out/);
-  assert.match(mr, /review\s+notes are\s+never published/);
+  assert.match(mr, /review\s+notes are\s+never published/i);
   assert.match(mr, /run `preflight`/);
   assert.match(mr, /needsLink/);
   assert.match(mr, /applicable:false/);
   assert.match(mr, /author\.id/);
   assert.match(mr, /source_project_id.*target_project_id/s);
   assert.match(mr, /--expected-mr-desc/);
-  assert.match(mr, /--desc=value/);
-  assert.match(mr, /same card `id`/);
+  assert.match(reference, /--desc=value/);
+  assert.match(reference, /same card by `id`/);
   assert.match(mr, /Branch-only work/);
   assert.match(review, /explicit publish.*git-flow/s);
   assert.match(review, /read-only Gantus preflight/);
@@ -398,7 +403,7 @@ test('selected MR review stays read-only even after a separate draft authorizati
   const local = fs.readFileSync(path.join(root, 'skills/review/reference/local-scope.md'), 'utf8');
   const gitlab = fs.readFileSync(path.join(root, 'skills/review/reference/gitlab.md'), 'utf8');
   assert.match(review, /It is read-only/);
-  assert.match(local, /ordinary local review never\s+fetches a card automatically/);
+  assert.match(local, /Local review does not fetch Gantus\s+unless explicitly requested/);
   assert.match(review, /including the user's own MR/);
   assert.match(gitlab, /may point to the user's own MR/);
   assert.match(gitlab, /never redirect it to the local branch/);

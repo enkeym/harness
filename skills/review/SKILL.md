@@ -26,7 +26,7 @@ Use bounded native source reads and follow `tokensave-routing` for indexed struc
    [local scope](reference/local-scope.md). `mr`, `!<iid>`, an MR URL → [MR scope](reference/mr-scope.md).
    Pin and review exactly one MR, then report it. Start another only on a
    fresh user request, even if they named several. For a selected MR the
-   main session owns Gantus lookup, task compliance and existing discussions.
+   main session owns task compliance and existing discussions per MR scope.
 3. **Run the [independent pass](reference/pass.md).** Pin revision and inventory, delegate distinct responsibilities by risk,
    reconcile findings and coverage without repeating the domain passes.
 4. **Report** using [report and menu](reference/report.md), read before the
@@ -38,8 +38,7 @@ and approval of findings authorize [drafts](reference/gitlab.md#drafts) only.
 A standalone `/review` keeps its draft-only delivery in follow-ups; it never
 writes MR notes, publishes drafts or submits a review via API, CLI or browser.
 The user publishes manually in GitLab. An explicit publish or MR update of
-the branch goes through `git-flow` with its read-only Gantus preflight and
-post-confirmation sync; that workflow is never a review fallback.
+the branch goes through `git-flow` with its applicable read-only Gantus preflight and post-confirmation sync; that workflow is never a review fallback.
 
 Only a complete clean pinned MR can reach the gated
 [merge menu](reference/gitlab.md#merge-a-clean-mr). Selecting the MR

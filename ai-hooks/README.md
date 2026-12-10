@@ -6,7 +6,7 @@
 Плагин OpenCode запускает синхронизацию индексов и прогрев RAG.
 Выбор MCP и skills задают нативные `instructions`, разрешения — клиент.
 `skill-context.mjs` обслуживает протокол SessionStart/UserPromptSubmit для
-клиентов, которые подключают его явно. Настройка: [OpenCode](../docs/opencode.md).
+клиентов, которые подключают его явно. Настройка: [configuration map](../docs/links/configuration.md).
 
 По умолчанию запускайте тесты затронутого поведения. Если полный набор явно
 требуется, команда из корня: `node --test --test-concurrency=1 ai-hooks/test/test-*.mjs`.

@@ -10,7 +10,7 @@ import {
   configDirectory,
   loadConfig,
   mergeConfig,
-  readConfig,
+  readBundledConfig,
   writeConfig
 } from "../opencode/config.mjs"
 import { contextPolicy } from "../ai-hooks/bin/context-policy.mjs"
@@ -79,7 +79,7 @@ function installCliFile() {
   console.error(`✗ ${cliSettings} — существующий файл или ссылка сохранены; устраните конфликт установки`)
   return 1
 }
-const defaults = readConfig(path.join(root, "opencode/opencode.jsonc"))
+const defaults = readBundledConfig()
 const { settings, current } = loadConfig(directory)
 const desired = structuredClone(mergeConfig(defaults, current))
 migrateBundledModels(desired, defaults)

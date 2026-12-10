@@ -58,4 +58,4 @@ Close an open brief with `context_cache(action=complete)` after all checks
 cancelled=true. Leave blocked plans open. Cleanup only the task's temporary
 plan after successful completion; preserve user-owned files.
 Loading this skill alone changes no model, context or agent. Use supported
-client transitions only; see [context automation](../../docs/context-automation.md).
+client transitions only.
