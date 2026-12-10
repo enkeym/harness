@@ -5,7 +5,7 @@ Client lifecycle hooks warm/sync existing RAG indexes. Search routing is guidanc
 OpenCode `instructions` provide skill routing; agents still read applicable skills.
 Installation: install.sh [--check] → bin/opencode-install.mjs; MCP registry: mcp/servers.json.
 Keep instructions concise and load skill details only when relevant.
-Run focused tests for runtime changes; run the full runtime suite only when explicitly required, per `rules/core.md`.
+Run focused tests for runtime changes; run the full runtime suite only when explicitly required, per the [verification policy](skills/shared/review-pass.md#verification-policy).
 Keep user changes in vscode/ intact.
 For every authorized implementation change made through ChatGPT/mobile/GitHub
 or another environment without the installed runtime, create or update the dated

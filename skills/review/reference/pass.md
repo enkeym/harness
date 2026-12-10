@@ -30,8 +30,7 @@ up to three concurrent for large/high-risk reviews). Split responsibility by
 contract or domain: regression, standards, security. No extra whole-inventory
 reviewer or duplicate full checklist. Overlap only for a named cross-boundary
 risk or necessary independent counterexample; reuse observed evidence.
-Use fresh read-only research subagents; choose effort by task and risk per
-[client delegation rules](../../../opencode/AGENTS.md#subagent-delegation).
+Use read-only research subagents per [client delegation rules](../../../opencode/AGENTS.md#subagent-delegation); reuse matching independent work, not the implementation agent.
 
 ### Brief
 

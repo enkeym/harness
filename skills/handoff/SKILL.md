@@ -32,4 +32,3 @@ a plan just for handoff.
   require fresh bounded reads. Completion belongs to task-brief.
 - A separate summary, if needed, replaces the old one (max 3000 characters);
   include only remaining work, verified facts and exact next action.
-See [context automation](../../docs/context-automation.md).

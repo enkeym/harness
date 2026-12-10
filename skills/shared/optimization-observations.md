@@ -66,7 +66,7 @@ remain separate from billable usage.
 
 ## OpenCode v2.2.5 native sources
 
-Use the validated collector in [OpenCode integration documentation](../../docs/opencode.md)
+Use the validated collector in `bin/opencode-observe.mjs`
 before comparing sessions. Automatic context snapshots are incomplete history until
 checked through complete native message pages. Pre-compaction snapshots preserve
 observed earlier steps by ID; they cannot recover unseen earlier phases. Inspect

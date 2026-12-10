@@ -28,6 +28,25 @@ export function readConfig(file) {
   return value
 }
 
+const openAIModelDefaults = {
+  limit: { input: 250000, output: 8192 },
+  capabilities: { reasoning: { supported: true, effort: ["low", "high"] } },
+  settings: { reasoningEffort: "low", body: { reasoning: { effort: "low", summary: "auto" }, max_output_tokens: 8192 } },
+  variants: ["low", "high"].map(id => ({
+    id,
+    body: { reasoning: { effort: id, summary: "auto" }, max_output_tokens: 8192 }
+  }))
+}
+
+export function readBundledConfig() {
+  const defaults = readConfig(path.join(import.meta.dirname, "opencode.jsonc"))
+  const models = defaults.providers?.openai?.models ?? {}
+  for (const id of ["gpt-6-luna","gpt-6-sol","gpt-6.1-sol","gpt-6.1-terra"]) {
+    if (Object.hasOwn(models, id)) models[id] = mergeConfig(structuredClone(openAIModelDefaults), models[id])
+  }
+  return defaults
+}
+
 export function mergeConfig(base, override) {
   const result = { ...base }
   for (const [key, value] of Object.entries(override)) {

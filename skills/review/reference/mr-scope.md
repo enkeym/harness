@@ -11,10 +11,7 @@ After exactly one MR is selected, read its authoritative metadata and pin
 origin's numeric `project.id` and the authenticated user's numeric `id`.
 Require numeric `source_project_id` and `target_project_id` to equal the
 origin `project.id`. A fork, a foreign project or an unknown link skips the
-lookup. For a confirmed project link, if `gantus` is in the active skill catalog,
-load `gantus` by exact id and run
-`node <gantus-base>/scripts/gantus.mjs review-lookup --branch <source_branch>`
-with the reviewed repository as the unchanged cwd. This is the first substantive step
+lookup. For a confirmed project link and `gantus` in the active skill catalog, follow the [read-only MR entry](../../gantus/reference/workflow.md#read-only-mr-entry) to run `review-lookup --branch <source_branch>` exactly once. This is the first substantive step
 after pinning the metadata, before fetch, discussions,
 diff or pass. It is read-only and has no assignee, team-comments or testing
 gates. Never infer the key from the title or local branch. Listing MRs never

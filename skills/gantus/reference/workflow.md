@@ -223,6 +223,10 @@ board is never moved.
 
 ## Preflight and applicability
 
+### Read-only MR entry
+
+The caller has selected an explicit MR create/update or one MR review and confirmed `gantus` in the active skill catalog. With the verified Harness install link, run `node ~/.config/harness/repo/skills/gantus/scripts/gantus.mjs` in the target repository as the unchanged cwd; use `preflight` for publication or `review-lookup --branch <source_branch>` for review. Otherwise load `gantus` by exact id to resolve `<gantus-base>/scripts/gantus.mjs`. Explicit Gantus requests load the skill before commands. For ordinary MR operations load the skill only when the result applies (including a link gate); reuse that result and never repeat the lookup just to load instructions. Callers handle inapplicable or failed results according to their workflow.
+
 `preflight` is read-only and runs before publication writes. It derives one
 strict key from the current named branch, never from a title. A supplied
 `--key` must equal that key; on a keyless branch it is a mismatch. Results:
@@ -248,7 +252,7 @@ strict key from the current named branch, never from a title. A supplied
   strict key, one card exists and is assigned to the current employee, comments
   are enabled, and a configured review target exists.
 
-For publication routing, see [GitLab](../SKILL.md#gitlab).
+For publication routing, see [GitLab](../SKILL.md#gitlab). Preserve the returned card `id`, `desc`, assignee and review plan. Never echo actual or configured remote URLs, which may contain credentials.
 Several keys or cards, a mismatched key, a foreign assignee, disabled comments
 or an unknown configured review target block publication. A card in a later
 column permits publication and reports a skipped move. A former creator is not sufficient:
@@ -274,10 +278,12 @@ mandatory result blocks publication; review fixes are rechecked against the
 final diff; an independent fix stays out. No secrets, personal data or review
 notes are copied.
 
+If preflight omitted `desc`, read the confirmed card once. Use `--desc=value`, `--qa=value` or the matching `--*-file <path>` when text starts with `--` or contains significant terminal whitespace. Preserve distinct manual blocks; only an identified old generated block may be replaced using `--replaced-desc`.
+
 Receipt: reuse the MR write response; add `operation: "create" | "update"`,
 `author.id` and `description`. Pass the current GitLab user id from the existing
-client's `user` result as `--gitlab-user-id`, and the card `desc` read before
-publication as `--expected-desc`. For an update also pass the existing MR
+client's `user` result as `--gitlab-user-id`, the pinned `--expected-card-id`, and the card `desc` read before
+publication as `--expected-desc`. No duplicate POST/PUT or post-confirmation GET to recreate the receipt; the required pre-PUT verification read is separate. For an update also pass the existing MR
 description read before the PUT as `--expected-mr-desc`. `sync` validates at
 the boundary, before any write:
 
@@ -481,7 +487,7 @@ and both are never run for one MR. The caller runs this only after its own
 confirmed GitLab MR **create** POST. Reuse that POST stdout without another MR
 request and pass a minimal receipt with `iid`, `web_url`, `source_branch`,
 `state` and `draft`; store nothing else.
-`review-ready` validates all of them before the Gantus network:
+Use only for an older installed CLI without `sync`; new installations never fall back to it. Never run it together with step 8 of MR delivery. It is never for PUT/update, draft, dry run or failure. `review-ready` validates all of them before the Gantus network:
 
 - the receipt exists and is a create result supplied by the caller, not an
   update, dry run or draft;

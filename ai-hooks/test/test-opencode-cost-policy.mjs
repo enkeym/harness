@@ -123,3 +123,12 @@ test("billing overrides reload from a file and flag a stale holiday calendar", (
     fs.rmSync(directory, { recursive: true, force: true })
   }
 })
+
+test("bundled holiday calendar preserves 2026 and covers 2027", () => {
+  for (const date of ["2026-02-19", "2027-02-05", "2027-06-09", "2027-09-15", "2027-10-07"])
+    assert.equal(isPeakAt(new Date(date + "T02:00:00Z")), false, date)
+  assert.equal(isPeakAt(new Date("2027-02-15T02:00:00Z")), true)
+  assert.deepEqual(billingCalendarAge(new Date("2027-12-31T16:00:00Z")), {
+    year: 2027, currentYear: 2028, stale: true
+  })
+})
