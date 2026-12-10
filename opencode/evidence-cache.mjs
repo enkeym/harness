@@ -504,6 +504,7 @@ export async function registerContextCache(context, projectCompaction) {
               "No saved context cache. Read the needed ranges with bounded native Read."
           }
         const output = [
+          "Cached ranges are verified against the current worktree only, not a pinned Git revision.",
           `${saved.plan ? `Task plan: ${saved.plan}\n` : ""}Cached ranges: ` +
             (saved.sources
               .map((source) => `${source.file}:${source.start}-${source.end}`)

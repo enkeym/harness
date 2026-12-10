@@ -177,11 +177,15 @@ test("after a second empty stop the guard reports failure once and allows a new 
   assert.equal(f.notices[2].text, NOTICE)
 })
 
-test("child sessions are left alone", async () => {
+test("empty child is reported once without automatic retry", async () => {
   const f = fixture([user("u1", "x"), reasoning("a1"), idle])
-  const guard = await registerEmptyResponseGuard(f.context)
-  assert.equal(await guard.check("ses_1", { id: "ses_1", parentID: "ses_0" }), null)
+  const failures = []
+  const guard = await registerEmptyResponseGuard(f.context, (...notice) => failures.push(notice))
+  const child = { id: "ses_1", parentID: "ses_0" }
+  assert.equal(await guard.check("ses_1", child), null)
+  assert.equal(await guard.check("ses_1", child), null)
   assert.equal(f.notices.length, 0)
+  assert.equal(failures.length, 1)
 })
 
 test("unconfirmed, superseded or interrupted terminals do not resume", async () => {

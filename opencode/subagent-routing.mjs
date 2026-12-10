@@ -315,9 +315,15 @@ export function configureSubagentAgents(editor, { reference, models = [] }) {
   for (const [id, allowed] of parents) {
     if (!editor.get(id)) continue
     editor.update(id, (draft) => {
+      const managed = parentSubagentPermissions(allowed)
+      const existing = (draft.permissions ?? []).filter(rule =>
+        !managed.some(policy => samePermission(policy, rule)))
+      const restrictions = existing.filter(rule =>
+        rule.effect !== "allow" && rule.action === "subagent")
       draft.permissions = [
-        ...(draft.permissions ?? []),
-        ...parentSubagentPermissions(allowed)
+        ...existing.filter(rule => !restrictions.includes(rule)),
+        ...managed,
+        ...restrictions
       ]
     })
   }

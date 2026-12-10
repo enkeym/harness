@@ -221,7 +221,7 @@ test("research guidance continues bounded MCP reads from the first unseen line",
         { role: "tool", content: [{ type: "tool-result", name, id: "bounded", result }] }
       ]
     })
-    assert.match(system[0]?.text ?? "", /"source\.mjs" already shows line 3\. If you need its tail, continue at line 4\./, name)
+    assert.match(system[0]?.text ?? "", /Indexed evidence.*continue the same graph\/range at line 4/, name)
   }
 })
 
@@ -238,7 +238,7 @@ test("research guidance does not claim coverage when the first MCP line is parti
       })) }
     ]
   })
-  assert.match(system[0]?.text ?? "", /source\.mjs.*continue at line 3.*full_result/)
+  assert.match(system[0]?.text ?? "", /Indexed evidence.*continue the same graph\/range at line 3.*full_result/)
   assert.doesNotMatch(system[0].text, /already shows/)
 })
 
@@ -991,4 +991,17 @@ test("external native preview retains its continuation without rechecking an out
   assert.match(event.system[0].text, /authorized external read returned a preview/)
   assert.match(event.system[0].text, /continue at line 3/)
   assert.doesNotMatch(event.system[0].text, /verify the current source before continuing/)
+})
+
+test("unidentified events cannot change another child's repeat or compaction state", async t => {
+  const f = await fixture(t)
+  await f.contextHook({sessionID:"child-b"})
+  const after = f.toolHooks.get("execute.after")
+  await after({tool:"read",id:"unknown",input:{path:"x"},status:"completed",result:{content:"x"}})
+  const result = {content:"x"}
+  await f.after("read",{path:"x"},result,"child-b")
+  assert.equal(result.content,"x")
+  await f.sessionHooks.get("compaction")({})
+  f.guard.finishCompaction("child-b",true)
+  assert.deepEqual((await f.contextHook({sessionID:"child-b"})).messages,[])
 })

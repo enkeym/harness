@@ -26,13 +26,19 @@ export function emptyCompletion(messages) {
 export async function registerEmptyResponseGuard(context, notify = () => {}) {
   const handled = new Map()
   const check = async (sessionID, source, readContext = () => context.session.context({ sessionID })) => {
-    if (!sessionID || !source || source.parentID) return null
+    if (!sessionID || !source) return null
     const brief = await context.storage?.get(briefKey(sessionID))
     if (brief?.pending || brief?.submitted) return null
     const messages = await readContext()
     if (messages?.at(-1)?.type !== "idle") return null
     const empty = emptyCompletion(messages)
     if (!empty || handled.get(sessionID) === empty) return null
+    if (source.parentID) {
+      handled.set(sessionID, empty)
+      if (handled.size > 500) handled.delete(handled.keys().next().value)
+      notify(failureTitle, "Субагент завершился без отчёта; его проверка не подтверждена.")
+      return null
+    }
     const userIndex = messages.findLastIndex(({ type }) => type === "user")
     if (userIndex < 0) return null
     const turn = messages.slice(userIndex)

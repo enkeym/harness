@@ -69,7 +69,7 @@ findings, deduplicate by root cause and resolve contradictions; do not redo
 the review in the parent. No findings requires evidence of coverage, not just
 a checklist or green suite. Continue independent coordinator work while children
 run; use completion events without polling. A cap notice is not a blocker:
-recover artifacts or follow up with the same reviewer on the missing slice.
+recover artifacts or follow up with the same reviewer on the missing slice if pinned inputs still match. Empty/failed results are coverage gaps; follow client delegation rules.
 After compaction retain scope, assignments and evidence; after fixes revisit
 only changed inputs and affected consumers. Each further lookup must resolve a named risk, candidate or coverage gap.
 Stop when that boundary is resolved or the missing evidence is unavailable;

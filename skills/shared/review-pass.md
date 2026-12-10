@@ -2,7 +2,7 @@
 
 The short pass covers the task delta before staging or reporting changed
 behavior, including ordinary commits and `/commit`. Full `/review` requires an
-explicit request. The main session keeps its selected model in both modes.
+explicit request. The main session owns both passes and keeps its selected model. Workers return focused checks and evidence for their assigned delta; do not launch a second review pass.
 
 ## Short pass
 
