@@ -1,4 +1,7 @@
+import fs from "node:fs"
+import os from "node:os"
 import path from "node:path"
+import { fileURLToPath } from "node:url"
 import { resolveEnv } from "../bin/env.mjs"
 import { artifactReaderName } from "../ai-hooks/bin/context-artifact.mjs"
 import {
@@ -107,13 +110,36 @@ const researchReadActions = [
   "ragsave_rag_status"
 ]
 
+const externalReadRoots = [...new Set([
+  os.tmpdir(),
+  ...(process.platform !== "win32" ? ["/tmp"] : []),
+  fileURLToPath(new URL("..", import.meta.url))
+].flatMap(directory => {
+  const resolved = path.resolve(directory)
+  if (resolved === path.parse(resolved).root) return []
+  try {
+    const canonical = fs.realpathSync(resolved)
+    return canonical === path.parse(canonical).root ? [] : [resolved, canonical]
+  } catch {
+    return [resolved]
+  }
+}).map(directory => directory.replaceAll("\\", "/")))]
+
+const externalReadPermissions = [
+  { action: "external_directory", resource: "*", effect: "ask" },
+  ...externalReadRoots.flatMap(directory => [directory, directory + "/*"].map(resource => ({
+    action: "external_directory", resource, effect: "allow"
+  })))
+]
+
 const researchReadPermissions = [
   { action: "*", resource: "*", effect: "deny" },
   ...researchReadActions.map((action) => ({
     action,
     resource: "*",
     effect: "allow"
-  }))
+  })),
+  ...externalReadPermissions
 ]
 const researchReadRestrictions = [
   { action: "browser", resource: "*", effect: "deny" },
@@ -142,10 +168,11 @@ export function mergeResearchPermissions(existing = []) {
       )
   )
   return [
-    ...user.filter((rule) => rule.effect === "allow"),
+    ...user.filter((rule) => rule.effect === "allow" && !(rule.action === "external_directory" && rule.resource !== "*")),
     ...researchReadPermissions,
+    ...user.filter(rule => rule.action === "external_directory" && rule.resource !== "*" && rule.effect === "allow"),
     ...user.filter((rule) => rule.effect === "ask").flatMap((rule) =>
-      researchReadActions
+      [...researchReadActions, "external_directory"]
         .filter((action) => path.matchesGlob(action, rule.action))
         .map((action) => ({ ...rule, action }))
     ),

@@ -952,3 +952,43 @@ test("same text from different direct MCP inputs does not imply a repeated looku
   }
   assert.deepEqual((await f.contextHook({messages})).system, [])
 })
+
+
+test("failed temporary-file routes switch to native reading without retry loops", async t => {
+  const f = await fixture(t)
+  const messages = [{role:"user", content:"Review pinned diff."}]
+  const error = (id, name, value) => messages.push(
+    {role:"assistant", content:[{type:"tool-call", name, id, input:{}}]},
+    {role:"tool", content:[{type:"tool-result", name, id, result:{type:"error-text",value}}]}
+  )
+  error("a", "tokensave_tokensave_read", "config error: tokensave_read: path resolves outside selected graph root")
+  assert.match((await f.contextHook({agent:"explore",messages})).system[0].text, /Use native read\/search/)
+  error("b", "harness_read_artifact", "Invalid artifact arguments")
+  assert.match((await f.contextHook({agent:"explore",messages})).system[0].text, /exact full_result marker path/)
+  error("c", "tokensave_tokensave_module_api", "Invalid arguments: path: Missing key")
+  assert.deepEqual((await f.contextHook({agent:"explore",messages})).system, [])
+  error("d", "tokensave_tokensave_module_api", "Invalid arguments: path: Missing key")
+  assert.match((await f.contextHook({agent:"explore",messages})).system[0].text, /same schema error already occurred/)
+  error("e", "read", "Permission denied: external_directory")
+  const event = await f.contextHook({agent:"explore",messages})
+  assert.match(event.system[0].text, /Do not retry the same route/)
+  assert.ok(event.tools.read)
+})
+
+
+test("external native preview retains its continuation without rechecking an outside file", async t => {
+  const f = await fixture(t)
+  const messages = [
+    {role: "user", content: "Review pinned diff."},
+    {role: "tool", content: Array.from({length: 7}, (_, i) => ({
+      type: "tool-result", name: "grep", id: "g" + i, result: {type:"text",value:"Distinct hit " + i}
+    }))},
+    {role: "assistant", content:[{type:"tool-call",name:"read",id:"diff",input:{path:"/tmp/opencode/pinned.diff"}}]},
+    {role: "tool", content:[{type:"tool-result",name:"read",id:"diff",
+      result:{type:"text",value:"Read file /tmp/opencode/pinned.diff, lines 1-3\n1: first\n2: second\n[Output truncated. Continue reading with offset: 3]"}}]}
+  ]
+  const event = await f.contextHook({agent:"explore",messages})
+  assert.match(event.system[0].text, /authorized external read returned a preview/)
+  assert.match(event.system[0].text, /continue at line 3/)
+  assert.doesNotMatch(event.system[0].text, /verify the current source before continuing/)
+})

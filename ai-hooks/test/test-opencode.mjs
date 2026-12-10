@@ -4323,3 +4323,29 @@ test("completed task cleanup requires a receipt and observed context growth", ()
   assert.equal(completedTaskBoundary(plan, [...history, { type: "user" }], 10000), null)
   assert.equal(completedTaskBoundary(plan, history.slice(1), 10000), null)
 })
+
+test("installed Explore profiles read pinned files in system temp outside the project", async t => {
+  const snapshot = fs.mkdtempSync(path.join(os.tmpdir(), "harness-review-snapshot-"))
+  t.after(() => fs.rmSync(snapshot, { recursive: true, force: true }))
+  const file = path.join(snapshot, "pinned.diff")
+  const marker = "PINNED_TEMP_DIFF_READ_PROOF"
+  fs.writeFileSync(file, marker + "\n")
+  const { directory, api, session } = await installedOpenCodeFixture(t, {
+    compaction: { auto: false },
+    answer(input) {
+      if (input.input.some(item => item.type === "function_call_output")) return "Read complete."
+      return { name: "read", args: { path: file } }
+    }
+  })
+  assert.ok(path.relative(directory, snapshot).startsWith(".."))
+  const parentID = await session("Pinned review parent")
+  for (const agent of ["explore", "explore-high", "explore-max", "harness-explore-high", "harness-explore-max"]) {
+    const id = await session("Pinned diff", researchSessionPermissions, {agent, parentID})
+    await api(`/session/${id}/prompt`, {text: "Read the assigned pinned diff."})
+    await api(`/experimental/session/${id}/wait`, {})
+    const { data } = await api(`/session/${id}/message?order=asc&limit=100`)
+    const read = data.flatMap(message => message.content ?? []).find(part => part.type === "tool" && part.name === "read")
+    assert.equal(read?.state.status, "completed", agent)
+    assert.match(JSON.stringify(read.state.content), /PINNED_TEMP_DIFF_READ_PROOF/, agent)
+  }
+})
