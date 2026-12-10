@@ -6,7 +6,7 @@ OpenCode `instructions` provide skill routing; agents still read applicable skil
 Installation: install.sh [--check] → bin/opencode-install.mjs; MCP registry: mcp/servers.json.
 Keep instructions concise and load skill details only when relevant.
 Run focused tests for runtime changes; run the full runtime suite only when explicitly required, per the [verification policy](skills/shared/review-pass.md#verification-policy).
-Keep user changes in vscode/ intact.
+Keep personal settings in the separate `~/personal` repository; do not add them back to harness.
 For every authorized implementation change made through ChatGPT/mobile/GitHub
 or another environment without the installed runtime, create or update the dated
 verification record in this repository before committing. For material Harness

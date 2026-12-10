@@ -15,3 +15,5 @@ Run `node --test ai-hooks/test/test-skill-catalog.mjs ai-hooks/test/test-skill-c
 Static evidence: expanded model defaults match the previous bundled configuration; instruction budgets measured from the staged tree ({"global":7830,"skills":89743,"reference":123624,"other":7126} bytes, per-skill 6306 bytes). Existing migration readers and aliases with tested compatibility are retained; old audit files remain in Git history. Runtime tests remain pending until run on an installed checkout.
 
 Follow-up review of `8aa3634`: corrected a malformed frontmatter expression in the catalog test and merged duplicate authoring directives. Re-run the catalog test before marking the size guard verified.
+
+Superseded 2026-12-10: bundled OpenAI defaults and the installer expansion moved to the separate [`~/personal`](2026-12-10-personal-repository.md) layer; that criterion no longer applies to harness.
