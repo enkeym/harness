@@ -148,6 +148,11 @@ async function extendCoverage(root, file, range, earlierReads) {
   return extensions
 }
 
+function schemaMissingKey(error) {
+  const match = /(?:^|\n|\s)([\w.\[\]-]+)\s*:\s*missing key\b/i.exec(error)
+  return match?.[1] ?? null
+}
+
 async function researchActionPrompt(event, messages, retainedCalls, directory) {
   if (!Array.isArray(event.system) || messages?.at(-1)?.role !== "tool") return
 
@@ -173,7 +178,11 @@ async function researchActionPrompt(event, messages, retainedCalls, directory) {
         const previous = messages.slice(start + 1, -1).reverse().find(message =>
           message.role === "tool" && Array.isArray(message.content) && message.content.some(other =>
             other.type === "tool-result" && other.id !== part.id && other.name === part.name &&
-            other.result?.type === "error-text" && other.result.value === error))
+            other.result?.type === "error-text" &&
+            (other.result.value === error ||
+              (typeof other.result.value === "string" &&
+                schemaMissingKey(other.result.value) !== null &&
+                schemaMissingKey(other.result.value) === schemaMissingKey(error)))))
         if (previous) hints.add("The same schema error already occurred. Do not retry unchanged arguments; use a different authorized route or request the missing evidence.")
       }
     }
@@ -248,9 +257,13 @@ async function researchActionPrompt(event, messages, retainedCalls, directory) {
   let instruction = `Use the available ${evidence.name} result (tool call ${retainedCalls.get(evidence.id) ?? evidence.id}) and prior findings.`
   if (range) {
     const root = directory ? await fs.realpath(directory).catch(() => null) : null
-    const file = await sourcePath(root, range.file)
-    const matches = file && range.observed.length ? await stillMatchesSource(file, range) : null
-    if (root && evidence.name === "read" && !inside(root, path.resolve(root, range.file))) {
+    const indexed = evidence.name !== "read"
+    const file = indexed ? null : await sourcePath(root, range.file)
+    const matches = !indexed && file && range.observed.length ? await stillMatchesSource(file, range) : null
+    if (indexed) {
+      instruction += ` Indexed evidence is scoped to the graph used by that call; do not compare it with another worktree. If needed, continue the same graph/range${range.next ? " at line " + range.next : ""}.`
+      if (range.hasArtifact) instruction += " The full_result marker names the reader for the saved result."
+    } else if (root && !inside(root, path.resolve(root, range.file))) {
       instruction += ` The authorized external read returned a preview of ${JSON.stringify(range.file)}; freshness was not rechecked by Harness. Reuse the observed lines for the pinned snapshot.`
       if (range.next) instruction += ` If you need its tail, continue at line ${range.next}.`
       if (range.hasArtifact) instruction += " The full_result marker names the reader for the saved result."
@@ -289,7 +302,6 @@ export async function registerLoopGuard(
 ) {
   await registerArtifactReader(context, outputDir)
   const sessions = new Map()
-  let currentSession = null
   const state = (sessionID) => {
     if (!sessions.has(sessionID))
       sessions.set(sessionID, {
@@ -304,15 +316,13 @@ export async function registerLoopGuard(
       })
     return sessions.get(sessionID)
   }
-  const sessionOf = (event) => event.sessionID ?? currentSession
 
   await context.session.hook("compaction", async (event) => {
-    state(sessionOf(event)).compacting = true
+    if (event.sessionID) state(event.sessionID).compacting = true
   })
 
   await context.session.hook("context", async (event) => {
-    currentSession = event.sessionID ?? currentSession
-    const s = state(sessionOf(event))
+    const s = event.sessionID ? state(event.sessionID) : null
     if (Array.isArray(event.messages)) {
       const { changed, repeated } = sanitizeMessageTexts(event.messages)
       if (changed) {
@@ -322,9 +332,9 @@ export async function registerLoopGuard(
       }
       const { messages } = event
       const retainedCalls = new Map()
-      event.messages = deduplicateContext(messages, retainedCalls, s.skillVersions)
+      event.messages = deduplicateContext(messages, retainedCalls, s?.skillVersions)
       await researchActionPrompt(event, messages, retainedCalls, context.location?.directory)
-      if (repeated.length && !s.dsmlLoopWarned) {
+      if (s && repeated.length && !s.dsmlLoopWarned) {
         s.dsmlLoopWarned = true
         event.messages.push({
           role: "user",
@@ -337,12 +347,12 @@ export async function registerLoopGuard(
         })
       }
     }
-    if (s.resume && Array.isArray(event.messages)) {
+    if (s?.resume && Array.isArray(event.messages)) {
       const skills = s.resume
       s.resume = null
       if (event.messages.some(message => message.content?.some?.(part => resumeParts.has(part)))) return
       const projectedLines = projectedTextLines(event.messages)
-      const reference = await contextCache.reference(sessionOf(event))
+      const reference = await contextCache.reference(event.sessionID)
       const cacheInstructions = reference
         ? reference.split("\n").filter((line) => !projectedLines.has(line)).join("\n")
         : "No cached ranges. Do not rebuild the plan; use the compaction summary and the plan file."
@@ -370,7 +380,8 @@ export async function registerLoopGuard(
         event,
         outputDir === undefined ? undefined : { dir: outputDir }
       )
-    const s = state(sessionOf(event))
+    if (!event.sessionID) return
+    const s = state(event.sessionID)
     if (event.tool === "context_cache" && event.status === "completed" &&
         !event.error && !event.result?.isError &&
         cacheCompletion(event.input, {
@@ -385,6 +396,7 @@ export async function registerLoopGuard(
     if (
       event.tool === "skill" &&
       event.status === "completed" &&
+      !event.error && !event.result?.isError &&
       typeof event.input?.id === "string"
     )
       s.skills.add(event.input.id)
@@ -408,9 +420,11 @@ export async function registerLoopGuard(
     if (event.status !== "completed" || event.error || event.result?.isError || !isFileEdit(event.tool, event.input)) return
     s.repeats.clear()
     s.skillVersions.clear()
-    if (!event.sessionID || s.reviewReminded || !event.result || event.result.isError ||
+    if (s.reviewReminded || !event.result || event.result.isError ||
         event.agent === "ask" || event.agent === "plan" ||
         researchProfiles.includes(canonicalProfile(event.agent)) || !hasReviewSource(event)) return
+    const child = await context.session.get?.({ sessionID: event.sessionID })
+    if (child?.parentID) return
     appendNotice(event, "Harness: use the short pass in skills/shared/review-pass.md before staging or reporting source changes.")
     s.reviewReminded = true
   })
@@ -436,9 +450,11 @@ export async function registerLoopGuard(
       sessions.delete(sessionID)
     },
     finishTurn(sessionID) {
-      const s = state(sessionID ?? currentSession)
+      if (!sessionID) return
+    const s = state(sessionID)
       s.repeats.clear()
       s.reviewReminded = false
+      s.dsmlLoopWarned = false
     }
   }
 }

@@ -1387,3 +1387,15 @@ test("A9 a plan changed during compaction is not resumed and no neighbour receiv
     0
   )
 })
+
+test("parent planning blocks worker launch and child edits but not research", async t => {
+  const f=fixture(t)
+  await registerBrief(f.context,async()=>{},f.policy)
+  await createPlan(f.context,{sessionID:"source",directory:f.directory,objective:"plan",stage:"planning"})
+  f.sessions.set("child",{parentID:"source",agent:"general",location:{directory:f.directory}})
+  const before=f.toolHooks["execute.before"]
+  await assert.rejects(before({sessionID:"source",tool:"subagent",input:{agent:"general"}}),/Planning permits research/)
+  await before({sessionID:"source",tool:"subagent",input:{agent:"explore"}})
+  await assert.rejects(before({sessionID:"child",tool:"edit",input:{path:"src/a.js"}}),/Parent planning/)
+  await assert.rejects(f.call("child","plan"),/coordinator owns/)
+})

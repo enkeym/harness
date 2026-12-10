@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto"
 import { readBriefPolicy, planningInstructions } from "../ai-hooks/bin/brief-policy.mjs"
 import { briefDeliveredKey, briefKey, createPlan, isHarnessPrompt, planTarget, readPlan, recordSteering, updatePlan } from "./plan-store.mjs"
 import { hasRawConfiguration } from "./handoff.mjs"
+import { canonicalProfile, workerProfiles } from "./subagent-profiles.mjs"
 import { projectedTextLines } from "./instructions.mjs"
 import { recordLifecycle } from "./lifecycle-metrics.mjs"
 import { briefEditTargets, isFileEdit, isPlanTarget, verificationOrder } from "./brief-edits.mjs"
@@ -30,6 +31,8 @@ export async function registerBrief(context, handoff, policy = readBriefPolicy("
     },
     execute: async ({ stage, handoff: summary, trackAcceptance }, invocation) => {
       const sessionID = invocation.sessionID
+      if ((await context.session.get({ sessionID }))?.parentID)
+        throw new Error("The coordinator owns brief transitions; report the assigned result.")
       if (queueing.has(sessionID)) throw new Error("Brief transfer already being queued")
       queueing.add(sessionID)
       try {
@@ -108,8 +111,24 @@ export async function registerBrief(context, handoff, policy = readBriefPolicy("
   })
   if (typeof context.tool?.hook === "function") {
     await context.tool.hook("execute.before", async event => {
-      if (!isFileEdit(event.tool, event.input)) return
+      const editing = isFileEdit(event.tool, event.input)
+      const delegated = event.tool === "subagent" && event.input?.sessionID
+        ? (await context.session.get({ sessionID: event.input.sessionID }))?.agent
+        : event.input?.agent
+      const worker = event.tool === "subagent" && workerProfiles.includes(canonicalProfile(delegated))
+      if (!editing && !worker) return
       const targets = briefEditTargets(event.tool, event.input)
+      let source = await context.session.get({ sessionID: event.sessionID })
+      const seen = new Set([event.sessionID])
+      while (source?.parentID) {
+        if (seen.has(source.parentID)) throw new Error("Invalid subagent ancestry.")
+        seen.add(source.parentID)
+        const owner = await readPlan(context, source.parentID)
+        const pending = (await context.storage.get(briefKey(source.parentID)))?.pending
+        if ((owner && !owner.completedAt && owner.stage === "planning") || pending)
+          throw new Error("Parent planning is not authorized for implementation; report research to the coordinator.")
+        source = await context.session.get({ sessionID: source.parentID })
+      }
       let plan
       try {
         plan = await readPlan(context, event.sessionID)
@@ -121,6 +140,7 @@ export async function registerBrief(context, handoff, policy = readBriefPolicy("
       }
       if (plan?.ownership !== "managed" || plan.completedAt) return
       if (plan.stage !== "planning" && !(await context.storage.get(briefKey(event.sessionID)))?.pending) return
+      if (worker) throw new Error("Planning permits research delegates only; implementation requires coordinator authorization.")
       const { location } = await context.session.get({ sessionID: event.sessionID })
       if (targets.length && targets.every(target => isPlanTarget(target, location?.directory ?? plan.root, plan.file))) return
       throw new Error(

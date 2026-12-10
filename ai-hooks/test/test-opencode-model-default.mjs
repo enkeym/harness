@@ -459,3 +459,23 @@ test("research external read permits temporary files and installed skills but pr
   assert.equal(effect(merged, "external_directory", "/approved/reference/a/*"), "allow")
   assert.deepEqual(mergeResearchPermissions(merged), merged)
 })
+
+test("parent profile policy is idempotent and preserves explicit restrictions", () => {
+  const state = { build: {permissions:[{action:"subagent",resource:"general-max",effect:"deny"},{action:"subagent",resource:"general-high",effect:"ask"}]}, ask: {permissions:[]} }
+  configureSubagentAgents(editor(state), {})
+  const first = structuredClone(state.build.permissions)
+  configureSubagentAgents(editor(state), {})
+  assert.deepEqual(state.build.permissions, first)
+  assert.equal(effect(first,"subagent","general-max"),"deny")
+  assert.equal(effect(first,"subagent","general-high"),"ask")
+  assert.equal(effect(first,"subagent","explore"),"allow")
+  assert.equal(effect(state.ask.permissions,"subagent","general"),"deny")
+})
+
+test("parent permission merge keeps unrelated ordered rules unchanged", () => {
+  const unrelated = [{action:"read",resource:"*",effect:"deny"},{action:"read",resource:"src/*",effect:"allow"}]
+  const state={build:{permissions:unrelated},ask:{permissions:[]}}
+  configureSubagentAgents(editor(state),{})
+  assert.deepEqual(state.build.permissions.filter(rule=>rule.action==="read"),unrelated)
+  assert.equal(effect(state.build.permissions,"read","src/file"),"allow")
+})

@@ -353,7 +353,7 @@ export default {
     await context.session.hook("prompt", async (event) => {
       const session = await context.session.get({ sessionID: event.sessionID }).catch(() => undefined)
       loopGuard.startTurn(event.sessionID, { child: Boolean(session?.parentID) })
-      if (session?.parentID)
+      if (session?.parentID && !researchProfiles.includes(canonicalProfile(event.agent ?? session.agent)))
         await contextCache.share(session.parentID, event.sessionID).catch((error) => {
           process.stderr.write(`Harness context cache share failed: ${error.message}\n`)
         })
