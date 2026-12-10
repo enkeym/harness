@@ -1,5 +1,3 @@
 # LF везде: клон через Git for Windows (core.autocrlf=true) получил бы CRLF, и
 # bash ломался бы на каждом .sh и хуке. Двоичные файлы text=auto не трогает.
 * text=auto eol=lf
-# Настройки VS Code пишет сам VS Code в Windows, с CRLF: как есть.
-vscode/*.json -text

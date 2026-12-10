@@ -1,7 +1,6 @@
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { randomUUID } from "node:crypto"
 import { execFileSync } from "node:child_process"
 import { isDeepStrictEqual } from "node:util"
 import { installShell } from "./shell-install.mjs"
@@ -14,16 +13,11 @@ import {
   writeConfig
 } from "../opencode/config.mjs"
 import { contextPolicy } from "../ai-hooks/bin/context-policy.mjs"
-import {
-  configureModelRouting,
-  migrateBundledModels
-} from "../opencode/model-routing.mjs"
 import { removeLegacySubagentTools } from "../opencode/subagent-routing.mjs"
 import {
   harnessInstructionEntries,
   harnessInstructionFiles
 } from "../opencode/instructions.mjs"
-import { writePrivateJSON } from "../opencode/local-state.mjs"
 
 const root = path.resolve(import.meta.dirname, "..")
 const home = os.homedir()
@@ -34,56 +28,9 @@ if (args.some((arg) => arg !== "--check")) {
   process.exit(2)
 }
 const check = args.includes("--check")
-const cliSettings = path.join(directory, "cli.json")
-const cliDefaults = path.resolve(root, "opencode/cli.json")
-function installCliFile() {
-  let stat
-  try {
-    stat = fs.lstatSync(cliSettings)
-  } catch (error) {
-    if (error.code !== "ENOENT") throw error
-  }
-  if (!stat) {
-    if (check) {
-      console.error(`✗ ${cliSettings} — требуется установка`)
-      return 1
-    }
-    fs.mkdirSync(directory, { recursive: true })
-    fs.writeFileSync(cliSettings, fs.readFileSync(cliDefaults), { mode: 0o600 })
-    console.log(`✓ ${cliSettings}`)
-    return 0
-  }
-  if (stat.isFile()) return 0
-  if (stat.isSymbolicLink()) {
-    let managed = false
-    try {
-      managed = fs.realpathSync(cliSettings) === fs.realpathSync(cliDefaults)
-    } catch (error) {
-      if (error.code !== "ENOENT") throw error
-    }
-    if (managed) {
-      if (check) {
-        console.error(`✗ ${cliSettings} — требуется миграция ссылки в файл`)
-        return 1
-      }
-      const temporary = `${cliSettings}.tmp-${randomUUID()}`
-      fs.writeFileSync(temporary, fs.readFileSync(cliSettings), {
-        mode: 0o600,
-        flag: "wx"
-      })
-      fs.renameSync(temporary, cliSettings)
-      console.log(`✓ ${cliSettings} — ссылка заменена файлом`)
-      return 0
-    }
-  }
-  console.error(`✗ ${cliSettings} — существующий файл или ссылка сохранены; устраните конфликт установки`)
-  return 1
-}
 const defaults = readBundledConfig()
 const { settings, current } = loadConfig(directory)
 const desired = structuredClone(mergeConfig(defaults, current))
-migrateBundledModels(desired, defaults)
-configureModelRouting(desired)
 removeLegacySubagentTools(desired)
 const canonicalInstructionPath = (entry) => {
   if (
@@ -178,30 +125,6 @@ if (!isDeepStrictEqual(current, desired) || !fs.existsSync(settings)) {
     writeConfig(settings, desired)
   }
 }
-const stateFile = path.join(
-  process.env.XDG_STATE_HOME || path.join(home, ".local/state"),
-  "opencode/model.json"
-)
-const seed = JSON.parse(fs.readFileSync(path.join(root, "opencode/state/model.json"), "utf8"))
-let state = {}
-try {
-  state = JSON.parse(fs.readFileSync(stateFile, "utf8"))
-} catch (error) {
-  if (error.code !== "ENOENT") throw error
-}
-const preferences = {
-  ...state,
-  variant: { ...seed.variant, ...state.variant },
-  favorite: state.favorite?.length ? state.favorite : seed.favorite
-}
-if (!isDeepStrictEqual(state, preferences)) {
-  if (check) {
-    console.error("✗ OpenCode model preferences")
-    drift++
-  } else {
-    await writePrivateJSON(stateFile, preferences)
-  }
-}
 const links = [
   [path.join(directory, "plugins/harness"), "opencode"],
   [path.join(directory, "agents/ask.md"), "opencode/agent/ask.md"],
@@ -213,7 +136,6 @@ const links = [
 for (const [target, relative] of links) {
   drift += installLink(target, path.resolve(root, relative), check)
 }
-drift += installCliFile()
 drift += installDefaults(
   path.join(home, ".tokensave/config.toml"),
   path.join(root, "tokensave/config.toml"),

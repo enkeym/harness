@@ -11,7 +11,6 @@ import { spawn, spawnSync } from "node:child_process"
 import { createServer } from "node:http"
 import { setTimeout } from "node:timers/promises"
 import { contextPolicy } from "../bin/context-policy.mjs"
-import { configureModelRouting } from "../../opencode/model-routing.mjs"
 import { observationDirectory } from "../../opencode/observations.mjs"
 import {
   instructionText,
@@ -177,8 +176,6 @@ export default { id: "harness", setup: async context => {
     )
   })
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
-  const routing = { model: "deepseek/deepseek-flash" }
-  configureModelRouting(routing)
   const userInstructions = path.join(directory, "user-instructions.md")
   fs.writeFileSync(userInstructions, "USER_INSTRUCTIONS_FIXTURE")
   fs.writeFileSync(path.join(directory, "AGENTS.md"), "PROJECT_AGENTS_FIXTURE")
@@ -191,8 +188,6 @@ export default { id: "harness", setup: async context => {
         path.resolve(import.meta.dirname, "../../opencode/AGENTS.md"),
         userInstructions
       ],
-      agents: routing.agents,
-      commands: routing.commands,
       compaction: {
         auto: true,
         buffer:
