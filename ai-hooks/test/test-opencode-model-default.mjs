@@ -8,6 +8,7 @@ import { harnessEnvFile } from "../../bin/env.mjs"
 import { registerSetupOffers } from "../../opencode/setup-offers.mjs"
 import {
   applyResearchPermissions,
+  mergeResearchPermissions,
   configureSubagentAgents,
   profileAliases,
   requestedEffortFor,
@@ -433,4 +434,28 @@ test("unsupported effort is explicit and never silently switches model families"
   assert.equal(route.downgraded, true)
   const other = { session: { get: async () => ({ parentID: "parent", agent: "custom-agent" }) } }
   await assert.rejects(routeSubagentLaunch(other, {sessionID: "parent", input: { agent: "explore", sessionID: "custom" }}, async () => []), /fresh subagent/)
+})
+
+test("research external read permits temporary files and installed skills but preserves restrictions", () => {
+  const tmp = fs.realpathSync(os.tmpdir()).replaceAll("\\", "/")
+  const repo = fs.realpathSync(new URL("../..", import.meta.url)).replaceAll("\\", "/")
+  const permissions = mergeResearchPermissions()
+  for (const resource of [tmp + "/opencode/*", repo + "/skills/review/reference/*"]) {
+    assert.equal(effect(permissions, "external_directory", resource), "allow")
+    assert.equal(effect(permissions, "read", resource + "sample.diff"), "allow")
+  }
+  assert.equal(effect(permissions, "external_directory", "/unrelated/private/*"), "ask")
+  for (const action of ["edit", "shell", "subagent", "tokensave_tokensave_create_file", "future_write"])
+    assert.equal(effect(permissions, action), "deny")
+  assert.equal(effect(permissions, "read", tmp + "/.env.local"), "ask")
+  const user = [
+    { action: "external_directory", resource: tmp + "/secret/*", effect: "deny" },
+    { action: "external_directory", resource: tmp + "/restricted/*", effect: "ask" },
+    { action: "external_directory", resource: "/approved/reference/*", effect: "allow" }
+  ]
+  const merged = mergeResearchPermissions(user)
+  assert.equal(effect(merged, "external_directory", tmp + "/secret/*"), "deny")
+  assert.equal(effect(merged, "external_directory", tmp + "/restricted/*"), "ask")
+  assert.equal(effect(merged, "external_directory", "/approved/reference/a/*"), "allow")
+  assert.deepEqual(mergeResearchPermissions(merged), merged)
 })

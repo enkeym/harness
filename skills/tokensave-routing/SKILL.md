@@ -5,8 +5,10 @@ description: "Indexed structural/semantic retrieval and regression impact via To
 
 # Retrieval
 
-Check index markers before MCP: .tokensave/ for graph, .ragsave/rag.db for
-semantic retrieval. Neither → native search/read without discovery/status.
+Check index markers in the selected snapshot before MCP: .tokensave/ for graph,
+.ragsave/rag.db for semantic retrieval. Neither → native search/read without
+discovery/status. Temporary diffs and unindexed Git snapshots use native read,
+not MCP path traversal or another revision's graph.
 Use native bounded grep/glob/read for exact text, paths, known ranges and
 current source; Git tools for historical revisions/diffs. Do not duplicate a lookup merely to use MCP.
 
@@ -39,7 +41,7 @@ never all. Reuse schemas; return only needed discovery entries.
   and worktree. Refresh only through authorized existing mechanisms; read-only
   reviewers report stale index, never sync/write. No automatic init.
 - Schema error → refresh affected schema once, retry corrected payload once.
-  Denied/absent tools → no retry or permission bypass. Unknown tool does not
+  Denied/absent tools or paths outside the graph → change to an authorized native route or request missing evidence; never retry the same route or substitute an unrelated MCP tool. Unknown tool does not
   prove missing index. Preserve actual error, use doctor for repeated failures
   within permissions; resolve risk by native fallback. Missing optional tool
   does not disable others. Report concrete limitation once; never restart the
@@ -92,7 +94,7 @@ boundaries after edits, or trace them natively if refresh unavailable.
   Missing canonical path → verify base/path, not read mode. Skill links
   resolve from returned Base directory via client read.
 - Reuse complete unchanged ranges; if_digest only when their full content
-  is retained. Recover full_result via artifact reader before repeating.
+  is retained. Recover full_result with its named reader and exact marker path; never use an artifact reader for an ordinary file or directory.
   Do not slice serialized responses or truncate evidence: narrow requests
   and batch within limits; preserve real headers/line numbers.
 - No hits → verify spelling/path natively, broaden once if needed, RAG for

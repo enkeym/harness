@@ -36,9 +36,10 @@ Use fresh read-only research subagents; choose effort by task and risk per
 ### Brief
 
 Give the original request, pinned scope, assigned hunks/contracts, domain,
-applicable rules and observed checks. Provide a pinned readable source or
-exact patch once, including untracked source; the coordinator supplies only
-missing Git objects/callers/history when the child lacks access. Do not copy
+applicable rules and observed checks. Provide a pinned readable source or exact patch once, including untracked
+source. Use native read for temporary diffs/snapshots; only a verified index
+of the pinned revision supports MCP lookup. If a reader lacks access, the
+coordinator supplies the missing bounded evidence. Do not copy
 all source into every brief. Split oversized packets by contract or hunk;
 recover capped results from artifacts. Do not mix revisions.
 

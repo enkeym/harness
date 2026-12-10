@@ -6,7 +6,7 @@ export async function registerArtifactReader(context, dir = contextOutputDir()) 
   const { toolOutputBytes, artifactFullOutputBytes } = contextPolicy.opencode
   await context.tool.transform(editor => editor.add({
     name: artifactReaderName,
-    description: "Read a full_result artifact from a Harness preview. Use full=true for a complete result within the output limit; otherwise read UTF-8 byte ranges and follow nextOffset until it is null.",
+    description: "Read only the exact full_result path from a Harness preview, not ordinary files or directories. Use full=true for a complete result within the output limit; otherwise read UTF-8 byte ranges and follow nextOffset until it is null.",
     input: artifactInput,
     options: { codemode: false },
     execute: async (input) => {

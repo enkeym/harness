@@ -152,16 +152,35 @@ async function researchActionPrompt(event, messages, retainedCalls, directory) {
   if (!Array.isArray(event.system) || messages?.at(-1)?.role !== "tool") return
 
   const latest = messages.at(-1).content
-  if (researchProfiles.includes(canonicalProfile(event.agent)) && Array.isArray(latest)) {
-    const failed = latest.some(part =>
-      part.type === "tool-result" &&
-      (part.name === "execute" || part.name?.startsWith("tokensave_") ||
-        part.name?.startsWith("ragsave_")) &&
-      part.result?.type === "error-text" &&
-      /permission (?:denied|rejected)|access denied|unknown tool|not allowed|not available/i.test(part.result.value ?? "")
-    )
-    const text = "Harness research: a tool route was denied or unavailable. Do not retry the same route. Discover a corrected callable only if it is actually exposed; otherwise use permitted native read/search or ask the coordinator for the specific missing evidence. Continue the assigned task with available evidence."
-    if (failed && !event.system.some(part => part.text === text)) event.system.push({ type: "text", text })
+  if (Array.isArray(latest)) {
+    const errors = latest.filter(part => part.type === "tool-result" &&
+      part.result?.type === "error-text" && typeof part.result.value === "string")
+    const hints = new Set()
+    for (const part of errors) {
+      const error = part.result.value
+      const indexed = /^(?:tokensave_|ragsave_)/.test(part.name ?? "") || part.name === "execute"
+      const artifact = part.name === "harness_read_artifact" || part.name === "tokensave_harness_read_result"
+      if (indexed && /outside (?:the )?selected graph root|outside (?:the )?graph root|graph root.*(?:not initialized|not indexed)|(?:index|graph).*not (?:initialized|found)|not an indexed project/i.test(error))
+        hints.add("The selected graph cannot read this path/revision. Use native read/search on the exact authorized file or pinned snapshot; do not try other MCP tools or initialize an index merely to read it.")
+      else if (artifact && /invalid (?:artifact )?arguments|missing key|artifact.*(?:not found|must be)|ENOENT/i.test(error))
+        hints.add("Artifact readers require the exact full_result marker path and reader name. Ordinary files and directories use native read. If the artifact is unavailable, obtain the specific missing evidence from the coordinator or original source.")
+      else if (["read", "grep", "glob"].includes(part.name) && /permission (?:denied|rejected)|access denied|not allowed|external_directory/i.test(error))
+        hints.add("Do not retry the same route or bypass the permission. Request access or ask the coordinator for the missing authorized evidence.")
+      else if (indexed && researchProfiles.includes(canonicalProfile(event.agent)) && /permission (?:denied|rejected)|access denied|unknown tool|not allowed|not available|external_directory/i.test(error))
+        hints.add("Do not retry the same route. Discover a corrected callable only if it is actually exposed; otherwise use permitted native read/search or ask the coordinator for the specific missing evidence.")
+      else if ((indexed || artifact) && /invalid arguments|missing key|schema (?:error|validation)/i.test(error)) {
+        const start = messages.findLastIndex(message => message.role === "user")
+        const previous = messages.slice(start + 1, -1).reverse().find(message =>
+          message.role === "tool" && Array.isArray(message.content) && message.content.some(other =>
+            other.type === "tool-result" && other.id !== part.id && other.name === part.name &&
+            other.result?.type === "error-text" && other.result.value === error))
+        if (previous) hints.add("The same schema error already occurred. Do not retry unchanged arguments; use a different authorized route or request the missing evidence.")
+      }
+    }
+    if (hints.size) {
+      const text = "Harness research: " + [...hints].join(" ") + " Continue the assigned task with available evidence."
+      if (!event.system.some(part => part.text === text)) event.system.push({ type: "text", text })
+    }
   }
 
   const threshold = contextPolicy.opencode.researchActionAfter
@@ -231,7 +250,11 @@ async function researchActionPrompt(event, messages, retainedCalls, directory) {
     const root = directory ? await fs.realpath(directory).catch(() => null) : null
     const file = await sourcePath(root, range.file)
     const matches = file && range.observed.length ? await stillMatchesSource(file, range) : null
-    if (matches === false) {
+    if (root && evidence.name === "read" && !inside(root, path.resolve(root, range.file))) {
+      instruction += ` The authorized external read returned a preview of ${JSON.stringify(range.file)}; freshness was not rechecked by Harness. Reuse the observed lines for the pinned snapshot.`
+      if (range.next) instruction += ` If you need its tail, continue at line ${range.next}.`
+      if (range.hasArtifact) instruction += " The full_result marker names the reader for the saved result."
+    } else if (matches === false) {
       instruction = `The result for ${JSON.stringify(range.file)} no longer matches the current file. If it is needed, read the changed source again.`
     } else if (!file || (matches === null && range.observed.length)) {
       instruction = `The earlier result for ${JSON.stringify(range.file)} could not be verified against the current file. If it is needed, verify the current source before continuing.`
