@@ -1033,6 +1033,7 @@
   {
     "key": "ctrl+k",
     "command": "workbench.action.terminal.newWithProfile",
+    "when": "true",
     "args": {
       "profileName": "OpenCode"
     }

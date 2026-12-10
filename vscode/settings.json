@@ -153,6 +153,9 @@
   "window.confirmBeforeClose": "keyboardOnly",
   "claudeCode.preferredLocation": "panel",
   "terminal.integrated.suggest.enabled": false,
-  "terminal.integrated.enableKittyKeyboardProtocol": true
+  "terminal.integrated.enableKittyKeyboardProtocol": true,
   // test
+  "terminal.integrated.commandsToSkipShell": [
+    "workbench.action.terminal.newWithProfile"
+  ]
 }
