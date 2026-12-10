@@ -5,10 +5,12 @@ description: "Indexed structural/semantic retrieval and regression impact via To
 
 # Retrieval
 
-Check index markers in the selected snapshot before MCP: .tokensave/ for graph,
-.ragsave/rag.db for semantic retrieval. Neither → native search/read without
-discovery/status. Temporary diffs and unindexed Git snapshots use native read,
-not MCP path traversal or another revision's graph.
+Check index markers in the selected snapshot before MCP: read `.tokensave/` for
+graph or `.ragsave/rag.db` for semantic retrieval at the project root. Glob/grep
+can miss ignored directories; do not open the database files. Temporary diffs
+and unindexed Git snapshots use native read, not MCP path traversal or another
+revision's graph. No relevant marker → native search/read without
+discovery/status.
 Use native bounded grep/glob/read for exact text, paths, known ranges and
 current source; Git tools for historical revisions/diffs. Do not duplicate a lookup merely to use MCP.
 

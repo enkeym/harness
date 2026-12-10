@@ -153,36 +153,45 @@ function schemaMissingKey(error) {
   return match?.[1] ?? null
 }
 
+function toolErrorMessage(part) {
+  if (part.type !== "tool-result" || !part.result) return undefined
+  const { type, value } = part.result
+  const message = type === "error-text" ? value : type === "error" ? value?.error?.message : undefined
+  return typeof message === "string" ? message : undefined
+}
+
 async function researchActionPrompt(event, messages, retainedCalls, directory) {
   if (!Array.isArray(event.system) || messages?.at(-1)?.role !== "tool") return
 
   const latest = messages.at(-1).content
   if (Array.isArray(latest)) {
-    const errors = latest.filter(part => part.type === "tool-result" &&
-      part.result?.type === "error-text" && typeof part.result.value === "string")
     const hints = new Set()
-    for (const part of errors) {
-      const error = part.result.value
+    for (const part of latest) {
+      const error = toolErrorMessage(part)
+      if (!error) continue
       const indexed = /^(?:tokensave_|ragsave_)/.test(part.name ?? "") || part.name === "execute"
       const artifact = part.name === "harness_read_artifact" || part.name === "tokensave_harness_read_result"
+      const denied = /permission (?:denied|rejected)|cannot ask the user for permission, so the request was rejected|access denied|not allowed|external_directory/i.test(error)
+      const disconnected = /MCP server [^\r\n]+ lost its connection|\bMCP backend exited\b/i.test(error)
       if (indexed && /outside (?:the )?selected graph root|outside (?:the )?graph root|graph root.*(?:not initialized|not indexed)|(?:index|graph).*not (?:initialized|found)|not an indexed project/i.test(error))
         hints.add("The selected graph cannot read this path/revision. Use native read/search on the exact authorized file or pinned snapshot; do not try other MCP tools or initialize an index merely to read it.")
       else if (artifact && /invalid (?:artifact )?arguments|missing key|artifact.*(?:not found|must be)|ENOENT/i.test(error))
         hints.add("Artifact readers require the exact full_result marker path and reader name. Ordinary files and directories use native read. If the artifact is unavailable, obtain the specific missing evidence from the coordinator or original source.")
-      else if (["read", "grep", "glob"].includes(part.name) && /permission (?:denied|rejected)|access denied|not allowed|external_directory/i.test(error))
+      else if (["read", "grep", "glob"].includes(part.name) && denied)
         hints.add("Do not retry the same route or bypass the permission. Request access or ask the coordinator for the missing authorized evidence.")
-      else if (indexed && researchProfiles.includes(canonicalProfile(event.agent)) && /permission (?:denied|rejected)|access denied|unknown tool|not allowed|not available|external_directory/i.test(error))
+      else if (indexed && researchProfiles.includes(canonicalProfile(event.agent)) && disconnected)
+        hints.add("Do not retry the same route or query other tools on the disconnected MCP server for this step. Use permitted native read/search or ask the coordinator for the specific missing evidence.")
+      else if (indexed && researchProfiles.includes(canonicalProfile(event.agent)) && (denied || /unknown tool|not available/i.test(error)))
         hints.add("Do not retry the same route. Discover a corrected callable only if it is actually exposed; otherwise use permitted native read/search or ask the coordinator for the specific missing evidence.")
       else if ((indexed || artifact) && /invalid arguments|missing key|schema (?:error|validation)/i.test(error)) {
         const start = messages.findLastIndex(message => message.role === "user")
-        const previous = messages.slice(start + 1, -1).reverse().find(message =>
-          message.role === "tool" && Array.isArray(message.content) && message.content.some(other =>
-            other.type === "tool-result" && other.id !== part.id && other.name === part.name &&
-            other.result?.type === "error-text" &&
-            (other.result.value === error ||
-              (typeof other.result.value === "string" &&
-                schemaMissingKey(other.result.value) !== null &&
-                schemaMissingKey(other.result.value) === schemaMissingKey(error)))))
+        const key = schemaMissingKey(error)
+        const previous = messages.slice(start + 1, -1).some(message =>
+          message.role === "tool" && Array.isArray(message.content) && message.content.some(other => {
+            if (other.id === part.id || other.name !== part.name) return false
+            const earlierError = toolErrorMessage(other)
+            return earlierError && (earlierError === error || (key !== null && schemaMissingKey(earlierError) === key))
+          }))
         if (previous) hints.add("The same schema error already occurred. Do not retry unchanged arguments; use a different authorized route or request the missing evidence.")
       }
     }

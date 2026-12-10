@@ -282,13 +282,22 @@ test("research guidance joins verified ranges and keeps changed lines unresolved
 
 test("Explore receives a non-blocking alternative after a denied or unavailable tool", async (t) => {
   const f = await fixture(t)
-  const messages = (value, name = "execute") => [
+  const messages = (error, name = "execute") => [
     { role: "user", content: "Trace the affected consumers." },
     { role: "assistant", content: [{ type: "tool-call", name, id: "probe" }] },
-    { role: "tool", content: [{ type: "tool-result", name, id: "probe", result: { type: "error-text", value } }] }
+    { role: "tool", content: [{
+      type: "tool-result",
+      name,
+      id: "probe",
+      result: typeof error === "string" ? { type: "error-text", value: error } : error
+    }] }
   ]
+  const nonInteractiveDenial = "This non-interactive run cannot ask the user for permission, so the request was rejected. Continue without this action."
+  const deniedRead = await f.contextHook({ agent: "explore", messages: messages(nonInteractiveDenial, "read") })
+  assert.match(deniedRead.system[0]?.text ?? "", /ask the coordinator for the missing authorized evidence/)
+
   for (const agent of ["explore", "explore-high", "explore-max", "harness-explore-high"]) {
-    for (const error of ["Permission denied", "Unknown tool 'tokensave.tokensave_callers'"]) {
+    for (const error of ["Permission denied", nonInteractiveDenial, "Unknown tool 'tokensave.tokensave_callers'"]) {
       const event = await f.contextHook({ agent, messages: messages(error) })
       assert.match(event.system[0]?.text ?? "", /Do not retry the same route/)
       assert.match(event.system[0]?.text ?? "", /Continue the assigned task/)
@@ -298,6 +307,24 @@ test("Explore receives a non-blocking alternative after a denied or unavailable 
   }
   const direct = await f.contextHook({ agent: "explore", messages: messages("Unknown tool", "tokensave_tokensave_call_chain") })
   assert.match(direct.system[0]?.text ?? "", /Do not retry the same route/)
+  for (const [tool, error] of [
+    ["tokensave_tokensave_status", 'MCP server "tokensave" lost its connection: write EPIPE. It reconnects on the next call; try again shortly.'],
+    ["ragsave_rag_status", 'MCP server "ragsave" lost its connection: MCP backend exited (1). It reconnects on the next call; try again shortly.'],
+    ["tokensave_tokensave_status", {
+      type: "error",
+      value: {
+        error: {
+          type: "tool.execution",
+          message: 'MCP tool "tokensave_status" on server "tokensave" failed: MCP backend exited (1)'
+        },
+        content: []
+      }
+    }]
+  ]) {
+    const disconnected = await f.contextHook({ agent: "explore", messages: messages(error, tool) })
+    assert.match(disconnected.system[0]?.text ?? "", /Do not retry the same route/)
+    assert.ok(disconnected.tools.read)
+  }
   assert.deepEqual((await f.contextHook({ agent: "explore", messages: messages("Invalid arguments") })).system, [])
   assert.deepEqual((await f.contextHook({ agent: "build", messages: messages("Permission denied") })).system, [])
 })
@@ -968,6 +995,12 @@ test("failed temporary-file routes switch to native reading without retry loops"
   error("c", "tokensave_tokensave_module_api", "Invalid arguments: path: Missing key")
   assert.deepEqual((await f.contextHook({agent:"explore",messages})).system, [])
   error("d", "tokensave_tokensave_module_api", "Invalid arguments: path: Missing key")
+  assert.match((await f.contextHook({agent:"explore",messages})).system[0].text, /same schema error already occurred/)
+  messages.push(
+    {role:"assistant", content:[{type:"tool-call", name:"tokensave_tokensave_module_api", id:"d2", input:{}}]},
+    {role:"tool", content:[{type:"tool-result", name:"tokensave_tokensave_module_api", id:"d2",
+      result:{type:"error", value:{error:{type:"tool.execution", message:"Invalid arguments: path: Missing key"}}}}]}
+  )
   assert.match((await f.contextHook({agent:"explore",messages})).system[0].text, /same schema error already occurred/)
   error("e", "read", "Permission denied: external_directory")
   const event = await f.contextHook({agent:"explore",messages})

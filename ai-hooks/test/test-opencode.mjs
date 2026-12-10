@@ -28,7 +28,10 @@ import {
 import { observationDirectory } from "../../opencode/observations.mjs"
 import { createPlan, recordSteering } from "../../opencode/plan-store.mjs"
 import { registerContextCache } from "../../opencode/evidence-cache.mjs"
-import { completedTaskBoundary, taskCheckpoint } from "../../opencode/task-checkpoint.mjs"
+import {
+  completedTaskBoundary,
+  taskCheckpoint
+} from "../../opencode/task-checkpoint.mjs"
 import { cachePolicy } from "../../opencode/cache-policy.mjs"
 import { boundToolResult } from "../../opencode/output-bounds.mjs"
 
@@ -465,7 +468,8 @@ test("model routing removes legacy overrides and preserves user configuration", 
   assert.equal(loaded.agents.plan.model, undefined)
   assert.equal(loaded.agents.plan.description, "Preserve me")
   assert.deepEqual(loaded.agents.compaction.model, {
-    providerID: "deepseek", id: "deepseek-flash"
+    providerID: "deepseek",
+    id: "deepseek-flash"
   })
   assert.equal(loaded.agents.explore.model, "custom/model")
   assert.equal(loaded.agents.custom.model, "deepseek/deepseek-v4-pro#max")
@@ -794,7 +798,9 @@ export default { id: "harness", setup: async context => {
         : undefined
       const transition = briefStage && !briefStages.has(briefStage)
       if (transition) briefStages.add(briefStage)
-      const completeTask = primary && !completedTask &&
+      const completeTask =
+        primary &&
+        !completedTask &&
         JSON.stringify(input).includes("TASK_NATIVE_COMPLETE")
       if (completeTask) completedTask = true
       const callStage = completeTask ? "complete" : briefStage
@@ -1053,17 +1059,33 @@ export default { id: "harness", setup: async context => {
       )
     const system = primary.map(instructionText).join("\n")
     if (agent === "build" || agent === "ask") {
-      const { description } = primary[0].tools.find(({ name }) => name === "subagent")
+      const { description } = primary[0].tools.find(
+        ({ name }) => name === "subagent"
+      )
       assert.match(description, /Default low-effort read-only research/)
       assert.match(description, /High-effort read-only research/)
-      if (agent === "build") assert.match(description, /Default low-effort worker/)
-      else assert.doesNotMatch(description, /Default low-effort worker|High-effort worker|Maximum-effort worker/)
+      if (agent === "build")
+        assert.match(description, /Default low-effort worker/)
+      else
+        assert.doesNotMatch(
+          description,
+          /Default low-effort worker|High-effort worker|Maximum-effort worker/
+        )
       assert.doesNotMatch(description, /harness-(?:explore|general)-/)
     }
     if (agent === "build") {
-      assert.match(system, /Choose the child profile by its task, independently of the parent model and effort/)
-      assert.match(system, /Start with `low` for bounded, checkable work, such as finding a definition or direct caller/)
-      assert.match(system, /Use `high` when tracing several paths, testing competing explanations, or checking interacting components could change a decision or result/)
+      assert.match(
+        system,
+        /Choose the child profile by its task, independently of the parent model and effort/
+      )
+      assert.match(
+        system,
+        /Start with `low` for bounded, checkable work, such as finding a definition or direct caller/
+      )
+      assert.match(
+        system,
+        /Use `high` when tracing several paths, testing competing explanations, or checking interacting components could change a decision or result/
+      )
       const request = primary[0]
       const names = ["read", "grep", "glob", "shell", "skill", "execute"]
       const descriptions = new Map(
@@ -1146,8 +1168,16 @@ export default { id: "harness", setup: async context => {
     assert.match(system, /repeat an unchanged invalid ID/, agent)
     assert.match(system, /load `tokensave-routing`/, agent)
     assert.match(system, /without an index, use local tools/i, agent)
-    assert.match(system, /Use bounded native grep\/glob\/read for exact text, paths and current source ranges, including indexed files/, agent)
-    assert.match(system, /load `review-standards` for its Impact step before the first implementation edit/, agent)
+    assert.match(
+      system,
+      /Use bounded native grep\/glob\/read for exact text, paths and current source ranges, including indexed files/,
+      agent
+    )
+    assert.match(
+      system,
+      /load `review-standards` for its Impact step before the first implementation edit/,
+      agent
+    )
     assert.match(system, /Without execute use exposed direct tools/, agent)
     assert.doesNotMatch(system, /call `?tokensave_status\(\{\}\)/, agent)
     const summaryStart = requests.length
@@ -1326,9 +1356,14 @@ export default { id: "harness", setup: async context => {
   await eventTask
   const manualRequests = requests.slice(manualStart)
   assert.equal(
-    manualRequests.some((value) => value.tools?.length &&
-      value.prompt_cache_key === usageSessionID &&
-      !JSON.stringify(value).includes("Summarize this conversation for continuation.")),
+    manualRequests.some(
+      (value) =>
+        value.tools?.length &&
+        value.prompt_cache_key === usageSessionID &&
+        !JSON.stringify(value).includes(
+          "Summarize this conversation for continuation."
+        )
+    ),
     false
   )
   assert.equal(fs.existsSync(path.join(directory, ".opencode/plans")), false)
@@ -1336,10 +1371,13 @@ export default { id: "harness", setup: async context => {
   const nextRequest = "Continue the Handoff fixture after manual compaction."
   await api(`/session/${session.data.id}/prompt`, { text: nextRequest })
   const manualContinuation = () =>
-    requests.slice(manualStart).find(
-      (value) =>
-        value.tools?.length && JSON.stringify(value.input).includes(nextRequest)
-    )
+    requests
+      .slice(manualStart)
+      .find(
+        (value) =>
+          value.tools?.length &&
+          JSON.stringify(value.input).includes(nextRequest)
+      )
   await wait(() => Boolean(manualContinuation()))
   const continued = manualContinuation()
   assert.doesNotMatch(
@@ -1438,7 +1476,9 @@ export default { id: "harness", setup: async context => {
     )
   assert.equal(flashHandoff?.model, "deepseek-flash")
   assert.equal(
-    requests.slice(handoffStart).some((value) => JSON.stringify(value).includes("Task plan:")),
+    requests
+      .slice(handoffStart)
+      .some((value) => JSON.stringify(value).includes("Task plan:")),
     false
   )
   const sourceAfter = await api(`/session/${deepseekID}`)
@@ -1612,9 +1652,7 @@ export default { id: "harness", setup: async context => {
   assert.ok(
     requests
       .slice(completionStart)
-      .some((value) =>
-        JSON.stringify(value).includes("Plan marked complete:")
-      )
+      .some((value) => JSON.stringify(value).includes("Plan marked complete:"))
   )
 })
 
@@ -2716,10 +2754,7 @@ function checkpointFixture(t) {
 
 test("A1 auto compaction keeps one plan and cache reference", async (t) => {
   const f = checkpointFixture(t)
-  await f.plan([
-    "- [x] OLD-STAGE-SHOULD-NOT-REPEAT",
-    "- [ ] NEW-RESULT-OPEN"
-  ])
+  await f.plan(["- [x] OLD-STAGE-SHOULD-NOT-REPEAT", "- [ ] NEW-RESULT-OPEN"])
   const reference = await f.cache()
   const noisy = `${reference}\nOld summary: OLD-STAGE-SHOULD-NOT-REPEAT\nlog: 120 earlier lines`
   const checkpoint = await taskCheckpoint(f.context, "source", noisy)
@@ -2765,7 +2800,9 @@ test("auto compaction uses the live session directory and preserves long steerin
   const plan = await f.plan(["- Verify the result."])
   const moved = sandbox(t)
   f.context.session.get = async () => ({ location: { directory: moved } })
-  const text = "New requirement. ".repeat(cachePolicy.taskCheckpointChars).trimEnd()
+  const text = "New requirement. "
+    .repeat(cachePolicy.taskCheckpointChars)
+    .trimEnd()
   f.context.session.context = async () => [{ type: "user", text }]
 
   const checkpoint = await taskCheckpoint(f.context, "source")
@@ -2775,7 +2812,18 @@ test("auto compaction uses the live session directory and preserves long steerin
 
 async function installedOpenCodeFixture(
   t,
-  { respond, answer, summarize, pluginSource, compaction, mcp, agents, models, defaultSubagentModel, researchExecute = false } = {}
+  {
+    respond,
+    answer,
+    summarize,
+    pluginSource,
+    compaction,
+    mcp,
+    agents,
+    models,
+    defaultSubagentModel,
+    researchExecute = false
+  } = {}
 ) {
   let child
   let server
@@ -2834,7 +2882,8 @@ export default { id: "harness", setup: async context => harness.setup(context) }
     }
     requests.push({ handoff, primary, auto, input, usage, model: input.model })
     const answerItem = handoff
-      ? (summarize?.(input) ?? "## Objective\n- A16_SUMMARY: finish A16_AUTO_OPEN_CHECK and A16_MANUAL_OPEN_CHECK.")
+      ? (summarize?.(input) ??
+        "## Objective\n- A16_SUMMARY: finish A16_AUTO_OPEN_CHECK and A16_MANUAL_OPEN_CHECK.")
       : primary
         ? (answer?.(input) ?? "A16 step completed.")
         : "## Objective\n- A16 summary."
@@ -2982,7 +3031,9 @@ export default { id: "harness", setup: async context => harness.setup(context) }
       cwd: directory,
       env: {
         ...env,
-        ...(defaultSubagentModel !== undefined && { OPENCODE_DEFAULT_MODEL: defaultSubagentModel }),
+        ...(defaultSubagentModel !== undefined && {
+          OPENCODE_DEFAULT_MODEL: defaultSubagentModel
+        }),
         HARNESS_EXPLORE_EXECUTE: researchExecute ? "1" : "0",
         OPENCODE_CONFIG_DIR: config,
         XDG_CONFIG_HOME: path.join(directory, "xdg"),
@@ -3040,184 +3091,369 @@ export default { id: "harness", setup: async context => harness.setup(context) }
   return { directory, api, session, wait, requests }
 }
 
-for (const fixedDefault of [false, true]) test(`installed OpenCode routes subagent effort without changing the parent (default model ${fixedDefault ? "set" : "unset"})`, async (t) => {
-  const fixtureModel = (id, efforts) => ({
-    modelID: id,
-    settings: { api: "chat" },
-    limit: { context: 1000000, output: 1000 },
-    variants: efforts.map((id) => ({ id, body: { reasoning: { effort: id } } }))
-  })
-  let pending
-  const { api, session, requests } = await installedOpenCodeFixture(t, {
-    compaction: { auto: false },
-    agents: {
-      "general-high": { model: "fixture/model#low" },
-      "harness-general-max": { model: "fixture/high-only#high" }
-    },
-    models: {
-      model: fixtureModel("model", ["low", "high", "max"]),
-      "high-only": fixtureModel("high-only", ["high"]),
-      "worker": fixtureModel("worker", ["low", "high", "max"])
-    },
-    defaultSubagentModel: fixedDefault ? "fixture/worker" : "",
-    answer(input) {
-      if (!pending || !input.tools?.some(({ name }) => name === "subagent"))
-        return "Fixture step complete."
-      const args = pending
-      pending = undefined
-      return { name: "subagent", args }
+for (const fixedDefault of [false, true])
+  test(`installed OpenCode routes subagent effort without changing the parent (default model ${fixedDefault ? "set" : "unset"})`, async (t) => {
+    const fixtureModel = (id, efforts) => ({
+      modelID: id,
+      settings: { api: "chat" },
+      limit: { context: 1000000, output: 1000 },
+      variants: efforts.map((id) => ({
+        id,
+        body: { reasoning: { effort: id } }
+      }))
+    })
+    let pending
+    const { api, session, requests } = await installedOpenCodeFixture(t, {
+      compaction: { auto: false },
+      agents: {
+        "general-high": { model: "fixture/model#low" },
+        "harness-general-max": { model: "fixture/high-only#high" }
+      },
+      models: {
+        model: fixtureModel("model", ["low", "high", "max"]),
+        "high-only": fixtureModel("high-only", ["high"]),
+        worker: fixtureModel("worker", ["low", "high", "max"])
+      },
+      defaultSubagentModel: fixedDefault ? "fixture/worker" : "",
+      answer(input) {
+        if (!pending || !input.tools?.some(({ name }) => name === "subagent"))
+          return "Fixture step complete."
+        const args = pending
+        pending = undefined
+        return { name: "subagent", args }
+      }
+    })
+    const parent = (variant, id = "model") =>
+      session(`Parent ${id} ${variant}`, undefined, {
+        model: { providerID: "fixture", id, variant }
+      })
+    const high = await parent("high")
+    const low = await parent("low")
+    const highOnly = await parent("high", "high-only")
+    let exploreSession
+    const cases = [
+      {
+        title: "explore under high",
+        parentID: high,
+        parentEffort: "high",
+        agent: "explore",
+        effort: "low"
+      },
+      {
+        title: "explore-high under low",
+        parentID: low,
+        parentEffort: "low",
+        agent: "explore-high",
+        effort: "high"
+      },
+      {
+        title: "research alias under low",
+        parentID: low,
+        parentEffort: "low",
+        agent: "harness-explore-high",
+        effort: "high"
+      },
+      {
+        title: "explore-max",
+        parentID: low,
+        parentEffort: "low",
+        agent: "explore-max",
+        effort: "max"
+      },
+      {
+        title: "explore under high-only parent",
+        parentID: highOnly,
+        parentEffort: "high",
+        agent: "explore",
+        effort: fixedDefault ? "low" : "default",
+        modelID: "high-only"
+      },
+      {
+        title: "explicit tool model",
+        parentID: low,
+        parentEffort: "low",
+        agent: "explore",
+        effort: "low",
+        model: "fixture/model#high"
+      },
+      {
+        title: "explicit tool model without a variant",
+        parentID: low,
+        parentEffort: "low",
+        agent: "explore-high",
+        effort: "high",
+        model: "fixture/model"
+      },
+      {
+        title: "general under high",
+        parentID: high,
+        parentEffort: "high",
+        agent: "general",
+        effort: "low"
+      },
+      {
+        title: "configured profile model",
+        parentID: high,
+        parentEffort: "high",
+        agent: "general-high",
+        effort: "high"
+      },
+      {
+        title: "general-max",
+        parentID: low,
+        parentEffort: "low",
+        agent: "general-max",
+        effort: "max"
+      },
+      {
+        title: "alias of a configured profile",
+        parentID: high,
+        parentEffort: "high",
+        agent: "harness-general-high",
+        effort: "high"
+      },
+      {
+        title: "alias with its own configured model",
+        parentID: low,
+        parentEffort: "low",
+        agent: "harness-general-max",
+        effort: "max"
+      },
+      {
+        title: "continued explore",
+        parentID: high,
+        parentEffort: "high",
+        agent: "explore",
+        effort: "low",
+        resume: true
+      }
+    ]
+    for (const {
+      title,
+      parentID,
+      parentEffort,
+      agent,
+      effort,
+      modelID = "model",
+      model,
+      resume
+    } of cases) {
+      await t.test(title, async () => {
+        if (resume)
+          await api(`/session/${parentID}/model`, {
+            model: {
+              providerID: "fixture",
+              id: "high-only",
+              variant: parentEffort
+            }
+          })
+        const {
+          data: { model: parentModel }
+        } = await api(`/session/${parentID}`)
+        const children = `/session?parentID=${parentID}`
+        const { data: before } = await api(children)
+        const childPrompt = `Child task: ${title}.`
+        const start = requests.length
+        pending = {
+          agent,
+          description: title,
+          prompt: childPrompt,
+          ...(model && { model }),
+          ...(resume && { sessionID: exploreSession })
+        }
+
+        await api(`/session/${parentID}/prompt`, { text: `Run ${title}.` })
+        await api(`/experimental/session/${parentID}/wait`, {})
+
+        const { data: after } = await api(children)
+        const child = resume
+          ? after.find(({ id }) => id === exploreSession)
+          : after.find(({ id }) => !before.some((session) => session.id === id))
+        assert.equal(after.length, before.length + (resume ? 0 : 1))
+        assert.ok(child, `Missing child session for ${title}`)
+        if (title === cases[0].title) exploreSession = child.id
+        const { data: messages } = await api(
+          `/session/${child.id}/message?order=asc&limit=100`
+        )
+        const turns = messages.filter(({ type }) => type === "assistant")
+        const wire = requests.slice(start)
+        const childWire = wire.filter(({ input }) =>
+          input.input.some(
+            (item) =>
+              item.role === "user" && JSON.stringify(item).includes(childPrompt)
+          )
+        )
+        assert.equal(childWire.length, 1)
+        assert.equal(wire[0].model, parentModel.id)
+        assert.equal(wire[0].input.reasoning?.effort, parentEffort)
+        const { data: parentState } = await api(`/session/${parentID}`)
+        assert.deepEqual(parentState.model, parentModel)
+        assert.deepEqual(
+          {
+            session: child.model,
+            assistant: turns.at(-1)?.model,
+            wire: {
+              id: childWire[0].model,
+              effort: childWire[0].input.reasoning?.effort
+            }
+          },
+          {
+            session: {
+              providerID: "fixture",
+              id: fixedDefault ? "worker" : modelID,
+              variant: effort
+            },
+            assistant: {
+              providerID: "fixture",
+              id: fixedDefault ? "worker" : modelID,
+              variant: effort
+            },
+            wire: {
+              id: fixedDefault ? "worker" : modelID,
+              effort: effort === "default" ? undefined : effort
+            }
+          }
+        )
+        assert.equal(turns.length, resume ? 2 : 1)
+      })
     }
   })
-  const parent = (variant, id = "model") =>
-    session(`Parent ${id} ${variant}`, undefined, { model: { providerID: "fixture", id, variant } })
-  const high = await parent("high")
-  const low = await parent("low")
-  const highOnly = await parent("high", "high-only")
-  let exploreSession
-  const cases = [
-    { title: "explore under high", parentID: high, parentEffort: "high", agent: "explore", effort: "low" },
-    { title: "explore-high under low", parentID: low, parentEffort: "low", agent: "explore-high", effort: "high" },
-    { title: "research alias under low", parentID: low, parentEffort: "low", agent: "harness-explore-high", effort: "high" },
-    { title: "explore-max", parentID: low, parentEffort: "low", agent: "explore-max", effort: "max" },
-    { title: "explore under high-only parent", parentID: highOnly, parentEffort: "high", agent: "explore", effort: fixedDefault ? "low" : "default", modelID: "high-only" },
-    { title: "explicit tool model", parentID: low, parentEffort: "low", agent: "explore", effort: "low", model: "fixture/model#high" },
-    { title: "explicit tool model without a variant", parentID: low, parentEffort: "low", agent: "explore-high", effort: "high", model: "fixture/model" },
-    { title: "general under high", parentID: high, parentEffort: "high", agent: "general", effort: "low" },
-    { title: "configured profile model", parentID: high, parentEffort: "high", agent: "general-high", effort: "high" },
-    { title: "general-max", parentID: low, parentEffort: "low", agent: "general-max", effort: "max" },
-    { title: "alias of a configured profile", parentID: high, parentEffort: "high", agent: "harness-general-high", effort: "high" },
-    { title: "alias with its own configured model", parentID: low, parentEffort: "low", agent: "harness-general-max", effort: "max" },
-    { title: "continued explore", parentID: high, parentEffort: "high", agent: "explore", effort: "low", resume: true }
-  ]
-  for (const { title, parentID, parentEffort, agent, effort, modelID = "model", model, resume } of cases) {
-    await t.test(title, async () => {
-      if (resume) await api(`/session/${parentID}/model`, {
-        model: { providerID: "fixture", id: "high-only", variant: parentEffort }
-      })
-      const { data: { model: parentModel } } = await api(`/session/${parentID}`)
-      const children = `/session?parentID=${parentID}`
-      const { data: before } = await api(children)
-      const childPrompt = `Child task: ${title}.`
-      const start = requests.length
-      pending = {
-        agent, description: title, prompt: childPrompt,
-        ...(model && { model }),
-        ...(resume && { sessionID: exploreSession })
-      }
-
-      await api(`/session/${parentID}/prompt`, { text: `Run ${title}.` })
-      await api(`/experimental/session/${parentID}/wait`, {})
-
-      const { data: after } = await api(children)
-      const child = resume
-        ? after.find(({ id }) => id === exploreSession)
-        : after.find(({ id }) => !before.some((session) => session.id === id))
-      assert.equal(after.length, before.length + (resume ? 0 : 1))
-      assert.ok(child, `Missing child session for ${title}`)
-      if (title === cases[0].title) exploreSession = child.id
-      const { data: messages } = await api(`/session/${child.id}/message?order=asc&limit=100`)
-      const turns = messages.filter(({ type }) => type === "assistant")
-      const wire = requests.slice(start)
-      const childWire = wire.filter(({ input }) =>
-        input.input.some((item) => item.role === "user" && JSON.stringify(item).includes(childPrompt))
-      )
-      assert.equal(childWire.length, 1)
-      assert.equal(wire[0].model, parentModel.id)
-      assert.equal(wire[0].input.reasoning?.effort, parentEffort)
-      const { data: parentState } = await api(`/session/${parentID}`)
-      assert.deepEqual(parentState.model, parentModel)
-      assert.deepEqual(
-        {
-          session: child.model,
-          assistant: turns.at(-1)?.model,
-          wire: { id: childWire[0].model, effort: childWire[0].input.reasoning?.effort }
-        },
-        {
-          session: { providerID: "fixture", id: fixedDefault ? "worker" : modelID, variant: effort },
-          assistant: { providerID: "fixture", id: fixedDefault ? "worker" : modelID, variant: effort },
-          wire: { id: fixedDefault ? "worker" : modelID, effort: effort === "default" ? undefined : effort }
-        }
-      )
-      assert.equal(turns.length, resume ? 2 : 1)
-    })
-  }
-})
 
 test("installed OpenCode simple turns carry no research overhead", async (t) => {
-  const { directory, api, session, requests } = await installedOpenCodeFixture(t, {
-    compaction: { auto: false },
-    answer: () => "102"
-  })
+  const { directory, api, session, requests } = await installedOpenCodeFixture(
+    t,
+    {
+      compaction: { auto: false },
+      answer: () => "102"
+    }
+  )
   const id = await session("Simple question", undefined, { agent: "ask" })
   await api(`/session/${id}/prompt`, { text: "What is 51 plus 51?" })
   await api(`/experimental/session/${id}/wait`, {})
   const { data } = await api(`/session/${id}/message?order=asc&limit=100`)
   assert.equal(requests.length, 1)
   assert.equal(requests[0].primary, true)
-  assert.doesNotMatch(JSON.stringify(requests[0].input), /Harness research:|Harness resume after compaction:/)
+  assert.doesNotMatch(
+    JSON.stringify(requests[0].input),
+    /Harness research:|Harness resume after compaction:/
+  )
   const replies = data.filter((message) => message.type === "assistant")
   assert.equal(replies.length, 1)
-  assert.deepEqual(replies[0].content.filter((part) => part.type === "text").map((part) => part.text), ["102"])
-  assert.equal(data.some((message) => ["compaction", "synthetic"].includes(message.type)), false)
-  assert.equal(fs.existsSync(path.join(directory, ".opencode", "context-cache")), false)
+  assert.deepEqual(
+    replies[0].content
+      .filter((part) => part.type === "text")
+      .map((part) => part.text),
+    ["102"]
+  )
+  assert.equal(
+    data.some((message) => ["compaction", "synthetic"].includes(message.type)),
+    false
+  )
+  assert.equal(
+    fs.existsSync(path.join(directory, ".opencode", "context-cache")),
+    false
+  )
 })
 
 test("installed OpenCode verified empty terminal is handled once", async (t) => {
   const notice = "Harness empty response guard:"
   const attempts = []
-  const { directory, api, session, wait, requests } = await installedOpenCodeFixture(t, {
-    compaction: { auto: false },
-    answer(input) {
-      const projection = JSON.stringify(input.input)
-      const task = [...projection.matchAll(/EMPTY_TERMINAL_(\w+)/g)].at(-1)?.[1]
-      if (task === "CONTROL") {
-        return input.input.some((item) => item.type === "function_call_output")
-          ? "Inspection complete."
-          : { name: "read", args: { path: path.join(directory, "control.txt") } }
+  const { directory, api, session, wait, requests } =
+    await installedOpenCodeFixture(t, {
+      compaction: { auto: false },
+      answer(input) {
+        const projection = JSON.stringify(input.input)
+        const task = [...projection.matchAll(/EMPTY_TERMINAL_(\w+)/g)].at(
+          -1
+        )?.[1]
+        if (task === "CONTROL") {
+          return input.input.some(
+            (item) => item.type === "function_call_output"
+          )
+            ? "Inspection complete."
+            : {
+                name: "read",
+                args: { path: path.join(directory, "control.txt") }
+              }
+        }
+        if (task === "FIRST" || task === "SECOND" || task === "PERSISTENT") {
+          const previous = attempts.filter(
+            (value) => value.task === task
+          ).length
+          attempts.push({ task, continued: projection.includes(notice) })
+          return previous && task !== "PERSISTENT" ? `Recovered ${task}.` : " "
+        }
+        return " "
       }
-      if (task === "FIRST" || task === "SECOND" || task === "PERSISTENT") {
-        const previous = attempts.filter((value) => value.task === task).length
-        attempts.push({ task, continued: projection.includes(notice) })
-        return previous && task !== "PERSISTENT" ? `Recovered ${task}.` : " "
-      }
-      return " "
-    }
-  })
+    })
   fs.writeFileSync(path.join(directory, "control.txt"), "Control input.\n")
-  const id = await session("Empty terminal recovery", undefined, { agent: "ask" })
+  const id = await session("Empty terminal recovery", undefined, {
+    agent: "ask"
+  })
   for (const task of ["FIRST", "SECOND"]) {
     await api(`/session/${id}/prompt`, { text: `EMPTY_TERMINAL_${task}` })
     await api(`/experimental/session/${id}/wait`, {})
-    const history = async () => (await api(`/session/${id}/message?order=asc&limit=100`)).data
-    const initial = (await history()).find((message) =>
-      message.type === "assistant" && message.finish === "stop" &&
-      !message.content.some((part) => part.type === "text" && part.text.trim())
+    const history = async () =>
+      (await api(`/session/${id}/message?order=asc&limit=100`)).data
+    const initial = (await history()).find(
+      (message) =>
+        message.type === "assistant" &&
+        message.finish === "stop" &&
+        !message.content.some(
+          (part) => part.type === "text" && part.text.trim()
+        )
     )
     assert.ok(initial, task)
-    await wait(async () => (await history()).some((message) =>
-      message.type === "assistant" && message.content.some((part) =>
-        part.type === "text" && part.text === `Recovered ${task}.`
+    await wait(async () =>
+      (await history()).some(
+        (message) =>
+          message.type === "assistant" &&
+          message.content.some(
+            (part) => part.type === "text" && part.text === `Recovered ${task}.`
+          )
       )
-    ))
+    )
     await api(`/experimental/session/${id}/wait`, {})
-    assert.equal(attempts.filter((value) => value.task === task).length, 2, task)
-    assert.equal(attempts.findLast((value) => value.task === task).continued, true, task)
+    assert.equal(
+      attempts.filter((value) => value.task === task).length,
+      2,
+      task
+    )
+    assert.equal(
+      attempts.findLast((value) => value.task === task).continued,
+      true,
+      task
+    )
   }
 
-  const control = await session("Normal tool call before answer", undefined, { agent: "ask" })
+  const control = await session("Normal tool call before answer", undefined, {
+    agent: "ask"
+  })
   const start = requests.length
   await api(`/session/${control}/prompt`, { text: "EMPTY_TERMINAL_CONTROL" })
   await api(`/experimental/session/${control}/wait`, {})
   assert.equal(requests.length - start, 2)
-  assert.ok(requests.slice(start).every((request) => !JSON.stringify(request.input).includes(notice)))
+  assert.ok(
+    requests
+      .slice(start)
+      .every((request) => !JSON.stringify(request.input).includes(notice))
+  )
 
-  const persistent = await session("Repeated empty stop", undefined, { agent: "ask" })
-  await api(`/session/${persistent}/prompt`, { text: "EMPTY_TERMINAL_PERSISTENT" })
-  await wait(() => attempts.filter(({ task }) => task === "PERSISTENT").length >= 2)
+  const persistent = await session("Repeated empty stop", undefined, {
+    agent: "ask"
+  })
+  await api(`/session/${persistent}/prompt`, {
+    text: "EMPTY_TERMINAL_PERSISTENT"
+  })
+  await wait(
+    () => attempts.filter(({ task }) => task === "PERSISTENT").length >= 2
+  )
   await api(`/experimental/session/${persistent}/wait`, {})
   await wait(async () => {
     const inbox = await api(`/session/${persistent}/inbox`)
-    return /OpenCode завершил ход без ответа и после повторной попытки/.test(JSON.stringify(inbox.data))
+    return /OpenCode завершил ход без ответа и после повторной попытки/.test(
+      JSON.stringify(inbox.data)
+    )
   })
   assert.equal(attempts.filter(({ task }) => task === "PERSISTENT").length, 2)
 })
@@ -3230,16 +3466,20 @@ test("installed OpenCode recovers each independent late subagent result once", a
     compaction: { auto: false },
     answer(input) {
       const projection = JSON.stringify(input.input)
-      const result = [...projection.matchAll(/LATE_SUBAGENT_(\d+)/g)].at(-1)?.[1]
+      const result = [...projection.matchAll(/LATE_SUBAGENT_(\d+)/g)].at(
+        -1
+      )?.[1]
       if (!result) return initial
       attempts.push(result)
-      return projection.lastIndexOf(notice) > projection.lastIndexOf(`LATE_SUBAGENT_${result}`)
+      return projection.lastIndexOf(notice) >
+        projection.lastIndexOf(`LATE_SUBAGENT_${result}`)
         ? `Applied result ${result}.`
         : " "
     }
   })
   const id = await session("Late subagent results")
-  const history = async () => (await api(`/session/${id}/message?order=asc&limit=100`)).data
+  const history = async () =>
+    (await api(`/session/${id}/message?order=asc&limit=100`)).data
   await api(`/session/${id}/prompt`, { text: "Finish the initial work." })
   await api(`/experimental/session/${id}/wait`, {})
 
@@ -3248,15 +3488,23 @@ test("installed OpenCode recovers each independent late subagent result once", a
       text: `LATE_SUBAGENT_${result}`,
       metadata: { source: "subagent" }
     })
-    await wait(async () => (await history()).some(({ type, content }) =>
-      type === "assistant" && content.some((part) => part.text === `Applied result ${result}.`)
-    ))
+    await wait(async () =>
+      (await history()).some(
+        ({ type, content }) =>
+          type === "assistant" &&
+          content.some((part) => part.text === `Applied result ${result}.`)
+      )
+    )
     await api(`/experimental/session/${id}/wait`, {})
   }
 
   assert.deepEqual(attempts, ["1", "1", "2", "2"])
   const replies = (await history()).flatMap(({ type, content }) =>
-    type === "assistant" ? content.filter(({ type, text }) => type === "text" && text.trim()).map(({ text }) => text) : []
+    type === "assistant"
+      ? content
+          .filter(({ type, text }) => type === "text" && text.trim())
+          .map(({ text }) => text)
+      : []
   )
   assert.deepEqual(replies, [initial, "Applied result 1.", "Applied result 2."])
 })
@@ -3268,7 +3516,9 @@ test("installed OpenCode reads a webfetch preview artifact without MCP or an ind
   const { directory, api, session } = await installedOpenCodeFixture(t, {
     compaction: { auto: false },
     answer({ input }) {
-      const output = input.findLast(({ type }) => type === "function_call_output")
+      const output = input.findLast(
+        ({ type }) => type === "function_call_output"
+      )
       if (output) {
         readback = output.output
         return "Artifact read."
@@ -3277,17 +3527,29 @@ test("installed OpenCode reads a webfetch preview artifact without MCP or an ind
       return { name: "harness_read_artifact", args: { path: file, full: true } }
     }
   })
-  for (const index of [".tokensave", ".ragsave"]) assert.equal(fs.existsSync(path.join(directory, index)), false)
-  const event = { tool: "webfetch", status: "completed", result: { content: [{ type: "text", text }] } }
-  boundToolResult(event, { dir: contextOutputDir(path.join(directory, "state")) })
+  for (const index of [".tokensave", ".ragsave"])
+    assert.equal(fs.existsSync(path.join(directory, index)), false)
+  const event = {
+    tool: "webfetch",
+    status: "completed",
+    result: { content: [{ type: "text", text }] }
+  }
+  boundToolResult(event, {
+    dir: contextOutputDir(path.join(directory, "state"))
+  })
   preview = event.result.content.at(-1).text
   assert.match(preview, /harness_read_artifact/)
-  const id = await session("Read a webfetch artifact", undefined, { agent: "explore" })
+  const id = await session("Read a webfetch artifact", undefined, {
+    agent: "explore"
+  })
 
   await api(`/session/${id}/prompt`, { text: preview })
   await api(`/experimental/session/${id}/wait`, {})
 
-  assert.ok(JSON.stringify(readback)?.includes(text), `artifact read was incomplete: ${JSON.stringify(readback)?.slice(-300)}`)
+  assert.ok(
+    JSON.stringify(readback)?.includes(text),
+    `artifact read was incomplete: ${JSON.stringify(readback)?.slice(-300)}`
+  )
 })
 
 test("installed OpenCode necessary research remains unrestricted", async (t) => {
@@ -3334,21 +3596,31 @@ test("installed OpenCode necessary research remains unrestricted", async (t) => 
     assert.equal(readParts.length, files.length, role)
     for (const [index, part] of readParts.entries()) {
       assert.equal(part.state.status, "completed", `${role}: ${files[index]}`)
-      assert.ok(JSON.stringify(part.state.content).includes(`${files[index]}: proof`))
+      assert.ok(
+        JSON.stringify(part.state.content).includes(`${files[index]}: proof`)
+      )
     }
     assert.ok(
-      data.some((message) =>
-        message.type === "assistant" &&
-        message.content?.some((part) => part.type === "text" && part.text.includes(final))
+      data.some(
+        (message) =>
+          message.type === "assistant" &&
+          message.content?.some(
+            (part) => part.type === "text" && part.text.includes(final)
+          )
       ),
       role
     )
-    assert.equal(data.some((message) => message.type === "compaction"), false, role)
+    assert.equal(
+      data.some((message) => message.type === "compaction"),
+      false,
+      role
+    )
     const [initialCatalog, ...laterCatalogs] = steps.get(role)
     assert.equal(laterCatalogs.length, files.length, role)
     assert.ok(initialCatalog.includes("read"), role)
     assert.equal(initialCatalog.includes("shell"), role !== "explore", role)
-    for (const catalog of laterCatalogs) assert.deepEqual(catalog, initialCatalog, role)
+    for (const catalog of laterCatalogs)
+      assert.deepEqual(catalog, initialCatalog, role)
   }
 })
 
@@ -3368,13 +3640,21 @@ test("installed OpenCode explore uses the shared research context", async (t) =>
     JSON.stringify(input.input).includes("SHARED_RESEARCH_CONTEXT")
   )
   assert.ok(childRequest?.primary)
-  assert.doesNotMatch(JSON.stringify(childRequest.input), /Research progress \[number\]/)
+  assert.doesNotMatch(
+    JSON.stringify(childRequest.input),
+    /Research progress \[number\]/
+  )
 })
 
 test("installed OpenCode research action prompt points to an observed result and a verified cause advances the assigned action", async (t) => {
   const readsBeforePrompt = 8
   const source = "evidence.mjs"
-  const command = 'node --test --test-name-pattern "reproduces stale label" research.test.mjs'
+  const researchFiles = Array.from(
+    { length: readsBeforePrompt - 1 },
+    (_, index) => `context-${index}.mjs`
+  ).concat(source)
+  const command =
+    'node --test --test-name-pattern "reproduces stale label" research.test.mjs'
   const steps = new Map()
   const { directory, api, session } = await installedOpenCodeFixture(t, {
     compaction: { auto: false },
@@ -3385,22 +3665,41 @@ test("installed OpenCode research action prompt points to an observed result and
       const requests = steps.get(role) ?? []
       steps.set(role, requests)
       const step = requests.length
-      const guidance = input.input.find((item) =>
-        item.role === "developer" && item.content.includes("Harness research:")
+      const guidance = input.input.find(
+        (item) =>
+          item.role === "developer" &&
+          item.content.includes("Harness research:")
       )?.content
       requests.push(guidance)
       if (step < readsBeforePrompt)
-        return { name: "read", args: { path: path.join(directory, source) } }
+        return {
+          name: "read",
+          args: { path: path.join(directory, researchFiles[step]) }
+        }
       if (step === readsBeforePrompt && guidance) {
         return role === "build"
           ? { name: "shell", args: { command } }
-          : { name: "read", args: { path: path.join(directory, "research.test.mjs") } }
+          : {
+              name: "read",
+              args: { path: path.join(directory, "research.test.mjs") }
+            }
       }
-      const lastResult = input.input.findLast((item) => item.type === "function_call_output")
-      if (role === "build" && step === readsBeforePrompt + 1 && JSON.stringify(lastResult)?.includes("ERR_ASSERTION"))
-        return { name: "read", args: { path: path.join(directory, source) } }
-      if (role === "build" && step > readsBeforePrompt + 1 && step <= 2 * readsBeforePrompt)
-        return { name: "read", args: { path: path.join(directory, source) } }
+      const lastResult = input.input.findLast(
+        (item) => item.type === "function_call_output"
+      )
+      const afterReproduction = step - readsBeforePrompt - 1
+      if (
+        role === "build" &&
+        afterReproduction >= 0 &&
+        afterReproduction < readsBeforePrompt &&
+        (afterReproduction > 0 ||
+          JSON.stringify(lastResult)?.includes("ERR_ASSERTION"))
+      ) {
+        return {
+          name: "read",
+          args: { path: path.join(directory, researchFiles[afterReproduction]) }
+        }
+      }
       if (role === "build" && step === 2 * readsBeforePrompt + 1 && guidance) {
         return {
           name: "edit",
@@ -3414,7 +3713,13 @@ test("installed OpenCode research action prompt points to an observed result and
       return "The shared key omits the label variant."
     }
   })
-  fs.writeFileSync(path.join(directory, source), "export const key = () => 'shared'\n")
+  for (const [index, file] of researchFiles.entries()) {
+    const text =
+      file === source
+        ? "export const key = () => 'shared'\n"
+        : `export const context = ${index}\n`
+    fs.writeFileSync(path.join(directory, file), text)
+  }
   fs.writeFileSync(
     path.join(directory, "research.test.mjs"),
     `import assert from "node:assert/strict"
@@ -3426,23 +3731,40 @@ test("reproduces stale label", () => assert.notEqual(key("a"), key("b")))
 
   const parentID = await session("Research parent")
   for (const role of ["ask", "explore", "build"]) {
-    const id = role === "explore"
-      ? await session("Read-only research", researchSessionPermissions, { agent: role, parentID })
-      : await session(`Research in ${role}`, undefined, { agent: role })
+    const id =
+      role === "explore"
+        ? await session("Read-only research", researchSessionPermissions, {
+            agent: role,
+            parentID
+          })
+        : await session(`Research in ${role}`, undefined, { agent: role })
     await api(`/session/${id}/prompt`, { text: `RESEARCH_ACTION:${role}` })
     await api(`/experimental/session/${id}/wait`, {})
     const { data } = await api(`/session/${id}/message?order=asc&limit=100`)
-    const calls = data.flatMap((message) => message.content ?? [])
+    const calls = data
+      .flatMap((message) => message.content ?? [])
       .filter((part) => part.type === "tool")
     const guidance = steps.get(role)
-    assert.ok(guidance.slice(0, readsBeforePrompt).every((text) => text === undefined), role)
+    assert.ok(
+      guidance.slice(0, readsBeforePrompt).every((text) => text === undefined),
+      role
+    )
     assert.match(guidance[readsBeforePrompt] ?? "", /Harness research:/, role)
-    assert.ok(guidance[readsBeforePrompt].includes(calls[readsBeforePrompt - 1].id), role)
+    assert.ok(
+      guidance[readsBeforePrompt].includes(calls[readsBeforePrompt - 1].id),
+      role
+    )
     if (role === "build") {
       const afterRed = 2 * readsBeforePrompt + 1
-      assert.ok(guidance.slice(readsBeforePrompt + 1, afterRed).every((text) => text === undefined))
+      assert.ok(
+        guidance
+          .slice(readsBeforePrompt + 1, afterRed)
+          .every((text) => text === undefined)
+      )
       assert.match(guidance[afterRed] ?? "", /Harness research:/)
-      const researchPrompt = guidance[afterRed].split("\n").find((text) => text.startsWith("Harness research:"))
+      const researchPrompt = guidance[afterRed]
+        .split("\n")
+        .find((text) => text.startsWith("Harness research:"))
       assert.doesNotMatch(researchPrompt, /run the focused reproduction/)
       const testCall = calls[readsBeforePrompt]
       const edit = calls[afterRed]
@@ -3452,52 +3774,108 @@ test("reproduces stale label", () => assert.notEqual(key("a"), key("b")))
       assert.match(JSON.stringify(testCall.state.content), /ERR_ASSERTION/)
       assert.equal(edit?.name, "edit")
       assert.equal(edit.state.status, "completed", JSON.stringify(edit.state))
-      assert.match(fs.readFileSync(path.join(directory, source), "utf8"), /key = \(label\) => label/)
-      assert.equal(fs.existsSync(path.join(directory, ".opencode/plans")), false)
+      assert.match(
+        fs.readFileSync(path.join(directory, source), "utf8"),
+        /key = \(label\) => label/
+      )
+      assert.equal(
+        fs.existsSync(path.join(directory, ".opencode/plans")),
+        false
+      )
     } else {
-      assert.ok(guidance.slice(readsBeforePrompt + 1).every((text) => text === undefined), role)
+      assert.ok(
+        guidance
+          .slice(readsBeforePrompt + 1)
+          .every((text) => text === undefined),
+        role
+      )
       assert.match(guidance[readsBeforePrompt], /answer/)
-      assert.ok(calls.every((part) => part.name === "read"), role)
+      assert.ok(
+        calls.every((part) => part.name === "read"),
+        role
+      )
       assert.equal(calls.length, readsBeforePrompt + 1, role)
-      assert.match(JSON.stringify(calls.at(-1).state.content), /reproduces stale label/, role)
+      assert.match(
+        JSON.stringify(calls.at(-1).state.content),
+        /reproduces stale label/,
+        role
+      )
     }
-    assert.match(JSON.stringify(data.at(-2)?.content ?? data), /The shared key omits the label variant/, role)
+    assert.match(
+      JSON.stringify(data.at(-2)?.content ?? data),
+      /The shared key omits the label variant/,
+      role
+    )
   }
 })
 
 test("installed OpenCode research reuses verified results without compaction", async (t) => {
-  const { directory, api, session, requests } = await installedOpenCodeFixture(t, {
-    compaction: { auto: false },
-    answer(input) {
-      if (!JSON.stringify(input.input).includes("CONTINUE_RESEARCH_RANGE")) return
-      const step = input.input.filter((item) => item.type === "function_call_output").length
-      if (step < 6)
-        return { name: "read", args: { path: path.join(directory, "notes.txt") } }
-      if (step === 6)
-        return { name: "read", args: { path: path.join(directory, "source.txt"), offset: 48, limit: 9 } }
-      if (step === 7)
-        return { name: "read", args: { path: path.join(directory, "source.txt") } }
-      if (step === 8) {
-        const hint = input.input.find((item) =>
-          item.role === "developer" && item.content.includes("Harness research:")
-        )?.content
-        const offset = Number(hint?.match(/continue at line (\d+)/i)?.[1]) || 1
-        return { name: "read", args: { path: path.join(directory, "source.txt"), offset, limit: 1 } }
+  const { directory, api, session, requests } = await installedOpenCodeFixture(
+    t,
+    {
+      compaction: { auto: false },
+      answer(input) {
+        if (!JSON.stringify(input.input).includes("CONTINUE_RESEARCH_RANGE"))
+          return
+        const step = input.input.filter(
+          (item) => item.type === "function_call_output"
+        ).length
+        if (step < 6)
+          return {
+            name: "read",
+            args: { path: path.join(directory, "notes.txt") }
+          }
+        if (step === 6)
+          return {
+            name: "read",
+            args: {
+              path: path.join(directory, "source.txt"),
+              offset: 48,
+              limit: 9
+            }
+          }
+        if (step === 7)
+          return {
+            name: "read",
+            args: { path: path.join(directory, "source.txt") }
+          }
+        if (step === 8) {
+          const hint = input.input.find(
+            (item) =>
+              item.role === "developer" &&
+              item.content.includes("Harness research:")
+          )?.content
+          const offset =
+            Number(hint?.match(/continue at line (\d+)/i)?.[1]) || 1
+          return {
+            name: "read",
+            args: { path: path.join(directory, "source.txt"), offset, limit: 1 }
+          }
+        }
+        return "Source inspection complete."
       }
-      return "Source inspection complete."
     }
-  })
-  fs.writeFileSync(path.join(directory, "notes.txt"), "Investigation notes.\n".repeat(40))
+  )
+  fs.writeFileSync(
+    path.join(directory, "notes.txt"),
+    "Investigation notes.\n".repeat(40)
+  )
   fs.writeFileSync(
     path.join(directory, "source.txt"),
-    Array.from({ length: 200 }, (_, index) => `Entry ${index + 1} ${"x".repeat(100)}\n`).join("")
+    Array.from(
+      { length: 200 },
+      (_, index) => `Entry ${index + 1} ${"x".repeat(100)}\n`
+    ).join("")
   )
 
-  const id = await session("Continue a truncated read", undefined, { agent: "ask" })
+  const id = await session("Continue a truncated read", undefined, {
+    agent: "ask"
+  })
   await api(`/session/${id}/prompt`, { text: "CONTINUE_RESEARCH_RANGE" })
   await api(`/experimental/session/${id}/wait`, {})
   const { data } = await api(`/session/${id}/message?order=asc&limit=100`)
-  const reads = data.flatMap((message) => message.content ?? [])
+  const reads = data
+    .flatMap((message) => message.content ?? [])
     .filter((part) => part.type === "tool" && part.name === "read")
   assert.equal(reads.length, 9)
   const preview = reads[7].state.content.map((part) => part.text).join("")
@@ -3506,18 +3884,31 @@ test("installed OpenCode research reuses verified results without compaction", a
   assert.ok(visible.length > 1)
   const last = Number(visible.at(-1)[1])
   assert.ok(last >= 48 && last < 56)
-  const projection = requests.filter((request) => request.primary)[8].input.input
-  const outputs = projection.filter((item) => item.type === "function_call_output")
+  const projection = requests.filter((request) => request.primary)[8].input
+    .input
+  const outputs = projection.filter(
+    (item) => item.type === "function_call_output"
+  )
   assert.match(JSON.stringify(outputs[0]), /Investigation notes/)
-  assert.match(JSON.stringify(outputs[1]), /identical read result retained in tool call/)
-  const hint = projection
-    .find((item) => item.role === "developer" && item.content.includes("Harness research:"))
-    ?.content
+  assert.match(
+    JSON.stringify(outputs[1]),
+    /identical read result retained in tool call/
+  )
+  const hint = projection.find(
+    (item) =>
+      item.role === "developer" && item.content.includes("Harness research:")
+  )?.content
   assert.match(hint ?? "", new RegExp(`lines 1–${last}\\b`))
   assert.match(hint, /full_result/)
-  assert.match(hint, new RegExp(`tool call ${outputs[6].call_id} also shows lines 48–56`))
+  assert.match(
+    hint,
+    new RegExp(`tool call ${outputs[6].call_id} also shows lines 48–56`)
+  )
   assert.equal(reads[8].state.input.offset, 57)
-  assert.equal(data.some((message) => message.type === "compaction"), false)
+  assert.equal(
+    data.some((message) => message.type === "compaction"),
+    false
+  )
 })
 
 test("installed OpenCode research reuses verified results without compaction through MCP", async (t) => {
@@ -3531,38 +3922,78 @@ test("installed OpenCode research reuses verified results without compaction thr
   ]
   const evidence = (start, end, digest) =>
     `file: ${source}\nmode: lines\ndigest: ${digest.repeat(64)}\n\n` +
-    rows.slice(start - 1, end).map((text, index) => `${start + index}\t${text}\n`).join("")
-  const bounded = evidence(1, 3, "b") +
+    rows
+      .slice(start - 1, end)
+      .map((text, index) => `${start + index}\t${text}\n`)
+      .join("")
+  const bounded =
+    evidence(1, 3, "b") +
     "4\texport const res\n[full_result=/fixture/result.json; bytes=8000; read with harness_read_result(path, offset, bytes)]"
-  const readsByRange = { "3-4": evidence(3, 4, "a"), "1-5": bounded, "5-5": evidence(5, 5, "c") }
+  const readsByRange = {
+    "3-4": evidence(3, 4, "a"),
+    "1-5": bounded,
+    "4-5": evidence(4, 5, "c")
+  }
   const observed = new Map()
   const { directory, api, session } = await installedOpenCodeFixture(t, {
     compaction: { auto: false },
     mcp: {
       tokensave: {
         type: "local",
-        command: [process.execPath, path.join(import.meta.dirname, "fixtures/fake-mcp.mjs")],
-        environment: { FAKE_MCP_STARTS: "/dev/null", FAKE_MCP_SOURCE_READS: JSON.stringify(readsByRange) }
+        command: [
+          process.execPath,
+          path.join(import.meta.dirname, "fixtures/fake-mcp.mjs")
+        ],
+        environment: {
+          FAKE_MCP_STARTS: "/dev/null",
+          FAKE_MCP_SOURCE_READS: JSON.stringify(readsByRange)
+        }
       }
     },
     answer(input) {
       const request = input.input.findLast((item) => item.role === "user")
-      const [, role, scenario] = JSON.stringify(request)?.match(/MCP_RESEARCH:(\w+):(\w+)/) ?? []
+      const [, role, scenario] =
+        JSON.stringify(request)?.match(/MCP_RESEARCH:(\w+):(\w+)/) ?? []
       if (!role) return
-      const outputs = input.input.filter((item) => item.type === "function_call_output")
+      const outputs = input.input.filter(
+        (item) => item.type === "function_call_output"
+      )
       const step = outputs.length
-      if (step < 6) return { name: "read", args: { path: path.join(directory, "notes.txt") } }
-      const hint = input.input.find((item) =>
-        item.role === "developer" && item.content.includes("Harness research:")
-      )?.content?.split("\n").findLast((line) => line.startsWith("Harness research:"))
-      if (step === 8) observed.set(`${role}:${scenario}`, { hint, outputs: outputs.slice(6) })
+      if (step < 6)
+        return {
+          name: "read",
+          args: { path: path.join(directory, "notes.txt") }
+        }
+      const hint = input.input
+        .find(
+          (item) =>
+            item.role === "developer" &&
+            item.content.includes("Harness research:")
+        )
+        ?.content?.split("\n")
+        .findLast((line) => line.startsWith("Harness research:"))
+      if (step === 8)
+        observed.set(`${role}:${scenario}`, { hint, outputs: outputs.slice(6) })
       if (step < 8 || (step === 8 && scenario === "overlap")) {
-        const next = Number(hint?.match(/continue at line (\d+)/i)?.[1]) || 1
-        const lines = step === 8 ? `${next}-5` : step === 7 && scenario === "overlap" ? "1-5" : "3-4"
+        const next =
+          Number(
+            hint?.match(/continue the same graph\/range at line (\d+)/)?.[1]
+          ) || 1
+        const lines =
+          step === 8
+            ? `${next}-5`
+            : step === 7 && scenario === "overlap"
+              ? "1-5"
+              : "3-4"
         const args = { file: source, mode: "lines", lines }
         return role === "explore"
           ? { name: "tokensave_tokensave_read", args }
-          : { name: "execute", args: { code: `return await tools.tokensave.tokensave_read(${JSON.stringify(args)})` } }
+          : {
+              name: "execute",
+              args: {
+                code: `return await tools.tokensave.tokensave_read(${JSON.stringify(args)})`
+              }
+            }
       }
       return "Source inspection complete."
     }
@@ -3574,26 +4005,61 @@ test("installed OpenCode research reuses verified results without compaction thr
   for (const role of ["explore", "build"]) {
     for (const scenario of ["duplicate", "overlap"]) {
       const key = `${role}:${scenario}`
-      const id = role === "explore"
-        ? await session(key, researchSessionPermissions, { agent: role, parentID })
-        : await session(key, undefined, { agent: role })
+      const id =
+        role === "explore"
+          ? await session(key, researchSessionPermissions, {
+              agent: role,
+              parentID
+            })
+          : await session(key, undefined, { agent: role })
       await api(`/session/${id}/prompt`, { text: `MCP_RESEARCH:${key}` })
       await api(`/experimental/session/${id}/wait`, {})
       const { data } = await api(`/session/${id}/message?order=asc&limit=100`)
-      const calls = data.flatMap((message) => message.content ?? [])
-        .filter((part) => part.type === "tool" && part.name === (role === "explore" ? "tokensave_tokensave_read" : "execute"))
+      const calls = data
+        .flatMap((message) => message.content ?? [])
+        .filter(
+          (part) =>
+            part.type === "tool" &&
+            part.name ===
+              (role === "explore" ? "tokensave_tokensave_read" : "execute")
+        )
       const { hint, outputs } = observed.get(key) ?? {}
       assert.equal(calls[0]?.state.status, "completed", key)
-      assert.equal(data.some((message) => message.type === "compaction"), false, key)
-      assert.match(JSON.stringify(outputs?.[0]), /export const result = input/, key)
+      assert.equal(
+        data.some((message) => message.type === "compaction"),
+        false,
+        key
+      )
+      assert.match(
+        JSON.stringify(outputs?.[0]),
+        /export const result = input/,
+        key
+      )
       if (scenario === "duplicate") {
-        assert.match(hint ?? "", /"evidence\.mjs".*lines 3–4/, key)
+        assert.match(
+          hint ?? "",
+          /Indexed evidence is scoped to the graph used by that call/,
+          key
+        )
         assert.ok(hint.includes(`(tool call ${outputs[0].call_id})`), hint)
-        assert.ok(JSON.stringify(outputs[1]).includes(`retained in tool call ${outputs[0].call_id}`), key)
+        assert.ok(
+          JSON.stringify(outputs[1]).includes(
+            `retained in tool call ${outputs[0].call_id}`
+          ),
+          key
+        )
       } else {
-        assert.match(hint ?? "", new RegExp(`tool call ${outputs[0].call_id} also shows lines 3–4.*continue at line 5`), key)
+        assert.match(
+          hint ?? "",
+          /continue the same graph\/range at line 4.*full_result/,
+          key
+        )
         assert.equal(calls.length, 3, key)
-        assert.match(JSON.stringify(calls[2].state.content), /export const next = result/, key)
+        assert.match(
+          JSON.stringify(calls[2].state.content),
+          /export const next = result/,
+          key
+        )
       }
     }
   }
@@ -3606,10 +4072,14 @@ test("installed OpenCode delivers the short review reminder on the next model re
     compaction: { auto: false },
     answer(input) {
       const start = input.input.findLastIndex((item) => item.role === "user")
-      const lastResult = input.input.slice(start + 1).findLast((item) => item.type === "function_call_output")
+      const lastResult = input.input
+        .slice(start + 1)
+        .findLast((item) => item.type === "function_call_output")
       observed.push(lastResult)
       if (lastResult) return "Edited the answer."
-      const [, answer] = JSON.stringify(input.input[start]).match(/Change the answer to ([23])\./)
+      const [, answer] = JSON.stringify(input.input[start]).match(
+        /Change the answer to ([23])\./
+      )
       return {
         name: "edit",
         args: {
@@ -3626,10 +4096,15 @@ test("installed OpenCode delivers the short review reminder on the next model re
   const id = await session("Edit source")
   for (const answer of [2, 3]) {
     const before = observed.length
-    await api(`/session/${id}/prompt`, { text: `Change the answer to ${answer}.` })
+    await api(`/session/${id}/prompt`, {
+      text: `Change the answer to ${answer}.`
+    })
     await api(`/experimental/session/${id}/wait`, {})
 
-    assert.equal(fs.readFileSync(file, "utf8"), `export const answer = ${answer}\n`)
+    assert.equal(
+      fs.readFileSync(file, "utf8"),
+      `export const answer = ${answer}\n`
+    )
     assert.equal(observed.length - before, 2)
     assert.equal(observed[before], undefined)
     assert.match(JSON.stringify(observed[before + 1]), /review-pass\.md/)
@@ -3645,45 +4120,81 @@ test("experimental Explore Code Mode allows read-only MCP and rejects an unliste
     mcp: {
       tokensave: {
         type: "local",
-        command: [process.execPath, path.join(import.meta.dirname, "fixtures/fake-mcp.mjs")],
-        environment: { FAKE_MCP_STARTS: "/dev/null", FAKE_MCP_SOURCE_READS: JSON.stringify({ "1-1": source }) }
+        command: [
+          process.execPath,
+          path.join(import.meta.dirname, "fixtures/fake-mcp.mjs")
+        ],
+        environment: {
+          FAKE_MCP_STARTS: "/dev/null",
+          FAKE_MCP_SOURCE_READS: JSON.stringify({ "1-1": source })
+        }
       },
       deniedfixture: {
         type: "local",
-        command: [process.execPath, path.join(import.meta.dirname, "fixtures/fake-mcp.mjs")],
+        command: [
+          process.execPath,
+          path.join(import.meta.dirname, "fixtures/fake-mcp.mjs")
+        ],
         environment: { FAKE_MCP_STARTS: "/dev/null" }
       }
     },
     answer(input) {
-      if (input.input.some(item => item.type === "function_call_output")) return "Probe finished."
-      const user = JSON.stringify(input.input.findLast(item => item.role === "user"))
+      if (input.input.some((item) => item.type === "function_call_output"))
+        return "Probe finished."
+      const user = JSON.stringify(
+        input.input.findLast((item) => item.role === "user")
+      )
       if (user.includes("DISABLED_PROBE")) {
-        assert.ok(!input.tools.some(tool => (tool.function ?? tool).name === "execute"))
-        assert.ok(input.tools.some(tool => (tool.function ?? tool).name === "tokensave_tokensave_read"))
+        assert.ok(
+          !input.tools.some(
+            (tool) => (tool.function ?? tool).name === "execute"
+          )
+        )
+        assert.ok(
+          input.tools.some(
+            (tool) =>
+              (tool.function ?? tool).name === "tokensave_tokensave_read"
+          )
+        )
         return "Probe finished."
       }
       const code = user.includes("DENIED_PROBE")
-        ? 'return await tools.deniedfixture.read({})'
+        ? "return await tools.deniedfixture.read({})"
         : 'return await tools.tokensave.tokensave_read({file:"source.mjs",mode:"lines",lines:"1-1"})'
-      assert.ok(input.tools.some(tool => (tool.function ?? tool).name === "execute"))
+      assert.ok(
+        input.tools.some((tool) => (tool.function ?? tool).name === "execute")
+      )
       return { name: "execute", args: { code } }
     }
   })
   await wait(async () => {
     const { data } = await api("/mcp")
-    return ["tokensave", "deniedfixture"].every(name =>
-      data.some(server => server.name === name && server.status.status === "connected"))
+    return ["tokensave", "deniedfixture"].every((name) =>
+      data.some(
+        (server) => server.name === name && server.status.status === "connected"
+      )
+    )
   })
   fs.writeFileSync(path.join(directory, "source.mjs"), marker + "\n")
   const parentID = await session("Explore Code Mode parent")
-  for (const agent of ["explore", "explore-high", "explore-max", "harness-explore-high", "harness-explore-max"]) {
+  for (const agent of [
+    "explore",
+    "explore-high",
+    "explore-max",
+    "harness-explore-high",
+    "harness-explore-max"
+  ]) {
     for (const probe of ["READ_PROBE", "DENIED_PROBE"]) {
-      const id = await session(probe, researchSessionPermissions, { agent, parentID })
+      const id = await session(probe, researchSessionPermissions, {
+        agent,
+        parentID
+      })
       await api(`/session/${id}/prompt`, { text: probe })
       await api(`/experimental/session/${id}/wait`, {})
       const { data } = await api(`/session/${id}/message?order=asc&limit=100`)
-      const calls = data.flatMap(message => message.content ?? [])
-        .filter(part => part.type === "tool" && part.name === "execute")
+      const calls = data
+        .flatMap((message) => message.content ?? [])
+        .filter((part) => part.type === "tool" && part.name === "execute")
       assert.equal(calls.length, 1, agent + ":" + probe)
       const output = JSON.stringify(calls[0].state.content)
       if (probe === "READ_PROBE") {
@@ -3693,55 +4204,79 @@ test("experimental Explore Code Mode allows read-only MCP and rejects an unliste
         assert.match(output, /Unknown tool|denied|not allowed|not a function/i)
       }
     }
-    const blocked = await session("Explicit Execute denial", [
-      ...researchSessionPermissions,
-      { action: "execute", resource: "*", effect: "deny" }
-    ], { agent, parentID })
+    const blocked = await session(
+      "Explicit Execute denial",
+      [
+        ...researchSessionPermissions,
+        { action: "execute", resource: "*", effect: "deny" }
+      ],
+      { agent, parentID }
+    )
     await api(`/session/${blocked}/prompt`, { text: "DISABLED_PROBE" })
     await api(`/experimental/session/${blocked}/wait`, {})
-    const { data } = await api(`/session/${blocked}/message?order=asc&limit=100`)
+    const { data } = await api(
+      `/session/${blocked}/message?order=asc&limit=100`
+    )
     assert.ok(JSON.stringify(data).includes("Probe finished."), agent)
   }
 })
 
 test("installed OpenCode resolves a TokenSave read missing its Code Mode namespace", async (t) => {
-  const source = "file: source.mjs\nmode: lines\n\n     1\texport const answer = 42\n"
+  const source =
+    "file: source.mjs\nmode: lines\n\n     1\texport const answer = 42\n"
   const { api, session, wait } = await installedOpenCodeFixture(t, {
     compaction: { auto: false },
     mcp: {
       tokensave: {
         type: "local",
-        command: [process.execPath, path.join(import.meta.dirname, "fixtures/fake-mcp.mjs")],
-        environment: { FAKE_MCP_STARTS: "/dev/null", FAKE_MCP_SOURCE_READS: JSON.stringify({ "1-1": source }) }
+        command: [
+          process.execPath,
+          path.join(import.meta.dirname, "fixtures/fake-mcp.mjs")
+        ],
+        environment: {
+          FAKE_MCP_STARTS: "/dev/null",
+          FAKE_MCP_SOURCE_READS: JSON.stringify({ "1-1": source })
+        }
       }
     },
     answer(input) {
-      if (input.input.some((item) => item.type === "function_call_output")) return "Source inspection complete."
+      if (input.input.some((item) => item.type === "function_call_output"))
+        return "Source inspection complete."
       return {
         name: "execute",
-        args: { code: 'return await tools.tokensave_read({file:"source.mjs",mode:"lines",lines:"1-1"});\n' }
+        args: {
+          code: 'return await tools.tokensave_read({file:"source.mjs",mode:"lines",lines:"1-1"});\n'
+        }
       }
     }
   })
 
   await wait(async () => {
     const { data } = await api("/mcp")
-    return data.some(({ name, status }) => name === "tokensave" && status.status === "connected")
+    return data.some(
+      ({ name, status }) =>
+        name === "tokensave" && status.status === "connected"
+    )
   })
 
   const readSource = async (permissions) => {
     const id = await session("Read indexed source", permissions)
-    await api(`/session/${id}/prompt`, { text: "Read the first line of source.mjs." })
+    await api(`/session/${id}/prompt`, {
+      text: "Read the first line of source.mjs."
+    })
     await api(`/experimental/session/${id}/wait`, {})
     const { data } = await api(`/session/${id}/message?order=asc&limit=100`)
-    const calls = data.flatMap((message) => message.content ?? [])
+    const calls = data
+      .flatMap((message) => message.content ?? [])
       .filter((part) => part.type === "tool" && part.name === "execute")
     assert.equal(calls.length, 1)
     return JSON.stringify(calls[0].state.content)
   }
 
   assert.match(await readSource(), /export const answer = 42/)
-  const denied = await readSource([{ action: "tokensave_tokensave_read", resource: "*", effect: "deny" }])
+  const denied = await readSource([
+    { action: "tokensave_tokensave_read", resource: "*", effect: "deny" }
+  ])
   assert.match(denied, /Unknown tool 'tokensave\.tokensave_read'|denied/i)
   assert.doesNotMatch(denied, /export const answer = 42/)
 })
@@ -3751,7 +4286,9 @@ test("installed OpenCode progress evidence invalidates only proven changed input
   const original = `ORIGINAL_KEY ${"x".repeat(600)}\n`
   const corrected = `CORRECTED_KEY ${"x".repeat(600)}\n`
   const hasMarker = (input, marker) =>
-    input.input.some((item) => item.role === "user" && JSON.stringify(item).includes(marker))
+    input.input.some(
+      (item) => item.role === "user" && JSON.stringify(item).includes(marker)
+    )
   const pluginSource = `
 import fs from "node:fs/promises"
 import path from "node:path"
@@ -3768,48 +4305,72 @@ export default { id: "harness", setup: async context => {
   return teardown
 } }`
   let steeringRequest
-  const { directory, api, session, requests } = await installedOpenCodeFixture(t, {
-    pluginSource,
-    compaction: { auto: false },
-    answer(input) {
-      if (hasMarker(input, "INSPECT_CORRECTED_KEY")) {
-        steeringRequest ??= input.input
-        return "The corrected key stays in scope."
+  const { directory, api, session, requests } = await installedOpenCodeFixture(
+    t,
+    {
+      pluginSource,
+      compaction: { auto: false },
+      answer(input) {
+        if (hasMarker(input, "INSPECT_CORRECTED_KEY")) {
+          steeringRequest ??= input.input
+          return "The corrected key stays in scope."
+        }
+        if (!hasMarker(input, "INSPECT_ORIGINAL_KEY")) return
+        const step = input.input.filter(
+          (item) => item.type === "function_call_output"
+        ).length
+        if (step < 7)
+          return {
+            name: "read",
+            args: { path: path.join(directory, "notes.txt") }
+          }
+        if (step === 7)
+          return { name: "read", args: { path: path.join(directory, file) } }
+        const current = input.input.some(
+          (item) =>
+            item.role === "developer" &&
+            item.content.includes("read the changed source again")
+        )
+        if (step === 8 && current)
+          return { name: "read", args: { path: path.join(directory, file) } }
+        if (step === 9)
+          return {
+            name: "read",
+            args: { path: path.join(directory, file), offset: 1, limit: 1 }
+          }
+        return "Source inspection finished."
       }
-      if (!hasMarker(input, "INSPECT_ORIGINAL_KEY")) return
-      const step = input.input.filter((item) => item.type === "function_call_output").length
-      if (step < 7)
-        return { name: "read", args: { path: path.join(directory, "notes.txt") } }
-      if (step === 7)
-        return { name: "read", args: { path: path.join(directory, file) } }
-      const current = input.input.some((item) =>
-        item.role === "developer" && item.content.includes("read the changed source again")
-      )
-      if (step === 8 && current)
-        return { name: "read", args: { path: path.join(directory, file) } }
-      if (step === 9)
-        return { name: "read", args: { path: path.join(directory, file), offset: 1, limit: 1 } }
-      return "Source inspection finished."
     }
-  })
-  fs.writeFileSync(path.join(directory, "notes.txt"), `UNCHANGED_NOTE ${"n".repeat(600)}\n`)
+  )
+  fs.writeFileSync(
+    path.join(directory, "notes.txt"),
+    `UNCHANGED_NOTE ${"n".repeat(600)}\n`
+  )
   fs.writeFileSync(path.join(directory, file), original.repeat(20))
 
   const id = await session("Changed source", undefined, { agent: "ask" })
   await api(`/session/${id}/prompt`, { text: "INSPECT_ORIGINAL_KEY" })
   await api(`/experimental/session/${id}/wait`, {})
-  const projection = requests.filter((request) => request.primary)[8].input.input
-  const results = projection.filter((item) => item.type === "function_call_output")
+  const projection = requests.filter((request) => request.primary)[8].input
+    .input
+  const results = projection.filter(
+    (item) => item.type === "function_call_output"
+  )
   assert.match(JSON.stringify(results[0]), /UNCHANGED_NOTE/)
   assert.match(JSON.stringify(results[1]), /identical read result retained/)
   assert.match(JSON.stringify(results.at(-1)), /ORIGINAL_KEY/)
-  const guidance = projection.find((item) =>
-    item.role === "developer" && item.content.includes("Harness research:")
+  const guidance = projection.find(
+    (item) =>
+      item.role === "developer" && item.content.includes("Harness research:")
   )?.content
-  assert.ok(guidance?.includes("read the changed source again"), guidance?.split("\n").at(-1))
+  assert.ok(
+    guidance?.includes("read the changed source again"),
+    guidance?.split("\n").at(-1)
+  )
   assert.doesNotMatch(guidance, /continue at line/)
   const { data } = await api(`/session/${id}/message?order=asc&limit=100`)
-  const reads = data.flatMap((message) => message.content ?? [])
+  const reads = data
+    .flatMap((message) => message.content ?? [])
     .filter((part) => part.type === "tool" && part.name === "read")
   assert.equal(reads.length, 10)
   assert.deepEqual(reads[8].state.input, reads[7].state.input)
@@ -3821,9 +4382,12 @@ export default { id: "harness", setup: async context => {
   await api(`/session/${id}/prompt`, { text: "INSPECT_CORRECTED_KEY" })
   await api(`/experimental/session/${id}/wait`, {})
   assert.ok(steeringRequest)
-  assert.ok(!steeringRequest.some((item) =>
-    item.role === "developer" && item.content.includes("Harness research:")
-  ))
+  assert.ok(
+    !steeringRequest.some(
+      (item) =>
+        item.role === "developer" && item.content.includes("Harness research:")
+    )
+  )
 })
 
 test("installed OpenCode shared progress survives repeated native compaction", async (t) => {
@@ -3831,71 +4395,115 @@ test("installed OpenCode shared progress survives repeated native compaction", a
   const fact = "CONFIRMED_KEY: the label is absent from the shared key."
   const open = "OPEN_CHECK: does the fallback use the same key?"
   const next = "NEXT_ACTION: inspect fallback.txt."
-  const { directory, api, session, wait, requests } = await installedOpenCodeFixture(t, {
-    compaction: { auto: false },
-    answer(input) {
-      const request = input.input.findLast((item) => item.role === "user")
-      if (!JSON.stringify(request)?.includes("INSPECT_SHARED_KEY")) return
-      if (!input.input.some((item) => item.type === "function_call_output"))
-        return { name: "read", args: { path: path.join(directory, file) } }
-      return "Initial inspection complete."
-    },
-    summarize(input) {
-      const projection = JSON.stringify(input.input)
-      const retained = [fact, open, next].filter((text) => projection.includes(text))
-      return `## Objective\n${retained.map((text) => `- ${text}`).join("\n") || "- No retained findings."}`
-    }
-  })
+  const { directory, api, session, wait, requests } =
+    await installedOpenCodeFixture(t, {
+      compaction: { auto: false },
+      answer(input) {
+        const request = input.input.findLast((item) => item.role === "user")
+        if (!JSON.stringify(request)?.includes("INSPECT_SHARED_KEY")) return
+        if (!input.input.some((item) => item.type === "function_call_output"))
+          return { name: "read", args: { path: path.join(directory, file) } }
+        return "Initial inspection complete."
+      },
+      summarize(input) {
+        const projection = JSON.stringify(input.input)
+        const retained = [fact, open, next].filter((text) =>
+          projection.includes(text)
+        )
+        return `## Objective\n${retained.map((text) => `- ${text}`).join("\n") || "- No retained findings."}`
+      }
+    })
   fs.writeFileSync(path.join(directory, file), `${fact}\n`)
   const parentID = await session("Research orchestration")
   const cases = [
     ["build", await session("Build research")],
     ["ask", await session("Ask research", undefined, { agent: "ask" })],
     ["orchestrator", parentID],
-    ["explore", await session("Child research", researchSessionPermissions, { agent: "explore", parentID })]
+    [
+      "explore",
+      await session("Child research", researchSessionPermissions, {
+        agent: "explore",
+        parentID
+      })
+    ]
   ]
   for (const [role, id] of cases) {
     const start = requests.length
-    await api(`/session/${id}/prompt`, { text: `INSPECT_SHARED_KEY\n${open}\n${next}` })
+    await api(`/session/${id}/prompt`, {
+      text: `INSPECT_SHARED_KEY\n${open}\n${next}`
+    })
     await api(`/experimental/session/${id}/wait`, {})
     assert.equal(requests.length - start, 2, role)
     const { data } = await api(`/session/${id}/message?order=asc&limit=100`)
-    const toolStep = data.find((message) => message.content?.some((part) =>
-      part.type === "tool" && part.name === "read" && JSON.stringify(part.state.content).includes(fact)
-    ))
-    assert.ok(toolStep, role)
-    assert.equal(toolStep.content.some((part) => part.type === "text"), false, role)
-
-    await api(
-      `/session/${id}/prompt`,
-      { text: "Checkpoint the inspection." }
+    const toolStep = data.find((message) =>
+      message.content?.some(
+        (part) =>
+          part.type === "tool" &&
+          part.name === "read" &&
+          JSON.stringify(part.state.content).includes(fact)
+      )
     )
+    assert.ok(toolStep, role)
+    assert.equal(
+      toolStep.content.some((part) => part.type === "text"),
+      false,
+      role
+    )
+
+    await api(`/session/${id}/prompt`, { text: "Checkpoint the inspection." })
     await api(`/experimental/session/${id}/wait`, {})
     for (let count = 1; count <= 2; count++) {
       const before = requests.length
       await api(`/session/${id}/compact`, {})
-      const compacted = async () => (await api(`/session/${id}/message`)).data
-        .filter((message) => message.type === "compaction")
+      const compacted = async () =>
+        (await api(`/session/${id}/message`)).data.filter(
+          (message) => message.type === "compaction"
+        )
       await wait(async () => (await compacted()).length === count)
       await api(`/experimental/session/${id}/wait`, {})
       const compactions = await compacted()
       assert.equal(compactions.length, count, role)
-      assert.ok(compactions.every((message) => message.status === "completed"), JSON.stringify(compactions))
+      assert.ok(
+        compactions.every((message) => message.status === "completed"),
+        JSON.stringify(compactions)
+      )
       const request = requests.slice(before).find((value) => value.handoff)
       const projection = JSON.stringify(request?.input)
-      assert.match(projection ?? "", /Cached ranges: findings\.txt:1-1/, `${role}, compaction ${count}`)
-      assert.equal((projection.match(/Cached context:/g) ?? []).length, 1, `${role}, compaction ${count}`)
+      assert.match(
+        projection ?? "",
+        /Cached ranges: findings\.txt:1-1/,
+        `${role}, compaction ${count}`
+      )
+      assert.equal(
+        (projection.match(/Cached context:/g) ?? []).length,
+        1,
+        `${role}, compaction ${count}`
+      )
       const summaries = compactions.map((value) => value.summary)
-      assert.ok(summaries.every((summary) => [fact, open, next].every((text) => summary.includes(text))), role)
+      assert.ok(
+        summaries.every((summary) =>
+          [fact, open, next].every((text) => summary.includes(text))
+        ),
+        role
+      )
 
       const resume = requests.length
-      await api(`/session/${id}/prompt`, { text: `Proceed from checkpoint ${count}.` })
+      await api(`/session/${id}/prompt`, {
+        text: `Proceed from checkpoint ${count}.`
+      })
       await api(`/experimental/session/${id}/wait`, {})
       assert.equal(requests.length - resume, 1, `${role}, resumed ${count}`)
       const resumed = JSON.stringify(requests[resume].input.input)
-      assert.equal((resumed.match(/Harness resume after compaction:/g) ?? []).length, 1, `${role}, resumed ${count}`)
+      assert.equal(
+        (resumed.match(/Harness resume after compaction:/g) ?? []).length,
+        1,
+        `${role}, resumed ${count}`
+      )
       for (const retained of [fact, open, next]) {
-        assert.ok(resumed.includes(retained), `${role}, resumed ${count}: missing ${retained}`)
+        assert.ok(
+          resumed.includes(retained),
+          `${role}, resumed ${count}: missing ${retained}`
+        )
       }
     }
   }
@@ -3921,17 +4529,23 @@ export default { id: "harness", setup: async context => {
   return teardown
 } }`
   const file = "checkpoint-source.txt"
-  const { directory, api, session, wait, requests } = await installedOpenCodeFixture(t, {
-    pluginSource,
-    compaction: { auto: false },
-    answer(input) {
-      const last = input.input.findLast(item => item.role === "user")
-      if (JSON.stringify(last)?.includes("NATIVE_STEERING") &&
-          !input.input.some(item => item.type === "function_call_output"))
-        return { name: "read", args: { path: path.join(directory, file) } }
-    }
-  })
-  fs.writeFileSync(path.join(directory, file), "Verified checkpoint evidence.\n")
+  const { directory, api, session, wait, requests } =
+    await installedOpenCodeFixture(t, {
+      pluginSource,
+      compaction: { auto: false },
+      answer(input) {
+        const last = input.input.findLast((item) => item.role === "user")
+        if (
+          JSON.stringify(last)?.includes("NATIVE_STEERING") &&
+          !input.input.some((item) => item.type === "function_call_output")
+        )
+          return { name: "read", args: { path: path.join(directory, file) } }
+      }
+    })
+  fs.writeFileSync(
+    path.join(directory, file),
+    "Verified checkpoint evidence.\n"
+  )
   const untilIdle = (id) => api(`/experimental/session/${id}/wait`, {})
   const prompt = async (id, text) => {
     await api(`/session/${id}/prompt`, { text })
@@ -3960,8 +4574,12 @@ export default { id: "harness", setup: async context => {
   assert.match(nativeSummary, /Cached context:/)
   const nativeResume = requests.length
   await prompt(native, "Resume from the checkpoint.")
-  const resumedInput = requests.slice(nativeResume).find(request => request.primary)?.input
-  const projection = JSON.stringify(resumedInput.input.filter(item => item.role === "user"))
+  const resumedInput = requests
+    .slice(nativeResume)
+    .find((request) => request.primary)?.input
+  const projection = JSON.stringify(
+    resumedInput.input.filter((item) => item.role === "user")
+  )
   assert.match(projection, /Cached ranges: checkpoint-source\.txt:1-1/)
   assert.equal((projection.match(/Task plan:/g) ?? []).length, 1)
   assert.equal((projection.match(/Cached context:/g) ?? []).length, 1)
@@ -3970,20 +4588,33 @@ export default { id: "harness", setup: async context => {
   const manual = await prepare("Manual steering", manualInstruction)
   const manualStart = requests.length
   await api(`/session/${manual}/command`, { name: "handoff", text: "" })
-  const resumed = () => requests.slice(manualStart).find(request => request.primary)
+  const resumed = () =>
+    requests.slice(manualStart).find((request) => request.primary)
   await wait(() => Boolean(resumed()))
-  assert.doesNotMatch(await summary(manual), /MANUAL_STEERING/)
-  const { data: [continuation] } = await api(`/session/${manual}/message?type=user&limit=1&order=desc`)
-  assert.match(continuation.text, /^Task plan: \.opencode\/plans\//)
+  const manualSummary = await summary(manual)
+  assert.doesNotMatch(manualSummary, /MANUAL_STEERING/)
+  assert.match(manualSummary, /^Task plan: \.opencode\/plans\/.+\.md$/m)
+  const {
+    data: [continuation]
+  } = await api(`/session/${manual}/message?type=user&limit=1&order=desc`)
+  assert.match(
+    continuation.text,
+    /^Harness continuation: continue the active task plan\./
+  )
   assert.doesNotMatch(continuation.text, /MANUAL_STEERING/)
+  const manualProjection = JSON.stringify(
+    resumed().input.input.filter((item) => item.role === "user")
+  )
+  assert.equal((manualProjection.match(/Task plan:/g) ?? []).length, 1)
 })
 
 test("A16 A17 installed OpenCode retains usage metadata and resumes planless work on the next prompt", async (t) => {
   const { directory, api, session, wait, requests } =
     await installedOpenCodeFixture(t, {
-      summarize: (input) => JSON.stringify(input).includes("A16_MANUAL")
-        ? "## Objective\n- A16_MANUAL_OPEN_CHECK remains open."
-        : "## Objective\n- A16_SUMMARY: finish A16_AUTO_OPEN_CHECK."
+      summarize: (input) =>
+        JSON.stringify(input).includes("A16_MANUAL")
+          ? "## Objective\n- A16_MANUAL_OPEN_CHECK remains open."
+          : "## Objective\n- A16_SUMMARY: finish A16_AUTO_OPEN_CHECK."
     })
   const resumedAfter = (start) => {
     const slice = requests.slice(start)
@@ -4044,7 +4675,9 @@ test("A16 A17 installed OpenCode retains usage metadata and resumes planless wor
   assert.equal(resumedAfter(manualStart), null)
   assert.equal(fs.existsSync(path.join(directory, ".opencode/plans")), false)
 
-  await api(`/session/${manualSession}/prompt`, { text: "Continue the remaining manual check." })
+  await api(`/session/${manualSession}/prompt`, {
+    text: "Continue the remaining manual check."
+  })
   await wait(() => Boolean(resumedAfter(manualStart)))
   const manualResume = resumedAfter(manualStart)
   assert.doesNotMatch(
@@ -4309,23 +4942,67 @@ test("keeps delegated Ask work read only", () => {
   }
 })
 
-
 test("completed task cleanup requires a receipt and observed context growth", () => {
   const model = { providerID: "fixture", id: "model" }
-  const assistant = (id, created, input) => ({ type: "assistant", id, agent: "build", model, time: { created }, finish: "stop", tokens: { input, cache: { read: 100 } }, content: [{ type: "text", text: "answer" }] })
+  const assistant = (id, created, input) => ({
+    type: "assistant",
+    id,
+    agent: "build",
+    model,
+    time: { created },
+    finish: "stop",
+    tokens: { input, cache: { read: 100 } },
+    content: [{ type: "text", text: "answer" }]
+  })
   const plan = { id: "task-1", completedAt: 4 }
-  const receipt = { type: "assistant", time: { created: 3 }, content: [{ type: "tool", name: "context_cache", state: { status: "completed", input: { action: "complete" }, content: "Context cache cleared. Plan marked complete: task-1. Other tasks and plan files were preserved." } }] }
-  const history = [assistant("baseline", 1, 20000), { type: "user", time: { created: 2 } }, receipt, assistant("final", 5, 31000), { type: "idle", outcome: "succeeded" }]
+  const receipt = {
+    type: "assistant",
+    time: { created: 3 },
+    content: [
+      {
+        type: "tool",
+        name: "context_cache",
+        state: {
+          status: "completed",
+          input: { action: "complete" },
+          content:
+            "Context cache cleared. Plan marked complete: task-1. Other tasks and plan files were preserved."
+        }
+      }
+    ]
+  }
+  const history = [
+    assistant("baseline", 1, 20000),
+    { type: "user", time: { created: 2 } },
+    receipt,
+    assistant("final", 5, 31000),
+    { type: "idle", outcome: "succeeded" }
+  ]
   assert.equal(completedTaskBoundary(plan, history, 10000), "final")
   assert.equal(completedTaskBoundary(plan, history, 12000), null)
-  assert.equal(completedTaskBoundary({ ...plan, cancelledAt: 4 }, history, 10000), null)
-  assert.equal(completedTaskBoundary(plan, history.filter(message => message !== receipt), 10000), null)
-  assert.equal(completedTaskBoundary(plan, [...history, { type: "user" }], 10000), null)
+  assert.equal(
+    completedTaskBoundary({ ...plan, cancelledAt: 4 }, history, 10000),
+    null
+  )
+  assert.equal(
+    completedTaskBoundary(
+      plan,
+      history.filter((message) => message !== receipt),
+      10000
+    ),
+    null
+  )
+  assert.equal(
+    completedTaskBoundary(plan, [...history, { type: "user" }], 10000),
+    null
+  )
   assert.equal(completedTaskBoundary(plan, history.slice(1), 10000), null)
 })
 
-test("installed Explore profiles read pinned files in system temp outside the project", async t => {
-  const snapshot = fs.mkdtempSync(path.join(os.tmpdir(), "harness-review-snapshot-"))
+test("installed Explore profiles read pinned files in system temp outside the project", async (t) => {
+  const snapshot = fs.mkdtempSync(
+    path.join(os.tmpdir(), "harness-review-snapshot-")
+  )
   t.after(() => fs.rmSync(snapshot, { recursive: true, force: true }))
   const file = path.join(snapshot, "pinned.diff")
   const marker = "PINNED_TEMP_DIFF_READ_PROOF"
@@ -4333,19 +5010,37 @@ test("installed Explore profiles read pinned files in system temp outside the pr
   const { directory, api, session } = await installedOpenCodeFixture(t, {
     compaction: { auto: false },
     answer(input) {
-      if (input.input.some(item => item.type === "function_call_output")) return "Read complete."
+      if (input.input.some((item) => item.type === "function_call_output"))
+        return "Read complete."
       return { name: "read", args: { path: file } }
     }
   })
   assert.ok(path.relative(directory, snapshot).startsWith(".."))
   const parentID = await session("Pinned review parent")
-  for (const agent of ["explore", "explore-high", "explore-max", "harness-explore-high", "harness-explore-max"]) {
-    const id = await session("Pinned diff", researchSessionPermissions, {agent, parentID})
-    await api(`/session/${id}/prompt`, {text: "Read the assigned pinned diff."})
+  for (const agent of [
+    "explore",
+    "explore-high",
+    "explore-max",
+    "harness-explore-high",
+    "harness-explore-max"
+  ]) {
+    const id = await session("Pinned diff", researchSessionPermissions, {
+      agent,
+      parentID
+    })
+    await api(`/session/${id}/prompt`, {
+      text: "Read the assigned pinned diff."
+    })
     await api(`/experimental/session/${id}/wait`, {})
     const { data } = await api(`/session/${id}/message?order=asc&limit=100`)
-    const read = data.flatMap(message => message.content ?? []).find(part => part.type === "tool" && part.name === "read")
+    const read = data
+      .flatMap((message) => message.content ?? [])
+      .find((part) => part.type === "tool" && part.name === "read")
     assert.equal(read?.state.status, "completed", agent)
-    assert.match(JSON.stringify(read.state.content), /PINNED_TEMP_DIFF_READ_PROOF/, agent)
+    assert.match(
+      JSON.stringify(read.state.content),
+      /PINNED_TEMP_DIFF_READ_PROOF/,
+      agent
+    )
   }
 })

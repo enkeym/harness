@@ -36,12 +36,13 @@ Use fresh read-only research subagents; choose effort by task and risk per
 ### Brief
 
 Give the original request, pinned scope, assigned hunks/contracts, domain,
-applicable rules and observed checks. Provide a pinned readable source or exact patch once, including untracked
-source. Use native read for temporary diffs/snapshots; only a verified index
-of the pinned revision supports MCP lookup. If a reader lacks access, the
-coordinator supplies the missing bounded evidence. Do not copy
-all source into every brief. Split oversized packets by contract or hunk;
-recover capped results from artifacts. Do not mix revisions.
+applicable rules and observed checks. Provide the exact patch once, including
+untracked source when in scope. For a pinned Git review without a verified
+index of that revision, prepare a readable temporary snapshot outside the
+worktree before dispatch; tell the reviewer to search and read only within
+that snapshot. Supply missing consumer ranges from the same revision on
+request. Do not copy all source into every brief. Split oversized packets by
+contract or hunk; recover capped results from artifacts. Do not mix revisions.
 
 Each reviewer starts with the most damaging reachable failure, using
 [Standards Impact and counterexamples](../../review-standards/SKILL.md)
