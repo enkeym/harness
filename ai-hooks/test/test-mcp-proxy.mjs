@@ -22,7 +22,7 @@ function client(t, { lazy = false, playwright = false, restartOnLegacyFallback =
   const policyFile = path.join(dir, 'policy.json');
   fs.writeFileSync(policyFile, JSON.stringify(policy));
   const tools = playwright
-    ? JSON.parse(fs.readFileSync(path.resolve(here, '../../mcp/playwright-tools.json'), 'utf8')).tools.filter(tool => ['browser_tabs', 'browser_click', 'browser_take_screenshot', 'browser_evaluate'].includes(tool.name))
+    ? JSON.parse(fs.readFileSync(path.resolve(here, '../../mcp/playwright-tools.json'), 'utf8')).tools.filter(tool => ['browser_navigate', 'browser_tabs', 'browser_click', 'browser_take_screenshot', 'browser_evaluate'].includes(tool.name))
     : [{ name: 'read', description: 'Cached description', inputSchema: { type: 'object' } }];
   const backendArgs = extension ? [backend, '--extension'] : [backend];
   fs.writeFileSync(catalog, JSON.stringify({ command: process.execPath, args: backendArgs, initialize, tools }));
@@ -235,6 +235,209 @@ test('Playwright starts on the first browser call, reuses attached tabs and acce
   assert.equal(fs.readFileSync(c.starts, 'utf8'), 'start\n');
 });
 
+test('first Playwright navigation reuses the extension bootstrap tab', async t => {
+  const c = client(t, { lazy: true, playwright: true, extension: true, recordCalls: true });
+  await c.rpc('initialize', initialize);
+
+  const navigated = await c.rpc('tools/call', { name: 'browser_navigate', arguments: { url: 'http://127.0.0.1:5173/start' } });
+  assert.equal(navigated.error, undefined);
+  assert.deepEqual(navigated.result.structuredContent.arguments, { url: 'http://127.0.0.1:5173/start' });
+
+  const next = await c.rpc('tools/call', { name: 'browser_navigate', arguments: { url: 'http://127.0.0.1:5173/next' } });
+  assert.deepEqual(next.result.structuredContent.arguments, { url: 'http://127.0.0.1:5173/next' });
+
+  assert.deepEqual(fs.readFileSync(c.calls, 'utf8').trim().split('\n').map(line => line.split(':')[1]), [
+    'browser_navigate',
+    'browser_navigate',
+  ]);
+  assert.equal(fs.readFileSync(c.starts, 'utf8'), 'start\n');
+});
+
+test('a first new-tab navigation opens the target in the extension bootstrap tab', async t => {
+  const c = client(t, { lazy: true, playwright: true, extension: true, recordCalls: true });
+  await c.rpc('initialize', initialize);
+
+  const first = await c.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'new', url: 'http://127.0.0.1:5173/start' } });
+  assert.equal(first.error, undefined);
+  assert.deepEqual(first.result.structuredContent.arguments, { url: 'http://127.0.0.1:5173/start' });
+
+  const second = await c.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'new', url: 'http://127.0.0.1:5173/next' } });
+  assert.deepEqual(second.result.structuredContent.arguments, { action: 'new', url: 'http://127.0.0.1:5173/next' });
+
+  assert.deepEqual(fs.readFileSync(c.calls, 'utf8').trim().split('\n').map(line => line.split(':')[1]), [
+    'browser_navigate',
+    'browser_tabs',
+  ]);
+});
+
+test('a tab list does not create a content tab before the first navigation', async t => {
+  const c = client(t, { lazy: true, playwright: true, extension: true, recordCalls: true });
+  await c.rpc('initialize', initialize);
+
+  const listed = await c.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'list' } });
+  assert.deepEqual(listed.result.structuredContent.arguments, { action: 'list' });
+
+  const navigated = await c.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'new', url: 'http://127.0.0.1:5173/start' } });
+  assert.deepEqual(navigated.result.structuredContent.arguments, { url: 'http://127.0.0.1:5173/start' });
+
+  assert.deepEqual(fs.readFileSync(c.calls, 'utf8').trim().split('\n').map(line => line.split(':')[1]), [
+    'browser_tabs',
+    'browser_navigate',
+  ]);
+});
+
+test('a rejected new-tab call does not arm the tab shortcut', async t => {
+  const c = client(t, { lazy: true, playwright: true, extension: true, recordCalls: true });
+  await c.rpc('initialize', initialize);
+
+  const rejected = await c.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'new', url: '' } });
+  assert.equal(rejected.error.code, -32602);
+  assert.equal(fs.existsSync(c.starts), false);
+
+  const navigated = await c.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'new', url: 'http://127.0.0.1:5173/start' } });
+  assert.deepEqual(navigated.result.structuredContent.arguments, { url: 'http://127.0.0.1:5173/start' });
+  assert.deepEqual(fs.readFileSync(c.calls, 'utf8').trim().split('\n').map(line => line.split(':')[1]), ['browser_navigate']);
+});
+
+test('a failed first navigation does not arm the tab shortcut', async t => {
+  const c = client(t, {
+    lazy: true,
+    playwright: true,
+    extension: true,
+    recordCalls: true,
+    environment: { FAKE_MCP_JSON_ERROR: 'browser_navigate' },
+  });
+  await c.rpc('initialize', initialize);
+
+  const failed = await c.rpc('tools/call', { name: 'browser_navigate', arguments: { url: 'http://127.0.0.1:5173/broken' } });
+  assert.equal(failed.error.code, -32602);
+
+  await c.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'new', url: 'http://127.0.0.1:5173/start' } });
+
+  assert.deepEqual(fs.readFileSync(c.calls, 'utf8').trim().split('\n').map(line => line.split(':')[1]), [
+    'browser_navigate',
+    'browser_navigate',
+  ]);
+});
+
+test('a tool-level first navigation error does not arm the tab shortcut', async t => {
+  const c = client(t, {
+    lazy: true,
+    playwright: true,
+    extension: true,
+    recordCalls: true,
+    environment: { FAKE_MCP_IS_ERROR: 'browser_navigate' },
+  });
+  await c.rpc('initialize', initialize);
+
+  const failed = await c.rpc('tools/call', { name: 'browser_navigate', arguments: { url: 'http://127.0.0.1:5173/broken' } });
+  assert.equal(failed.result.isError, true);
+
+  await c.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'new', url: 'http://127.0.0.1:5173/start' } });
+
+  assert.deepEqual(fs.readFileSync(c.calls, 'utf8').trim().split('\n').map(line => line.split(':')[1]), [
+    'browser_navigate',
+    'browser_navigate',
+  ]);
+});
+
+test('Playwright keeps an explicitly created or selected tab for the next navigation', async t => {
+  const c = client(t, { lazy: true, playwright: true, extension: true, recordCalls: true });
+  await c.rpc('initialize', initialize);
+
+  await c.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'new' } });
+  const afterNew = await c.rpc('tools/call', { name: 'browser_navigate', arguments: { url: 'http://127.0.0.1:5173/start' } });
+  assert.deepEqual(afterNew.result.structuredContent.arguments, { url: 'http://127.0.0.1:5173/start' });
+
+  await c.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'select', index: 1 } });
+  const afterSelect = await c.rpc('tools/call', { name: 'browser_navigate', arguments: { url: 'http://127.0.0.1:5173/next' } });
+  assert.deepEqual(afterSelect.result.structuredContent.arguments, { url: 'http://127.0.0.1:5173/next' });
+
+  assert.deepEqual(fs.readFileSync(c.calls, 'utf8').trim().split('\n').map(line => line.split(':')[1]), [
+    'browser_tabs',
+    'browser_navigate',
+    'browser_tabs',
+    'browser_navigate',
+  ]);
+});
+
+test('Playwright forwards an unknown target navigation unchanged', async t => {
+  const c = client(t, { lazy: true, playwright: true, extension: true, recordCalls: true });
+  await c.rpc('initialize', initialize);
+
+  for (const input of [{}, { url: '' }, { url: '   ' }, { url: 'about:blank' }]) {
+    const response = await c.rpc('tools/call', { name: 'browser_navigate', arguments: input });
+    assert.equal(response.error, undefined);
+    assert.deepEqual(response.result.structuredContent.arguments, input);
+  }
+
+  assert.deepEqual(fs.readFileSync(c.calls, 'utf8').trim().split('\n').map(line => line.split(':')[1]), [
+    'browser_navigate',
+    'browser_navigate',
+    'browser_navigate',
+    'browser_navigate',
+  ]);
+});
+
+test('a successful about:blank navigation arms the tab shortcut', async t => {
+  const c = client(t, { lazy: true, playwright: true, extension: true, recordCalls: true });
+  await c.rpc('initialize', initialize);
+
+  const blank = await c.rpc('tools/call', { name: 'browser_navigate', arguments: { url: 'about:blank' } });
+  assert.equal(blank.error, undefined);
+
+  const navigated = await c.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'new', url: 'http://127.0.0.1:5173/start' } });
+  assert.deepEqual(navigated.result.structuredContent.arguments, { action: 'new', url: 'http://127.0.0.1:5173/start' });
+  assert.deepEqual(fs.readFileSync(c.calls, 'utf8').trim().split('\n').map(line => line.split(':')[1]), [
+    'browser_navigate',
+    'browser_tabs',
+  ]);
+});
+
+test('the new-tab shortcut is re-armed after a backend restart', async t => {
+  const c = client(t, {
+    lazy: true,
+    playwright: true,
+    extension: true,
+    recordCalls: true,
+    environment: { FAKE_MCP_HANG_NAMES: 'browser_evaluate' },
+    policy: { requestTimeoutMs: 200, shutdownGraceMs: 20 },
+  });
+  await c.rpc('initialize', initialize);
+
+  const armed = await c.rpc('tools/call', { name: 'browser_navigate', arguments: { url: 'http://127.0.0.1:5173/start' } });
+  assert.equal(armed.error, undefined);
+
+  const timedOut = await c.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: 'location.href' } }, 'evaluate');
+  assert.equal(timedOut.error.code, -32603);
+
+  const navigated = await c.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'new', url: 'http://127.0.0.1:5173/start' } }, 'navigate');
+  assert.equal(navigated.error, undefined);
+  assert.deepEqual(navigated.result.structuredContent.arguments, { url: 'http://127.0.0.1:5173/start' });
+
+  assert.deepEqual(fs.readFileSync(c.calls, 'utf8').trim().split('\n').map(line => line.split(':')[1]), [
+    'browser_navigate',
+    'browser_evaluate',
+    'browser_navigate',
+  ]);
+  assert.equal(fs.readFileSync(c.starts, 'utf8'), 'start\nstart\n');
+});
+
+test('parallel Playwright sessions open their own target tabs', async t => {
+  const first = client(t, { lazy: true, playwright: true, extension: true, recordCalls: true });
+  const second = client(t, { lazy: true, playwright: true, extension: true, recordCalls: true });
+  await Promise.all([first.rpc('initialize', initialize), second.rpc('initialize', initialize)]);
+
+  const [navigatedFirst, navigatedSecond] = await Promise.all([
+    first.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'new', url: 'http://127.0.0.1:5173/first' } }),
+    second.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'new', url: 'http://127.0.0.1:5173/second' } }),
+  ]);
+  assert.deepEqual(navigatedFirst.result.structuredContent.arguments, { url: 'http://127.0.0.1:5173/first' });
+  assert.deepEqual(navigatedSecond.result.structuredContent.arguments, { url: 'http://127.0.0.1:5173/second' });
+  assert.deepEqual(fs.readFileSync(first.calls, 'utf8').trim().split('\n').map(line => line.split(':')[1]), ['browser_navigate']);
+  assert.deepEqual(fs.readFileSync(second.calls, 'utf8').trim().split('\n').map(line => line.split(':')[1]), ['browser_navigate']);
+});
+
 test('browser_tabs rejects a url without action or with an incompatible explicit action', async t => {
   const c = client(t, { lazy: true, playwright: true });
   await c.rpc('initialize', initialize);
@@ -378,7 +581,8 @@ test('browser_tabs schema documents default list, new with url and the navigatio
   await c.rpc('initialize', initialize);
   const schema = (await c.rpc('tools/list')).result.tools.find(tool => tool.name === 'browser_tabs').inputSchema;
   assert.match(schema.properties.action.description, /Defaults to list/i);
-  assert.match(schema.properties.action.description, /new/);
+  assert.match(schema.properties.action.description, /browser_navigate/);
+  assert.match(schema.properties.url.description, /new with url/);
   assert.match(schema.properties.url.description, /browser_navigate/);
   assert.match(schema.properties.url.description, /snapshot/i);
   assert.equal(schema.anyOf, undefined);
