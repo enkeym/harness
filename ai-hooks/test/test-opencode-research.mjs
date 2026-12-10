@@ -8,6 +8,11 @@ import { researchSessionPermissions } from "../../opencode/subagent-routing.mjs"
 import { boundToolResult } from "../../opencode/output-bounds.mjs"
 import { installedOpenCodeFixture } from "./opencode-support.mjs"
 
+const directResearchPermissions = [
+  ...researchSessionPermissions,
+  { action: "execute", resource: "*", effect: "deny" }
+]
+
 test("installed OpenCode simple turns carry no research overhead", async (t) => {
   const { directory, api, session, requests } = await installedOpenCodeFixture(
     t,
@@ -270,7 +275,7 @@ test("installed OpenCode necessary research remains unrestricted", async (t) => 
   for (const role of roles) {
     const id =
       role === "explore"
-        ? await session("Read-only research", researchSessionPermissions, {
+        ? await session("Read-only research", directResearchPermissions, {
             agent: role,
             parentID
           })
@@ -422,7 +427,7 @@ test("reproduces stale label", () => assert.notEqual(key("a"), key("b")))
   for (const role of ["ask", "explore", "build"]) {
     const id =
       role === "explore"
-        ? await session("Read-only research", researchSessionPermissions, {
+        ? await session("Read-only research", directResearchPermissions, {
             agent: role,
             parentID
           })
@@ -696,7 +701,7 @@ test("installed OpenCode research reuses verified results without compaction thr
       const key = `${role}:${scenario}`
       const id =
         role === "explore"
-          ? await session(key, researchSessionPermissions, {
+          ? await session(key, directResearchPermissions, {
               agent: role,
               parentID
             })
@@ -800,11 +805,10 @@ test("installed OpenCode delivers the short review reminder on the next model re
   }
 })
 
-test("experimental Explore Code Mode allows read-only MCP and rejects an unlisted MCP", async (t) => {
+test("Explore Code Mode allows read-only MCP and rejects an unlisted MCP", async (t) => {
   const marker = "EXPLORE_EXECUTE_READ_PROOF"
   const source = `file: source.mjs\nmode: lines\n\n1\t${marker}\n`
   const { directory, api, session, wait } = await installedOpenCodeFixture(t, {
-    researchExecute: true,
     compaction: { auto: false },
     mcp: {
       tokensave: {
@@ -895,10 +899,7 @@ test("experimental Explore Code Mode allows read-only MCP and rejects an unliste
     }
     const blocked = await session(
       "Explicit Execute denial",
-      [
-        ...researchSessionPermissions,
-        { action: "execute", resource: "*", effect: "deny" }
-      ],
+      directResearchPermissions,
       { agent, parentID }
     )
     await api(`/session/${blocked}/prompt`, { text: "DISABLED_PROBE" })

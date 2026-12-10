@@ -9,6 +9,11 @@ import { createPlan } from "../../opencode/plan-store.mjs"
 import { researchSessionPermissions } from "../../opencode/subagent-routing.mjs"
 import { installedOpenCodeFixture } from "./opencode-support.mjs"
 
+const directResearchPermissions = [
+  ...researchSessionPermissions,
+  { action: "execute", resource: "*", effect: "deny" }
+]
+
 for (const fixedDefault of [false, true])
   test(`installed OpenCode routes subagent effort without changing the parent (default model ${fixedDefault ? "set" : "unset"})`, async (t) => {
     const fixtureModel = (id, efforts) => ({
@@ -377,7 +382,7 @@ test("installed OpenCode shared progress survives repeated native compaction", a
     ["orchestrator", parentID],
     [
       "explore",
-      await session("Child research", researchSessionPermissions, {
+      await session("Child research", directResearchPermissions, {
         agent: "explore",
         parentID
       })
@@ -711,7 +716,7 @@ test("installed Explore profiles read pinned files in system temp outside the pr
     "harness-explore-high",
     "harness-explore-max"
   ]) {
-    const id = await session("Pinned diff", researchSessionPermissions, {
+    const id = await session("Pinned diff", directResearchPermissions, {
       agent,
       parentID
     })

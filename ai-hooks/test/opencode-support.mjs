@@ -267,8 +267,7 @@ export async function installedOpenCodeFixture(
     mcp,
     agents,
     models,
-    defaultSubagentModel,
-    researchExecute = false
+    defaultSubagentModel
   } = {}
 ) {
   let child
@@ -399,8 +398,7 @@ export default { id: "harness", setup: async context => harness.setup(context) }
       ...env,
       ...(defaultSubagentModel !== undefined && {
         OPENCODE_DEFAULT_MODEL: defaultSubagentModel
-      }),
-      HARNESS_EXPLORE_EXECUTE: researchExecute ? "1" : "0"
+      })
     }
   })
   child = started.child

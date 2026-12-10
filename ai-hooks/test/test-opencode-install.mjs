@@ -778,7 +778,6 @@ test("keeps delegated Ask work read only", () => {
       "edit",
       "shell",
       "subagent",
-      "execute",
       "automation_create",
       "browser",
       "opencode_session_move",
@@ -788,6 +787,7 @@ test("keeps delegated Ask work read only", () => {
       assert.equal(permissionEffect(agent, action), "deny", `${id} ${action}`)
     assert.equal(permissionEffect(agent, "context_cache", "*"), "deny", id)
     for (const action of [
+      "execute",
       "read",
       "glob",
       "grep",
