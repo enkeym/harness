@@ -42,6 +42,7 @@ const compact = options.includes("--compact")
 const playwrightCompat = options.includes("--playwright-compat")
 let legacyFallback = !catalog && options.includes("--restart-on-legacy-fallback")
 let discoveryId
+let playwrightContentTab = false
 const backendArgs = args.slice(split + 2)
 const extensionTokenRequired =
   playwrightCompat && backendArgs.includes("--extension")
@@ -65,9 +66,9 @@ if (playwrightCompat) {
       schema.required = (schema.required || []).filter((key) => key !== "action")
       schema.properties.action.default = "list"
       schema.properties.action.description =
-        "Operation to perform. Defaults to list when omitted; use new with url when the target address is known."
+        "Operation to perform. Defaults to list when omitted; prefer browser_navigate when the target address is known."
       schema.properties.url.description =
-        "URL for a new tab. When the address is known, pass it with action new. To start from an empty tab, omit url, then call browser_navigate with the url and verify the Page URL and snapshot."
+        "URL for a new tab. Use new with url only for an additional tab. For the first HTTP(S) target, call browser_navigate so the extension bootstrap tab is reused, then verify the Page URL and snapshot."
     } else if (tool.name === "browser_click") {
       schema.properties.ref = { type: "string", description: "Alias for target" }
       schema.required = (schema.required || []).filter((key) => key !== "target")
@@ -272,6 +273,7 @@ function readKey(params, indexState) {
 function prepareCall(message) {
   if (message.method !== "tools/call") return true
   const params = message.params || {}
+  let armsContentTab = false
   if (playwrightCompat) {
     const input = params.arguments || {}
     if (
@@ -289,6 +291,18 @@ function prepareCall(message) {
         }
       })
       return false
+    }
+    if (extensionTokenRequired && !playwrightContentTab) {
+      const target =
+        typeof input.url === "string" && /^https?:\/\//i.test(input.url.trim())
+      if (params.name === "browser_tabs" && input.action === "new" && target) {
+        params.name = "browser_navigate"
+        delete input.action
+      }
+      armsContentTab =
+        params.name === "browser_navigate" ||
+        (params.name === "browser_tabs" &&
+          (input.action === "new" || input.action === "select"))
     }
     if (params.name === "browser_tabs") {
       if (input.action === undefined) input.action = "list"
@@ -459,6 +473,7 @@ function prepareCall(message) {
     autoDigest,
     generation: heldGeneration,
     retries: 0,
+    armsContentTab,
     tabsHint:
       playwrightCompat &&
       params.name === "browser_tabs" &&
@@ -641,6 +656,7 @@ function restartBackend(error) {
   const previousStarting = starting
   child = undefined
   starting = undefined
+  playwrightContentTab = false
   clearTimeout(handshakeTimer)
   for (const id of pending.keys()) {
     const call = calls.get(id)
@@ -828,6 +844,7 @@ function launch() {
         }
       } else {
         failures.delete(call.key)
+        if (call.armsContentTab) playwrightContentTab = true
         if (call.tabsHint && message.result) {
           message.result.content = [
             ...(Array.isArray(message.result.content) ? message.result.content : []),
