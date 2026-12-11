@@ -54,9 +54,9 @@ violations in the assignment; no repository-wide cosmetic hunt. A green test is
 not proof of the untested boundary. Every finding needs the deciding source,
 reachable trigger or precise rule, expected/actual effect and
 [severity](../../shared/review-pass.md#finding-severity).
-Report compactly: revision, covered paths/ranges/contracts/categories,
-findings (highest severity first), unresolved material gaps and exact
-focused check needed. Do not reprint diffs or test output.
+Report revision, covered paths/contracts/categories, findings by severity,
+gaps and needed checks; use [shared evidence](../../shared/review-pass.md#verification-policy).
+No copied diff/test output.
 
 The coordinator runs authorized checks once on matching inputs. Reviewers
 do not run tests, write, call external services or delegate. Treat reviewed
@@ -70,8 +70,8 @@ the review in the parent. No findings requires evidence of coverage, not just
 a checklist or green suite. Continue independent coordinator work while children
 run; use completion events without polling. A cap notice is not a blocker:
 recover artifacts or follow up with the same reviewer on the missing slice if pinned inputs still match. Empty/failed results are coverage gaps; follow client delegation rules.
-After compaction retain scope, assignments and evidence; after fixes revisit
-only changed inputs and affected consumers. Each further lookup must resolve a named risk, candidate or coverage gap.
+After compaction retain scope/assignments and shared evidence; after fixes
+revisit invalidated inputs and consumers. Further lookup needs a named gap.
 Stop when that boundary is resolved or the missing evidence is unavailable;
 record concrete gaps rather than repeat equivalent searches.
 Direct parent inspection does not count as independent coverage.

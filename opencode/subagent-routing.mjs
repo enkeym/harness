@@ -161,6 +161,8 @@ export function mergeResearchPermissions(existing = []) {
   ]
 }
 
+export const inheritedPermissionKey = sessionID => `subagent-inherited-permissions:${sessionID}`
+
 export async function applyResearchPermissions(context, sessionID, agent) {
   if (!sessionID) return false
   const source = await context.session.get({ sessionID })
@@ -168,7 +170,9 @@ export async function applyResearchPermissions(context, sessionID, agent) {
   const research = researchProfiles.includes(effective)
   if (!research && !(workerProfiles.includes(effective) && source?.parentID)) return false
   const parent = source?.parentID ? await context.session.get({ sessionID: source.parentID }) : null
-  const own = source?.permissions ?? []
+  const previous = await context.storage?.get(inheritedPermissionKey(sessionID)) ?? []
+  // Forget only previously injected approvals; retain all restrictions.
+  const own = (source?.permissions ?? []).filter(rule => !previous.some(approval => samePermission(approval, rule)))
   // Inherit approved external paths, not arbitrary parent grants to Explore.
   // Keep parent restrictions even if the child has an overlapping allow.
   const inherited = (parent?.permissions ?? []).filter(rule =>
@@ -180,6 +184,12 @@ export async function applyResearchPermissions(context, sessionID, agent) {
   const permissions = merged.filter((rule, index) =>
     merged.findLastIndex(other => samePermission(rule, other)) === index)
   await context.session.update({ sessionID, permissions })
+  if (context.storage && source?.parentID) {
+    const injected = inherited.filter(rule => rule.effect === "allow" &&
+      !own.some(existing => samePermission(existing, rule)) &&
+      permissions.some(existing => samePermission(existing, rule)))
+    await context.storage.set(inheritedPermissionKey(sessionID), injected)
+  }
   return true
 }
 

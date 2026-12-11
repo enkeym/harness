@@ -893,13 +893,17 @@ test("completion preserves a tracked brief until every criterion is checked", as
   const run = input => f.tools.get("context_cache").execute(input, { sessionID: "source" })
   fs.writeFileSync(path.join(f.directory, "http.mjs"), "http")
   fs.writeFileSync(path.join(f.directory, "replay.mjs"), "replay")
+  const time = { created: Date.now() + 10, completed: Date.now() + 20 }
   f.context.session.context = async () => [{ content: [
-    { type: "tool", id: "http-check", name: "shell", state: { status: "completed", input: { command: "node --test http.test.mjs" }, metadata: { exitCode: 0 } } },
-    { type: "tool", id: "replay-check", name: "shell", state: { status: "completed", input: { command: "node --test replay.test.mjs" }, metadata: { exitCode: 0 } } },
-    { type: "tool", id: "failed-check", name: "shell", state: { status: "completed", input: { command: "false" }, metadata: { exitCode: 1 } } }
+    { type: "tool", id: "http-check", name: "shell", time, state: { status: "completed", input: { command: "node --test http.test.mjs" }, metadata: { exitCode: 0 } } },
+    { type: "tool", id: "replay-check", name: "shell", time, state: { status: "completed", input: { command: "node --test replay.test.mjs" }, metadata: { exitCode: 0 } } },
+    { type: "tool", id: "failed-check", name: "shell", time, state: { status: "completed", input: { command: "false" }, metadata: { exitCode: 1 } } },
+    { type: "tool", id: "old-check", name: "shell", time: { created: 1, completed: 2 }, state: { status: "completed", input: { command: "node --test http.test.mjs" }, metadata: { exitCode: 0 } } }
   ] }]
-  const verify = (criterion, toolID, files) => run({ action: "verify", criterion, toolID, files })
-  await assert.rejects(verify("AC-01", "failed-check", ["http.mjs"]), /zero exit/)
+  const verify = (criterion, toolID, files) => run({ action: "verify", criterion, toolID, files, claim: "Observed result checks the named contract." })
+  assert.equal(JSON.parse((await verify("AC-01", "failed-check", ["http.mjs"])).content)[0].status, "FAILED")
+  await assert.rejects(complete(), /AC-01/)
+  await assert.rejects(verify("AC-01", "old-check", ["http.mjs"]), /changed after the check started/)
   await verify("ac-01", "http-check", ["http.mjs"])
   await verify("AC-02", "replay-check", ["replay.mjs"])
   f.context.session.context = async () => []
@@ -917,6 +921,67 @@ test("completion preserves a tracked brief until every criterion is checked", as
   fs.writeFileSync(path.join(f.directory, "replay.mjs"), "replay")
   await complete()
   assert.ok((await readPlan(f.context, "source")).completedAt)
+})
+
+test("unplanned work, review and children use one receipt registry across compaction", async t => {
+  const f = fixture(t)
+  const memory = await registerContextCache(f.context)
+  const file = path.join(f.directory, "contract.mjs")
+  fs.writeFileSync(file, "export const active = true\n")
+  const time = { created: Date.now() + 10, completed: Date.now() + 20 }
+  f.sessions.set("child", { parentID: "source", location: { directory: f.directory }, agent: "explore" })
+  f.sessions.set("stranger", { location: { directory: f.directory }, agent: "explore" })
+  const part = { type: "tool", id: "read-contract", name: "read", time, state: {
+    status: "completed", content: [{ type: "text", text: "Read file contract.mjs, lines 1-1\n1: export const active = true" }]
+  } }
+  f.context.session.context = async () => [{ content: [part] }]
+  const run = (input, sessionID = "source") => f.tools.get("context_cache").execute(input, { sessionID })
+  const proof = { action: "verify", criterion: "Static contract", claim: "Observed export remains true.", toolID: part.id, files: ["contract.mjs"] }
+  await assert.rejects(run({ ...proof, evidenceSession: "stranger" }), /session family/)
+  await assert.rejects(run({ ...proof, evidenceSession: "child" }, "child"), /coordinator/)
+  const verified = JSON.parse((await run({ ...proof, evidenceSession: "child" })).content)
+  assert.equal(verified[0].status, "VERIFIED")
+  assert.equal(verified[0].evidence.kind, "inspection")
+  assert.equal(await readPlan(f.context, "source"), null)
+  const child = JSON.parse((await f.tools.get("context_cache_restore").execute({ status: true }, { sessionID: "child" })).content)
+  assert.equal(child[0].id, verified[0].id)
+  assert.equal(child[0].status, "RECORDED")
+  f.context.session.context = async () => []
+  assert.match(await memory.prepare("source", []), /Verification evidence/)
+  await registerContextCache(f.context)
+  assert.equal(JSON.parse((await run({ action: "status" })).content)[0].status, "VERIFIED")
+  await run({ action: "complete" })
+  assert.equal(JSON.parse((await run({ action: "status" })).content)[0].status, "VERIFIED")
+  fs.writeFileSync(file, "export const active = false\n")
+  assert.equal(JSON.parse((await run({ action: "status" })).content)[0].status, "PENDING")
+  assert.equal(await readPlan(f.context, "source"), null)
+})
+
+test("ordinary evidence survives escalation into a managed brief without rerun", async t => {
+  const f = fixture(t)
+  await registerContextCache(f.context)
+  fs.writeFileSync(path.join(f.directory, "contract.mjs"), "export const active = true\n")
+  const time = { created: Date.now() + 10, completed: Date.now() + 20 }
+  f.context.session.context = async () => [{ content: [{
+    type: "tool", id: "contract-check", name: "shell", time,
+    state: { status: "completed", input: { command: "node --test contract.test.mjs" }, metadata: { exitCode: 0 } }
+  }] }]
+  const run = input => f.tools.get("context_cache").execute(input, { sessionID: "source" })
+  const proof = { action: "verify", criterion: "Contract remains active", claim: "Focused check establishes the contract.", toolID: "contract-check", files: ["contract.mjs"] }
+  assert.equal(JSON.parse((await run({ action: "status" })).content).length, 0)
+  assert.equal(await readPlan(f.context, "source"), null)
+  await run(proof)
+  f.context.session.context = async () => []
+  const plan = await createPlan(f.context, { sessionID: "source", directory: f.directory,
+    objective: "Expanded request", stage: "planning", trackAcceptance: true })
+  fs.appendFileSync(plan.file, "\n## Acceptance\n\n- [ ] **CONTRACT** remains active\n- [ ] Additional contract\n")
+  await updatePlan(f.context, { sessionID: "source", stage: "implementation" })
+  const statuses = JSON.parse((await run({ action: "status" })).content)
+  assert.deepEqual(statuses.map(item => item.status), ["VERIFIED", "PENDING"])
+  assert.equal(statuses[0].evidence.toolID, "contract-check")
+  await assert.rejects(run({ action: "complete" }), /AC-02/)
+  fs.writeFileSync(path.join(f.directory, "contract.mjs"), "export const active = false\n")
+  assert.deepEqual(JSON.parse((await run({ action: "status" })).content).map(item => item.status), ["PENDING", "PENDING"])
 })
 
 test("an explicitly cancelled tracked brief closes without claiming acceptance", async (t) => {

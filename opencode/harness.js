@@ -22,7 +22,7 @@ import { isFileEdit } from "./brief-edits.mjs"
 import { completedTaskBoundary, taskCheckpoint } from "./task-checkpoint.mjs"
 import { projectHarnessInstructions } from "./instructions.mjs"
 import { registerContextCache } from "./evidence-cache.mjs"
-import { planTarget, readPlan } from "./plan-store.mjs"
+import { planTarget, readPlan, verificationKey } from "./plan-store.mjs"
 import { registerLoopGuard } from "./loop-guard.mjs"
 import { registerQuestionGuard } from "./question-guard.mjs"
 import { registerEmptyResponseGuard } from "./empty-response.mjs"
@@ -45,6 +45,7 @@ import {
   applyResearchPermissions,
   canonicalProfile,
   configureSubagentAgents,
+  inheritedPermissionKey,
   researchProfiles,
   routeSubagentLaunch,
   subagentModelReference
@@ -516,6 +517,8 @@ export default {
             "Session was deleted before compaction finished"
           )
           finishCompaction(event.data.sessionID)
+          await context.storage.remove(verificationKey(event.data.sessionID)).catch(() => {})
+          await context.storage.remove(inheritedPermissionKey(event.data.sessionID)).catch(() => {})
           await contextCache.forgetEmptySelection(event.data.sessionID).catch((error) => {
             process.stderr.write(`Harness context cache cleanup failed: ${error.message}\n`)
           })

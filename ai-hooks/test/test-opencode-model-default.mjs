@@ -402,6 +402,26 @@ test("subagents inherit explicitly approved parent paths and restrictions", asyn
   }
 })
 
+test("revoked inherited approval is not retained by continued children", async () => {
+  const stored = new Map()
+  const parent = { permissions: [{ action: "external_directory", resource: "/approved/*", effect: "allow" }] }
+  const child = { parentID: "parent", agent: "explore", permissions: [
+    { action: "read", resource: "private/*", effect: "deny" }
+  ] }
+  const context = {
+    storage: { get: async key => stored.get(key), set: async (key, value) => stored.set(key, value) },
+    session: { get: async ({ sessionID }) => sessionID === "parent" ? parent : child,
+      update: async ({ permissions }) => { child.permissions = permissions } }
+  }
+  await applyResearchPermissions(context, "child")
+  assert.equal(effect(child.permissions, "external_directory", "/approved/file"), "allow")
+  parent.permissions = []
+  await applyResearchPermissions(context, "child")
+  assert.equal(effect(child.permissions, "external_directory", "/approved/file"), "ask")
+  assert.equal(effect(child.permissions, "read", "private/file"), "deny")
+  assert.equal(effect(child.permissions, "execute"), "allow")
+})
+
 test("research permissions follow an existing child session by id", async () => {
   for (const agent of ["explore-high", "harness-explore-high"]) {
     const updates = []

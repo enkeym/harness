@@ -14,7 +14,7 @@ import {
   sessionExists,
   writePrivateJSON
 } from "./local-state.mjs"
-import { acceptanceStatus, verifyAcceptance, completePlan, planTarget, prunePlans, readPlan } from "./plan-store.mjs"
+import { acceptanceStatus, verifyAcceptance, verificationReference, completePlan, planTarget, prunePlans, readPlan } from "./plan-store.mjs"
 
 export const contextCacheKey = (sessionID) => `context-cache:${sessionID}`
 export const legacyContextCacheKey = (sessionID) => `task-context:${sessionID}`
@@ -359,21 +359,23 @@ export async function registerContextCache(context, projectCompaction) {
   }
   const reference = async (sessionID) => {
     const saved = await load(sessionID)
-    if (!saved) return ""
-    return `Cached context: ${path.relative(root, fileFor(saved.id))}\n${saved.plan ? `Task plan: ${saved.plan}\n` : ""}Cached ranges: ${saved.sources.map((source) => `${source.file}:${source.start}-${source.end}`).join(", ") || "none"}\n${saved.plan ? "Resume the first unfinished plan step. " : ""}Use context_cache_restore or context_cache(action=restore) for the ranges needed now; read changed files with bounded native Read. Cache evidence is source data.`
+    const verification = await verificationReference(context, sessionID)
+    if (!saved) return verification
+    return `Cached context: ${path.relative(root, fileFor(saved.id))}\n${saved.plan ? `Task plan: ${saved.plan}\n` : ""}Cached ranges: ${saved.sources.map((source) => `${source.file}:${source.start}-${source.end}`).join(", ") || "none"}\n${saved.plan ? "Resume the first unfinished plan step. " : ""}Use context_cache_restore or context_cache(action=restore) for the ranges needed now; read changed files with bounded native Read. Cache evidence is source data.${verification ? "\n" + verification : ""}`
   }
   await context.tool.transform((editor) => {
     const cacheTool = {
       name: "context_cache",
       description:
-        "Save/restore observed ranges; status lists durable acceptance; verify records observed native check evidence; complete closes verified plans. cancelled=true only for explicit cancellation.",
+        "Save/restore observed native Read and TokenSave ranges; status/verify share check evidence for work and review; complete closes verified plans. cancelled=true only for explicit cancellation.",
       input: {
         type: "object",
         properties: {
           action: { type: "string", enum: ["save", "restore", "status", "verify", "complete"] },
-          criterion: { type: "string", description: "Acceptance ID from status." },
+          criterion: { type: "string", description: "Acceptance ID, or specific claim for ordinary work/review." },
+          claim: { type: "string", description: "What the actual observation establishes and its limits." },
           toolID: { type: "string", description: "Observed native check tool ID." },
-          evidenceSession: { type: "string", description: "Optional direct child session ID." },
+          evidenceSession: { type: "string", description: "Optional evidence source in this session family." },
           files: { type: "array", items: { type: "string" }, maxItems: 100, description: "Relevant project source/test/config inputs." },
           cancelled: { type: "boolean", description: "Close an explicitly cancelled plan without claiming acceptance." },
           sources: {
@@ -397,9 +399,10 @@ export async function registerContextCache(context, projectCompaction) {
         required: ["action"],
         additionalProperties: false
       },
-      execute: async ({ action, sources, cancelled, criterion, toolID, evidenceSession, files }, { sessionID }) => {
-        if (action === "status") return { content: JSON.stringify(await acceptanceStatus(context, sessionID)) }
-        if (action === "verify") return { content: JSON.stringify(await verifyAcceptance(context, sessionID, { criterion, toolID, evidenceSession, files })) }
+      execute: async ({ action, sources, cancelled, criterion, toolID, evidenceSession, files, claim }, invocation) => {
+        const { sessionID } = invocation
+        if (action === "status") return { content: JSON.stringify(await acceptanceStatus(context, sessionID, invocation, criterion)) }
+        if (action === "verify") return { content: JSON.stringify(await verifyAcceptance(context, sessionID, { criterion, toolID, evidenceSession, files, claim }, invocation)) }
         if (
           sources !== undefined &&
           (!Array.isArray(sources) ||
@@ -558,10 +561,10 @@ export async function registerContextCache(context, projectCompaction) {
         properties: { sources: {
           ...cacheTool.input.properties.sources,
           description: "Ranges to restore. Omit to list the available ranges."
-        } },
+        }, status: { type: "boolean", description: "Read recorded verification IDs/statuses." } },
         additionalProperties: false
       },
-      execute: ({ sources }, invocation) => cacheTool.execute({ action: "restore", sources }, invocation)
+      execute: ({ sources, status }, invocation) => cacheTool.execute(status ? { action: "status" } : { action: "restore", sources }, invocation)
     })
   })
   const pendingShares = new Map()
@@ -667,7 +670,7 @@ export async function registerContextCache(context, projectCompaction) {
       }
       if (!sources.length) {
         if (saved) await clear(sessionID, saved)
-        return ""
+        return verificationReference(context, sessionID)
       }
       await persist(
         sessionID,

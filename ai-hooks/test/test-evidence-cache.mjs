@@ -76,7 +76,7 @@ test("a research child restores its compacted evidence without reading or cleari
   const parent = f.stored.get(contextCacheKey("source"))
   const restore = f.tools.get("context_cache_restore")
   assert.ok(restore)
-  assert.deepEqual(Object.keys(restore.input.properties), ["sources"])
+  assert.deepEqual(Object.keys(restore.input.properties), ["sources", "status"])
   const ranges = { sources: [{ file: "source.mjs", lines: "1" }] }
 
   assert.match((await restore.execute(ranges, { sessionID: "child" })).content, /No saved context cache/)
