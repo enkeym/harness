@@ -15,13 +15,24 @@ export const harnessRoot = fileURLToPath(new URL("../", import.meta.url))
 export const fail = message => { throw new Error(message) }
 export function command(binary, args, options = {}) {
   const result = spawnSync(binary, args, { encoding: "utf8", timeout: 120000, maxBuffer: 16 * 1024 * 1024, ...options })
-  if (result.error || result.status !== 0) throw new Error(binary + " failed (" + (result.error?.code ?? result.status ?? result.signal) + ")")
+  if (result.error || result.status !== 0) {
+    const error = new Error(binary + " failed (" + (result.error?.code ?? result.status ?? result.signal) + ")")
+    const stderr = String(result.stderr ?? "")
+    if (binary === "git" && /authentication failed|permission denied|could not read username|host key verification failed/i.test(stderr)) {
+      error.code = "auth"
+      error.message = "Git authentication or host verification failed"
+    } else if (binary === "git" && (result.error?.code === "ETIMEDOUT" || /could not resolve|failed to connect|connection (timed out|reset|closed|refused)|network is unreachable|operation timed out|remote end hung up|early EOF|HTTP (429|5\d\d)/i.test(stderr))) {
+      error.code = "network"
+      error.message = "Git network unavailable; retry scheduled"
+    }
+    throw error
+  }
   return result.stdout.trim()
 }
 export const git = (cwd, ...args) => command("git", args, { cwd, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } })
-export function config(file) {
+export function config(file, { allowDisabled = false } = {}) {
   const raw = JSON.parse(fs.readFileSync(file, "utf8"))
-  if (raw.enabled !== true) fail("Autopilot is not explicitly enabled")
+  if (!allowDisabled && raw.enabled !== true) fail("Autopilot is not explicitly enabled")
   const { env, isolated } = profileEnvironment(raw, path.resolve(file), harnessRoot)
   const gantus = loadConfig(env)
   const remote = raw.remote
@@ -50,7 +61,7 @@ export function config(file) {
   const feedbackColumns = raw.feedbackColumnIds ?? []
   if (!Array.isArray(feedbackColumns) || feedbackColumns.some(id => typeof id !== "string")) fail("Invalid feedbackColumnIds")
   if (raw.setupScript !== undefined && (!path.isAbsolute(raw.setupScript) || !fs.statSync(raw.setupScript).isFile())) fail("setupScript must be an absolute trusted executable")
-  return { file: path.resolve(file), env, isolated, gantus, remote, host, project, base: raw.baseBranch, prefix: raw.branchPrefix,
+  return { file: path.resolve(file), enabled: raw.enabled === true, env, isolated, gantus, remote, host, project, taskKeyPrefix: env.GANTUS_TASK_KEY_PREFIX, base: raw.baseBranch, prefix: raw.branchPrefix,
     root: stateRoot, feedbackColumns, setupScript: raw.setupScript, model: raw.model,
     interval: positive(raw.pollSeconds, 600) * 1000, memory: positive(raw.memoryPerJobMiB, 2048) * 1048576,
     disk: positive(raw.diskPerJobMiB, 4096) * 1048576, timeout: positive(raw.turnTimeoutSeconds, 21600) * 1000,
@@ -88,8 +99,25 @@ export function move(c, s, card, target) {
   const after = boardSnapshot(c)
   if (exactCard(after, { id: card.id, key: card.taskKey }).columnId !== target.id) fail("Card move was not confirmed")
 }
+function gitlabRead(c, endpoint) {
+  const result = spawnSync(process.execPath, [path.join(harnessRoot, "bin/gitlab-api.mjs"), "--hostname", c.host, "--single-attempt", endpoint],
+    { env: c.env, encoding: "utf8", timeout: 100000, maxBuffer: 16 * 1024 * 1024 })
+  if (result.error || result.status !== 0) {
+    const stderr = String(result.stderr ?? "")
+    const error = new Error("GitLab GET failed; inspect credentials or API access")
+    if (/HTTP (401|403)\b|авторизация отклонена|недостаточно прав/i.test(stderr)) {
+      error.code = "auth"
+      error.message = "GitLab authorization rejected (401/403)"
+    } else if (result.error?.code === "ETIMEDOUT" || /HTTP (429|5\d\d)\b|ошибка сети|таймаут|сетевая ошибка/i.test(stderr)) {
+      error.code = "network"
+      error.message = "GitLab temporarily unavailable (GET); retry scheduled"
+    }
+    throw error
+  }
+  return JSON.parse(result.stdout)
+}
 export function gitlab(c, endpoint) {
-  return JSON.parse(command(process.execPath, [path.join(harnessRoot, "bin/gitlab-api.mjs"), "--hostname", c.host, "projects/" + encodeURIComponent(c.project) + "/" + endpoint], { env: c.env }))
+  return gitlabRead(c, "projects/" + encodeURIComponent(c.project) + "/" + endpoint)
 }
 export function pages(c, endpoint) {
   const list = [], visited = new Set()
@@ -152,7 +180,8 @@ export function collectFeedback(c, s, card, mr, gitlabUser) {
   return list
 }
 export function gitlabIdentity(c) {
-  const user = JSON.parse(command(process.execPath, [path.join(harnessRoot, "bin/gitlab-api.mjs"), "--hostname", c.host, "user"], { env: c.env }))
+  const user = gitlabRead(c, "user")
   if (!Number.isSafeInteger(user?.id)) fail("Cannot verify GitLab identity")
+  if (c.env.GITLAB_USER_ID && String(user.id) !== c.env.GITLAB_USER_ID) fail("GitLab user does not match the configured profile")
   return user.id
 }

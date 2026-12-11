@@ -179,7 +179,7 @@ export default {
           await context.agent.reload()
         }
       }
-      await registerSetupOffers(context, { envOptions, listModels })
+      if (!process.env.HARNESS_AUTOPILOT_SCOPE) await registerSetupOffers(context, { envOptions, listModels })
     }
     const refreshBudgetDay = async () => {
       if (budgetDate === null || budgetDate === localDate(Date.now())) return

@@ -3,7 +3,7 @@ import os from "node:os"
 import path from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { randomUUID } from "node:crypto"
-import { lockBusy, jobLock, executionBusy } from "./runtime.mjs"
+import { lockBusy } from "./runtime.mjs"
 
 export const hostState = () => path.join(os.homedir(), ".local", "state", "harness", "autopilot")
 export function createAdmission(root = hostState(), deps = {}) {

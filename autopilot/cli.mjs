@@ -9,7 +9,7 @@ import { profileNames, profileFile, profileRoot, assertDistinctProfiles } from "
 
 const controller = fileURLToPath(new URL("./controller.mjs", import.meta.url))
 const template = fileURLToPath(new URL("./config.example.json", import.meta.url))
-const usage = "autopilot projects | init NAME | status [NAME] [--json] | start/stop/restart NAME|--all | doctor NAME | logs NAME [TASK] | retry NAME TASK"
+const usage = "autopilot projects | init NAME | status [NAME] [--json] | start/stop/restart NAME|--all | doctor NAME | logs NAME [TASK|--follow] | retry NAME TASK"
 const unit = name => "harness-autopilot@" + name + ".service"
 function call(binary, args, capture = false) {
   const result = spawnSync(binary, args, { encoding: "utf8", stdio: capture ? ["ignore", "pipe", "pipe"] : "inherit", timeout: capture ? 30000 : 0 })
@@ -87,6 +87,7 @@ function main() {
     if (enabled) assertDistinctProfiles(enabled)
     const targets = name === "--all" ? (enabled ? enabled.map(row => row.name) : names) : [name]
     if (enabled && targets.some(target => !enabled.some(row => row.name === target))) throw new Error("Project is not enabled")
+    if (op !== "stop" && !sys(["daemon-reload"]).ok) throw new Error("Cannot reload systemd user units")
     for (const target of targets) {
       const command = op === "start" ? ["enable", "--now", unit(target)] : op === "stop" ? ["disable", "--now", unit(target)] : ["restart", unit(target)]
       if (!sys(command).ok) process.exitCode = 1
@@ -95,7 +96,9 @@ function main() {
   }
   if (!names.includes(name)) throw new Error("Unknown profile")
   if (op === "logs") {
-    if (task) {
+    if (task === "--follow") {
+      if (!call("journalctl", ["--user", "-u", unit(name), "-f"]).ok) process.exitCode = 1
+    } else if (task) {
       if (!controllerCall("logs", name, [task]).ok) process.exitCode = 1
     } else if (!call("journalctl", ["--user", "-u", unit(name), "-n", "80", "--no-pager"]).ok) process.exitCode = 1
   } else if (op === "doctor" && args.length === 1) {

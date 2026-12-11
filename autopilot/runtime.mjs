@@ -39,7 +39,8 @@ const taskFiles = (c, job) => {
   fs.mkdirSync(base, { recursive: true, mode: 0o700 })
   return { base, session: path.join(base, "session.json"), ready: path.join(base, "ready.json"), scope: path.join(base, "scope.json"), blocked: path.join(base, "blocked.json"), execution: path.join(base, "execution.lock") }
 }
-export const executionBusy = (c, job) => lockBusy(taskFiles(c, job).execution)
+export const executionLock = (c, job) => taskFiles(c, job).execution
+export const executionBusy = (c, job) => lockBusy(executionLock(c, job))
 export const clearBlock = (c, job) => { try { fs.unlinkSync(taskFiles(c, job).blocked) } catch (e) { if (e.code !== "ENOENT") throw e } }
 export function validateWorkspace(c, job) {
   const dir = checkout(c, job)
@@ -49,7 +50,17 @@ export function validateWorkspace(c, job) {
 export function prepare(c, state, job) {
   const dir = checkout(c, job)
   fs.mkdirSync(folder(c, job), { recursive: true, mode: 0o700 })
-  if (!fs.existsSync(dir)) git(folder(c, job), "clone", "--no-checkout", "--origin", "origin", "--", c.remote, dir)
+  if (!fs.existsSync(dir)) {
+    const temporary = fs.mkdtempSync(path.join(folder(c, job), "clone-"))
+    try {
+      git(folder(c, job), "clone", "--no-checkout", "--origin", "origin", "--", c.remote, temporary)
+      fs.renameSync(temporary, dir)
+    } catch (error) {
+      // Only a private clone staging directory created by this invocation.
+      fs.rmSync(temporary, { recursive: true, force: true })
+      throw error
+    }
+  }
   if (fs.realpathSync(dir) !== dir || git(dir, "remote", "get-url", "origin") !== c.remote) fail("Unrecognized checkout; preserve for inspection")
   if (!job.branch) {
     const branch = branchName(c, job)
@@ -77,7 +88,7 @@ export function prepare(c, state, job) {
   }
   validateWorkspace(c, job)
   if (!job.setupDone) {
-    if (c.setupScript) command(c.setupScript, [dir], { cwd: dir, env: c.env, timeout: 0 })
+    if (c.setupScript) command(c.setupScript, [dir], { cwd: dir, env: c.env, timeout: c.timeout })
     validateWorkspace(c, job)
     if (git(dir, "status", "--porcelain", "--untracked-files=normal") !== "") fail("Setup must not create tracked or non-ignored changes")
     job = state.save(job, { setupDone: true })
@@ -104,7 +115,7 @@ export function claim(c, state, job) {
 function scope(c, job, phase) {
   const f = taskFiles(c, job)
   const data = { version: 1, id: job.id, key: job.key, cycle: job.cycle, root: checkout(c, job), branch: job.branch,
-    remote: c.remote, base: c.base, startHead: job.startHead, allowNoChange: Boolean(job.previousPublication), phase, sessionFile: f.session, readyFile: f.ready, blockFile: f.blocked }
+    remote: c.remote, base: c.base, taskKeyPrefix: c.taskKeyPrefix, startHead: job.startHead, allowNoChange: Boolean(job.previousPublication), phase, sessionFile: f.session, readyFile: f.ready, blockFile: f.blocked }
   atomicJSON(f.scope, data)
   return f
 }
@@ -116,7 +127,9 @@ function agent(c, job, prompt, phase) {
   if (saved && (saved.cycle !== job.cycle || saved.root !== checkout(c, job) || typeof saved.sessionID !== "string")) fail("Session identity mismatch")
   if (phase === "publish" && !saved) fail("No verified implementation session")
   const args = ["run", "--standalone", "--auto", "--format", "json", ...(saved ? ["--session", saved.sessionID] : ["--agent", "build"]), ...(c.model ? ["--model", c.model] : []), prompt]
-  const log = fs.openSync(path.join(f.base, phase + ".log"), "a", 0o600)
+  const logFile = path.join(f.base, phase + ".log")
+  const log = fs.openSync(logFile, "a", 0o600)
+  const logOffset = fs.fstatSync(log).size
   const env = { ...c.env, HARNESS_AUTOPILOT_SCOPE: f.scope, GIT_TERMINAL_PROMPT: "0" }
   // Build receives task data from the controller. No GitLab token is needed until publication.
   if (phase === "build") for (const key of ["GITLAB_TOKEN", "GLAB_TOKEN", "GITLAB_ACCESS_TOKEN"]) delete env[key]
@@ -133,8 +146,35 @@ function agent(c, job, prompt, phase) {
     }, c.timeout)
     const stop = () => { clearTimeout(timer); clearTimeout(killTimer) }
     child.on("error", err => { stop(); reject(err) })
-    child.on("close", (code, signal) => { stop(); resolve({ code, signal }) })
+    child.on("close", (code, signal) => {
+      stop()
+      let failure = null
+      if (code !== 0) {
+        try {
+          const end = fs.statSync(logFile).size, start = Math.max(logOffset, end - 131072)
+          const data = Buffer.alloc(Math.max(0, end - start)), fd = fs.openSync(logFile, "r")
+          try { fs.readSync(fd, data, 0, data.length, start) } finally { fs.closeSync(fd) }
+          failure = classifyTurnFailure(data.toString("utf8"))
+        } catch { /* No reliable error observation. */ }
+      }
+      resolve({ code, signal, failure })
+    })
   })
+}
+export function classifyTurnFailure(output) {
+  // Restrict classification to explicit structured error events, not arbitrary task text.
+  for (const line of output.split("\n").reverse()) {
+    let event
+    try { event = JSON.parse(line) } catch { continue }
+    if (!["error", "session.error", "session.execution.failed"].includes(event.type)) continue
+    const detail = event.error ?? event.part?.error ?? event.data?.error ?? event.properties?.error
+    if (!detail) continue
+    const value = JSON.stringify(detail)
+    if (/PermissionDenied|permission denied|permission rejected|explicit deny/i.test(value)) return "permission"
+    if (/AuthenticationError|invalid api key|HTTP 401|HTTP 403/i.test(value)) return "auth"
+    if (/RateLimit|rate.limit|quota|insufficient.credit|Too Many Requests|HTTP 429|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|network error|HTTP 5\d\d|"status(Code)?":(429|5\d\d)/i.test(value)) return "transient"
+  }
+  return null
 }
 export function receipt(c, job) {
   const f = taskFiles(c, job), proof = readJSON(f.ready), session = readJSON(f.session)
@@ -183,8 +223,10 @@ export async function build(c, state, job) {
   const result = await agent(c, job, buildPrompt(c, job, continuing), "build")
   const blocked = readJSON(f.blocked)
   if (blocked) fail(blocked.reason)
+  if (result.failure === "permission" || result.failure === "auth") fail("OpenCode " + result.failure + " rejected; inspect the task log")
   const proof = receipt(c, job)
   if (proof && result.code === 0) return state.save(job, { phase: "ready", proof, reason: null, noProgress: 0 })
+  if (result.failure === "transient" && readJSON(f.session)) return state.save(job, { reason: "OpenCode provider temporarily unavailable; resume existing session", retryAt: Date.now() + c.interval })
   const after = progress(c, job)
   const noProgress = before === after ? (job.noProgress ?? 0) + 1 : 0
   if (noProgress >= c.attempts) fail("No verified progress; inspect session and logs")

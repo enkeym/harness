@@ -16,7 +16,7 @@ export function profileNames(root = profileRoot()) {
 
 const platformEnv = /^(PATH|HOME|USER|LOGNAME|SHELL|TERM|COLORTERM|LANG|LANGUAGE|LC_[A-Z_]+|TMPDIR|TMP|TEMP|TZ|DISPLAY|WAYLAND_DISPLAY|DBUS_SESSION_BUS_ADDRESS|XDG_RUNTIME_DIR|SYSTEMD_EXEC_PID|SSH_AUTH_SOCK|BASH_ENV|OPENCODE_DEFAULT_MODEL)$/
 const scopedEnv = /^(GANTUS_|GITLAB_|GLAB_|GIT_|SSH_|OPENCODE_CONFIG|XDG_CONFIG_HOME|XDG_DATA_HOME|XDG_STATE_HOME|XDG_CACHE_HOME|MCP_)/
-const reservedEnv = /^(HARNESS_AUTOPILOT_|GIT_TERMINAL_PROMPT$|GIT_ASKPASS$|SSH_ASKPASS$)/
+const reservedEnv = /^(HARNESS_AUTOPILOT_|HOME$|USER$|LOGNAME$|XDG_RUNTIME_DIR$|BASH_ENV$|GIT_TERMINAL_PROMPT$|GIT_ASKPASS$|SSH_ASKPASS$|GANTUS_TASK_KEY_PREFIX$)/
 function privateFile(file) {
   const stat = fs.lstatSync(file)
   if (!stat.isFile() || (stat.mode & 0o077) || (typeof process.getuid === "function" && stat.uid !== process.getuid()))
@@ -28,20 +28,24 @@ export function profileEnvironment(raw, file, harnessRoot, inherited = process.e
   const shared = raw.sharedEnv ?? []
   if (!Array.isArray(shared) || shared.some(key => typeof key !== "string" || !/^[A-Z_][A-Z0-9_]*$/.test(key) || scopedEnv.test(key) || reservedEnv.test(key)))
     throw new Error("sharedEnv accepts only explicitly selected non-company environment variable names")
+  const prefix = raw.taskKeyPrefix ?? "STR"
+  if (typeof prefix !== "string" || !/^[A-Z][A-Z0-9]{0,15}$/.test(prefix)) throw new Error("Invalid taskKeyPrefix")
   const common = loadEnv({ harnessRoot, env: inherited })
+  const runtime = { HARNESS_AUTOPILOT_ISOLATED_ENV: "1", GANTUS_TASK_KEY_PREFIX: prefix, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "/bin/false", SSH_ASKPASS: "/bin/false" }
+  const ssh = "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=2"
   if (!envFile) {
     // Compatibility for the original single-project installation.
-    return { env: { ...common, HARNESS_AUTOPILOT_ISOLATED_ENV: "1", GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "/bin/false", SSH_ASKPASS: "/bin/false" }, isolated: false }
+    return { env: { GIT_SSH_COMMAND: ssh, ...common, ...runtime }, isolated: false }
   }
   privateFile(envFile)
   const local = readEnvFile(envFile)
   if (Object.keys(local).some(key => reservedEnv.test(key))) throw new Error("Autopilot runtime flags cannot be supplied by a profile")
   const base = Object.fromEntries(Object.entries(common).filter(([key]) => platformEnv.test(key) || shared.includes(key)))
-  const env = { ...base, ...local }
+  const env = { GIT_SSH_COMMAND: ssh, ...base, ...local }
   // An exact remote is part of the controller's existing Gantus preflight contract.
   env.GANTUS_GIT_REMOTE ??= raw.remote
   if (!env.GITLAB_TOKEN && !env.GITLAB_ACCESS_TOKEN && !env.GLAB_TOKEN) throw new Error("An isolated profile requires its own GitLab token")
-  return { env: { ...env, HARNESS_AUTOPILOT_ISOLATED_ENV: "1", GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "/bin/false", SSH_ASKPASS: "/bin/false" }, isolated: true }
+  return { env: { ...env, ...runtime }, isolated: true }
 }
 export function activateEnvironment(env) {
   for (const key of Object.keys(process.env)) if (!Object.hasOwn(env, key)) delete process.env[key]
