@@ -24,7 +24,8 @@ export function dockerSettings(name, raw, root = profileRoot()) {
     throw new Error("Docker env file must be owned by the current user, chmod 600")
   const home = path.join(root, "containers", name, "home")
   fs.mkdirSync(home, { recursive: true, mode: 0o700 })
-  if (!fs.lstatSync(home).isDirectory() || (fs.statSync(home).mode & 0o077))
+  const homeStat = fs.lstatSync(home)
+  if (!homeStat.isDirectory() || (homeStat.mode & 0o077) || (process.getuid && homeStat.uid !== process.getuid()))
     throw new Error("Docker HOME must be a private directory")
   const container = dockerName(name)
   return {
