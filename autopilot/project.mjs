@@ -3,7 +3,7 @@ import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { spawnSync } from "node:child_process"
-import { loadEnv } from "../bin/env.mjs"
+import { profileEnvironment } from "./profiles.mjs"
 import { loadConfig } from "../skills/gantus/scripts/config.mjs"
 import { verifyIdentity, fetchBoard, fetchComments, assertAssignedTo, assertEditAllowed, statusColumn, resolveCard } from "../skills/gantus/scripts/api.mjs"
 import { moveCardToColumn } from "../skills/gantus/scripts/board.mjs"
@@ -22,8 +22,7 @@ export const git = (cwd, ...args) => command("git", args, { cwd, env: { ...proce
 export function config(file) {
   const raw = JSON.parse(fs.readFileSync(file, "utf8"))
   if (raw.enabled !== true) fail("Autopilot is not explicitly enabled")
-  const env = loadEnv({ harnessRoot })
-  // Optional per-project credentials, loaded with the existing parser via environment setup.
+  const { env, isolated } = profileEnvironment(raw, path.resolve(file), harnessRoot)
   const gantus = loadConfig(env)
   const remote = raw.remote
   if (typeof remote !== "string" || remote !== gantus.gitRemote) fail("remote must match GANTUS_GIT_REMOTE exactly")
@@ -51,7 +50,7 @@ export function config(file) {
   const feedbackColumns = raw.feedbackColumnIds ?? []
   if (!Array.isArray(feedbackColumns) || feedbackColumns.some(id => typeof id !== "string")) fail("Invalid feedbackColumnIds")
   if (raw.setupScript !== undefined && (!path.isAbsolute(raw.setupScript) || !fs.statSync(raw.setupScript).isFile())) fail("setupScript must be an absolute trusted executable")
-  return { file: path.resolve(file), env, gantus, remote, host, project, base: raw.baseBranch, prefix: raw.branchPrefix,
+  return { file: path.resolve(file), env, isolated, gantus, remote, host, project, base: raw.baseBranch, prefix: raw.branchPrefix,
     root: stateRoot, feedbackColumns, setupScript: raw.setupScript, model: raw.model,
     interval: positive(raw.pollSeconds, 600) * 1000, memory: positive(raw.memoryPerJobMiB, 2048) * 1048576,
     disk: positive(raw.diskPerJobMiB, 4096) * 1048576, timeout: positive(raw.turnTimeoutSeconds, 21600) * 1000,

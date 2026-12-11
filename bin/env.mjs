@@ -27,6 +27,7 @@ export function readEnvFile(file) {
 }
 
 export function loadEnv({ harnessRoot, env = process.env } = {}) {
+  if (env.HARNESS_AUTOPILOT_ISOLATED_ENV === "1") return Object.fromEntries(Object.entries(env).filter(([, value]) => typeof value === "string"));
   const merged = {};
   if (harnessRoot) Object.assign(merged, readEnvFile(path.join(harnessRoot, '.env.local')));
   Object.assign(merged, readEnvFile(harnessEnvFile()));
