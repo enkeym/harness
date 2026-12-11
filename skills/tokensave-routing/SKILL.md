@@ -5,14 +5,12 @@ description: "Indexed structural/semantic retrieval and regression impact via To
 
 # Retrieval
 
-Check index markers in the selected snapshot before MCP: read `.tokensave/` for
-graph or `.ragsave/rag.db` for semantic retrieval at the project root. Glob/grep
-can miss ignored directories; do not open the database files. Temporary diffs
-and unindexed Git snapshots use native read, not MCP path traversal or another
-revision's graph. No relevant marker → native search/read without
-discovery/status.
-Use native bounded grep/glob/read for exact text, paths, known ranges and
-current source; Git tools for historical revisions/diffs. Do not duplicate a lookup merely to use MCP.
+Check root markers by read (`.tokensave/` graph, `.ragsave/rag.db` semantic);
+glob/grep may miss ignored paths. Never open databases. No relevant marker →
+native search/read without discovery/status. Temporary diffs and unindexed
+snapshots use native read/Git, not another revision's graph. Use bounded native
+grep/glob/read for exact text, paths and current ranges; never duplicate a
+lookup just to use MCP.
 
 ## Exact callable paths
 
@@ -24,11 +22,11 @@ current source; Git tools for historical revisions/diffs. Do not duplicate a loo
 | rag_status | tools.ragsave.rag_status | ragsave_rag_status |
 | rag_search | tools.ragsave.rag_search | ragsave_rag_search |
 
-Discover actual schemas and qualified paths via the active interface
-(execute: search({ namespace }); otherwise exposed direct tools). Never
-invent aliases; server namespace comes from mcp/servers.json. tokensave_context uses task; tokensave_search uses query; path_include/path_exclude are string arrays.
-Load optional areas via tokensave_more only for a concrete missing operation,
-never all. Reuse schemas; return only needed discovery entries.
+Discover exact schemas/paths (execute: search({ namespace }); otherwise direct
+tools); no guessed aliases. Namespace: mcp/servers.json. tokensave_context uses
+task; tokensave_search uses query; path_include/path_exclude are string arrays.
+Load tokensave_more only for a named missing operation, never all; reuse schemas
+and return only needed entries.
 
 ## Index and failures
 
@@ -43,11 +41,11 @@ never all. Reuse schemas; return only needed discovery entries.
   and worktree. Refresh only through authorized existing mechanisms; read-only
   reviewers report stale index, never sync/write. No automatic init.
 - Schema error → refresh affected schema once, retry corrected payload once.
-  Denied/absent tools or paths outside the graph → change to an authorized native route or request missing evidence; never retry the same route or substitute an unrelated MCP tool. Unknown tool does not
-  prove missing index. Preserve actual error, use doctor for repeated failures
-  within permissions; resolve risk by native fallback. Missing optional tool
-  does not disable others. Report concrete limitation once; never restart the
-  plan as substitute for diagnosis.
+  Denied/absent tools or out-of-graph paths → authorized native route or
+  request missing evidence. No repeated route or unrelated MCP substitute.
+  Unknown tool does not prove missing index. Preserve error; use doctor for
+  repeated failures within permissions. Missing optional tool does not disable
+  others. Report limitation once, never restart the plan for diagnosis.
 
 ## Tool selection
 
@@ -70,31 +68,35 @@ node → native search. Verify source and follow indirect consumers until the
 invariant stops propagating; include implicit links and runtime dispatch.
 Stale/empty graph is not proof of no impact.
 
-Select an available optional tool for a named gap:
+Choose available tools for named risks (also in delegated Explore):
 
 | Risk | Tool |
 | --- | --- |
-| Multi-hop behavior | call_chain |
-| Ambiguous dispatch | ambiguous_calls |
-| Interface/inheritance | signature, type_hierarchy |
+| Multi-hop/recursive calls | call_chain, recursion |
+| Ambiguous dispatch | ambiguous_calls, callers_for |
+| API/interface changes | signature, type_hierarchy, implementations, module_api |
+| File/field changes | file_dependents, imports, field_sites |
+| Architectural boundaries | dependencies, dependency_depth, coupling, circular, dsm |
 | Test gaps | test_map, test_risk, test_coverage |
-| Duplicate implementation | similar |
-| Unsafe pattern/security | unsafe_patterns |
+| Removal/duplication | dead_code, unused_imports, similar, redundancy |
+| Complex logic | complexity, hotspots |
+| Security | unsafe_patterns |
 
-Verify hits in source/tests. Reuse unchanged graph evidence; refresh affected
-boundaries after edits, or trace them natively if refresh unavailable.
+For other risks discover matching read-only operations via tokensave_more.
+Verify hits in source/tests; reuse unchanged evidence, refresh affected
+boundaries after edits or trace natively. Never call tools just to cover the catalog.
 
 ## Bounded retrieval
 
 - Start small: 30–80 relevant lines; expand for missing context only.
-  Whole small file when its contract requires it, not serial slices of large
-  files. Prefer format: "text", small limit, exact_total: false when count
-  unnecessary; reuse seen_node_ids as exclude_node_ids.
+  Whole small file only for its contract, not serial slices of large files.
+  Prefer format: "text", small limit, exact_total: false unless count needed;
+  reuse seen_node_ids as exclude_node_ids.
 - TokenSave read: file, mode: "lines", lines: "A-B"; offset/limit do not
   bound it. Use exact project-relative paths verified in current source or
   git ls-files/tokensave_files; historical paths belong to their revision.
-  Missing canonical path → verify base/path, not read mode. Skill links
-  resolve from returned Base directory via client read.
+  Missing canonical path → verify base/path, not mode. Resolve skill links
+  from returned Base directory via client read.
 - Reuse complete unchanged ranges; if_digest only when their full content
   is retained. Recover full_result with its named reader and exact marker path; never use an artifact reader for an ordinary file or directory.
   Do not slice serialized responses or truncate evidence: narrow requests

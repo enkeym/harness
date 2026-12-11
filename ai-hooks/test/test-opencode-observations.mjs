@@ -26,6 +26,29 @@ test("observations keep unknown prices and usage differences without counting re
   assert.doesNotMatch(JSON.stringify(record), /private reasoning|secret output|private.txt/)
 })
 
+test("observations distinguish direct indexed results from unobserved execute internals", () => {
+  const cases = [
+    ["tokensave_tokensave_coupling", { status: "completed", isError: false, content: [{ type: "text", text: "private graph" }] }],
+    ["tokensave_tokensave_dead_code", { status: "completed", isError: true, content: [{ type: "text", text: "private error" }] }],
+    ["tokensave_tokensave_impact", { status: "completed", content: [{ type: "text", text: "private graph" }] }],
+    ["tokensave_tokensave_circular", { status: "error" }],
+    ["execute", { status: "completed", input: { code: "if (false) tools.tokensave.tokensave_callers({}); return 1" }, content: [{ type: "text", text: "1" }] }]
+  ]
+  const msg = message()
+  msg.content = cases.map(([name, state], index) => ({ type: "tool", id: "indexed-" + index, name, state }))
+  const record = summarizeSession({ info: info(), messages: [msg] }, "2.2.5")
+  const results = record.sequence[0].tools.map(tool => tool.retrieval)
+  assert.deepEqual(results.slice(0, 4).map(r => r.directCall.result), [
+    "returned-without-reported-error", "failed", "unverified", "failed"
+  ])
+  assert.equal(results[4].directCall, null)
+  assert.equal(results[4].nestedCalls, null)
+  assert.equal(results[4].nestedCoverage, "unobserved")
+  assert.equal(results[4].mentionsAreExecutionProof, false)
+  assert.deepEqual(results[4].mentionedTools, ["tokensave_callers"])
+  assert.doesNotMatch(JSON.stringify(record), /private graph|private error|if \(false\)/)
+})
+
 test("observations keep stop, length and missing finish distinct", () => {
   const messages = [
     { ...message("msg_length"), finish: "length" },

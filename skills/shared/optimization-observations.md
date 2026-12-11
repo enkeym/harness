@@ -33,7 +33,7 @@ For each observation retain:
 | Model | Provider, model, variant and agent for each step; model switches |
 | Usage | Input, output, reasoning, cache read/write as separate native counters; field semantics, missing values, zero/synthetic flags |
 | Money | Native reported cost separately from validated price estimate; currency, price source/date and coverage; unknown remains null |
-| Sequence | Ordered message/tool IDs and timestamps, tool and nested MCP names, status/duration, batching/overlap, retry and fallback evidence |
+| Sequence | Ordered IDs/times, direct status/result, actual nested results; execute mentions are not calls; missing nested evidence stays unknown |
 | Retrieval | Index freshness/coverage, scoped MCP calls, exact path/range fingerprints for repeated reads; possible bypasses need manual verification |
 | Output | Emitted bytes/lines separately from full-log bytes and native tokens; unavailable original output remains unknown |
 | Result | Native execution outcome separately from task acceptance, focused checks, rework and user corrections; quality unknown without evidence |
@@ -79,8 +79,8 @@ First check the installed version and each command's help; revalidate for a
 different version. These commands were observed on v2.2.5:
 
 - `opencode stats --days 7 --project . --full --json`: period/model/tool totals;
-  tool names may only show the `execute` wrapper. It cannot prove MCP routing,
-  order or absence of children in a specific session family.
+  Execute totals cannot prove nested routing, order or child coverage.
+  Verify actual nested results locally, not source mentions.
 - `opencode session list --max-count 100 --format json`: top-level sessions in
   the project; the limit and omission of children constrain coverage.
 - `opencode session export <id> --sanitize`: `{info, messages}`; assistant
