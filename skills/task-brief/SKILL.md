@@ -7,12 +7,10 @@ description: "Plan substantial analysis, architecture, complex audits, contract 
 
 ## Scope and transition
 
-Load for explicit planning/design or decisions affecting multiple contracts,
-uncertain causes or failed fixes. Skip routine work and adequate existing
-plans; ordinary review uses review unless architectural investigation is needed.
-Open a managed brief only on explicit request or authorized implementation
-with identifiable material risk (including a one-line shared contract change).
-File count or uncertainty alone is not material risk.
+Load for planning/design, interacting contracts, uncertain causes or failed fixes.
+Skip routine work and adequate plans; ordinary review uses review.
+Open a brief on request or authorized material-risk implementation, including
+one-line shared contract changes. File count or uncertainty alone is not risk.
 
 Discover `brief_transition` in the active catalog (execute in Code Mode).
 For stage=plan pass objective, authorization and constraints in handoff;
@@ -32,9 +30,8 @@ in conversation. Update the existing plan on authorized scope changes.
 - Inventory affected contracts, entry points, state and side effects before
   editing. Map each requirement to a checkable implementation step and
   acceptance check; include cross-step regression and final comparison.
-- For a managed implementation use a flat `## Acceptance` checklist (`- [ ] …`). Read it
-  before editing/reviewing/transferring; start at the first open criterion.
-  Reuse the plan as the sole state source; follow handoff for its checkpoint.
+- Use a flat `## Acceptance` checklist (`- [ ] …`); keep criteria stable,
+  results separate. Resume pending IDs; follow handoff for checkpoint.
 - For changed behavior follow [test-conventions](../test-conventions/SKILL.md);
   static work uses structural checks. Record actual test phase, command,
   scope and result when needed for continuation.
@@ -43,9 +40,10 @@ in conversation. Update the existing plan on authorized scope changes.
   with [counterexamples](../review-standards/SKILL.md#read-only-counterexample-pass)
   against original requirements. Fix confirmed defects and revisit affected
   evidence; final full-suite policy is in core.
-- Close each criterion only with observed matching evidence; record failed
-  or blocked cases and reopen invalidated criteria. Reconcile original
-  contracts at completion. Green tests alone do not prove all requirements.
+- Use context_cache(status/verify): match AC-ID to actual native check tool ID
+  (owner/direct child) and relevant source/test/config files. Reuse verified
+  evidence after compaction; recheck changed inputs only. Checkboxes/green
+  tests alone prove no contract; reconcile original requirements and gaps.
 - Ask material choices per core; silence, dismissal or generic continuation
   is not consent. Continue independent work while waiting.
 

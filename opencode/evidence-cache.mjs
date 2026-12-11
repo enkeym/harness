@@ -14,7 +14,7 @@ import {
   sessionExists,
   writePrivateJSON
 } from "./local-state.mjs"
-import { completePlan, planTarget, prunePlans, readPlan } from "./plan-store.mjs"
+import { acceptanceStatus, verifyAcceptance, completePlan, planTarget, prunePlans, readPlan } from "./plan-store.mjs"
 
 export const contextCacheKey = (sessionID) => `context-cache:${sessionID}`
 export const legacyContextCacheKey = (sessionID) => `task-context:${sessionID}`
@@ -366,11 +366,15 @@ export async function registerContextCache(context, projectCompaction) {
     const cacheTool = {
       name: "context_cache",
       description:
-        "Save and restore observed native Read and TokenSave ranges. Complete closes the task plan and clears its cache; use cancelled=true only for explicit cancellation.",
+        "Save/restore observed ranges; status lists durable acceptance; verify records observed native check evidence; complete closes verified plans. cancelled=true only for explicit cancellation.",
       input: {
         type: "object",
         properties: {
-          action: { type: "string", enum: ["save", "restore", "complete"] },
+          action: { type: "string", enum: ["save", "restore", "status", "verify", "complete"] },
+          criterion: { type: "string", description: "Acceptance ID from status." },
+          toolID: { type: "string", description: "Observed native check tool ID." },
+          evidenceSession: { type: "string", description: "Optional direct child session ID." },
+          files: { type: "array", items: { type: "string" }, maxItems: 100, description: "Relevant project source/test/config inputs." },
           cancelled: { type: "boolean", description: "Close an explicitly cancelled plan without claiming acceptance." },
           sources: {
             type: "array",
@@ -393,7 +397,9 @@ export async function registerContextCache(context, projectCompaction) {
         required: ["action"],
         additionalProperties: false
       },
-      execute: async ({ action, sources, cancelled }, { sessionID }) => {
+      execute: async ({ action, sources, cancelled, criterion, toolID, evidenceSession, files }, { sessionID }) => {
+        if (action === "status") return { content: JSON.stringify(await acceptanceStatus(context, sessionID)) }
+        if (action === "verify") return { content: JSON.stringify(await verifyAcceptance(context, sessionID, { criterion, toolID, evidenceSession, files })) }
         if (
           sources !== undefined &&
           (!Array.isArray(sources) ||

@@ -871,7 +871,7 @@ test("completion preserves a tracked brief until every criterion is checked", as
   const complete = () =>
     f.tools.get("context_cache").execute({ action: "complete" }, { sessionID: "source" })
   const initial = fs.readFileSync(plan.file, "utf8")
-  const criteria = "\n## Acceptance\n\n- [x] HTTP publishes — HTTP contract test passed.\n- [ ] Scheduled replay avoids duplicate audit entries.\n"
+  const criteria = "\n## Acceptance\n\n- [x] HTTP publishes\n- [ ] Scheduled replay avoids duplicate audit entries.\n"
   fs.appendFileSync(plan.file, criteria)
 
   await assert.rejects(complete(), /Unchecked acceptance criteria/)
@@ -881,7 +881,7 @@ test("completion preserves a tracked brief until every criterion is checked", as
 
   const checked = criteria.replace(
     "- [ ] Scheduled replay avoids duplicate audit entries.",
-    "- [x] Scheduled replay avoids duplicate audit entries — replay contract test passed."
+    "- [x] Scheduled replay avoids duplicate audit entries."
   )
   fs.writeFileSync(plan.file, initial + checked + criteria)
   await assert.rejects(complete(), /Acceptance checklist/)
@@ -889,6 +889,32 @@ test("completion preserves a tracked brief until every criterion is checked", as
   await assert.rejects(complete(), /Acceptance checklist/)
 
   fs.writeFileSync(plan.file, initial + checked)
+  await assert.rejects(complete(), /Unchecked acceptance criteria/)
+  const run = input => f.tools.get("context_cache").execute(input, { sessionID: "source" })
+  fs.writeFileSync(path.join(f.directory, "http.mjs"), "http")
+  fs.writeFileSync(path.join(f.directory, "replay.mjs"), "replay")
+  f.context.session.context = async () => [{ content: [
+    { type: "tool", id: "http-check", name: "shell", state: { status: "completed", input: { command: "node --test http.test.mjs" }, metadata: { exitCode: 0 } } },
+    { type: "tool", id: "replay-check", name: "shell", state: { status: "completed", input: { command: "node --test replay.test.mjs" }, metadata: { exitCode: 0 } } },
+    { type: "tool", id: "failed-check", name: "shell", state: { status: "completed", input: { command: "false" }, metadata: { exitCode: 1 } } }
+  ] }]
+  const verify = (criterion, toolID, files) => run({ action: "verify", criterion, toolID, files })
+  await assert.rejects(verify("AC-01", "failed-check", ["http.mjs"]), /zero exit/)
+  await verify("ac-01", "http-check", ["http.mjs"])
+  await verify("AC-02", "replay-check", ["replay.mjs"])
+  f.context.session.context = async () => []
+  fs.writeFileSync(plan.file, initial + checked.replace("HTTP publishes", "http PUBLISHES").replace("## Acceptance", "## acceptance"))
+  const statuses = async () => JSON.parse((await run({ action: "status" })).content).map(item => item.status)
+  assert.deepEqual(await statuses(), ["VERIFIED", "VERIFIED"])
+  fs.writeFileSync(path.join(f.directory, "unrelated.mjs"), "unrelated")
+  assert.deepEqual(await statuses(), ["VERIFIED", "VERIFIED"])
+  fs.writeFileSync(plan.file, initial + "\n## Acceptance\n\n- [x] HTTP publishes\n")
+  await assert.rejects(complete(), /requirements changed/)
+  fs.writeFileSync(plan.file, initial + checked)
+  fs.writeFileSync(path.join(f.directory, "replay.mjs"), "changed")
+  assert.deepEqual(await statuses(), ["VERIFIED", "PENDING"])
+  await assert.rejects(complete(), /AC-02/)
+  fs.writeFileSync(path.join(f.directory, "replay.mjs"), "replay")
   await complete()
   assert.ok((await readPlan(f.context, "source")).completedAt)
 })
