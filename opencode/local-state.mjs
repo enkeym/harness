@@ -6,6 +6,14 @@ import { cachePolicy } from "./cache-policy.mjs"
 export const legacyBriefFile = /^brief-[0-9a-f]{16}\.md$/
 export const atomicWriteSuffix = /\.(?:\d{1,10}|[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp)$/
 
+export async function serializeWrite(writes, key, write) {
+  const prior = writes.get(key) ?? Promise.resolve()
+  const pending = prior.catch(() => {}).then(write)
+  writes.set(key, pending)
+  try { return await pending }
+  finally { if (writes.get(key) === pending) writes.delete(key) }
+}
+
 export async function* scanStorage(storage, prefix) {
   let after
   do {

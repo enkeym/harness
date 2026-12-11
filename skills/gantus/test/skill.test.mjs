@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { sandbox } from '../../../ai-hooks/test/opencode-support.mjs';
+import { installLink, skillLinks } from '../../../bin/install-files.mjs';
 
 const skill = path.resolve(import.meta.dirname, '..');
 const root = path.resolve(skill, '../..');
@@ -81,28 +82,29 @@ test('configuration adds named assignments without replacing the shared env file
   assert.match(reference, /without replacing that\s+shared file/);
 });
 
-test('the CLI runs through an installed skill symlink', () => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'gantus-link-'));
-  const link = path.join(home, 'gantus');
-  fs.symlinkSync(skill, link);
-  const result = spawnSync(process.execPath, [path.join(link, 'scripts/gantus.mjs'), 'get', '--key', 'STR-1'], {
+test('the globally installed Gantus skill resolves its CLI and markdown links', (t) => {
+  const home = sandbox(t);
+  const skills = path.join(home, '.config/opencode/skills');
+  const targets = new Set(['gantus', 'shared'].map(name => path.join(skills, name)));
+  for (const [target, relative] of skillLinks(root, skills, { shared: true })) {
+    if (targets.has(target)) assert.equal(installLink(target, path.join(root, relative), false), 0);
+  }
+  const base = path.join(skills, 'gantus');
+  assert.equal(fs.realpathSync(base), skill);
+  assert.equal(fs.realpathSync(path.join(base, '../shared')), path.join(root, 'skills/shared'));
+  const cli = path.join(base, 'scripts/gantus.mjs');
+  assert.ok(fs.statSync(cli).isFile());
+
+  const result = spawnSync(process.execPath, [cli, 'get', '--key', 'STR-1'], {
     encoding: 'utf8',
     timeout: 10000,
     env: { PATH: process.env.PATH, HOME: home }
   });
-  fs.rmSync(home, { recursive: true, force: true });
-
   assert.equal(result.status, 2);
   assert.match(result.stderr, /GANTUS_BASE_URL/);
-});
-
-test('the project skill resolves its CLI and markdown links from the OpenCode base', () => {
-  const projectBase = path.join(root, '.opencode/skills/gantus');
-  assert.equal(fs.realpathSync(projectBase), skill);
-  assert.ok(fs.statSync(path.join(projectBase, 'scripts/gantus.mjs')).isFile());
 
   for (const relative of ['SKILL.md', 'reference/workflow.md']) {
-    const file = path.join(projectBase, relative);
+    const file = path.join(base, relative);
     const contents = fs.readFileSync(file, 'utf8');
     for (const [, target] of contents.matchAll(/\]\(([^)#:\s]+\.md)(?:#[^)]*)?\)/g)) {
       assert.ok(fs.existsSync(path.resolve(path.dirname(file), target)), `${relative}: ${target}`);

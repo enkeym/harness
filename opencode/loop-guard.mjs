@@ -10,7 +10,7 @@ import { projectedTextLines } from "./instructions.mjs"
 import { boundToolResult, registerArtifactReader } from "./output-bounds.mjs"
 import { sanitizeMessageTexts } from "./dsml.mjs"
 import { inside } from "./local-state.mjs"
-import { cacheCompletion, isIndexedResearchTool, isResearchExecute, isUnchangedRead, nativeReadContinuation, readTexts, repeatNoticePrefix, researchEvidence, tokenSaveReadRange } from "./read-results.mjs"
+import { cacheCompletion, executeResearchEvidence, isIndexedResearchTool, isUnchangedRead, nativeReadContinuation, repeatNoticePrefix, researchEvidence, tokenSaveReadRange } from "./read-results.mjs"
 import { canonicalProfile, researchProfiles } from "./subagent-profiles.mjs"
 
 const repeatTools = new Set([
@@ -57,7 +57,7 @@ const hasReviewSource = (event) =>
   )
 
 const researchTools = new Set(["read", "grep", "glob", "ragsave_rag_search"])
-const isResearchResult = (part, call) => {
+const isResearchResult = (part, call, executeEvidence) => {
   if (part.type !== "tool-result" || part.providerExecuted || !part.id)
     return false
   const { type, value } = part.result ?? {}
@@ -68,7 +68,15 @@ const isResearchResult = (part, call) => {
         typeof entry.text === "string" && entry.text.trim())
   if (!hasText) return false
   if (part.name === "tokensave_tokensave_read" && isUnchangedRead(part.result)) return false
-  if (part.name === "execute") return !isFileEdit("execute", call?.input) && (readTexts(value).length > 0 || Boolean(tokenSaveReadRange(part.result)) || isResearchExecute(call?.input))
+  if (part.name === "execute") {
+    if (isFileEdit("execute", call?.input)) return false
+    const blocks = executeResearchEvidence(part.result)
+    if (blocks.length) {
+      executeEvidence.set(part.id, blocks)
+      return true
+    }
+    return Boolean(tokenSaveReadRange(part.result))
+  }
   return researchTools.has(part.name) || isIndexedResearchTool(part.name)
 }
 
@@ -214,6 +222,7 @@ async function researchActionPrompt(event, messages, retainedCalls, directory) {
   let latestBatch = true
   const latestReads = []
   const earlierReads = []
+  const executeEvidence = new Map()
   for (let index = messages.length - 1; index >= 0; index--) {
     const { role, content } = messages[index]
     if (role === "user") break
@@ -223,14 +232,14 @@ async function researchActionPrompt(event, messages, retainedCalls, directory) {
       if (content.some(isResearchAction)) break
     }
     if (role !== "tool") continue
-    const reads = content.filter(part => isResearchResult(part, calls.get(part.id)))
+    const reads = content.filter(part => isResearchResult(part, calls.get(part.id), executeEvidence))
     if (latestBatch) latestReads.unshift(...reads)
     else earlierReads.unshift(...reads)
   }
   if (!latestReads.length) return
   const fingerprint = part => {
     if (part.name !== "execute" && !calls.get(part.id)?.input) return null
-    const blocks = researchEvidence(part.result)
+    const blocks = part.name === "execute" ? executeEvidence.get(part.id) : researchEvidence(part.result)
     return blocks && createHash("sha256").update(JSON.stringify([part.namespace, part.name, part.name === "execute" ? null : calls.get(part.id)?.input, blocks])).digest("hex")
   }
   const seen = new Map()

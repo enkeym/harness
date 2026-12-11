@@ -427,7 +427,7 @@ export async function registerContextCache(context, projectCompaction) {
         })
         const saved = await load(sessionID)
         if (action === "complete") {
-          const plan = await completePlan(context, sessionID, { cancelled })
+          const plan = await completePlan(context, sessionID, { cancelled }, invocation)
           await clear(sessionID, saved, { explicit: true })
           const completion =
             plan?.completedAt
