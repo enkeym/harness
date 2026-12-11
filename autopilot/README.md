@@ -41,8 +41,8 @@ GANTUS_REVIEW_COLUMN_ID, GANTUS_REVIEW_FROM_COLUMN_IDS (включает inprogr
     node autopilot/controller.mjs doctor ~/.config/harness/autopilot/webgraza.json
     node autopilot/controller.mjs run ~/.config/harness/autopilot/webgraza.json
 
-doctor — чтение доски, GitLab identity, проверка CLI и установки, не пробная
-публикация. Для рабочего запуска на VPS сконфигурируйте systemd user service:
+doctor — чтение доски, GitLab identity, проверка CLI, доступности базовой
+ветки и install-link, не пробная публикация. run вызывает doctor до захвата задач. Для рабочего запуска на VPS сконфигурируйте systemd user service:
 
     mkdir -p ~/.config/systemd/user
     cp autopilot/harness-autopilot@.service ~/.config/systemd/user/

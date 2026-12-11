@@ -5,12 +5,29 @@ import path from "node:path"
 import { spawn, spawnSync } from "node:child_process"
 import { setTimeout as sleep } from "node:timers/promises"
 import { openState, capacity, fingerprintFeedback, newFeedback, runnable } from "./state.mjs"
-import { config, boardSnapshot, exactCard, collectFeedback, gitlabIdentity, gitlab, mrHead, checkMR, folder, checkout, fail, taskSnapshot, sameRequirements } from "./project.mjs"
+import { config, boardSnapshot, exactCard, collectFeedback, gitlabIdentity, gitlab, mrHead, checkMR, folder, fail, taskSnapshot, sameRequirements, git, command, harnessRoot } from "./project.mjs"
 import { jobLock, boardLock, lockBusy, runLocked, readJSON, script, claim, build, publish, executionBusy, clearBlock } from "./runtime.mjs"
 
 const errorText = error => String(error?.message ?? error).slice(0, 1000)
 function block(state, job, error) {
   return state.save(job, { phase: "blocked", blockedFrom: job.phase, reason: errorText(error) })
+}
+function handleError(c, state, job, error) {
+  const safeReadRetry = !error.ambiguous && (error.code === "network" || (error.code === "http" && /HTTP (429|5\d\d)/.test(error.message)))
+  // Claiming/publishing may already contain an external write. Re-entering those
+  // phases is read-only reconciliation, never a repeated mutation.
+  if (safeReadRetry) return state.save(job, { reason: errorText(error), retryAt: Date.now() + c.interval })
+  return block(state, job, error)
+}
+function doctor(c) {
+  const s = boardSnapshot(c), user = gitlabIdentity(c)
+  command("flock", ["--version"])
+  const help = command("opencode", ["run", "--help"])
+  if (!["--standalone", "--auto", "--session", "--format"].every(flag => help.includes(flag))) fail("Missing required OpenCode V2 CLI flags")
+  const install = path.join(os.homedir(), ".config/harness/repo")
+  if (fs.realpathSync(install) !== fs.realpathSync(harnessRoot) || !fs.existsSync(path.join(install, "opencode/autopilot.mjs"))) fail("Install this autopilot checkout of Harness first")
+  if (!git(harnessRoot, "ls-remote", "--heads", c.remote, "refs/heads/" + c.base)) fail("Configured base branch is unavailable")
+  return { ok: true, board: s.board.id, todo: s.todo.id, work: s.work.id, review: s.review.id, gitlabUser: user, root: c.root }
 }
 function observe(c, state) {
   const snapshot = boardSnapshot(c)
@@ -91,8 +108,9 @@ async function internal(c, state, operation, id) {
     return await publish(c, state, job)
   } catch (error) {
     const current = state.get(id)
-    if (current && runnable.has(current.phase)) block(state, current, error)
-    throw error
+    if (current && runnable.has(current.phase)) handleError(c, state, current, error)
+    // The parent worker reads the persisted result rather than overwriting the reason.
+    return
   }
 }
 async function worker(c, state, id) {
@@ -103,15 +121,15 @@ async function worker(c, state, id) {
       runLocked(boardLock(c), ["internal", c.file, "claim", id])
       job = state.get(id)
     }
-    if (job.phase === "building") {
+    if (job.phase === "building" && (job.retryAt ?? 0) <= Date.now()) {
       job = await build(c, state, job)
     }
-    if (["ready", "publishing"].includes(job.phase)) {
+    if (["ready", "publishing"].includes(job.phase) && (job.retryAt ?? 0) <= Date.now()) {
       runLocked(boardLock(c), ["internal", c.file, "publish", id])
     }
   } catch (error) {
     job = state.get(id)
-    if (job && runnable.has(job.phase)) block(state, job, error)
+    if (job && runnable.has(job.phase)) handleError(c, state, job, error)
     throw error
   }
 }
@@ -191,6 +209,7 @@ async function main() {
   const c = config(file)
   fs.mkdirSync(c.root, { recursive: true, mode: 0o700 })
   if (operation === "run") {
+    doctor(c)
     const result = spawnSync("flock", ["-n", path.join(c.root, "service.lock"), process.execPath, script, "serve", c.file], { stdio: "inherit" })
     if (result.error) throw result.error
     process.exitCode = result.status ?? 1
@@ -206,13 +225,7 @@ async function main() {
     else if (operation === "internal") await internal(c, state, arg, id)
     else if (operation === "status") status(c, state, arg === "--json")
     else if (operation === "doctor") {
-      const s = boardSnapshot(c)
-      const user = gitlabIdentity(c)
-      const gitVersion = spawnSync("git", ["--version"], { encoding: "utf8" })
-      const help = spawnSync("opencode", ["run", "--help"], { encoding: "utf8" })
-      if (gitVersion.status !== 0 || help.status !== 0 || !["--standalone","--auto","--session","--format"].every(flag => (help.stdout + help.stderr).includes(flag))) fail("Missing git or required OpenCode V2 CLI flags")
-      if (!fs.existsSync(path.join(os.homedir(), ".config/harness/repo/opencode/autopilot.mjs"))) fail("Install the autopilot branch of Harness first")
-      console.log(JSON.stringify({ ok: true, board: s.board.id, todo: s.todo.id, work: s.work.id, review: s.review.id, gitlabUser: user, root: c.root }))
+      console.log(JSON.stringify(doctor(c)))
     } else if (operation === "logs") {
       const job = state.byKey(arg)
       if (!job) fail("Unknown task key")
@@ -221,7 +234,7 @@ async function main() {
       console.log(path.join(folder(c, job), "cycle-" + job.cycle, "publish.log"))
     } else if (operation === "retry") {
       const job = state.byKey(arg)
-      if (!job || job.phase !== "blocked" || !runnable.has(job.blockedFrom)) fail("Only a blocked execution phase can be retried")
+      if (!job || job.phase !== "blocked" || !runnable.has(job.blockedFrom) && job.blockedFrom !== "awaiting_review") fail("Only a blocked execution or review phase can be retried")
       if (lockBusy(jobLock(c, job)) || executionBusy(c, job)) fail("Job is still active")
       clearBlock(c, job)
       // A retry never resets task identity, session, branch or an ambiguous write.
