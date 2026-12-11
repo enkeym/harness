@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url"
 import { resolveEnv } from "../bin/env.mjs"
 import { artifactReaderName } from "../ai-hooks/bin/context-artifact.mjs"
 import { contextOutputDir } from "../ai-hooks/bin/context-state.mjs"
+import { indexedReadActions } from "./read-results.mjs"
 import {
   canonicalProfile,
   profileAliases,
@@ -78,34 +79,7 @@ const researchReadActions = [
   "opencode_list_mcp_resources",
   "opencode_read_mcp_resource",
   "context_cache_restore",
-  "tokensave_tokensave_read",
-  "tokensave_tokensave_search",
-  "tokensave_tokensave_branch_search",
-  "tokensave_tokensave_status",
-  "tokensave_tokensave_context",
-  "tokensave_tokensave_body",
-  "tokensave_tokensave_callers",
-  "tokensave_tokensave_callees",
-  "tokensave_tokensave_impact",
-  "tokensave_tokensave_files",
-  "tokensave_tokensave_more",
-  "tokensave_tokensave_diff",
-  "tokensave_tokensave_branch_diff",
-  "tokensave_tokensave_log",
-  "tokensave_harness_read_result",
-  ...[
-    "ambiguous_calls", "annotations", "by_qualified_name", "call_chain", "callers_for",
-    "circular", "complexity", "config", "constructors", "coupling", "dead_code",
-    "dependencies", "dependency_depth", "derives", "diagnose",
-    "distribution", "doc", "doc_coverage", "dsm", "entities", "field_sites",
-    "file_dependents", "find_exact_symbol", "gini", "god_class", "health", "hotspots",
-    "implementations", "impls", "imports", "inheritance_depth", "largest", "module_api",
-    "node", "port_order", "port_status", "rank", "recursion", "redundancy", "runtime",
-    "signature", "signature_search", "similar", "simplify_scan", "test_coverage",
-    "test_map", "test_risk", "todos", "type_hierarchy", "unsafe_patterns", "unused_imports"
-  ].map(name => `tokensave_tokensave_${name}`),
-  "ragsave_rag_search",
-  "ragsave_rag_status"
+  ...indexedReadActions
 ]
 
 const configDirectories = [

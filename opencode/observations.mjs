@@ -7,6 +7,7 @@ import { numeric } from "../ai-hooks/bin/cache-metrics.mjs"
 import { hash } from "../ai-hooks/bin/context-state.mjs"
 import { readJSON, writePrivateJSON } from "./local-state.mjs"
 import { requestedEffortFor } from "./subagent-profiles.mjs"
+import { isIndexedReadTool } from "./read-results.mjs"
 import { contextCacheKey, legacyContextCacheKey } from "./evidence-cache.mjs"
 
 const counterKeys = ["input", "output", "reasoning", "cacheRead", "cacheWrite"]
@@ -185,6 +186,18 @@ function toolSummary(tool) {
     retrieval: {
       mentionedTools: mentions,
       mentionsAreExecutionProof: false,
+      // Wrapper completion does not expose validated per-inner-call results.
+      directCall: isIndexedReadTool(tool.name) ? {
+        name: tool.name,
+        status: tool.state?.status ?? null,
+        result: tool.state?.isError === true || ["error", "failed"].includes(tool.state?.status)
+          ? "failed"
+          : tool.state?.status === "completed" && tool.state?.isError === false && content != null
+            ? "returned-without-reported-error"
+            : "unverified"
+      } : null,
+      nestedCalls: tool.name === "execute" ? null : [],
+      nestedCoverage: tool.name === "execute" ? "unobserved" : "not-applicable",
       mode: ["lines", "full", "map", "signatures"].includes(input?.mode)
         ? input.mode
         : null,

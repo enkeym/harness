@@ -167,9 +167,29 @@ export function researchEvidence(result) {
   return values
 }
 
-export const isIndexedResearchTool = name =>
-  /^tokensave_tokensave_(?:read|search|context|body|callers|callees|files|impact|branch_search|branch_diff|diff|log|ambiguous_calls|call_chain|signature|type_hierarchy|test_map|test_risk|test_coverage|similar|unsafe_patterns|file_dependents|implementations|find_exact_symbol|dependencies|dependency_depth|node|module_api|imports|dead_code|unused_imports)$/.test(name) ||
-  name === "ragsave_rag_search"
+const tokenSaveResearchNames = [
+  "read", "search", "branch_search", "context", "body", "callers", "callees", "impact", "files",
+  "diff", "branch_diff", "log", "ambiguous_calls", "annotations", "by_qualified_name",
+  "call_chain", "callers_for", "circular", "complexity", "config", "constructors", "coupling",
+  "dead_code", "dependencies", "dependency_depth", "derives", "diagnose", "distribution", "doc",
+  "doc_coverage", "dsm", "entities", "field_sites", "file_dependents", "find_exact_symbol", "gini",
+  "god_class", "health", "hotspots", "implementations", "impls", "imports", "inheritance_depth",
+  "largest", "module_api", "node", "port_order", "port_status", "rank", "recursion", "redundancy",
+  "runtime", "signature", "signature_search", "similar", "simplify_scan", "test_coverage",
+  "test_map", "test_risk", "todos", "type_hierarchy", "unsafe_patterns", "unused_imports",
+]
+const indexedResearchActions = [
+  ...tokenSaveResearchNames.map(name => `tokensave_tokensave_${name}`),
+  "ragsave_rag_search"
+]
+const indexedResearchSet = new Set(indexedResearchActions)
+export const indexedReadActions = Object.freeze([
+  ...indexedResearchActions,
+  "tokensave_tokensave_status", "tokensave_tokensave_more",
+  "tokensave_harness_read_result", "ragsave_rag_status"
+])
+export const isIndexedResearchTool = name => indexedResearchSet.has(name)
+export const isIndexedReadTool = name => indexedReadActions.includes(name)
 
 export function isResearchExecute(input) {
   if (typeof input?.code !== "string") return false

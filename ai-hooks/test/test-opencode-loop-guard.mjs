@@ -6,7 +6,7 @@ import { test } from "node:test"
 import { contextPolicy } from "../bin/context-policy.mjs"
 import { registerLoopGuard } from "../../opencode/loop-guard.mjs"
 import { createPlan } from "../../opencode/plan-store.mjs"
-import { isUnchangedRead, nativeReadContinuation, readTexts } from "../../opencode/read-results.mjs"
+import { isUnchangedRead, nativeReadContinuation, readTexts, indexedReadActions, isIndexedResearchTool, isResearchExecute } from "../../opencode/read-results.mjs"
 
 async function fixture(
   t,
@@ -927,6 +927,20 @@ test("reused child does not accumulate skill hints from previous assignments", a
 })
 
 
+test("indexed research classification covers the entire existing read-only catalog", () => {
+  const metadata = new Set(["tokensave_tokensave_status", "tokensave_tokensave_more", "tokensave_harness_read_result", "ragsave_rag_status"])
+  for (const name of indexedReadActions) {
+    assert.equal(isIndexedResearchTool(name), !metadata.has(name), name)
+    const namespace = name.startsWith("ragsave_") ? "ragsave" : "tokensave"
+    const logical = name.slice(namespace.length + 1)
+    assert.equal(isResearchExecute({ code: `return await tools.${namespace}.${logical}({})` }), !metadata.has(name), name)
+  }
+  for (const name of ["tokensave_tokensave_replace_symbol", "tokensave_tokensave_create_file", "ragsave_rag_index", "unknown"]) {
+    assert.equal(isIndexedResearchTool(name), false)
+    assert.ok(!indexedReadActions.includes(name))
+  }
+})
+
 test("research guidance remains active after the first threshold without stopping unique work", async t => {
   const f = await fixture(t)
   const messages = [{ role: "user", content: "Investigate." }]
@@ -958,7 +972,7 @@ test("repeated returned MCP evidence triggers guidance despite changed execute w
 
 test("direct indexed repeat and failed calls do not hide new evidence", async t => {
   const f = await fixture(t)
-  const name = "tokensave_tokensave_call_chain"
+  const name = "tokensave_tokensave_coupling"
   await f.after(name, {symbol:"x"}, {isError:true}, "session","completed","failed")
   const first = {content:"chain"}
   await f.after(name,{symbol:"x"},first,"session","completed","first")
