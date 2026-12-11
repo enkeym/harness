@@ -40,10 +40,9 @@ in conversation. Update the existing plan on authorized scope changes.
   with [counterexamples](../review-standards/SKILL.md#read-only-counterexample-pass)
   against original requirements. Fix confirmed defects and revisit affected
   evidence; final full-suite policy is in core.
-- Use context_cache(status/verify): match AC-ID to actual native check tool ID
-  (owner/direct child) and relevant source/test/config files. Reuse verified
-  evidence after compaction; recheck changed inputs only. Checkboxes/green
-  tests alone prove no contract; reconcile original requirements and gaps.
+- Use [shared verification](../shared/review-pass.md#verification-policy).
+  AC IDs project matching existing evidence by criterion; checkboxes are
+  not proof. Static inspection alone cannot close tracked acceptance.
 - Ask material choices per core; silence, dismissal or generic continuation
   is not consent. Continue independent work while waiting.
 

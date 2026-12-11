@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { readBriefPolicy, planningInstructions } from "../ai-hooks/bin/brief-policy.mjs"
-import { acceptanceStatus, briefDeliveredKey, briefKey, createPlan, isHarnessPrompt, planTarget, readPlan, recordSteering, updatePlan } from "./plan-store.mjs"
+import { briefDeliveredKey, briefKey, createPlan, isHarnessPrompt, planTarget, readPlan, recordSteering, updatePlan } from "./plan-store.mjs"
 import { hasRawConfiguration } from "./handoff.mjs"
 import { canonicalProfile, workerProfiles } from "./subagent-profiles.mjs"
 import { projectedTextLines } from "./instructions.mjs"
@@ -105,13 +105,10 @@ export async function registerBrief(context, handoff, policy = readBriefPolicy("
     if (phase === "planning") {
       event.system.push({ type: "text", text: `${planningInstructions}${pointer} Call stage=implement only when implementation is authorized. Pass only the plan path in the Handoff; do not repeat the objective, decisions, checkpoint and remaining steps in the Handoff.` })
     } else {
-      event.system.push({ type: "text", text: `Implementation is authorized.${pointer} ${noImplementationTransfer} Read the plan and continue its next unfinished step. Record scope changes, completed checks and the next step there. When work is finished, use context_cache(action=complete) to mark the plan complete and release its cached context.` })
+      event.system.push({ type: "text", text: `Implementation is authorized.${pointer} ${noImplementationTransfer} Read the plan and continue its next unfinished step. Record scope changes and the next step there; use context_cache for verification evidence. When work is finished, use context_cache(action=complete) to mark the plan complete and release its cached context.` })
       event.system.push({ type: "text", text: verificationOrder })
-      if (plan.trackAcceptance) {
-        const status = await acceptanceStatus(context, event.sessionID).catch(error => ({ error: error.message }))
-        event.system.push({ type: "text", text: "Acceptance: " + JSON.stringify(Array.isArray(status) ? status.map(({ id, status }) => ({ id, status })) : status) +
-          ". Use context_cache(action=status) for criteria; verify only pending or invalidated checks." })
-      }
+      if (plan.trackAcceptance)
+        event.system.push({ type: "text", text: "Use context_cache(action=status) on resume/before completion; verify only missing or invalidated evidence." })
     }
   })
   if (typeof context.tool?.hook === "function") {

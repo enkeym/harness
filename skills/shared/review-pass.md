@@ -6,7 +6,16 @@ explicit request. The main session owns both passes and keeps its selected model
 
 ## Verification policy
 
-Run focused checks. Full suite only on explicit user/project requirement, once on final inputs after review/fixes. Reuse observed results for identical command, directory and relevant inputs; recover saved evidence before rerunning. Rerun only changed inputs, a named gap/failure or requested stability check. For noisy commands use `bash ~/.ai-hooks/bin/brief-output.sh <command> [args...]`; retain errors, never wrap interactive commands.
+Focused checks; full suite only when explicitly required, once on final inputs.
+For material work/review use one evidence contract: criterion, native session/tool
+ID, relevant inputs, result and what it establishes. Children return references;
+coordinator uses context_cache(status/verify) in OpenCode. Plans add AC IDs,
+not new evidence. Ordinary answers need no plan/check. Recover evidence after
+compaction; rerun only invalidated inputs, named gaps/failures or requested
+stability checks. Static inspection is not a behavior check; zero exit alone
+does not prove a contract. Reconcile original requirements and independent
+coverage. Noisy commands: `bash ~/.ai-hooks/bin/brief-output.sh <command> [args...]`;
+retain errors, never wrap interactive commands.
 
 ## Short pass
 
@@ -35,23 +44,17 @@ Run focused checks. Full suite only on explicit user/project requirement, once o
 4. Run applicable project checks and focused tests, overlapping independent
    checks with the reviewer when possible. Fix confirmed in-scope defects (including duplicated logic, hardcoding,
    prohibited comments and unused scaffolding); recheck affected behavior.
-   Reuse evidence only while the reviewed hunks, file versions, material
-   callers and check inputs still match. A worktree check does not verify a
-   different staged version. Briefly report verified reuse, changed boundaries
-   and checks, marking any unverified result. Failed required checks,
-   vulnerabilities, broken behavior and mandatory project rule violations
-   block the commit; optional refactors do not.
+   Apply the verification policy to matching hunks, callers, inputs and snapshot;
+   worktree checks do not prove index. Report reuse, changed boundaries and
+   gaps. Failed required checks, vulnerabilities, broken behavior and mandatory
+   rule violations block commit; optional refactors do not.
 5. For an ordinary commit, stage only authorized paths or hunks, then read
-   the entire `git diff --cached` in a separate step. Recheck new or different
-   hunks, then commit exactly that index, without paths or options that stage
-   additional content. If unrelated staged work would enter the commit and
-   cannot safely be excluded, stop and preserve the user's index. For an
-   authorized operation that creates or rewrites commits outside that staged
-   snapshot (such as amend, merge, cherry-pick, revert or rebase), review each
-   intended result against its actual parent(s) first. An empty staged diff
-   does not verify it. If a hook changed the resulting commit, recheck the
-   affected hunks before publishing. Follow `git-flow` and the user's
-   authorization for delivery.
+   the entire `git diff --cached` separately. Recheck changed hunks; commit
+   exactly that index, without extra staging. If unrelated staged work cannot
+   safely be excluded, stop and preserve the index. For authorized amend,
+   merge, cherry-pick, revert or rebase, review intended results against actual
+   parents; empty staged diff proves nothing. Recheck hook-changed hunks.
+   Follow git-flow and user authorization for delivery.
 
 ## Full review — only on request
 

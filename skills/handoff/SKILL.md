@@ -12,9 +12,8 @@ a plan just for handoff.
 
 - Record phase, branch, affected contracts/paths, applicable skills, latest
   steering, open criteria, next action, pending processes and uncertain
-  writes. Keep completed evidence as command, directory, inputs, result/log;
-  no copied source or full logs. Keep current step at the top; update on a
-  completed step/decision, replacing the checkpoint, not the whole plan.
+  writes. Refer to [shared verification](../shared/review-pass.md#verification-policy);
+  no copied logs. Update checkpoint on completed step/decision, not the plan.
 - Transfer unfinished work and durable decisions/results only; never copy rules,
   old summaries or completed checks. Do not restart finished/blocked tasks.
 - Use native supported compaction, preserving history, model and variant.
@@ -26,9 +25,8 @@ a plan just for handoff.
   step unresolved, narrow to a coherent action/check or report its blocker;
   never repeat preparation merely to show progress.
 - With `context_cache`, save only observed native Read/TokenSave ranges
-  needed next; omit sources to retain selection, [] to clear it. Cache is
-  evidence, not state. Native compaction retains the reference without
-  tools; restore selected ranges, not the whole cache. Stale source hashes
-  require fresh bounded reads. Completion belongs to task-brief.
+  needed next; omit sources to retain selection, [] to clear ranges only.
+  Restore verification IDs and selected ranges on resume, not all context.
+  Read stale ranges natively. Completion belongs to task-brief.
 - A separate summary, if needed, replaces the old one (max 3000 characters);
   include only remaining work, verified facts and exact next action.

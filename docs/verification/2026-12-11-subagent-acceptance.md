@@ -57,3 +57,70 @@ results and remaining gaps. Never mark live verified from mocks alone.
 ## Current evidence
 Source modifications and regression test cases; installed runtime and live
 model unavailable. All live criteria remain PENDING.
+
+## Follow-up — unified lifecycle (2026-12-11)
+
+Base: 285af7d. Goal: one evidence contract for ordinary Build/Ask, managed
+brief, independent review and children; preserve current Gantus/report format.
+No implicit plan for routine work or questions. The coordinator records native
+evidence in existing plugin storage; plans project the same receipts by
+normalized criterion, not duplicate them. Matching unchanged evidence survives
+transition to planning/implementation, compaction and re-adoption in the same
+session. Children return tool references and read recorded IDs; they do not
+write coordinator receipts. Compaction preserves a pointer even without source
+ranges; selection clearing leaves proofs intact. Check hashes at explicit
+status/completion, once per distinct input per call, not every model context
+update. Native command receipts check explicit exit, interval, cwd, current
+source fingerprints and observation ID. Source inspection requires exact
+observed lines; tracked acceptance remains OBSERVED, not behavior proof.
+Static-only tracked plans need a native structural check. Failed checks are
+FAILED. Legacy receipts lacking reliable observation intervals need revalidation.
+Review/Gantus retain inventory and output, using shared verification policy.
+Semantic coverage, exact dependency selection and independent review still
+require coordinator reconciliation; zero exit does not guarantee relevance.
+Unsupported native shapes, pinned snapshots outside the project, nested
+execute outcomes without native evidence, authorized scope amendment and full
+effective permission inheritance remain pending. Newly injected parent
+approvals are removed on the next child prompt when revoked; older approvals
+without provenance and mid-turn revocation require runtime verification.
+
+| ID | Scenario | Live |
+| --- | --- | --- |
+| LC-01 | Ordinary question/no-op never creates a brief; small fix and review use shared evidence without implicit plan or extra full suite. | PENDING |
+| LC-02 | Expanded request transitions to brief; matching prior evidence retained without rerun; new/changed criteria remain pending. | PENDING |
+| LC-03 | Child references accepted only in same session family/location; child cannot write coordinator receipts; explicit denies preserved and revoked approvals disappear on continuation. | PENDING |
+| LC-04 | Compaction/manual handoff with/without plan and cached ranges; re-adopt; no repeated hashes per model step or repeated tests on unchanged inputs. | PENDING |
+| LC-05 | Real native shell/read metadata; reject stale/foreign/missing/wrapper-only observations; failed check and bare inspection cannot close behavioral acceptance. | PENDING |
+| LC-06 | Concurrent registration, new user task, source clearing, cancellation, session deletion/location changes; no lost receipts or cross-project reuse. | PENDING |
+| LC-07 | Existing full review/Gantus task coverage and report remain unchanged; findings/gaps and actual checks reconciled using shared evidence. | PENDING |
+
+### Verification prompt
+Read this record and AGENTS.md. Run existing PA commands on published revision;
+pin client/catalog, permissions, model/effort and project revision. Ask a routine
+question, make a small fix without plan, then expand request until managed brief
+is justified. Record actual check IDs before transition; verify identical
+criteria reuse receipts and new criteria stay pending. Exercise compaction
+with/without ranges, manual handoff, re-adoption, Explore/General results,
+permission revocation, failed/stale checks, case-only changes, unrelated/related
+inputs and parallel registrations. Verify actual native timestamps and exit
+metadata. Review the same change through /review and Gantus with existing
+report format; reconcile scope and findings against actual native evidence.
+Keep raw logs local. Do not force plans or repeat unchanged checks. Record
+exact scenario/results for each PA/LC ID. Unsupported cases stay PENDING
+or BLOCKED. Fix proven defects in existing mechanisms, no new controllers.
+No installed OpenCode or live model available in connector-only environment.
+
+### Static follow-up results
+
+11 isolated checks of extracted production JavaScript passed with mocked
+filesystem, hash and Markdown AST: no state on ordinary status, recording a
+native command, reuse on transition to managed criteria, no history reread
+during status, child read-only projection, compaction pointer, failure
+status, stale command rejection, selective invalidation, inspection not
+closing tracked acceptance and cross-project rejection. These are not the
+native Node/OpenCode integration suite. Instruction budgets (bytes) pass:
+global 7478/7830, skills 89368/89743, reference 123497/123624,
+other 6925/7126. Network DNS prevents a local git checkout here; no installed
+runtime observed. All PA and LC live criteria remain PENDING. In particular,
+matching evidence must still be checked for semantic relevance, complete
+dependency scope and independent review. No claim of zero regressions.
