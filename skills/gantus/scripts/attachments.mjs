@@ -43,7 +43,7 @@ function attachmentRoute(id) {
   return `/api/attachments/${encodeURIComponent(id)}`;
 }
 
-function fetchAttachments(config, card) {
+export function fetchAttachments(config, card) {
   const id = taskId(card);
   const list = request(config, { method: 'GET', path: attachmentRoute(id) });
   if (!Array.isArray(list)) throw new GantusError('сервер не вернул список вложений', 'protocol');

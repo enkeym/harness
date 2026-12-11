@@ -341,7 +341,7 @@ export default {
     const loopGuard = await registerLoopGuard(context, contextCache)
     const handoff = await registerHandoff(context)
     const brief = await registerBrief(context, handoff)
-    await registerAutopilot(context)
+    const autopilot = await registerAutopilot(context)
     await context.tool.hook("execute.before", async (event) => {
       if (event.tool === "subagent" && context.model?.list) {
         const route = await routeSubagentLaunch(context, event, listModels, subagentModelReference(envOptions))
@@ -362,7 +362,7 @@ export default {
         })
       await applyResearchPermissions(context, event.sessionID, event.agent)
     })
-    const questionGuard = await registerQuestionGuard(context)
+    const questionGuard = await registerQuestionGuard(context, { onPending: autopilot?.onQuestion })
     const emptyResponseGuard = await registerEmptyResponseGuard(context, notify)
     await registerFirstResponse(context, directory)
     const sanitizeHttpResponse = (event) => {

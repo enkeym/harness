@@ -106,7 +106,7 @@ export function lastTurn(messages) {
   return { human, text, menu, tools, first }
 }
 
-export async function registerQuestionGuard(context) {
+export async function registerQuestionGuard(context, { onPending } = {}) {
   const guarded = new Map()
   const check = async (sessionID, source, readContext = () => context.session.context({ sessionID })) => {
     if (!sessionID) return null
@@ -118,6 +118,7 @@ export async function registerQuestionGuard(context) {
     if (first && !tools && proseLines(text).length === 1) return null
     const line = pendingQuestion(text)
     if (!line) return null
+    if (onPending) return onPending(sessionID, line)
     guarded.set(sessionID, human)
     if (guarded.size > HISTORY_LIMIT) guarded.delete(guarded.keys().next().value)
     const notice = `${REASON} Triggered by the line: «${line.slice(0, 200)}».`

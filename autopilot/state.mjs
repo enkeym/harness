@@ -55,7 +55,7 @@ export function capacity({ active, freeBytes, cpus, availableDisk, bytesPerJob, 
   // All cards can be queued. Admission is resource based, never a queue size cap.
   return Math.max(0, Math.min(
     Math.max(1, cpus) - active,
-    Math.floor(freeBytes / bytesPerJob),
-    Math.floor(availableDisk / diskPerJob)
+    Math.floor(freeBytes / bytesPerJob) - active,
+    Math.floor(availableDisk / diskPerJob) - active
   ))
 }
