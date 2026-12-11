@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 import fs from "node:fs"
-import os from "node:os"
 import path from "node:path"
 import { spawn, spawnSync } from "node:child_process"
 import { setTimeout as sleep } from "node:timers/promises"
@@ -28,7 +27,7 @@ function localDoctor(c) {
   command("flock", ["--version"])
   const help = command("opencode", ["run", "--help"])
   if (!["--standalone", "--auto", "--session", "--format"].every(flag => help.includes(flag))) fail("Missing required OpenCode V2 CLI flags")
-  const install = path.join(os.homedir(), ".config/harness/repo")
+  const install = path.join(process.env.HOME, ".config/harness/repo")
   if (fs.realpathSync(install) !== fs.realpathSync(harnessRoot) || !fs.existsSync(path.join(install, "opencode/autopilot.mjs"))) fail("Install this autopilot checkout of Harness first")
 }
 function doctor(c) {

@@ -131,8 +131,7 @@ function agent(c, job, prompt, phase) {
   const log = fs.openSync(logFile, "a", 0o600)
   const logOffset = fs.fstatSync(log).size
   const env = { ...c.env, HARNESS_AUTOPILOT_SCOPE: f.scope, GIT_TERMINAL_PROMPT: "0" }
-  // Build receives task data from the controller. No GitLab token is needed until publication.
-  if (phase === "build") for (const key of ["GITLAB_TOKEN", "GLAB_TOKEN", "GITLAB_ACCESS_TOKEN"]) delete env[key]
+  // Build may need GitLab CI job logs during repair; use the profile-scoped credentials.
   return new Promise((resolve, reject) => {
     const child = spawn("flock", ["-n", f.execution, "opencode", ...args], { cwd: checkout(c, job), env, stdio: ["ignore", log, log], detached: true })
     fs.closeSync(log)

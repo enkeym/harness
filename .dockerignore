@@ -1,0 +1,12 @@
+.git
+**/node_modules
+**/.env*
+**/*.env
+**/*.pem
+**/*.key
+**/.ssh
+**/.config
+**/.local
+**/auth.json
+**/jobs.sqlite*
+**/*.log

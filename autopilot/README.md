@@ -20,9 +20,8 @@ GANTUS_REVIEW_COLUMN_ID, GANTUS_REVIEW_FROM_COLUMN_IDS (включает inprogr
 ~/.config/harness/env. Не записывайте секреты в JSON. Cookie должна оставаться
 действующей; 401 не запускает повторную авторизацию.
 
-    mkdir -p ~/.config/harness/autopilot
-    cp autopilot/config.example.json ~/.config/harness/autopilot/webgraza.json
-    chmod 600 ~/.config/harness/autopilot/webgraza.json
+    autopilot init webgraza
+    # или для контейнера: autopilot init webgraza --docker
 
 В JSON укажите точный remote (тот же, что GANTUS_GIT_REMOTE), базовую ветку,
 префикс веток согласно правилам WebGraza; enabled=true — явное разрешение
@@ -42,12 +41,15 @@ GANTUS_REVIEW_COLUMN_ID, GANTUS_REVIEW_FROM_COLUMN_IDS (включает inprogr
     node autopilot/controller.mjs run ~/.config/harness/autopilot/webgraza.json
 
 doctor — чтение доски, GitLab identity, проверка CLI, доступности базовой
-ветки и install-link, не пробная публикация. run вызывает doctor до захвата задач. Для рабочего запуска на VPS сконфигурируйте systemd user service:
+ветки и install-link, не пробная публикация. run проверяет локальную установку,
+затем опрашивает API с backoff, не перезапускаясь при временном сбое сети.
+На Linux/WSL с systemd пользовательский unit устанавливается обычным install.sh:
 
-    mkdir -p ~/.config/systemd/user
-    cp autopilot/harness-autopilot@.service ~/.config/systemd/user/
-    systemctl --user daemon-reload
-    systemctl --user enable --now harness-autopilot@webgraza.service
+    autopilot doctor webgraza
+    autopilot start webgraza
+    autopilot status
+    autopilot restart webgraza
+    autopilot stop webgraza
 
 Если Node/OpenCode установлен через nvm, добавьте его абсолютный PATH
 через systemctl --user edit. Для запуска после reboot без логина
@@ -138,3 +140,73 @@ MR открыт; после merge создает новую ветку с тем
 todo -> inprogress -> commit -> MR -> review, затем замечание и CI failure,
 остановку во время build и публикации, две карточки одновременно.
 Живой сценарий требует вашей сети, GitLab, Gantus и настроенной LLM.
+
+## Несколько компаний и Docker
+
+Профили находятся в ~/.config/harness/autopilot/<name>.json и <name>.env.
+Разные компании требуют отдельный env-файл (chmod 600); общие LLM-переменные
+для native-режима можно явно перечислить по именам в sharedEnv.
+Одновременно разрешена одна конфигурация на доску и один репозиторий;
+для разных репозиториев на одной доске нужен явный маршрутизатор задач.
+taskKeyPrefix (по умолчанию STR) позволяет использовать ключи другой компании.
+Native-процессы разделяют host-wide SQLite-резервы ресурсов. Это не security
+изоляция, для разных компаний предпочтительны разные контейнеры.
+
+Docker Compose — альтернативный backend того же контроллера, не второй
+планировщик. Образ строится из доверенного совместимого базового образа с
+Node 22.13+, OpenCode V2, git/curl/bash/flock и инструментами проекта.
+Не используйте произвольный latest: сначала проверьте версии и наличие MCP.
+
+    docker build -f autopilot/docker/Dockerfile \
+      --build-arg BASE_IMAGE=YOUR_PINNED_OPENCODE_RUNTIME_IMAGE \
+      -t harness-autopilot:local .
+    autopilot init webgraza --docker
+    autopilot init company-b --docker
+
+Для каждого профиля заполните JSON (remote, baseBranch, branchPrefix,
+taskKeyPrefix, backend=docker, dockerImage, enabled=true) и отдельный .env.
+В контейнере используются только смонтированные env/config этого профиля.
+Положите необходимые OpenCode provider credentials, SSH credentials,
+known_hosts, проектные MCP-настройки в его собственный HOME:
+~/.config/harness/autopilot/containers/<name>/home/.
+При необходимости сначала создайте эту директорию с chmod 700. Не копируйте
+в нее общий HOME с чужими credentials. Git clone/push требуют корректной
+SSH или HTTPS авторизации именно этого репозитория. Все пути setupScript
+должны существовать внутри контейнера. Host sharedEnv в контейнер автоматически
+не передается; провайдеры настраиваются отдельно.
+
+    autopilot doctor webgraza
+    autopilot start webgraza
+    autopilot start company-b
+    autopilot status
+    autopilot status company-b --json
+    autopilot logs company-b --follow
+    autopilot restart company-b
+    autopilot stop --all
+
+dockerMemoryMiB и dockerCpus ограничивают ресурсный бюджет одного контейнера,
+а не размер очереди. Суммарный бюджет контейнеров не должен превышать бюджет
+машины. Внутри контейнера контроллер учитывает cgroup v2; независимые HOME
+имеют отдельные базы и журналы. SQLite, checkout, OpenCode storage и credentials
+сохраняются в bind-mounted HOME при пересоздании. Нет Docker socket, общего
+host HOME или privileged. restart: unless-stopped восстанавливает контейнер
+после выхода процесса/перезапуска Docker, но ручной stop сохраняется.
+Не используйте systemd и Docker одновременно для одной доски. Для миграции
+существующей очереди необходимо остановить исходный сервис и перенести
+состояние/checkout/сессии с сохранением путей или завершить его активные задачи
+до переключения backend. Не запускайте новую пустую базу поверх старых работ.
+
+YOLO активен исключительно для worker: private scope, совпадение checkout,
+ветки, remote, session и активные flock-блокировки. Обычный OpenCode, даже
+при запущенном сервисе, не наследует --auto или scope. Explicit deny, чужой
+репозиторий и отсутствующая авторизация остаются блокерами; ожидание TUI
+не требуется. Docker не означает автоматическое разрешение любой операции.
+
+Сеть: опрос 15s, 30s, 60s ... до штатного интервала при сбоях; 401/403 виден
+как auth_required. GET и явные transient provider events повторяются;
+неопределенная запись только сверяется. Если ее результат нельзя подтвердить,
+задача блокируется, остальные продолжают работу. Для обновления токена
+измените env и выполните restart соответствующего профиля.
+
+Проверки Docker требуют реального образа, Docker Engine/Compose и доступов
+к конкретному проекту; статическая проверка Compose не заменяет живой запуск.
