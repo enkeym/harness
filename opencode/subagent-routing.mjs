@@ -148,9 +148,9 @@ export function mergeResearchPermissions(existing = []) {
       )
   )
   return [
-    ...user.filter((rule) => rule.effect === "allow" && !(rule.action === "external_directory" && rule.resource !== "*")),
+    ...user.filter((rule) => rule.effect === "allow" && rule.action !== "external_directory"),
     ...researchReadPermissions,
-    ...user.filter(rule => rule.action === "external_directory" && rule.resource !== "*" && rule.effect === "allow"),
+    ...user.filter(rule => rule.action === "external_directory" && rule.effect === "allow"),
     ...user.filter((rule) => rule.effect === "ask").flatMap((rule) =>
       [...researchReadActions, "external_directory"]
         .filter((action) => path.matchesGlob(action, rule.action))
@@ -165,11 +165,21 @@ export async function applyResearchPermissions(context, sessionID, agent) {
   if (!sessionID) return false
   const source = await context.session.get({ sessionID })
   const effective = canonicalProfile(agent ?? source?.agent)
-  if (!researchProfiles.includes(effective)) return false
-  await context.session.update({
-    sessionID,
-    permissions: mergeResearchPermissions(source?.permissions)
-  })
+  const research = researchProfiles.includes(effective)
+  if (!research && !(workerProfiles.includes(effective) && source?.parentID)) return false
+  const parent = source?.parentID ? await context.session.get({ sessionID: source.parentID }) : null
+  const own = source?.permissions ?? []
+  // Inherit approved external paths, not arbitrary parent grants to Explore.
+  // Keep parent restrictions even if the child has an overlapping allow.
+  const inherited = (parent?.permissions ?? []).filter(rule =>
+    rule.action !== "subagent" && (rule.effect !== "allow" ||
+      rule.action === "external_directory"))
+  const combined = [...inherited.filter(rule => rule.effect === "allow"), ...own,
+    ...inherited.filter(rule => rule.effect !== "allow")]
+  const merged = research ? mergeResearchPermissions(combined) : combined
+  const permissions = merged.filter((rule, index) =>
+    merged.findLastIndex(other => samePermission(rule, other)) === index)
+  await context.session.update({ sessionID, permissions })
   return true
 }
 

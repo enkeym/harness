@@ -1,7 +1,7 @@
 import fs from "node:fs/promises"
 import path from "node:path"
 import { execFile } from "node:child_process"
-import { randomUUID } from "node:crypto"
+import { randomUUID, createHash } from "node:crypto"
 import remarkParse from "remark-parse"
 import { unified } from "unified"
 import { cachePolicy } from "./cache-policy.mjs"
@@ -114,7 +114,7 @@ const indexPlan = (context, plan) =>
     root: plan.root,
     sessionID: plan.sessionID,
     ownership: plan.ownership,
-    ...(plan.trackAcceptance ? { trackAcceptance: true, stage: plan.stage } : {}),
+    ...(plan.trackAcceptance ? { trackAcceptance: true, stage: plan.stage, ...(plan.acceptance ? { acceptance: plan.acceptance } : {}) } : {}),
     ...(plan.completedAt ? { completedAt: plan.completedAt } : {}),
     ...(plan.cancelledAt ? { cancelledAt: plan.cancelledAt } : {}),
     updatedAt: plan.updatedAt
@@ -127,9 +127,9 @@ const bindPlan = async (context, plan, previous) => {
 
 const sectionRange = (lines, heading, unique = false) => {
   const headings = sectionHeadingLines(lines)
-  const index = headings.findIndex(start => lines[start].trimEnd() === heading)
+  const index = headings.findIndex(start => lines[start].trim().toLowerCase() === heading.toLowerCase())
   if (index === -1) return null
-  if (unique && headings.slice(index + 1).some(start => lines[start].trimEnd() === heading)) return null
+  if (unique && headings.slice(index + 1).some(start => lines[start].trim().toLowerCase() === heading.toLowerCase())) return null
   return { start: headings[index], end: headings[index + 1] ?? lines.length }
 }
 
@@ -145,14 +145,110 @@ function acceptanceCriteria(text) {
   const checklist = sectionContent(text, acceptanceHeading, true)
   const { children } = markdown.parse(checklist)
   const criteria = children.flatMap(node => node.type === "list" ? node.children : [])
-  const marks = criteria.map(item => {
+  const entries = criteria.map(item => {
     const paragraph = item.children[0]
-    if (item.children.some(node => node.type === "list") || paragraph?.type !== "paragraph") return null
-    return /^\[([ xX])\][ \t]+(?=\S)/.exec(checklist.slice(paragraph.position.start.offset))?.[1] ?? null
+    if (item.children.length !== 1 || paragraph?.type !== "paragraph") return null
+    const raw = checklist.slice(paragraph.position.start.offset, paragraph.position.end.offset)
+    const match = /^\[([ xX])\][ \t]+([\s\S]+)$/.exec(raw)
+    if (!match) return null
+    const text = match[2].trim()
+    const key = text.split(/(`[^`]*`)/).map((part, i) => i % 2 ? part :
+      part.replace(/\*\*|__|\*/g, "").replace(/\s+/g, " ").toLowerCase()).join("").trim()
+    return key ? { text, key } : null
   })
-  if (!marks.length || marks.includes(null) || children.some(node => node.type !== "list"))
-    throw new Error(`Acceptance checklist required: put a flat list of criteria in one ${acceptanceHeading} section.`)
-  return marks
+  if (!entries.length || entries.includes(null) || children.some(node => node.type !== "list") ||
+      new Set(entries.map(entry => entry.key)).size !== entries.length)
+    throw new Error(`Acceptance checklist required: unique flat criteria in one ${acceptanceHeading} section.`)
+  return entries
+}
+
+const baselineFor = entries => entries.map(({ text, key }, index) => ({
+  id: "AC-" + String(index + 1).padStart(2, "0"), text, key
+}))
+const digest = value => createHash("sha256").update(value).digest("hex")
+const acceptanceEntries = (plan, text) => {
+  const entries = acceptanceCriteria(text)
+  const baseline = plan.acceptance?.criteria ?? baselineFor(entries)
+  if (entries.length !== baseline.length || baseline.some(item => !entries.some(entry => entry.key === item.key)))
+    throw new Error("Acceptance requirements changed. Restore original criteria; material scope changes need user authorization.")
+  return baseline
+}
+
+async function evidenceFingerprint(root, files) {
+  const result = []
+  for (const file of [...new Set(files)].sort()) {
+    const target = path.resolve(root, file)
+    if (!inside(root, target) || target.startsWith(path.join(root, ".opencode", "plans") + path.sep))
+      throw new Error("Evidence must reference project inputs, not plan files.")
+    const real = await fs.realpath(target)
+    if (!inside(root, real) || !(await fs.stat(real)).isFile())
+      throw new Error("Evidence input must be a regular project file.")
+    result.push([path.relative(root, target), digest(await fs.readFile(real))])
+  }
+  return result.sort((a,b) => a[0].localeCompare(b[0]))
+}
+
+async function currentAcceptance(plan, text) {
+  const statuses = []
+  for (const criterion of acceptanceEntries(plan, text)) {
+    const proof = plan.acceptance?.proofs?.[criterion.id]
+    let valid = false
+    if (proof) {
+      try {
+        valid = JSON.stringify(await evidenceFingerprint(plan.root, proof.inputs.map(([file]) => file))) === JSON.stringify(proof.inputs)
+      } catch {
+        // Missing or inaccessible inputs cannot confirm a previous check.
+      }
+    }
+    statuses.push({ id: criterion.id, text: criterion.text, status: valid ? "VERIFIED" : "PENDING" })
+  }
+  return statuses
+}
+
+export async function acceptanceStatus(context, sessionID) {
+  const plan = await readPlan(context, sessionID)
+  if (!plan?.trackAcceptance || plan.completedAt || plan.stage !== "implementation") return []
+  return currentAcceptance(plan, await fs.readFile(plan.file, "utf8"))
+}
+
+export async function verifyAcceptance(context, sessionID, { criterion, toolID, evidenceSession, files }) {
+  const plan = await readPlan(context, sessionID)
+  if (!plan?.trackAcceptance || plan.completedAt || plan.stage !== "implementation")
+    throw new Error("No active tracked implementation plan.")
+  const text = await fs.readFile(plan.file, "utf8")
+  const criteria = acceptanceEntries(plan, text)
+  const id = typeof criterion === "string" ? criterion.toUpperCase() : ""
+  if (!criteria.some(item => item.id === id)) throw new Error("Unknown acceptance criterion.")
+  if (!Array.isArray(files) || !files.length || files.length > 100)
+    throw new Error("Provide relevant source/test/config inputs for this check.")
+  const sourceID = evidenceSession || sessionID
+  const session = await context.session.get({ sessionID: sourceID })
+  if (sourceID !== sessionID && (session?.parentID !== sessionID ||
+      path.resolve(session.location?.directory ?? "") !== plan.root))
+    throw new Error("Evidence must come from the owner or its direct child in this project.")
+  const messages = await context.session.context({ sessionID: sourceID })
+  const part = messages.flatMap(message => message.content ?? [])
+    .find(part => part.type === "tool" && part.id === toolID)
+  const state = part?.state
+  const exit = state?.metadata?.exitCode ?? state?.metadata?.exit
+  if (!part || !["shell", "bash"].includes(part.name) || state.status !== "completed" ||
+      state.isError === true || exit !== 0)
+    throw new Error("Expected an observed native check command with explicit zero exit status.")
+  const command = state.input?.command
+  if (typeof command !== "string" || !command.trim()) throw new Error("Missing check command.")
+  const inputs = await evidenceFingerprint(plan.root, files)
+  const updated = { ...plan, acceptance: {
+    criteria, proofs: { ...plan.acceptance?.proofs, [id]: {
+      toolID, sessionID: sourceID, command, inputs, at: Date.now()
+    }}
+  }, updatedAt: Date.now() }
+  const latest = await readPlan(context, sessionID)
+  if (latest?.id !== plan.id || JSON.stringify(latest) !== JSON.stringify(plan) ||
+      await fs.readFile(plan.file, "utf8") !== text)
+    throw new Error("Plan changed while recording evidence; refresh status.")
+  await context.storage.set(planKey(sessionID), updated)
+  await indexPlan(context, updated)
+  return currentAcceptance(updated, text)
 }
 
 const initialCheckpoint = (text) => {
@@ -224,8 +320,11 @@ export async function completePlan(context, sessionID, { cancelled = false } = {
   if (plan.trackAcceptance && !cancelled) {
     if (plan.stage !== "implementation")
       throw new Error("A brief with tracked acceptance must reach implementation before completion.")
-    if (acceptanceCriteria(await fs.readFile(plan.file, "utf8")).includes(" "))
-      throw new Error("Unchecked acceptance criteria remain. Verify them before completing the brief.")
+    const statuses = await currentAcceptance(plan, await fs.readFile(plan.file, "utf8"))
+    const open = statuses.filter(item => item.status !== "VERIFIED")
+    if (open.length)
+      throw new Error("Unchecked acceptance criteria remain: " + open.map(item => item.id).join(", ") +
+        ". Record observed evidence with context_cache(action=verify).")
   }
   const completedAt = Date.now()
   const completed = { ...plan, completedAt, ...(cancelled ? { cancelledAt: completedAt } : {}), updatedAt: completedAt }
@@ -319,11 +418,12 @@ export async function updatePlan(
 ) {
   const plan = await readPlan(context, sessionID)
   if (!plan || plan.completedAt) return null
+  let acceptance = plan.acceptance
   const hasProgress = Boolean(remaining?.trim() || checkpoint?.trim())
   if (hasProgress || plan.ownership === "managed") {
     const original = await fs.readFile(plan.file, "utf8")
     if (plan.trackAcceptance && plan.stage === "planning" && stage === "implementation")
-      acceptanceCriteria(original)
+      acceptance = { criteria: baselineFor(acceptanceCriteria(original)), proofs: {} }
     const current = sectionContent(original, checkpointHeading)
     const fillsRemaining = remaining?.trim() && !sectionContent(original, remainingHeading)
     let text = original
@@ -340,6 +440,7 @@ export async function updatePlan(
   const updated = {
     ...plan,
     stage,
+    ...(acceptance ? { acceptance } : {}),
     updatedAt: Date.now()
   }
   await context.storage.set(planKey(sessionID), updated)

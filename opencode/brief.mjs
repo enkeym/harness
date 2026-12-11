@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { readBriefPolicy, planningInstructions } from "../ai-hooks/bin/brief-policy.mjs"
-import { briefDeliveredKey, briefKey, createPlan, isHarnessPrompt, planTarget, readPlan, recordSteering, updatePlan } from "./plan-store.mjs"
+import { acceptanceStatus, briefDeliveredKey, briefKey, createPlan, isHarnessPrompt, planTarget, readPlan, recordSteering, updatePlan } from "./plan-store.mjs"
 import { hasRawConfiguration } from "./handoff.mjs"
 import { canonicalProfile, workerProfiles } from "./subagent-profiles.mjs"
 import { projectedTextLines } from "./instructions.mjs"
@@ -107,6 +107,11 @@ export async function registerBrief(context, handoff, policy = readBriefPolicy("
     } else {
       event.system.push({ type: "text", text: `Implementation is authorized.${pointer} ${noImplementationTransfer} Read the plan and continue its next unfinished step. Record scope changes, completed checks and the next step there. When work is finished, use context_cache(action=complete) to mark the plan complete and release its cached context.` })
       event.system.push({ type: "text", text: verificationOrder })
+      if (plan.trackAcceptance) {
+        const status = await acceptanceStatus(context, event.sessionID).catch(error => ({ error: error.message }))
+        event.system.push({ type: "text", text: "Acceptance: " + JSON.stringify(Array.isArray(status) ? status.map(({ id, status }) => ({ id, status })) : status) +
+          ". Use context_cache(action=status) for criteria; verify only pending or invalidated checks." })
+      }
     }
   })
   if (typeof context.tool?.hook === "function") {

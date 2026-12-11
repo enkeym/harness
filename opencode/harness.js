@@ -357,7 +357,6 @@ export default {
         await contextCache.share(session.parentID, event.sessionID).catch((error) => {
           process.stderr.write(`Harness context cache share failed: ${error.message}\n`)
         })
-      if (event.agent && !researchProfiles.includes(canonicalProfile(event.agent))) return
       await applyResearchPermissions(context, event.sessionID, event.agent)
     })
     const questionGuard = await registerQuestionGuard(context)

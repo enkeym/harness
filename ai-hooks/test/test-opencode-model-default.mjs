@@ -380,6 +380,28 @@ test("research sessions keep the closed policy after global rules", async () => 
   assert.deepEqual(updates[2].permissions, permissions)
 })
 
+test("subagents inherit explicitly approved parent paths and restrictions", async () => {
+  const updates = []
+  const parent = { permissions: [
+    { action: "external_directory", resource: "/approved/*", effect: "allow" },
+    { action: "external_directory", resource: "/approved/private/*", effect: "deny" },
+    { action: "read", resource: "secret/*", effect: "deny" }
+  ] }
+  const context = { session: {
+    get: async ({ sessionID }) => sessionID === "parent" ? parent :
+      { parentID: "parent", agent: sessionID, permissions: [] },
+    update: async input => updates.push(input)
+  } }
+  for (const agent of [...subagentProfiles, ...Object.keys(profileAliases)]) {
+    await applyResearchPermissions(context, agent)
+    const rules = updates.at(-1).permissions
+    assert.equal(effect(rules, "external_directory", "/approved/source"), "allow", agent)
+    assert.equal(effect(rules, "external_directory", "/approved/private/source"), "deny", agent)
+    assert.equal(effect(rules, "read", "secret/file"), "deny", agent)
+    if (agent.includes("explore")) assert.equal(effect(rules, "shell"), "deny")
+  }
+})
+
 test("research permissions follow an existing child session by id", async () => {
   for (const agent of ["explore-high", "harness-explore-high"]) {
     const updates = []
