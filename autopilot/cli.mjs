@@ -25,8 +25,12 @@ function compose(name, args, capture = false) {
   return call("docker", [...settings.args, ...args], capture, settings.env)
 }
 function dockerState(name) {
-  const result = call("docker", ["inspect", "--format", "{{json .State}}", dockerName(name)], true)
-  try { return result.ok ? JSON.parse(result.stdout) : null } catch { return null }
+  const result = call("docker", ["inspect", "--format", "{{json .State}} {{.RestartCount}}", dockerName(name)], true)
+  try {
+    if (!result.ok) return null
+    const split = result.stdout.trim().lastIndexOf(" ")
+    return { ...JSON.parse(result.stdout.slice(0, split)), RestartCount: Number(result.stdout.trim().slice(split+1)) }
+  } catch { return null }
 }
 function controllerCall(operation, name, args = [], capture = false) {
   if (backend(name) !== "docker") return call(process.execPath, [controller, operation, profileFile(name), ...args], capture)
@@ -53,7 +57,7 @@ function stateRow(name) {
   try {
     if (backend(name) === "docker") {
       const current = dockerState(name)
-      const service = { ActiveState: current?.Running ? "active" : current?.Status ?? "not-created", NRestarts: "-" }
+      const service = { ActiveState: current?.Running ? "active" : current?.Status ?? "not-created", NRestarts: current?.RestartCount ?? "-" }
       if (!current) return { name, backend: "docker", service, data: null, error: "Container not created or Docker unavailable" }
       const result = controllerCall("status", name, ["--json"], true)
       let data
@@ -137,7 +141,7 @@ function main() {
           if (native.ok) throw new Error("Stop the systemd instance before switching backend")
           // up reconciles image/config changes; restart also reloads the read-only profile.
           if (op === "restart" && dockerState(target)?.Running && !compose(target, ["stop"]).ok) throw new Error("Cannot stop container")
-          if (!compose(target, ["up", "-d", "--no-build"]).ok) process.exitCode = 1
+          if (!compose(target, ["up", "-d", "--no-build", ...(op === "restart" ? ["--force-recreate"] : [])]).ok) process.exitCode = 1
         } else {
           if (dockerState(target)?.Running) throw new Error("Stop the Docker instance before switching backend")
           if (!sys(["daemon-reload"]).ok) throw new Error("Cannot reload systemd user units")

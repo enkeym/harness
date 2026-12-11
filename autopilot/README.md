@@ -13,11 +13,12 @@ git, curl, util-linux flock). Не запускается при обычной 
 Установите именно ветку autopilot через обычный install.sh (сначала проверьте
 существующий install-link). Для автономного проекта требуется чистый удаленный
 репозиторий, доступный через git clone (SSH-ключ/credential helper).
-Настройте существующие переменные GANTUS_BASE_URL, GANTUS_TEAM_ID,
+В отдельном профиле .env настройте переменные GANTUS_BASE_URL, GANTUS_TEAM_ID,
 GANTUS_USER_ID, GANTUS_SESSION_COOKIE, GANTUS_GIT_REMOTE,
 GANTUS_REVIEW_COLUMN_ID, GANTUS_REVIEW_FROM_COLUMN_IDS (включает inprogress),
-при необходимости GANTUS_TESTING_COLUMN_ID и GITLAB_TOKEN в существующем
-~/.config/harness/env. Не записывайте секреты в JSON. Cookie должна оставаться
+при необходимости GANTUS_TESTING_COLUMN_ID и GITLAB_TOKEN.
+Для прежней конфигурации с одним проектом допускается ~/.config/harness/env.
+Не записывайте секреты в JSON. Cookie должна оставаться
 действующей; 401 не запускает повторную авторизацию.
 
     autopilot init webgraza
