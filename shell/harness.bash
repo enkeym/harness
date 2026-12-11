@@ -5,7 +5,7 @@ esac
 
 export BASH_ENV="${BASH_ENV:-$HOME/.config/harness/bashrc}"
 
-if [ -f "$HOME/.config/harness/env" ]; then
+if [ "${HARNESS_AUTOPILOT_ISOLATED_ENV:-}" != 1 ] && [ -f "$HOME/.config/harness/env" ]; then
   case $- in
     *a*) . "$HOME/.config/harness/env" ;;
     *) set -a; . "$HOME/.config/harness/env"; set +a ;;
