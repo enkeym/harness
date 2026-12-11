@@ -105,13 +105,29 @@ export function pages(c, endpoint) {
   }
 }
 export function mrForBranch(c, branch) {
-  const matches = pages(c, "merge_requests?state=opened&source_branch=" + encodeURIComponent(branch))
+  const matches = pages(c, "merge_requests?scope=all&state=opened&source_branch=" + encodeURIComponent(branch))
   if (matches.length > 1) fail("Multiple open MRs for task branch")
   const mr = matches[0]
   if (!mr) return null
   return gitlab(c, "merge_requests/" + mr.iid)
 }
 export function mrHead(mr) { return mr?.sha ?? mr?.diff_refs?.head_sha }
+export function publicationMR(c, job) {
+  const candidates = pages(c, "merge_requests?scope=all&source_branch=" + encodeURIComponent(job.branch))
+    .filter(mr => ["opened", "merged"].includes(mr.state) && mr.target_branch === c.base && (job.mr == null || mr.iid === job.mr))
+  const matches = []
+  for (const candidate of candidates) {
+    const mr = gitlab(c, "merge_requests/" + candidate.iid)
+    if (mrHead(mr) === job.proof.head) matches.push(mr)
+  }
+  if (matches.length !== 1) fail("Cannot uniquely reconcile published MR at verified SHA")
+  return matches[0]
+}
+export function confirmedQA(c, s, card, mr, job) {
+  const header = "Проверка MR !" + mr.iid + " (" + job.branch + ")\n"
+  return fetchComments(c.gantus, card).some(comment =>
+    String(comment.authorId) === String(s.identity.id) && comment.body.replace(/\r\n/g, "\n").startsWith(header))
+}
 export function checkMR(c, mr, job) {
   if (!mr || mr.source_branch !== job.branch || mr.target_branch !== c.base || !Number.isSafeInteger(mr.source_project_id) || mr.source_project_id !== mr.target_project_id || !Number.isSafeInteger(mr.iid)) fail("Unexpected MR identity or target")
   return mr

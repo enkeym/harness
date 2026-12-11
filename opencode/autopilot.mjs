@@ -37,7 +37,7 @@ export async function registerAutopilot(context) {
   async function block(sessionID, reason) {
     if (!await bind(sessionID)) throw new Error("Only the coordinator can block")
     if (typeof reason !== "string" || !reason.trim() || reason.length > 1000) throw new Error("Provide a concise concrete blocker")
-    await writeJSON(scope.blockFile, { reason, sessionID, cycle: scope.cycle, at: Date.now() })
+    if (!await readJSON(scope.blockFile)) await writeJSON(scope.blockFile, { reason, sessionID, cycle: scope.cycle, at: Date.now() })
   }
   await context.session.hook("prompt", async event => { await bind(event.sessionID) })
   await context.session.hook("context", async event => {
@@ -63,8 +63,8 @@ export async function registerAutopilot(context) {
       const source = await context.session.get({ sessionID: event.sessionID })
       if (!source?.parentID) {
         await block(event.sessionID, "Interactive question requested; inspect the session")
-        throw new Error("Autopilot is non-interactive; use autopilot_block for a material choice.")
       }
+      throw new Error("Autopilot is non-interactive; report the missing fact to the coordinator or use autopilot_block.")
     }
   })
   if (scope.phase !== "build") return { onQuestion }
@@ -88,6 +88,7 @@ export async function registerAutopilot(context) {
       if (git(root, "remote", "get-url", "origin") !== scope.remote || git(root, "branch", "--show-current") !== scope.branch ||
           git(root, "status", "--porcelain", "--untracked-files=normal") !== "") throw new Error("Final checkout or commit is not clean and scoped")
       const head = git(root, "rev-parse", "HEAD")
+      git(root, "merge-base", "--is-ancestor", scope.startHead, head)
       if (noChange ? (!scope.allowNoChange || head !== scope.startHead) : head === scope.startHead)
         throw new Error("No-change is only authorized for feedback; otherwise commit the verified implementation")
       await writeJSON(scope.readyFile, { version: 1, id: scope.id, cycle: scope.cycle, sessionID, root, branch: scope.branch, head, noChange, verifiedAt: Date.now() })

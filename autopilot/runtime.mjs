@@ -5,7 +5,7 @@ import { hash } from "./state.mjs"
 import { spawn } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { fileURLToPath } from "node:url"
-import { command, git, folder, checkout, branchName, boardSnapshot, exactCard, move, gitlab, mrForBranch, mrHead, checkMR, fail, taskSnapshot, sameRequirements, harnessRoot } from "./project.mjs"
+import { command, git, folder, checkout, branchName, boardSnapshot, exactCard, move, gitlab, mrForBranch, mrHead, checkMR, fail, taskSnapshot, sameRequirements, harnessRoot, publicationMR, confirmedQA, gitlabIdentity } from "./project.mjs"
 
 export function readJSON(file) {
   try { return JSON.parse(fs.readFileSync(file, "utf8")) } catch (e) { if (e.code === "ENOENT") return null; throw e }
@@ -95,7 +95,8 @@ export function claim(c, state, job) {
   if (card.columnId === s.work.id && !job.feedback?.length) fail("Never adopt another in-progress task")
   if (card.columnId !== s.todo.id && card.columnId !== s.work.id && !s.feedback.has(card.columnId)) fail("Card is not eligible")
   if (!job.previousPublication && git(harnessRoot, "ls-remote", "--heads", c.remote, "refs/heads/" + branchName(c, job))) fail("A remote branch for this card already exists; no card move performed")
-  if (!sameRequirements(taskSnapshot(c, card), job.task)) fail("Task requirements changed since discovery")
+  const latest = taskSnapshot(c, card)
+  if (!sameRequirements(latest, job.task)) job = state.save(job, { task: { ...job.task, ...latest } })
   job = state.save(job, { phase: "claiming" })
   if (card.columnId !== s.work.id) move(c, s, card, s.work)
   return state.save(job, { phase: "building", reason: null })
@@ -138,7 +139,7 @@ function agent(c, job, prompt, phase) {
 export function receipt(c, job) {
   const f = taskFiles(c, job), proof = readJSON(f.ready), session = readJSON(f.session)
   const dir = validateWorkspace(c, job)
-  if (!proof || !session || proof.cycle !== job.cycle || proof.id !== job.id || proof.sessionID !== session.sessionID || proof.root !== dir || proof.branch !== job.branch || proof.head !== git(dir, "rev-parse", "HEAD") || git(dir, "status", "--porcelain", "--untracked-files=normal") !== "") return null
+  if (!proof || proof.version !== 1 || typeof proof.noChange !== "boolean" || !/^[a-f0-9]{40,64}$/.test(proof.head ?? "") || !session || session.cycle !== job.cycle || session.root !== dir || proof.cycle !== job.cycle || proof.id !== job.id || proof.sessionID !== session.sessionID || proof.root !== dir || proof.branch !== job.branch || proof.head !== git(dir, "rev-parse", "HEAD") || git(dir, "status", "--porcelain", "--untracked-files=normal") !== "") return null
   return proof
 }
 const buildPrompt = (c, job, continuation) => [
@@ -154,17 +155,24 @@ function progress(c, job) {
   const dir = checkout(c, job)
   const status = git(dir, "status", "--porcelain", "--untracked-files=normal")
   const plans = path.join(dir, ".opencode", "plans")
+  const untracked = git(dir, "ls-files", "--others", "--exclude-standard", "-z").split("\0").filter(Boolean).map(name => {
+    const file = path.join(dir, name)
+    const stat = fs.lstatSync(file)
+    return [name, stat.isFile() ? git(dir, "hash-object", "--", name) : stat.isSymbolicLink() ? fs.readlinkSync(file) : null]
+  })
   const planState = fs.existsSync(plans) ? fs.readdirSync(plans).filter(name => name.endsWith(".md")).sort().map(name => {
     const file = path.join(plans, name)
     return fs.lstatSync(file).isFile() ? hash(fs.readFileSync(file, "utf8")) : null
   }) : []
-  return hash([git(dir, "rev-parse", "HEAD"), git(dir, "diff", "--binary", "HEAD"), status, planState])
+  return hash([git(dir, "rev-parse", "HEAD"), git(dir, "diff", "--binary", "HEAD"), status, untracked, planState])
 }
 export async function build(c, state, job) {
   const s = boardSnapshot(c), card = exactCard(s, job)
   if (card.columnId !== s.work.id) fail("Card no longer in work")
   if (!sameRequirements(taskSnapshot(c, card), job.task)) fail("Task requirements changed; reconcile before continuing")
   job = prepare(c, state, job)
+  const priorBlock = readJSON(taskFiles(c, job).blocked)
+  if (priorBlock) fail(priorBlock.reason)
   const existing = receipt(c, job)
   if (existing) return state.save(job, { phase: "ready", proof: existing, reason: null })
   const before = progress(c, job)
@@ -184,8 +192,18 @@ export async function build(c, state, job) {
 }
 function published(c, state, job, mr, s, card) {
   checkMR(c, mr, job)
-  if (mr.state !== "opened" || mr.draft === true || mr.work_in_progress === true || mrHead(mr) !== job.proof.head || card.columnId !== s.review.id) fail("Publication is not fully confirmed (MR SHA, readiness, or Gantus review)")
-  return state.save(job, { phase: "awaiting_review", mr: mr.iid, publishedHead: job.proof.head, lastColumn: card.columnId, task: taskSnapshot(c, card), reason: null, retryAt: 0, publicationKind: null })
+  const column = s.board.columns.find(col => col.id === card.columnId)
+  const later = mr.state === "merged" && (column?.status === "testing" || column?.status === "done" || card.columnId === c.gantus.testingColumnId)
+  if (!["opened", "merged"].includes(mr.state) || mr.draft === true || mr.work_in_progress === true ||
+      mrHead(mr) !== job.proof.head || String(mr.author?.id) !== String(gitlabIdentity(c)) ||
+      (card.columnId !== s.review.id && !later) || card.desc !== mr.description || !confirmedQA(c, s, card, mr, job))
+    fail("Publication is not fully confirmed (MR identity, SHA, synchronized description, QA, or Gantus column)")
+  const current = taskSnapshot(c, card)
+  // Only the controller's known description synchronization is accepted as baseline.
+  // Checklist/attachment/name changes made during publication remain detectable feedback.
+  const baseline = { ...job.task, desc: mr.description }
+  return state.save(job, { phase: column?.status === "done" ? "done" : "awaiting_review", mr: mr.iid, publishedHead: job.proof.head,
+    lastColumn: card.columnId, task: { ...baseline, priority: current.priority }, reason: null, retryAt: 0, publicationKind: null })
 }
 export async function publish(c, state, job) {
   const s = boardSnapshot(c), card = exactCard(s, job)
@@ -196,11 +214,10 @@ export async function publish(c, state, job) {
     if (!previous || card.columnId !== job.returnColumn) fail("Interrupted feedback restoration was not confirmed")
     const mr = checkMR(c, gitlab(c, "merge_requests/" + previous.mr), previous)
     if (mrHead(mr) !== previous.publishedHead) fail("Previous MR changed during restoration")
-    return state.save(job, { ...previous, phase: "awaiting_review", lastColumn: card.columnId, task: taskSnapshot(c, card), reason: null, retryAt: 0, publicationKind: null })
+    return state.save(job, { ...previous, generation: job.generation, phase: "awaiting_review", lastColumn: card.columnId, reason: null, retryAt: 0, publicationKind: null })
   }
   if (job.phase === "publishing") {
-    const mr = mrForBranch(c, job.branch)
-    if (!mr) fail("Interrupted publication: no confirmed MR; do not replay writes")
+    const mr = publicationMR(c, job)
     return published(c, state, job, mr, s, card)
   }
   if (card.columnId !== s.work.id || !sameRequirements(taskSnapshot(c, card), job.task)) fail("Card changed before publication")
@@ -213,7 +230,7 @@ export async function publish(c, state, job) {
     if (!destination || !s.feedback.has(destination.id)) fail("Cannot restore prior feedback column")
     job = state.save(job, { phase: "publishing", publicationKind: "restore" })
     move(c, s, card, destination)
-    return state.save(job, { ...previous, phase: "awaiting_review", lastColumn: destination.id, reason: null, retryAt: 0, publicationKind: null })
+    return state.save(job, { ...previous, generation: job.generation, phase: "awaiting_review", lastColumn: destination.id, reason: null, retryAt: 0, publicationKind: null })
   }
   const previous = mrForBranch(c, job.branch)
   if (job.mr && !previous) fail("Previous MR is no longer open; reconcile before publishing")
@@ -226,6 +243,7 @@ export async function publish(c, state, job) {
   const blocked = readJSON(taskFiles(c, job).blocked)
   if (blocked) fail(blocked.reason)
   const after = boardSnapshot(c)
-  const mr = mrForBranch(c, job.branch)
+  const mr = publicationMR(c, job)
+  if (!receipt(c, job)) fail("Checkout changed after readiness during publication")
   return published(c, state, job, mr, after, exactCard(after, job))
 }
