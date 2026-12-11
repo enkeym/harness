@@ -382,16 +382,20 @@ test("research sessions keep the closed policy after global rules", async () => 
 
 test("subagents inherit explicitly approved parent paths and restrictions", async () => {
   const updates = []
+  const stored = new Map()
   const parent = { permissions: [
     { action: "external_directory", resource: "/approved/*", effect: "allow" },
     { action: "external_directory", resource: "/approved/private/*", effect: "deny" },
     { action: "read", resource: "secret/*", effect: "deny" }
   ] }
-  const context = { session: {
-    get: async ({ sessionID }) => sessionID === "parent" ? parent :
-      { parentID: "parent", agent: sessionID, permissions: [] },
-    update: async input => updates.push(input)
-  } }
+  const context = {
+    storage: { get: async key => stored.get(key), set: async (key, value) => stored.set(key, value) },
+    session: {
+      get: async ({ sessionID }) => sessionID === "parent" ? parent :
+        { parentID: "parent", agent: sessionID, permissions: [] },
+      update: async input => updates.push(input)
+    }
+  }
   for (const agent of [...subagentProfiles, ...Object.keys(profileAliases)]) {
     await applyResearchPermissions(context, agent)
     const rules = updates.at(-1).permissions
@@ -421,6 +425,65 @@ test("revoked inherited approval is not retained by continued children", async (
   assert.equal(effect(child.permissions, "read", "private/file"), "deny")
   assert.equal(effect(child.permissions, "execute"), "allow")
 })
+
+for (const agent of ["explore", "general"]) {
+  test(`inherited approval stays attributable after a failed ${agent} permission update`, async () => {
+    const stored = new Map()
+    const grant = { action: "external_directory", resource: "/parent/*", effect: "allow" }
+    const ownGrant = { action: "external_directory", resource: "/own/*", effect: "allow" }
+    const restriction = { action: "read", resource: "private/*", effect: "deny" }
+    const parent = { permissions: [grant, ownGrant] }
+    const child = { parentID: "parent", agent, permissions: [ownGrant, restriction] }
+    let failStorage = true
+    let updateFailure
+    const context = {
+      storage: {
+        get: async key => stored.get(key),
+        set: async (key, value) => {
+          if (failStorage) throw new Error("storage unavailable")
+          stored.set(key, value)
+        }
+      },
+      session: {
+        get: async ({ sessionID }) => sessionID === "parent" ? parent : child,
+        update: async ({ permissions }) => {
+          if (updateFailure === "before") throw new Error("session update failed")
+          child.permissions = permissions
+          if (updateFailure === "after") throw new Error("session acknowledgement failed")
+        }
+      }
+    }
+
+    await assert.rejects(applyResearchPermissions(context, "child"), /storage unavailable/)
+    assert.deepEqual(child.permissions, [ownGrant, restriction])
+
+    failStorage = false
+    await applyResearchPermissions(context, "child")
+    assert.equal(effect(child.permissions, "external_directory", "/parent/file"), "allow")
+
+    parent.permissions = [{ ...grant, resource: "/new-parent/*" }]
+    updateFailure = "before"
+    await assert.rejects(applyResearchPermissions(context, "child"), /session update failed/)
+    assert.equal(effect(child.permissions, "external_directory", "/parent/file"), "allow")
+
+    updateFailure = "after"
+    await assert.rejects(applyResearchPermissions(context, "child"), /session acknowledgement failed/)
+    assert.equal(effect(child.permissions, "external_directory", "/new-parent/file"), "allow")
+
+    updateFailure = undefined
+    parent.permissions = []
+    failStorage = true
+    await assert.rejects(applyResearchPermissions(context, "child"), /storage unavailable/)
+    const fallback = agent === "explore" ? "ask" : undefined
+    assert.equal(effect(child.permissions, "external_directory", "/parent/file"), fallback)
+    assert.equal(effect(child.permissions, "external_directory", "/new-parent/file"), fallback)
+
+    failStorage = false
+    await applyResearchPermissions(context, "child")
+    assert.equal(effect(child.permissions, "external_directory", "/own/file"), "allow")
+    assert.equal(effect(child.permissions, "read", "private/file"), "deny")
+  })
+}
 
 test("research permissions follow an existing child session by id", async () => {
   for (const agent of ["explore-high", "harness-explore-high"]) {

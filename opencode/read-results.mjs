@@ -167,6 +167,47 @@ export function researchEvidence(result) {
   return values
 }
 
+const hasSourceLocation = value => typeof value?.file === "string" && value.file.length > 0 &&
+  Number.isSafeInteger(value.line) && value.line > 0
+const graphRows = ["callers", "callees", "nodes"]
+
+function searchEvidence(value, depth = 0) {
+  if (depth > 10 || !value) return []
+  if (typeof value === "string") {
+    const body = value.trim().replace(tokenSaveVersion, "").replace(tokenSaveMetrics, "")
+    if (/^count: \d+[^\n]*\n/.test(body) && /\n[^\n]+:\d+(?:-\d+)?:? [^\n]+/.test(body))
+      return [body]
+    if (/^Найдено фрагментов: \d+ \(проект: [^\n]+\)\n/.test(body) &&
+        /\n--- \d+\. [^\n]+:\d+-\d+ {2}score=-?\d+\.\d{4}(?: {2}\[вне tokensave\])?\n\s*\S/.test(body))
+      return [body]
+    if (!/^[{[]/.test(body)) return []
+    try { return searchEvidence(JSON.parse(body), depth + 1) }
+    catch { return [] }
+  }
+  if (typeof value !== "object") return []
+  if (Array.isArray(value)) {
+    if (value.length && value.every(row => hasSourceLocation(row) &&
+      typeof row.name === "string" && typeof row.score === "number")) return [JSON.stringify(value)]
+    return value.flatMap(entry => searchEvidence(entry, depth + 1))
+  }
+  if (typeof value.symbol === "string" && Number.isSafeInteger(value.match_count) &&
+    Array.isArray(value.matches) && value.matches.some(match => hasSourceLocation(match) &&
+      graphRows.some(key => Array.isArray(match[key])))) return [JSON.stringify(value)]
+  if (Number.isSafeInteger(value.count) &&
+    graphRows.some(key => Array.isArray(value[key]) && value[key].some(hasSourceLocation)))
+    return [JSON.stringify(value)]
+  return []
+}
+
+export function executeResearchEvidence(result) {
+  const complete = researchEvidence(result)
+  if (!complete) return []
+  return [
+    ...readTexts(result.value).map(text => text.replace(tokenSaveMetrics, "")),
+    ...complete.flatMap(text => searchEvidence(text))
+  ]
+}
+
 const tokenSaveResearchNames = [
   "read", "search", "branch_search", "context", "body", "callers", "callees", "impact", "files",
   "diff", "branch_diff", "log", "ambiguous_calls", "annotations", "by_qualified_name",
@@ -190,10 +231,3 @@ export const indexedReadActions = Object.freeze([
 ])
 export const isIndexedResearchTool = name => indexedResearchSet.has(name)
 export const isIndexedReadTool = name => indexedReadActions.includes(name)
-
-export function isResearchExecute(input) {
-  if (typeof input?.code !== "string") return false
-  // A hint about the intended route, not evidence that an inner call ran.
-  return [...input.code.matchAll(/\btools\.(tokensave|ragsave)\.([a-z_]+)\s*\(/g)]
-    .some(([, namespace, name]) => isIndexedResearchTool(`${namespace}_${name}`))
-}

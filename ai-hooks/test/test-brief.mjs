@@ -868,8 +868,8 @@ test("completion preserves a tracked brief until every criterion is checked", as
     stage: "implementation",
     trackAcceptance: true
   })
-  const complete = () =>
-    f.tools.get("context_cache").execute({ action: "complete" }, { sessionID: "source" })
+  const invocation = { sessionID: "source", agent: "build", messageID: "message", id: "complete" }
+  const complete = () => f.tools.get("context_cache").execute({ action: "complete" }, invocation)
   const initial = fs.readFileSync(plan.file, "utf8")
   const criteria = "\n## Acceptance\n\n- [x] HTTP publishes\n- [ ] Scheduled replay avoids duplicate audit entries.\n"
   fs.appendFileSync(plan.file, criteria)
@@ -919,8 +919,79 @@ test("completion preserves a tracked brief until every criterion is checked", as
   assert.deepEqual(await statuses(), ["VERIFIED", "PENDING"])
   await assert.rejects(complete(), /AC-02/)
   fs.writeFileSync(path.join(f.directory, "replay.mjs"), "replay")
+
+  const http = path.join(f.directory, "http.mjs")
+  const replay = path.join(f.directory, "replay.mjs")
+  let checkedReplay = false
+  let edited = false
+  f.context.permission = { assert: async ({ resources, sessionID, agent, source, action }) => {
+    assert.equal(sessionID, invocation.sessionID)
+    assert.equal(agent, invocation.agent)
+    assert.equal(action, "read")
+    assert.deepEqual(source, { type: "tool", messageID: invocation.messageID, id: invocation.id })
+    if (resources.includes(replay)) checkedReplay = true
+  } }
+  const get = f.context.storage.get
+  f.context.storage.get = key => {
+    if (key === planKey("source") && checkedReplay && !edited) {
+      fs.writeFileSync(http, "changed after checking replay")
+      edited = true
+    }
+    return get(key)
+  }
+  await assert.rejects(complete(), /AC-01/)
+  assert.equal(edited, true)
+  assert.equal((await readPlan(f.context, "source")).completedAt, undefined)
+  fs.writeFileSync(http, "http")
+
   await complete()
   assert.ok((await readPlan(f.context, "source")).completedAt)
+})
+
+test("completion waits for an in-flight acceptance registration", async t => {
+  const f = fixture(t)
+  await registerContextCache(f.context)
+  const plan = await createPlan(f.context, {
+    sessionID: "source", directory: f.directory, objective: "Verify the contract",
+    stage: "implementation", trackAcceptance: true
+  })
+  fs.appendFileSync(plan.file, "\n## Acceptance\n\n- [ ] The contract passes.\n")
+  fs.writeFileSync(path.join(f.directory, "contract.mjs"), "contract")
+  const time = { created: Date.now() + 10, completed: Date.now() + 20 }
+  const check = (id, exitCode) => [{ content: [{
+    type: "tool", id, name: "shell", time,
+    state: { status: "completed", input: { command: "node --test contract.test.mjs" }, metadata: { exitCode } }
+  }] }]
+  const verify = toolID => f.tools.get("context_cache").execute({
+    action: "verify", criterion: "AC-01", toolID, files: ["contract.mjs"], claim: "Observed the contract check."
+  }, { sessionID: "source" })
+  f.context.session.context = async () => check("passed", 0)
+  await verify("passed")
+
+  const waiting = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  f.context.session.context = async () => {
+    waiting.resolve()
+    await release.promise
+    return check("failed", 1)
+  }
+  const registration = verify("failed")
+  await waiting.promise
+
+  const get = f.context.storage.get
+  let planReads = 0
+  f.context.storage.get = key => {
+    if (key === planKey("source")) planReads++
+    return get(key)
+  }
+  const completion = assert.rejects(completePlan(f.context, "source"), /AC-01/)
+  const readsWhileRegistrationWasPaused = planReads
+  release.resolve()
+  const [registered] = await Promise.all([registration, completion])
+
+  assert.equal(readsWhileRegistrationWasPaused, 0)
+  assert.equal(JSON.parse(registered.content)[0].status, "FAILED")
+  assert.equal((await readPlan(f.context, "source")).completedAt, undefined)
 })
 
 test("unplanned work, review and children use one receipt registry across compaction", async t => {

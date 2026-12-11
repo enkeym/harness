@@ -6,7 +6,7 @@ import { test } from "node:test"
 import { contextPolicy } from "../bin/context-policy.mjs"
 import { registerLoopGuard } from "../../opencode/loop-guard.mjs"
 import { createPlan } from "../../opencode/plan-store.mjs"
-import { isUnchangedRead, nativeReadContinuation, readTexts, indexedReadActions, isIndexedResearchTool, isResearchExecute } from "../../opencode/read-results.mjs"
+import { executeResearchEvidence, isUnchangedRead, nativeReadContinuation, readTexts, indexedReadActions, isIndexedResearchTool } from "../../opencode/read-results.mjs"
 
 async function fixture(
   t,
@@ -931,9 +931,6 @@ test("indexed research classification covers the entire existing read-only catal
   const metadata = new Set(["tokensave_tokensave_status", "tokensave_tokensave_more", "tokensave_harness_read_result", "ragsave_rag_status"])
   for (const name of indexedReadActions) {
     assert.equal(isIndexedResearchTool(name), !metadata.has(name), name)
-    const namespace = name.startsWith("ragsave_") ? "ragsave" : "tokensave"
-    const logical = name.slice(namespace.length + 1)
-    assert.equal(isResearchExecute({ code: `return await tools.${namespace}.${logical}({})` }), !metadata.has(name), name)
   }
   for (const name of ["tokensave_tokensave_replace_symbol", "tokensave_tokensave_create_file", "ragsave_rag_index", "unknown"]) {
     assert.equal(isIndexedResearchTool(name), false)
@@ -955,19 +952,52 @@ test("research guidance remains active after the first threshold without stoppin
   }
 })
 
+test("execute status metadata and unexecuted tool mentions do not count as research", async t => {
+  const f = await fixture(t)
+  const messages = [{ role: "user", content: "Trace callers." }]
+  const count = contextPolicy.opencode.researchActionAfter
+  const status = '{ "node_count": 3453, "file_count": 219, "active_branch": "main" }'
+  for (let i = 0; i <= count; i++) {
+    const id = `execute-${i}`
+    const code = i < 2
+      ? "if (false) await tools.tokensave.tokensave_callers({symbol:'x'}); return await tools.tokensave.tokensave_status({})"
+      : `if (false) await tools.tokensave.tokensave_callers({symbol:'x'}); return 'waiting ${i}'`
+    messages.push(
+      { role: "assistant", content: [{ type: "tool-call", name: "execute", id, input: { code } }] },
+      { role: "tool", content: [{ type: "tool-result", name: "execute", id, result: { type: "text", value: i < 2 ? status : `waiting ${i}` } }] }
+    )
+    assert.deepEqual((await f.contextHook({ messages })).system, [])
+  }
+})
+
 test("repeated returned MCP evidence triggers guidance despite changed execute wrappers", async t => {
   const f = await fixture(t)
   const messages = [{role:"user", content:"Trace callers."}]
+  const graph = { symbol: "x", match_count: 1, matches: [{
+    qualified_name: "x", file: "api.mjs", line: 1, count: 1, total: 1, truncated: false,
+    callers: [{ name: "route", file: "routes.mjs", line: 10, lines: [10], depth: 1 }]
+  }] }
   for (const [id, code] of [["a", "return await tools.tokensave.tokensave_callers({name:'x'})"], ["b", "const r=await tools.tokensave.tokensave_callers({name:'x'}); return r"]]) {
+    const result = JSON.stringify([graph, { file_count: id === "a" ? 219 : 220 }])
     messages.push({role:"assistant",content:[{type:"tool-call",name:"execute",id,input:{code}}]},
-      {role:"tool",content:[{type:"tool-result",name:"execute",id,result:{type:"text",value:"Same observed caller evidence"}}]})
+      {role:"tool",content:[{type:"tool-result",name:"execute",id,result:{type:"text",value:result}}]})
   }
   const event = await f.contextHook({messages})
   assert.match(event.system[0].text, /Tool call b returned the same complete evidence as a/)
   assert.match(event.system[0].text, /next authorized action/)
-  assert.equal(event.messages.at(-1).content[0].result.value,"Same observed caller evidence")
+  assert.deepEqual(JSON.parse(event.messages.at(-1).content[0].result.value), [graph, { file_count: 220 }])
   const repeated = await f.contextHook(event)
   assert.equal(repeated.system.filter(p=>p.text.startsWith("Harness research:")).length, 1)
+})
+
+test("execute recognizes observed symbol and semantic search results", () => {
+  const symbols = "count: 1 (truncated: more matches exist; raise `limit` to see them)\n\napi.mjs:5-8: run (function) — function run()"
+  const fragments = "Найдено фрагментов: 1 (проект: /repo)\n\n--- 1. README.md:2-5  score=0.0328\n## Install"
+  const outsideIndex = "Найдено фрагментов: 1 (проект: /repo)\n\n--- 1. config.yml:2-5  score=0.0328  [вне tokensave]\n\n  install: true"
+  const content = [symbols, fragments].map(text => ({ type: "text", text }))
+
+  assert.deepEqual(executeResearchEvidence({ type: "content", value: content }), [symbols, fragments])
+  assert.deepEqual(executeResearchEvidence({ type: "text", value: JSON.stringify([outsideIndex]) }), [outsideIndex])
 })
 
 test("direct indexed repeat and failed calls do not hide new evidence", async t => {
