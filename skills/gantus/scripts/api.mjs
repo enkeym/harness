@@ -199,7 +199,7 @@ export function assertAssignedTo(identity, card) {
   }
 }
 
-export function fetchComments(config, card) {
+export function fetchComments(config, card, { includeIds = false } = {}) {
   const id = safeId(card.id, 'задача');
   const payload = request(config, {
     method: 'GET',
@@ -217,7 +217,7 @@ export function fetchComments(config, card) {
         && typeof author !== 'number' && typeof author !== 'string') {
       throw new GantusError('сервер вернул некорректного автора комментария', 'protocol');
     }
-    return { body: comment.body, authorId: author ?? null };
+    return { body: comment.body, authorId: author ?? null, ...(includeIds && (typeof comment.id === 'string' || typeof comment.id === 'number') ? { id: String(comment.id) } : {}) };
   });
 }
 

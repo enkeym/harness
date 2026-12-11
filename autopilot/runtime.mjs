@@ -94,12 +94,13 @@ export function claim(c, state, job) {
 function scope(c, job, phase) {
   const f = taskFiles(c, job)
   const data = { version: 1, id: job.id, key: job.key, cycle: job.cycle, root: checkout(c, job), branch: job.branch,
-    remote: c.remote, base: c.base, startHead: job.startHead, phase, sessionFile: f.session, readyFile: f.ready }
+    remote: c.remote, base: c.base, startHead: job.startHead, allowNoChange: Boolean(job.previousPublication), phase, sessionFile: f.session, readyFile: f.ready }
   atomicJSON(f.scope, data)
   return f
 }
 function agent(c, job, prompt, phase) {
   const f = scope(c, job, phase)
+  if (lockBusy(path.join(f.base, "execution.lock"))) fail("Previous OpenCode process is still active")
   const saved = readJSON(f.session)
   if (saved && (saved.cycle !== job.cycle || saved.root !== checkout(c, job) || typeof saved.sessionID !== "string")) fail("Session identity mismatch")
   if (phase === "publish" && !saved) fail("No verified implementation session")
@@ -109,7 +110,7 @@ function agent(c, job, prompt, phase) {
   // Build receives task data from the controller. No GitLab token is needed until publication.
   if (phase === "build") for (const key of ["GITLAB_TOKEN", "GLAB_TOKEN", "GITLAB_ACCESS_TOKEN"]) delete env[key]
   return new Promise((resolve, reject) => {
-    const child = spawn("opencode", args, { cwd: checkout(c, job), env, stdio: ["ignore", log, log], detached: false })
+    const child = spawn("flock", ["-n", path.join(f.base, "execution.lock"), "opencode", ...args], { cwd: checkout(c, job), env, stdio: ["ignore", log, log], detached: false })
     fs.closeSync(log)
     const timer = setTimeout(() => { child.kill("SIGTERM"); }, c.timeout)
     child.on("error", err => { clearTimeout(timer); reject(err) })
@@ -167,15 +168,17 @@ export async function publish(c, state, job) {
   }
   if (card.columnId !== s.work.id || card.name !== job.task.name || card.desc !== job.task.desc) fail("Card changed before publication")
   if (proof.noChange) {
-    if (!job.mr || !job.feedback?.length) fail("No-change is allowed only for a feedback cycle")
-    const mr = checkMR(c, gitlab(c, "merge_requests/" + job.mr), job)
-    if (mrHead(mr) !== job.publishedHead) fail("MR changed during feedback")
+    const previous = job.previousPublication
+    if (!previous || !job.feedback?.length) fail("No-change is allowed only for a feedback cycle")
+    const mr = checkMR(c, gitlab(c, "merge_requests/" + previous.mr), previous)
+    if (mrHead(mr) !== previous.publishedHead) fail("MR changed during feedback")
     const destination = s.board.columns.find(col => col.id === job.returnColumn)
     if (!destination || !s.feedback.has(destination.id)) fail("Cannot restore prior feedback column")
     move(c, s, card, destination)
-    return state.save(job, { phase: "awaiting_review", lastColumn: destination.id, reason: null, retryAt: 0 })
+    return state.save(job, { ...previous, phase: "awaiting_review", lastColumn: destination.id, reason: null, retryAt: 0 })
   }
   const previous = mrForBranch(c, job.branch)
+  if (job.mr && !previous) fail("Previous MR is no longer open; reconcile before publishing")
   if (previous && (previous.iid !== job.mr || mrHead(previous) !== job.publishedHead)) fail("Existing MR was not created by this job or was changed externally")
   job = state.save(job, { phase: "publishing" })
   const prompt = "Explicit authorized publication request for " + job.key + " card ID " + job.id + ", branch " + job.branch + ", target " + c.base + ", exact verified commit " + proof.head + ". Use existing git-flow MR procedure, Gantus preflight and sync. Push once, create or update the linked non-draft MR, preserve human context, and move this exact card to configured review via sync. No code edits, merge, force-push, unrelated card writes or retries of ambiguous writes. The operator has explicitly authorized this publication. Do not rerun valid checks."

@@ -1,0 +1,12 @@
+{
+  "enabled": false,
+  "remote": "git@gitlab.example.com:group/webgraza.git",
+  "baseBranch": "develop",
+  "branchPrefix": "feature",
+  "pollSeconds": 600,
+  "memoryPerJobMiB": 2048,
+  "diskPerJobMiB": 4096,
+  "turnTimeoutSeconds": 21600,
+  "maxNoProgressAttempts": 3,
+  "feedbackColumnIds": []
+}
