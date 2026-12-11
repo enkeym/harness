@@ -5,10 +5,9 @@ import path from "node:path"
 import { spawn, spawnSync } from "node:child_process"
 import { setTimeout as sleep } from "node:timers/promises"
 import { openState, capacity, fingerprintFeedback, newFeedback, runnable } from "./state.mjs"
-import { config, boardSnapshot, exactCard, collectFeedback, gitlabIdentity, gitlab, mrHead, checkMR, folder, checkout, fail } from "./project.mjs"
-import { jobLock, boardLock, lockBusy, runLocked, readJSON, script, claim, build, publish } from "./runtime.mjs"
+import { config, boardSnapshot, exactCard, collectFeedback, gitlabIdentity, gitlab, mrHead, checkMR, folder, checkout, fail, taskSnapshot, sameRequirements } from "./project.mjs"
+import { jobLock, boardLock, lockBusy, runLocked, readJSON, script, claim, build, publish, executionBusy, clearBlock } from "./runtime.mjs"
 
-const taskView = card => ({ name: card.name, desc: card.desc, priority: card.priority })
 const errorText = error => String(error?.message ?? error).slice(0, 1000)
 function block(state, job, error) {
   return state.save(job, { phase: "blocked", blockedFrom: job.phase, reason: errorText(error) })
@@ -18,13 +17,19 @@ function observe(c, state) {
   const { identity, board, todo, work, feedback } = snapshot
   const user = gitlabIdentity(c)
   const cards = board.cards.filter(card => card.assignee === identity.employeeId && /^STR-\d+$/.test(card.taskKey ?? ""))
+  state.meta("feedbackError", null)
   const counts = new Map()
   for (const card of board.cards) counts.set(card.taskKey, (counts.get(card.taskKey) ?? 0) + 1)
   for (const card of cards.filter(card => card.columnId === todo.id).sort((a,b) => (a.priority ?? "P9").localeCompare(b.priority ?? "P9") || a.order - b.order)) {
     if (counts.get(card.taskKey) !== 1 || state.get(card.id) || state.byKey(card.taskKey)) continue
-    const comments = fingerprintFeedback(collectFeedback(c, snapshot, card, null, user))
-    state.add({ id: card.id, key: card.taskKey, phase: "queued", cycle: 1, generation: 1, sourceColumn: card.columnId,
-      task: { ...taskView(card), comments }, feedback: [], seen: comments.map(item => item.event), createdAt: Date.now() })
+    try {
+      if (!card.commentsEnabled) fail("Gantus comments are required for publication")
+      const comments = fingerprintFeedback(collectFeedback(c, snapshot, card, null, user))
+      state.add({ id: card.id, key: card.taskKey, phase: "queued", cycle: 1, generation: 1, sourceColumn: card.columnId,
+        task: { ...taskSnapshot(c, card), comments }, feedback: [], seen: comments.map(item => item.event), createdAt: Date.now() })
+    } catch (error) {
+      state.meta("feedbackError", { key: card.taskKey, at: Date.now(), reason: errorText(error) })
+    }
   }
   for (let job of state.all().filter(item => item.phase === "awaiting_review")) {
     if (lockBusy(jobLock(c, job))) continue
@@ -52,8 +57,9 @@ function observe(c, state) {
       // Moving a tracked card back to work is a distinct, durable event.
       if (card.columnId === work.id && job.lastColumn !== work.id)
         items.push({ source: "return", id: job.cycle, body: "Card returned to work; inspect the new QA or review requirements." })
-      if (card.name !== job.task.name || card.desc !== job.task.desc)
-        items.push({ source: "requirements", id: job.cycle, body: JSON.stringify(taskView(card)) })
+      const currentTask = taskSnapshot(c, card)
+      if (!sameRequirements(currentTask, job.task))
+        items.push({ source: "requirements", id: job.cycle, body: JSON.stringify(currentTask) })
       const fresh = newFeedback(items, job.seen)
       if (!fresh.length) {
         if (job.lastColumn !== card.columnId) state.save(job, { lastColumn: card.columnId })
@@ -67,7 +73,7 @@ function observe(c, state) {
         branch: merged ? null : job.branch, mr: merged ? null : job.mr, publishedHead: merged ? null : job.publishedHead,
         previousPublication, previousHead: merged ? null : job.publishedHead, startHead: null,
         sourceColumn: card.columnId, returnColumn: card.columnId === work.id ? job.lastColumn : card.columnId,
-        task: taskView(card), feedback: fresh, seen: [...new Set([...(job.seen ?? []), ...fresh.map(item => item.event)])],
+        task: currentTask, feedback: fresh, seen: [...new Set([...(job.seen ?? []), ...fresh.map(item => item.event)])],
         proof: null, turnStarted: false, noProgress: 0, retryAt: 0, reason: null
       })
     } catch (error) {
@@ -77,14 +83,21 @@ function observe(c, state) {
   }
   state.meta("lastPoll", { at: Date.now(), ok: true, discovered: cards.length })
 }
-function internal(c, state, operation, id) {
+async function internal(c, state, operation, id) {
   const job = state.get(id)
-  if (!job) fail("Unknown job")
-  return operation === "claim" ? claim(c, state, job) : publish(c, state, job)
+  if (!job || !["claim", "publish"].includes(operation)) fail("Unknown job or operation")
+  try {
+    if (operation === "claim") return claim(c, state, job)
+    return await publish(c, state, job)
+  } catch (error) {
+    const current = state.get(id)
+    if (current && runnable.has(current.phase)) block(state, current, error)
+    throw error
+  }
 }
 async function worker(c, state, id) {
   let job = state.get(id)
-  if (!job || !runnable.has(job.phase)) return
+  if (!job || !runnable.has(job.phase) || executionBusy(c, job)) return
   try {
     if (["queued", "claiming"].includes(job.phase)) {
       runLocked(boardLock(c), ["internal", c.file, "claim", id])
@@ -103,7 +116,7 @@ async function worker(c, state, id) {
   }
 }
 function activeJobs(c, jobs) {
-  return jobs.filter(job => runnable.has(job.phase) && lockBusy(jobLock(c, job)))
+  return jobs.filter(job => runnable.has(job.phase) && (lockBusy(jobLock(c, job)) || executionBusy(c, job)))
 }
 async function serve(c, state) {
   const children = new Map()
@@ -154,12 +167,12 @@ async function serve(c, state) {
 }
 function status(c, state, json) {
   const jobs = state.all().map(job => {
-    const active = runnable.has(job.phase) && lockBusy(jobLock(c, job))
+    const active = runnable.has(job.phase) && (lockBusy(jobLock(c, job)) || executionBusy(c, job))
     const cycle = path.join(folder(c, job), "cycle-" + job.cycle)
     let sessionID = null
     try { sessionID = readJSON(path.join(cycle, "session.json"))?.sessionID ?? null } catch {}
     return { id: job.id, key: job.key, phase: job.phase, active, branch: job.branch ?? null, mr: job.mr ?? null,
-      sessionID, cycle: job.cycle, updatedAt: new Date(job.updatedAt).toISOString(), reason: job.reason ?? null,
+      sessionID, cycle: job.cycle, lastTurnAt: job.lastTurnAt ?? null, updatedAt: new Date(job.updatedAt).toISOString(), reason: job.reason ?? null,
       log: path.join(folder(c, job), "worker.log"), buildLog: path.join(cycle, "build.log"), publishLog: path.join(cycle, "publish.log") }
   })
   const info = { running: lockBusy(path.join(c.root, "service.lock")), lastPoll: state.meta("lastPoll"), pollError: state.meta("pollError"),
@@ -169,7 +182,7 @@ function status(c, state, json) {
     console.log("Autopilot:", info.running ? "running" : "stopped", "| last poll:", info.lastPoll ? new Date(info.lastPoll.at).toISOString() + (info.lastPoll.ok ? " OK" : " ERROR") : "never")
     if (info.pollError) console.log("Poll error:", info.pollError.reason)
     if (info.feedbackError) console.log("Feedback read error:", info.feedbackError.key, info.feedbackError.reason)
-    console.table(jobs.map(({ key, phase, active, branch, mr, cycle, updatedAt, reason }) => ({ key, phase, active, branch, mr, cycle, updatedAt, reason })))
+    console.table(jobs.map(({ key, phase, active, branch, mr, cycle, sessionID, updatedAt, reason }) => ({ key, phase, active, branch, mr, cycle, sessionID, updatedAt, reason })))
   }
 }
 async function main() {
@@ -185,6 +198,9 @@ async function main() {
   }
   const state = openState(c.root)
   try {
+    const owner = state.meta("owner")
+    if (owner !== null && owner !== c.gantus.userId) fail("State belongs to a different Gantus user")
+    if (owner === null) state.meta("owner", c.gantus.userId)
     if (operation === "serve") await serve(c, state)
     else if (operation === "worker") await worker(c, state, arg)
     else if (operation === "internal") await internal(c, state, arg, id)
@@ -206,7 +222,8 @@ async function main() {
     } else if (operation === "retry") {
       const job = state.byKey(arg)
       if (!job || job.phase !== "blocked" || !runnable.has(job.blockedFrom)) fail("Only a blocked execution phase can be retried")
-      if (lockBusy(jobLock(c, job))) fail("Job is still active")
+      if (lockBusy(jobLock(c, job)) || executionBusy(c, job)) fail("Job is still active")
+      clearBlock(c, job)
       // A retry never resets task identity, session, branch or an ambiguous write.
       state.save(job, { phase: job.blockedFrom, reason: null, noProgress: 0, retryAt: 0 })
       console.log("Queued for reconciliation:", job.key)

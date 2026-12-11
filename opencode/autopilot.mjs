@@ -20,7 +20,7 @@ export async function registerAutopilot(context) {
   if (!file) return
   const scope = await readJSON(file)
   if (!scope || scope.version !== 1 || !["build", "publish"].includes(scope.phase) || !path.isAbsolute(scope.root) ||
-      path.dirname(scope.sessionFile) !== path.dirname(file) || path.dirname(scope.readyFile) !== path.dirname(file) ||
+      path.dirname(scope.sessionFile) !== path.dirname(file) || path.dirname(scope.readyFile) !== path.dirname(file) || path.dirname(scope.blockFile) !== path.dirname(file) ||
       !/^STR-\d+$/.test(scope.key) || !Number.isSafeInteger(scope.cycle)) throw new Error("Invalid autopilot worker scope")
   const root = await fs.realpath(context.location.directory)
   if (root !== scope.root || git(root, "remote", "get-url", "origin") !== scope.remote ||
@@ -34,8 +34,40 @@ export async function registerAutopilot(context) {
     if (!previous) await writeJSON(scope.sessionFile, { sessionID, cycle: scope.cycle, root })
     return true
   }
+  async function block(sessionID, reason) {
+    if (!await bind(sessionID)) throw new Error("Only the coordinator can block")
+    if (typeof reason !== "string" || !reason.trim() || reason.length > 1000) throw new Error("Provide a concise concrete blocker")
+    await writeJSON(scope.blockFile, { reason, sessionID, cycle: scope.cycle, at: Date.now() })
+  }
   await context.session.hook("prompt", async event => { await bind(event.sessionID) })
-  if (scope.phase !== "build") return
+  await context.session.hook("context", async event => {
+    const source = await context.session.get({ sessionID: event.sessionID })
+    if (source?.parentID) return
+    const authorization = scope.phase === "build"
+      ? "Implementation, brief transitions, tests, independent review and local commit are explicitly authorized. No publication or board writes in build. Use autopilot_ready only after current evidence and the final commit."
+      : "Publication of the exact verified commit, GitLab MR create/update and the linked Gantus sync are explicitly authorized. No further code changes, merge or force-push."
+    event.system.push({ type: "text", text: "Autopilot scope: " + scope.key + ". " + authorization + " Resolve ordinary decisions from project evidence without questions. For a material blocker call autopilot_block and finish. Keep all existing validation and explicit deny rules." })
+  })
+  await context.tool.transform(editor => editor.add({
+    name: "autopilot_block",
+    description: "Persist a material blocker in this autonomous task instead of waiting for an interactive response. Do not include secrets.",
+    input: { type: "object", properties: { reason: { type: "string", minLength: 1, maxLength: 1000 } }, required: ["reason"], additionalProperties: false },
+    execute: async ({ reason }, invocation) => {
+      await block(invocation.sessionID, reason)
+      return { content: "Blocker recorded. End the turn; the controller preserves state." }
+    }
+  }))
+  const onQuestion = async (sessionID, line) => { await block(sessionID, "Unresolved decision: " + line.slice(0, 800)); return line }
+  await context.tool.hook("execute.before", async event => {
+    if (event.tool === "question") {
+      const source = await context.session.get({ sessionID: event.sessionID })
+      if (!source?.parentID) {
+        await block(event.sessionID, "Interactive question requested; inspect the session")
+        throw new Error("Autopilot is non-interactive; use autopilot_block for a material choice.")
+      }
+    }
+  })
+  if (scope.phase !== "build") return { onQuestion }
   await context.tool.transform(editor => editor.add({
     name: "autopilot_ready",
     description: "Signal readiness after the existing Harness verification, independent review, completed plan (if any), and final local commit. The controller checks the exact clean commit. noChange is only for verified feedback requiring no code change.",
@@ -43,6 +75,7 @@ export async function registerAutopilot(context) {
     execute: async ({ noChange = false }, invocation) => {
       const sessionID = invocation.sessionID
       if (!await bind(sessionID)) throw new Error("Only the coordinator can finalize")
+      if (await readJSON(scope.blockFile)) throw new Error("This task has an unresolved blocker")
       const plan = await readPlan(context, sessionID)
       if (plan && (!plan.completedAt || plan.cancelledAt || (plan.trackAcceptance && plan.stage !== "implementation"))) throw new Error("Existing managed plan has not passed completion")
       const statuses = await acceptanceStatus(context, sessionID, invocation)
@@ -61,4 +94,5 @@ export async function registerAutopilot(context) {
       return { content: "Autopilot readiness recorded for " + head + ". End the turn without more edits or publication." }
     }
   }))
+  return { onQuestion }
 }

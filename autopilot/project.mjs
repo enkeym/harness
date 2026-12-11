@@ -7,6 +7,8 @@ import { loadEnv } from "../bin/env.mjs"
 import { loadConfig } from "../skills/gantus/scripts/config.mjs"
 import { verifyIdentity, fetchBoard, fetchComments, assertAssignedTo, assertEditAllowed, statusColumn, resolveCard } from "../skills/gantus/scripts/api.mjs"
 import { moveCardToColumn } from "../skills/gantus/scripts/board.mjs"
+import { fetchChecklist } from "../skills/gantus/scripts/checklist.mjs"
+import { fetchAttachments } from "../skills/gantus/scripts/attachments.mjs"
 import { hash } from "./state.mjs"
 
 export const harnessRoot = fileURLToPath(new URL("../", import.meta.url))
@@ -74,6 +76,14 @@ export function exactCard(s, job) {
   assertEditAllowed(s.identity, card)
   return card
 }
+export function taskSnapshot(c, card) {
+  const checklist = fetchChecklist(c.gantus, card).map(({ id, text, position }) => ({ id, text, position })).sort((a,b) => a.position - b.position || a.id.localeCompare(b.id))
+  const attachments = fetchAttachments(c.gantus, card).map(({ id, name, size, kind }) => ({ id, name, size, kind })).sort((a,b) => a.id.localeCompare(b.id))
+  return { name: card.name, desc: card.desc, priority: card.priority, checklist, attachments }
+}
+export function sameRequirements(a, b) {
+  return hash([a.name, a.desc, a.checklist, a.attachments]) === hash([b.name, b.desc, b.checklist, b.attachments])
+}
 export function move(c, s, card, target) {
   moveCardToColumn(c.gantus, s.board, card, target)
   const after = boardSnapshot(c)
@@ -83,10 +93,13 @@ export function gitlab(c, endpoint) {
   return JSON.parse(command(process.execPath, [path.join(harnessRoot, "bin/gitlab-api.mjs"), "--hostname", c.host, "projects/" + encodeURIComponent(c.project) + "/" + endpoint], { env: c.env }))
 }
 export function pages(c, endpoint) {
-  const list = []
+  const list = [], visited = new Set()
   for (let page = 1; ; page++) {
     const data = gitlab(c, endpoint + (endpoint.includes("?") ? "&" : "?") + "per_page=100&page=" + page)
     if (!Array.isArray(data)) fail("Unexpected GitLab list response")
+    const fingerprint = hash(data)
+    if (visited.has(fingerprint)) fail("GitLab pagination repeated a page")
+    visited.add(fingerprint)
     list.push(...data)
     if (data.length < 100) return list
   }
