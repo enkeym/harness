@@ -1,0 +1,22 @@
+name: Autopilot branch tests
+on:
+  push:
+    branches: [autopilot]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci --prefix opencode
+      - run: find autopilot -type f -name '*.mjs' -print0 | xargs -0 -n1 node --check
+      - run: node --check opencode/autopilot.mjs && node --check opencode/harness.js && node --check opencode/question-guard.mjs
+      - run: node --test autopilot/test/*.test.mjs
+      - run: node --test skills/gantus/test/*.test.mjs
+      - run: node ai-hooks/test/test-question-guard.mjs
