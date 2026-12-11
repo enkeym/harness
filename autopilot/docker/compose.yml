@@ -1,0 +1,43 @@
+services:
+  agent:
+    image: ${AUTOPILOT_IMAGE:?set AUTOPILOT_IMAGE}
+    container_name: ${AUTOPILOT_CONTAINER:?set AUTOPILOT_CONTAINER}
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 45s
+    user: "${AUTOPILOT_UID}:${AUTOPILOT_GID}"
+    environment:
+      HOME: /home/autopilot
+      USER: autopilot
+      SHELL: /bin/bash
+      PATH: /home/autopilot/.local/bin:/usr/local/bin:/usr/bin:/bin
+    working_dir: /opt/harness
+    command: ["run", "/run/autopilot/${AUTOPILOT_PROFILE_NAME}.json"]
+    cpus: ${AUTOPILOT_CPUS}
+    mem_limit: ${AUTOPILOT_MEMORY}m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    volumes:
+      - type: bind
+        source: ${AUTOPILOT_HOME}
+        target: /home/autopilot
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${AUTOPILOT_PROFILE}
+        target: /run/autopilot/${AUTOPILOT_PROFILE_NAME}.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${AUTOPILOT_ENV}
+        target: /run/autopilot/${AUTOPILOT_ENV_NAME}
+        read_only: true
+        bind:
+          create_host_path: false
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

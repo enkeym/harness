@@ -10,5 +10,6 @@
   "maxNoProgressAttempts": 3,
   "feedbackColumnIds": [],
   "taskKeyPrefix": "STR",
-  "sharedEnv": []
+  "sharedEnv": [],
+  "backend": "systemd"
 }

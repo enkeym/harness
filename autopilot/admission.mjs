@@ -6,16 +6,24 @@ import { randomUUID } from "node:crypto"
 import { lockBusy } from "./runtime.mjs"
 
 export const hostState = () => path.join(os.homedir(), ".local", "state", "harness", "autopilot")
+export function runtimeResources(root) {
+  const disk = fs.statfsSync(root)
+  let cpu = os.availableParallelism(), memory = os.freemem()
+  // Linux containers see host memory via os.freemem on some Node versions.
+  const read = file => { try { return fs.readFileSync("/sys/fs/cgroup/" + file, "utf8").trim() } catch { return "" } }
+  const limit = Number(read("memory.max")), used = Number(read("memory.current"))
+  if (limit > 0 && Number.isFinite(limit) && Number.isFinite(used)) memory = Math.min(memory, Math.max(0, limit - used))
+  const [quota, period] = read("cpu.max").split(/\s+/).map(Number)
+  if (quota > 0 && period > 0) cpu = Math.min(cpu, Math.max(1, Math.floor(quota / period)))
+  return { cpu, memory, disk: Number(disk.bavail) * Number(disk.bsize) }
+}
 export function createAdmission(root = hostState(), deps = {}) {
   fs.mkdirSync(root, { recursive: true, mode: 0o700 })
   const db = new DatabaseSync(path.join(root, "admission.sqlite"))
   db.exec("PRAGMA busy_timeout=10000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS reservations (key TEXT PRIMARY KEY, token TEXT NOT NULL, lockfile TEXT NOT NULL, execution TEXT NOT NULL, created INTEGER NOT NULL, memory INTEGER NOT NULL, disk INTEGER NOT NULL)")
   const now = deps.now ?? Date.now
   const busy = deps.busy ?? lockBusy
-  const resources = deps.resources ?? (() => {
-    const disk = fs.statfsSync(root)
-    return { cpu: os.availableParallelism(), memory: os.freemem(), disk: Number(disk.bavail) * Number(disk.bsize) }
-  })
+  const resources = deps.resources ?? (() => runtimeResources(root))
   const list = () => db.prepare("SELECT * FROM reservations").all()
   const remove = (key, token) => db.prepare("DELETE FROM reservations WHERE key=? AND token=?").run(key, token)
   function reserve({ key, lockfile, execution, memory, disk }) {
