@@ -100,14 +100,14 @@ export function mrForBranch(c, branch) {
 }
 export function mrHead(mr) { return mr?.sha ?? mr?.diff_refs?.head_sha }
 export function checkMR(c, mr, job) {
-  if (!mr || mr.source_branch !== job.branch || mr.target_branch !== c.base || mr.source_project_id !== mr.target_project_id || !Number.isSafeInteger(mr.iid)) fail("Unexpected MR identity or target")
+  if (!mr || mr.source_branch !== job.branch || mr.target_branch !== c.base || !Number.isSafeInteger(mr.source_project_id) || mr.source_project_id !== mr.target_project_id || !Number.isSafeInteger(mr.iid)) fail("Unexpected MR identity or target")
   return mr
 }
 export function collectFeedback(c, s, card, mr, gitlabUser) {
   const list = []
-  if (card.commentsEnabled) for (const comment of fetchComments(c.gantus, card))
+  if (card.commentsEnabled) for (const comment of fetchComments(c.gantus, card, { includeIds: true }))
     if (comment.authorId != null && String(comment.authorId) !== String(s.identity.id))
-      list.push({ source: "gantus", author: String(comment.authorId), body: comment.body })
+      list.push({ source: "gantus", id: comment.id, author: String(comment.authorId), body: comment.body })
   if (mr) {
     for (const discussion of pages(c, "merge_requests/" + mr.iid + "/discussions")) {
       if (!Array.isArray(discussion.notes)) fail("Invalid GitLab discussion")

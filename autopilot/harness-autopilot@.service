@@ -1,0 +1,18 @@
+[Unit]
+Description=Harness Autopilot (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+UMask=0077
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env node %h/.config/harness/repo/autopilot/controller.mjs run %h/.config/harness/autopilot/%i.json
+Restart=on-failure
+RestartSec=15
+KillMode=control-group
+TimeoutStopSec=30
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
