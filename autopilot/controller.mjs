@@ -4,9 +4,13 @@ import os from "node:os"
 import path from "node:path"
 import { spawn, spawnSync } from "node:child_process"
 import { setTimeout as sleep } from "node:timers/promises"
-import { openState, capacity, fingerprintFeedback, newFeedback, runnable } from "./state.mjs"
+import { openState, hash, fingerprintFeedback, newFeedback, runnable } from "./state.mjs"
 import { config, boardSnapshot, exactCard, collectFeedback, gitlabIdentity, gitlab, mrHead, checkMR, folder, fail, taskSnapshot, sameRequirements, git, command, harnessRoot } from "./project.mjs"
-import { jobLock, boardLock, lockBusy, runLocked, readJSON, script, claim, build, publish, executionBusy, clearBlock } from "./runtime.mjs"
+import { jobLock, boardLock, lockBusy, runLocked, readJSON, script, claim, build, publish, executionBusy, executionLock, clearBlock } from "./runtime.mjs"
+
+import { activateEnvironment } from "./profiles.mjs"
+import { createAdmission } from "./admission.mjs"
+import { isStrictTaskKey } from "../skills/gantus/scripts/keys.mjs"
 
 const errorText = error => String(error?.message ?? error).slice(0, 1000)
 function block(state, job, error) {
@@ -14,26 +18,36 @@ function block(state, job, error) {
 }
 function handleError(c, state, job, error) {
   const safeReadRetry = !error.ambiguous && (error.code === "network" || (error.code === "http" && /HTTP (429|5\d\d)/.test(error.message)))
+  const reconcileWrite = error.ambiguous && ["claiming", "publishing"].includes(job.phase)
   // Claiming/publishing may already contain an external write. Re-entering those
   // phases is read-only reconciliation, never a repeated mutation.
-  if (safeReadRetry) return state.save(job, { reason: errorText(error), retryAt: Date.now() + c.interval })
+  if (safeReadRetry || reconcileWrite) return state.save(job, { reason: errorText(error), retryAt: Date.now() + c.interval })
   return block(state, job, error)
 }
-function doctor(c) {
-  const s = boardSnapshot(c), user = gitlabIdentity(c)
+function localDoctor(c) {
   command("flock", ["--version"])
   const help = command("opencode", ["run", "--help"])
   if (!["--standalone", "--auto", "--session", "--format"].every(flag => help.includes(flag))) fail("Missing required OpenCode V2 CLI flags")
   const install = path.join(os.homedir(), ".config/harness/repo")
   if (fs.realpathSync(install) !== fs.realpathSync(harnessRoot) || !fs.existsSync(path.join(install, "opencode/autopilot.mjs"))) fail("Install this autopilot checkout of Harness first")
+}
+function doctor(c) {
+  localDoctor(c)
+  const s = boardSnapshot(c), user = gitlabIdentity(c)
   if (!git(harnessRoot, "ls-remote", "--heads", c.remote, "refs/heads/" + c.base)) fail("Configured base branch is unavailable")
   return { ok: true, board: s.board.id, todo: s.todo.id, work: s.work.id, review: s.review.id, gitlabUser: user, root: c.root }
+}
+function verifiedGitlabUser(c, state) {
+  const user = gitlabIdentity(c), pinned = state.meta("gitlabOwner")
+  if (pinned !== null && pinned !== user) fail("GitLab identity changed; refusing to reuse this project state")
+  if (pinned === null) state.meta("gitlabOwner", user)
+  return user
 }
 function observe(c, state) {
   const snapshot = boardSnapshot(c)
   const { identity, board, todo, work, feedback } = snapshot
-  const user = gitlabIdentity(c)
-  const cards = board.cards.filter(card => card.assignee === identity.employeeId && /^STR-\d+$/.test(card.taskKey ?? ""))
+  const user = verifiedGitlabUser(c, state)
+  const cards = board.cards.filter(card => card.assignee === identity.employeeId && isStrictTaskKey(card.taskKey, c.taskKeyPrefix))
   state.meta("feedbackError", null)
   const counts = new Map()
   for (const card of board.cards) counts.set(card.taskKey, (counts.get(card.taskKey) ?? 0) + 1)
@@ -104,6 +118,7 @@ async function internal(c, state, operation, id) {
   const job = state.get(id)
   if (!job || !["claim", "publish"].includes(operation)) fail("Unknown job or operation")
   try {
+    verifiedGitlabUser(c, state)
     if (operation === "claim") return claim(c, state, job)
     return await publish(c, state, job)
   } catch (error) {
@@ -117,6 +132,7 @@ async function worker(c, state, id) {
   let job = state.get(id)
   if (!job || !runnable.has(job.phase) || executionBusy(c, job)) return
   try {
+    verifiedGitlabUser(c, state)
     if (["queued", "claiming"].includes(job.phase)) {
       runLocked(boardLock(c), ["internal", c.file, "claim", id])
       job = state.get(id)
@@ -137,49 +153,63 @@ function activeJobs(c, jobs) {
   return jobs.filter(job => runnable.has(job.phase) && (lockBusy(jobLock(c, job)) || executionBusy(c, job)))
 }
 async function serve(c, state) {
-  const children = new Map()
+  const children = new Map(), admission = createAdmission()
   let stopping = false
-  let nextPoll = 0
+  let nextPoll = 0, failures = 0
+  state.meta("pollingSince", null)
+  state.meta("pollError", null)
   for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => { stopping = true })
   state.meta("service", { pid: process.pid, startedAt: Date.now() })
   try {
     while (!stopping) {
       if (Date.now() >= nextPoll) {
-        nextPoll = Date.now() + c.interval
+        state.meta("pollingSince", Date.now())
         try {
           observe(c, state)
+          failures = 0
+          nextPoll = Date.now() + c.interval
           state.meta("pollError", null)
         } catch (error) {
+          failures++
+          const auth = error.code === "auth" || /identity changed|user does not match/i.test(errorText(error))
+          nextPoll = Date.now() + (auth ? c.interval : Math.min(c.interval, 15000 * 2 ** Math.min(failures - 1, 8)))
           state.meta("lastPoll", { at: Date.now(), ok: false })
-          state.meta("pollError", { at: Date.now(), reason: errorText(error) })
+          state.meta("pollError", { at: Date.now(), reason: errorText(error), kind: auth ? "auth_required" : "degraded", failures })
+        } finally {
+          state.meta("pollingSince", null)
+          state.meta("nextPollAt", nextPoll)
         }
       }
       const jobs = state.all()
       const active = new Set([...activeJobs(c, jobs).map(job => job.id), ...children.keys()])
-      const disk = fs.statfsSync(c.root)
-      let slots = capacity({ active: active.size, freeBytes: os.freemem(), cpus: os.availableParallelism(),
-        availableDisk: Number(disk.bavail) * Number(disk.bsize), bytesPerJob: c.memory, diskPerJob: c.disk })
-      // Never start new work while board / authorization polling is unhealthy.
-      if (state.meta("lastPoll")?.ok !== true) slots = 0
-      state.meta("capacity", { active: active.size, slots, queued: jobs.filter(job => runnable.has(job.phase) && !active.has(job.id)).length, at: Date.now() })
+      const healthy = state.meta("lastPoll")?.ok === true
+      state.meta("capacity", { active: active.size, hostReservations: admission.list().length, queued: jobs.filter(job => runnable.has(job.phase) && !active.has(job.id)).length, at: Date.now() })
       const ready = jobs.filter(job => runnable.has(job.phase) && !active.has(job.id) && (job.retryAt ?? 0) <= Date.now())
       ready.sort((a,b) => (["publishing","ready","claiming"].includes(a.phase) ? 0 : 1) - (["publishing","ready","claiming"].includes(b.phase) ? 0 : 1) || (a.task?.priority ?? "P9").localeCompare(b.task?.priority ?? "P9") || a.createdAt - b.createdAt)
-      for (const job of ready.slice(0, slots)) {
+      for (const job of healthy ? ready : []) {
         if (stopping) break
         const file = jobLock(c, job)
         fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
+        const key = hash([c.root, job.id])
+        const token = admission.reserve({ key, lockfile: file, execution: executionLock(c, job), memory: c.memory, disk: c.disk })
+        if (!token) break
         const log = fs.openSync(path.join(folder(c, job), "worker.log"), "a", 0o600)
         const child = spawn("flock", ["-n", file, process.execPath, script, "worker", c.file, job.id], { stdio: ["ignore", log, log], detached: false })
         fs.closeSync(log)
         children.set(job.id, child)
-        child.on("error", err => { children.delete(job.id); state.meta("workerError", { key: job.key, reason: errorText(err), at: Date.now() }) })
-        child.on("close", () => children.delete(job.id))
+        const release = () => {
+          children.delete(job.id)
+          if (!stopping) admission.release(key, token)
+        }
+        child.on("error", err => { release(); if (!stopping) state.meta("workerError", { key: job.key, reason: errorText(err), at: Date.now() }) })
+        child.on("close", release)
       }
       await sleep(5000)
     }
   } finally {
     // Under systemd KillMode=control-group stops all descendants, not just this process.
     for (const child of children.values()) child.kill("SIGTERM")
+    admission.close()
     state.meta("service", { stoppedAt: Date.now() })
   }
 }
@@ -195,6 +225,8 @@ function status(c, state, json) {
   })
   const info = { running: lockBusy(path.join(c.root, "service.lock")), lastPoll: state.meta("lastPoll"), pollError: state.meta("pollError"),
     feedbackError: state.meta("feedbackError"), capacity: state.meta("capacity"), jobs }
+  info.nextPollAt = state.meta("nextPollAt")
+  info.health = !info.running ? "stopped" : info.pollError?.kind ?? (state.meta("pollingSince") ? "polling" : info.lastPoll?.ok ? "healthy" : "starting")
   if (json) console.log(JSON.stringify(info, null, 2))
   else {
     console.log("Autopilot:", info.running ? "running" : "stopped", "| last poll:", info.lastPoll ? new Date(info.lastPoll.at).toISOString() + (info.lastPoll.ok ? " OK" : " ERROR") : "never")
@@ -206,11 +238,14 @@ function status(c, state, json) {
 async function main() {
   const [operation, file, arg, id] = process.argv.slice(2)
   if (!operation || !file) fail("Usage: node autopilot/controller.mjs <run|status|doctor|logs|retry> CONFIG [--json|TASK_KEY]")
-  const c = config(file)
+  const c = config(file, { allowDisabled: ["status", "logs", "doctor"].includes(operation) })
+  activateEnvironment(c.env)
   fs.mkdirSync(c.root, { recursive: true, mode: 0o700 })
   if (operation === "run") {
-    doctor(c)
-    const result = spawnSync("flock", ["-n", path.join(c.root, "service.lock"), process.execPath, script, "serve", c.file], { stdio: "inherit" })
+    localDoctor(c)
+    const boardService = path.join(path.dirname(boardLock(c)), "service.lock")
+    fs.mkdirSync(path.dirname(boardService), { recursive: true, mode: 0o700 })
+    const result = spawnSync("flock", ["-n", boardService, "flock", "-n", path.join(c.root, "service.lock"), process.execPath, script, "serve", c.file], { stdio: "inherit" })
     if (result.error) throw result.error
     process.exitCode = result.status ?? 1
     return

@@ -8,5 +8,7 @@
   "diskPerJobMiB": 4096,
   "turnTimeoutSeconds": 21600,
   "maxNoProgressAttempts": 3,
-  "feedbackColumnIds": []
+  "feedbackColumnIds": [],
+  "taskKeyPrefix": "STR",
+  "sharedEnv": []
 }
