@@ -1,0 +1,130 @@
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import { fileURLToPath } from "node:url"
+import { spawnSync } from "node:child_process"
+import { loadEnv } from "../bin/env.mjs"
+import { loadConfig } from "../skills/gantus/scripts/config.mjs"
+import { verifyIdentity, fetchBoard, fetchComments, assertAssignedTo, assertEditAllowed, statusColumn, resolveCard } from "../skills/gantus/scripts/api.mjs"
+import { moveCardToColumn } from "../skills/gantus/scripts/board.mjs"
+import { hash } from "./state.mjs"
+
+export const harnessRoot = fileURLToPath(new URL("../", import.meta.url))
+export const fail = message => { throw new Error(message) }
+export function command(binary, args, options = {}) {
+  const result = spawnSync(binary, args, { encoding: "utf8", timeout: 120000, maxBuffer: 16 * 1024 * 1024, ...options })
+  if (result.error || result.status !== 0) throw new Error(binary + " failed (" + (result.error?.code ?? result.status ?? result.signal) + ")")
+  return result.stdout.trim()
+}
+export const git = (cwd, ...args) => command("git", args, { cwd, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } })
+export function config(file) {
+  const raw = JSON.parse(fs.readFileSync(file, "utf8"))
+  if (raw.enabled !== true) fail("Autopilot is not explicitly enabled")
+  const env = loadEnv({ harnessRoot })
+  // Optional per-project credentials, loaded with the existing parser via environment setup.
+  const gantus = loadConfig(env)
+  const remote = raw.remote
+  if (typeof remote !== "string" || remote !== gantus.gitRemote) fail("remote must match GANTUS_GIT_REMOTE exactly")
+  let host, project
+  const ssh = /^git@([A-Za-z0-9.-]+):([A-Za-z0-9_.\/-]+)$/.exec(remote)
+  if (ssh) [, host, project] = ssh
+  else {
+    let url
+    try { url = new URL(remote) } catch { fail("Use a credential-free HTTPS or git@host:path remote") }
+    if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) fail("Invalid GitLab HTTPS remote")
+    host = url.host
+    project = url.pathname.slice(1)
+  }
+  project = project.replace(/\.git$/, "")
+  if (!project || project.split("/").some(part => !part || part === "." || part === "..")) fail("Invalid GitLab project path")
+  if (typeof raw.baseBranch !== "string" || typeof raw.branchPrefix !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(raw.branchPrefix)) fail("Set baseBranch and branchPrefix")
+  git(harnessRoot, "check-ref-format", "--branch", raw.baseBranch)
+  if (!gantus.reviewColumnId) fail("Configure Gantus review and allowed source columns")
+  const positive = (value, fallback) => {
+    const n = value ?? fallback
+    if (!Number.isSafeInteger(n) || n <= 0) fail("Expected a positive integer configuration value")
+    return n
+  }
+  const stateRoot = path.join(os.homedir(), ".local", "state", "harness", "autopilot", hash([gantus.origin, gantus.teamId, remote]))
+  const feedbackColumns = raw.feedbackColumnIds ?? []
+  if (!Array.isArray(feedbackColumns) || feedbackColumns.some(id => typeof id !== "string")) fail("Invalid feedbackColumnIds")
+  if (raw.setupScript !== undefined && (!path.isAbsolute(raw.setupScript) || !fs.statSync(raw.setupScript).isFile())) fail("setupScript must be an absolute trusted executable")
+  return { file: path.resolve(file), env, gantus, remote, host, project, base: raw.baseBranch, prefix: raw.branchPrefix,
+    root: stateRoot, feedbackColumns, setupScript: raw.setupScript, model: raw.model,
+    interval: positive(raw.pollSeconds, 600) * 1000, memory: positive(raw.memoryPerJobMiB, 2048) * 1048576,
+    disk: positive(raw.diskPerJobMiB, 4096) * 1048576, timeout: positive(raw.turnTimeoutSeconds, 21600) * 1000,
+    attempts: positive(raw.maxNoProgressAttempts, 3) }
+}
+export const folder = (c, job) => path.join(c.root, "jobs", hash(job.id))
+export const checkout = (c, job) => path.join(folder(c, job), "repo")
+export const branchName = (c, job) => c.prefix + "/" + job.key + (job.generation > 1 ? "-fix-" + job.generation : "")
+export function boardSnapshot(c) {
+  const identity = verifyIdentity(c.gantus), board = fetchBoard(c.gantus)
+  const todo = statusColumn(board, "todo", "todo"), work = statusColumn(board, "inprogress", "inprogress")
+  const review = board.columns.find(col => col.id === c.gantus.reviewColumnId)
+  if (!identity.employeeId || !review || !c.gantus.reviewFromColumnIds.includes(work.id)) fail("Invalid assigned-user / review workflow configuration")
+  const feedback = new Set([review.id, ...(c.gantus.testingColumnId ? [c.gantus.testingColumnId] : board.columns.filter(col => col.status === "testing").map(col => col.id)), ...c.feedbackColumns])
+  if ([...feedback].some(id => !board.columns.some(col => col.id === id)) || feedback.has(todo.id) || feedback.has(work.id)) fail("Invalid feedback columns")
+  return { identity, board, todo, work, review, feedback }
+}
+export function exactCard(s, job) {
+  const card = resolveCard(s.board, job.key)
+  if (card.id !== job.id) fail("Card ID changed for key; refusing to work on replacement")
+  assertAssignedTo(s.identity, card)
+  assertEditAllowed(s.identity, card)
+  return card
+}
+export function move(c, s, card, target) {
+  moveCardToColumn(c.gantus, s.board, card, target)
+  const after = boardSnapshot(c)
+  if (exactCard(after, { id: card.id, key: card.taskKey }).columnId !== target.id) fail("Card move was not confirmed")
+}
+export function gitlab(c, endpoint) {
+  return JSON.parse(command(process.execPath, [path.join(harnessRoot, "bin/gitlab-api.mjs"), "--hostname", c.host, "projects/" + encodeURIComponent(c.project) + "/" + endpoint], { env: c.env }))
+}
+export function pages(c, endpoint) {
+  const list = []
+  for (let page = 1; ; page++) {
+    const data = gitlab(c, endpoint + (endpoint.includes("?") ? "&" : "?") + "per_page=100&page=" + page)
+    if (!Array.isArray(data)) fail("Unexpected GitLab list response")
+    list.push(...data)
+    if (data.length < 100) return list
+  }
+}
+export function mrForBranch(c, branch) {
+  const matches = pages(c, "merge_requests?state=opened&source_branch=" + encodeURIComponent(branch))
+  if (matches.length > 1) fail("Multiple open MRs for task branch")
+  const mr = matches[0]
+  if (!mr) return null
+  return gitlab(c, "merge_requests/" + mr.iid)
+}
+export function mrHead(mr) { return mr?.sha ?? mr?.diff_refs?.head_sha }
+export function checkMR(c, mr, job) {
+  if (!mr || mr.source_branch !== job.branch || mr.target_branch !== c.base || mr.source_project_id !== mr.target_project_id || !Number.isSafeInteger(mr.iid)) fail("Unexpected MR identity or target")
+  return mr
+}
+export function collectFeedback(c, s, card, mr, gitlabUser) {
+  const list = []
+  if (card.commentsEnabled) for (const comment of fetchComments(c.gantus, card))
+    if (comment.authorId != null && String(comment.authorId) !== String(s.identity.id))
+      list.push({ source: "gantus", author: String(comment.authorId), body: comment.body })
+  if (mr) {
+    for (const discussion of pages(c, "merge_requests/" + mr.iid + "/discussions")) {
+      if (!Array.isArray(discussion.notes)) fail("Invalid GitLab discussion")
+      for (const note of discussion.notes)
+        if (!note.system && !note.resolved && note.author?.id != null && String(note.author.id) !== String(gitlabUser) && typeof note.body === "string")
+          list.push({ source: "gitlab", id: note.id, author: String(note.author.id), body: note.body })
+    }
+    const pipeline = mr.head_pipeline
+    if (pipeline?.status === "failed" && pipeline.sha === mrHead(mr))
+      list.push({ source: "ci", id: pipeline.id, version: pipeline.sha, body: "GitLab pipeline failed; inspect failed jobs and their logs for this SHA." })
+    if (mr.state === "opened" && (mr.has_conflicts === true || mr.detailed_merge_status === "conflict"))
+      list.push({ source: "conflict", id: mr.iid, version: mrHead(mr), body: "GitLab reports a merge conflict. Resolve without force-push or rewriting other work; otherwise stop." })
+  }
+  return list
+}
+export function gitlabIdentity(c) {
+  const user = JSON.parse(command(process.execPath, [path.join(harnessRoot, "bin/gitlab-api.mjs"), "--hostname", c.host, "user"], { env: c.env }))
+  if (!Number.isSafeInteger(user?.id)) fail("Cannot verify GitLab identity")
+  return user.id
+}
