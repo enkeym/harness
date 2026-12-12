@@ -51,3 +51,5 @@ node bin/mcp-sync.mjs --check
 [Проверки](docs/verification/README.md): сценарии и фактические результаты; история изменений — в Git.
 
 [Autopilot (опциональный автономный режим Gantus → OpenCode → GitLab)](autopilot/README.md).
+
+[Пошаговая функциональная проверка Autopilot](autopilot/FUNCTIONAL-TEST.md) · [критерии финальной приёмки](autopilot/FINAL-ACCEPTANCE.md).
