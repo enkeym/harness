@@ -9,10 +9,30 @@ export function openState(root) {
   fs.mkdirSync(root, { recursive: true, mode: 0o700 })
   const db = new DatabaseSync(path.join(root, "jobs.sqlite"))
   db.exec("PRAGMA busy_timeout=10000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL")
-  db.exec("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, task_key TEXT NOT NULL UNIQUE, phase TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, data TEXT NOT NULL)")
+  db.exec("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, task_key TEXT NOT NULL UNIQUE, phase TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS ownership (task_key TEXT PRIMARY KEY, mode TEXT NOT NULL CHECK(mode IN ('auto','manual','paused')), card_id TEXT, updated_at INTEGER NOT NULL)")
   const decode = row => row && { ...JSON.parse(row.data), id: row.id, key: row.task_key, phase: row.phase, revision: row.revision }
   return {
     close: () => db.close(),
+    ownership: key => db.prepare("SELECT task_key AS key, mode, card_id AS cardId, updated_at AS updatedAt FROM ownership WHERE task_key=?").get(key) ?? null,
+    ownerships: () => db.prepare("SELECT task_key AS key, mode, card_id AS cardId, updated_at AS updatedAt FROM ownership ORDER BY task_key").all(),
+    mode(key, id = null) {
+      const row = this.ownership(key)
+      // A replacement card with the same key is never silently adopted.
+      if (row?.cardId && id && row.cardId !== id) return "manual"
+      return row?.mode ?? "auto"
+    },
+    setMode(key, mode, cardId = null, expected = undefined) {
+      if (!["auto", "manual", "paused"].includes(mode)) throw new Error("Invalid task ownership mode")
+      db.exec("BEGIN IMMEDIATE")
+      try {
+        const previous = this.ownership(key)
+        if (expected !== undefined && (previous?.mode ?? "auto") !== expected) throw new Error("Task ownership changed concurrently")
+        if (previous?.cardId && cardId && previous.cardId !== cardId) throw new Error("Task ID changed")
+        db.prepare("INSERT INTO ownership VALUES(?,?,?,?) ON CONFLICT(task_key) DO UPDATE SET mode=excluded.mode, card_id=COALESCE(ownership.card_id,excluded.card_id), updated_at=excluded.updated_at").run(key, mode, cardId, Date.now())
+        db.exec("COMMIT")
+        return this.ownership(key)
+      } catch (error) { db.exec("ROLLBACK"); throw error }
+    },
     all: () => db.prepare("SELECT * FROM jobs ORDER BY rowid").all().map(decode),
     get: id => decode(db.prepare("SELECT * FROM jobs WHERE id=?").get(id)),
     byKey: key => decode(db.prepare("SELECT * FROM jobs WHERE task_key=?").get(key)),

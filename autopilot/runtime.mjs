@@ -101,13 +101,14 @@ export function claim(c, state, job) {
     if (card.columnId !== s.work.id) fail("Interrupted card move not confirmed; inspect before retrying")
     return state.save(job, { phase: "building", reason: null })
   }
-  if (job.phase !== "queued") return job
+  if (job.phase !== "queued" || state.mode(job.key, job.id) !== "auto") return job
   if (card.columnId !== job.sourceColumn) fail("Card moved since discovery; refusing to claim")
   if (card.columnId === s.work.id && !job.feedback?.length) fail("Never adopt another in-progress task")
   if (card.columnId !== s.todo.id && card.columnId !== s.work.id && !s.feedback.has(card.columnId)) fail("Card is not eligible")
   if (!job.previousPublication && git(harnessRoot, "ls-remote", "--heads", c.remote, "refs/heads/" + branchName(c, job))) fail("A remote branch for this card already exists; no card move performed")
   const latest = taskSnapshot(c, card)
   if (!sameRequirements(latest, job.task)) job = state.save(job, { task: { ...job.task, ...latest } })
+  if (state.mode(job.key, job.id) !== "auto") return job
   job = state.save(job, { phase: "claiming" })
   if (card.columnId !== s.work.id) move(c, s, card, s.work)
   return state.save(job, { phase: "building", reason: null })
@@ -119,7 +120,8 @@ function scope(c, job, phase) {
   atomicJSON(f.scope, data)
   return f
 }
-function agent(c, job, prompt, phase) {
+function agent(c, state, job, prompt, phase) {
+  if (state.mode(job.key, job.id) !== "auto") return Promise.resolve({ held: true })
   if (executionBusy(c, job)) fail("Previous OpenCode process is still active")
   const f = scope(c, job, phase)
   if (readJSON(f.blocked)) fail("Operator decision required before resuming")
@@ -143,7 +145,16 @@ function agent(c, job, prompt, phase) {
       signalGroup("SIGTERM")
       killTimer = setTimeout(() => signalGroup("SIGKILL"), 10000)
     }, c.timeout)
-    const stop = () => { clearTimeout(timer); clearTimeout(killTimer) }
+    let held = false
+    const ownershipTimer = phase === "build" ? setInterval(() => {
+      if (!held && state.mode(job.key, job.id) !== "auto") {
+        held = true
+        signalGroup("SIGTERM")
+        clearTimeout(timer)
+        killTimer = setTimeout(() => signalGroup("SIGKILL"), 10000)
+      }
+    }, 1000) : null
+    const stop = () => { clearTimeout(timer); clearTimeout(killTimer); clearInterval(ownershipTimer) }
     child.on("error", err => { stop(); reject(err) })
     child.on("close", (code, signal) => {
       stop()
@@ -156,7 +167,7 @@ function agent(c, job, prompt, phase) {
           failure = classifyTurnFailure(data.toString("utf8"))
         } catch { /* No reliable error observation. */ }
       }
-      resolve({ code, signal, failure })
+      resolve({ code, signal, failure, held })
     })
   })
 }
@@ -206,10 +217,12 @@ function progress(c, job) {
   return hash([git(dir, "rev-parse", "HEAD"), git(dir, "diff", "--binary", "HEAD"), status, untracked, planState])
 }
 export async function build(c, state, job) {
+  if (state.mode(job.key, job.id) !== "auto") return job
   const s = boardSnapshot(c), card = exactCard(s, job)
   if (card.columnId !== s.work.id) fail("Card no longer in work")
   if (!sameRequirements(taskSnapshot(c, card), job.task)) fail("Task requirements changed; reconcile before continuing")
   job = prepare(c, state, job)
+  if (state.mode(job.key, job.id) !== "auto") return job
   const priorBlock = readJSON(taskFiles(c, job).blocked)
   if (priorBlock) fail(priorBlock.reason)
   const existing = receipt(c, job)
@@ -219,7 +232,8 @@ export async function build(c, state, job) {
   const continuing = Boolean(readJSON(f.session))
   if (job.turnStarted && !continuing) fail("Previous session launch did not record its identity; do not create a duplicate")
   job = state.save(job, { turnStarted: true, lastTurnAt: Date.now() })
-  const result = await agent(c, job, buildPrompt(c, job, continuing), "build")
+  const result = await agent(c, state, job, buildPrompt(c, job, continuing), "build")
+  if (result.held || state.mode(job.key, job.id) !== "auto") return state.get(job.id)
   const blocked = readJSON(f.blocked)
   if (blocked) fail(blocked.reason)
   if (result.failure === "permission" || result.failure === "auth") fail("OpenCode " + result.failure + " rejected; inspect the task log")
@@ -227,9 +241,10 @@ export async function build(c, state, job) {
   if (proof && result.code === 0) return state.save(job, { phase: "ready", proof, reason: null, noProgress: 0 })
   if (result.failure === "transient" && readJSON(f.session)) return state.save(job, { reason: "OpenCode provider temporarily unavailable; resume existing session", retryAt: Date.now() + c.interval })
   const after = progress(c, job)
-  const noProgress = before === after ? (job.noProgress ?? 0) + 1 : 0
+  const history = (job.progressHistory ?? []).slice(-12)
+  const noProgress = before === after || history.includes(after) ? (job.noProgress ?? 0) + 1 : 0
   if (noProgress >= c.attempts) fail("No verified progress; inspect session and logs")
-  return state.save(job, { noProgress, reason: "Implementation has no confirmed readiness receipt", retryAt: Date.now() + (noProgress ? c.interval : 5000) })
+  return state.save(job, { noProgress, progressHistory: [...history, after], workerCrashes: 0, reason: "Implementation has no confirmed readiness receipt", retryAt: Date.now() + (noProgress ? c.interval : 5000) })
 }
 function published(c, state, job, mr, s, card) {
   checkMR(c, mr, job)
@@ -247,6 +262,7 @@ function published(c, state, job, mr, s, card) {
     lastColumn: card.columnId, task: { ...baseline, priority: current.priority }, reason: null, retryAt: 0, publicationKind: null })
 }
 export async function publish(c, state, job) {
+  if (state.mode(job.key, job.id) !== "auto") return job
   const s = boardSnapshot(c), card = exactCard(s, job)
   const proof = receipt(c, job)
   if (!proof || proof.head !== job.proof?.head) fail("Readiness receipt is missing or stale")
@@ -269,6 +285,7 @@ export async function publish(c, state, job) {
     if (mrHead(mr) !== previous.publishedHead) fail("MR changed during feedback")
     const destination = s.board.columns.find(col => col.id === job.returnColumn)
     if (!destination || !s.feedback.has(destination.id)) fail("Cannot restore prior feedback column")
+    if (state.mode(job.key, job.id) !== "auto") return job
     job = state.save(job, { phase: "publishing", publicationKind: "restore" })
     move(c, s, card, destination)
     return state.save(job, { ...previous, generation: job.generation, phase: "awaiting_review", lastColumn: destination.id, reason: null, retryAt: 0, publicationKind: null })
@@ -278,9 +295,11 @@ export async function publish(c, state, job) {
   if (previous && (previous.iid !== job.mr || mrHead(previous) !== job.publishedHead)) fail("Existing MR was not created by this job or was changed externally")
   const remoteHead = git(checkout(c, job), "ls-remote", "--heads", "origin", "refs/heads/" + job.branch).split(/\s+/)[0]
   if ((job.publishedHead ?? "") !== remoteHead) fail("Remote branch changed before publication")
+  if (state.mode(job.key, job.id) !== "auto") return job
   job = state.save(job, { phase: "publishing", publicationKind: "mr" })
   const prompt = "Explicit authorized publication request for " + job.key + " card ID " + job.id + ", branch " + job.branch + ", target " + c.base + ", exact verified commit " + proof.head + ". Use existing git-flow MR procedure, Gantus preflight and sync. Push once, create or update the linked non-draft MR, preserve human context, and move this exact card to configured review via sync. No code edits, merge, force-push, unrelated card writes or retries of ambiguous writes. The operator has explicitly authorized this publication. Do not rerun valid checks."
-  await agent(c, job, prompt, "publish")
+  const turn = await agent(c, state, job, prompt, "publish")
+  if (turn.held) return state.get(job.id)
   const blocked = readJSON(taskFiles(c, job).blocked)
   if (blocked) fail(blocked.reason)
   const after = boardSnapshot(c)

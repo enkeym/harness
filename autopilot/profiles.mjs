@@ -25,7 +25,7 @@ function privateFile(file) {
 export function profileEnvironment(raw, file, harnessRoot, inherited = process.env) {
   const sibling = file.replace(/\.json$/, ".env")
   const envFile = raw.envFile ? path.resolve(path.dirname(file), raw.envFile) : fs.existsSync(sibling) ? sibling : null
-  if (raw.backend === "docker" && !envFile) throw new Error("Docker profile requires its own .env file")
+  if ((raw.backend ?? "docker") === "docker" && !envFile) throw new Error("Docker profile requires its own .env file")
   const shared = raw.sharedEnv ?? []
   if (!Array.isArray(shared) || shared.some(key => typeof key !== "string" || !/^[A-Z_][A-Z0-9_]*$/.test(key) || scopedEnv.test(key) || reservedEnv.test(key)))
     throw new Error("sharedEnv accepts only explicitly selected non-company environment variable names")
