@@ -1,0 +1,22 @@
+name: Autopilot full Harness regression
+on:
+  push:
+    branches: [autopilot]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci --prefix opencode
+      - name: Harness regression (native installed fixture separately)
+        run: |
+          mapfile -t tests < <(find ai-hooks/test -maxdepth 1 -name 'test-*.mjs' ! -name test-opencode-installed.mjs | sort)
+          node --test --test-concurrency=2 "${tests[@]}"
+      - run: node --test autopilot/test/*.test.mjs skills/gantus/test/*.test.mjs
