@@ -4,7 +4,7 @@ import path from "node:path"
 import { spawn, spawnSync } from "node:child_process"
 import { setTimeout as sleep } from "node:timers/promises"
 import { openState, hash, fingerprintFeedback, newFeedback, runnable } from "./state.mjs"
-import { config, boardSnapshot, exactCard, collectFeedback, gitlabIdentity, gitlab, mrHead, checkMR, folder, fail, taskSnapshot, sameRequirements, git, command, harnessRoot } from "./project.mjs"
+import { config, boardSnapshot, exactCard, collectFeedback, gitlabIdentity, gitlab, mrHead, checkMR, folder, fail, taskSnapshot, sameRequirements, git, command, harnessRoot, checkout } from "./project.mjs"
 import { jobLock, boardLock, lockBusy, runLocked, readJSON, script, claim, build, publish, executionBusy, executionLock, clearBlock } from "./runtime.mjs"
 
 import { activateEnvironment } from "./profiles.mjs"
