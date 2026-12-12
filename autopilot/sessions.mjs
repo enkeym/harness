@@ -20,10 +20,11 @@ export function sessionHistory(c,job) {
       const session=readJSON(path.join(dir,"session.json"))
       if (!session) continue
       if (session.cycle!==cycle || session.root!==checkout(c,job) || !/^ses_[A-Za-z0-9_-]+$/.test(session.sessionID??"")) throw Error("Session identity mismatch")
-      const scope=readJSON(path.join(dir,"scope.json"))
+      let scope=null, metadataError=null
+      try { scope=readJSON(path.join(dir,"scope.json")) } catch { metadataError="invalid_scope_record" }
       let lastTurn=null
       try { lastTurn=readJSON(path.join(dir,"turn.json")) } catch { lastTurn={outcome:"invalid_turn_record"} }
-      rows.push({sessionID:session.sessionID,cycle,current:cycle===job.cycle,branch:scope?.branch??(cycle===job.cycle?job.branch:null),lastTurn,logDir:dir})
+      rows.push({sessionID:session.sessionID,cycle,current:cycle===job.cycle,branch:scope?.branch??(cycle===job.cycle?job.branch:null),lastTurn,metadataError,logDir:dir})
     } catch { rows.push({sessionID:null,cycle,current:cycle===job.cycle,error:"invalid_session_record",logDir:dir}) }
   }
   return rows.sort((a,b)=>b.cycle-a.cycle)
