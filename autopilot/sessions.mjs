@@ -1,7 +1,7 @@
 import fs from "node:fs"
 import path from "node:path"
 import { folder, checkout, fail } from "./project.mjs"
-import { readJSON, lockBusy, jobLock, executionBusy } from "./runtime.mjs"
+import { readJSON, lockBusy, jobLock, executionPending, executionLock } from "./runtime.mjs"
 import { handoffStatus } from "./ownership.mjs"
 import { sessionStatus } from "./session-policy.mjs"
 
@@ -51,11 +51,14 @@ export function describeSession(c,state,job,{running,health,now=Date.now()}={}) 
   let turn=current?.lastTurn??null
   if(!current) try { turn=readJSON(path.join(cycleDir(c,job),"turn.json")) } catch { turn={outcome:"invalid_turn_record"} }
   const mode=state.mode(job.key,job.id), manualOpen=lockBusy(manualLock(c,job))
-  const workerActive=lockBusy(jobLock(c,job)), executionActive=executionBusy(c,job)
+  const workerActive=lockBusy(jobLock(c,job)), executionActive=lockBusy(executionLock(c,job))
+  const pending=executionPending(c,job)
   const handoff=handoffStatus(c,state,job.key)
-  const status=sessionStatus({job,mode,manualOpen,workerActive,executionActive,running,health,turn,sessionID:current?.sessionID,now,handoff:handoff.handoff})
-  return {sessionID:current?.sessionID??null,sessionStatus:current?.error&&!workerActive&&!executionActive?"session_record_invalid":status,
+  const active=workerActive||executionActive||pending||manualOpen
+  const draining=pending&&!workerActive&&!executionActive
+  const status=draining?"draining":sessionStatus({job,mode,manualOpen,workerActive,executionActive,running,health,turn,sessionID:current?.sessionID,now,handoff:handoff.handoff})
+  return {sessionID:current?.sessionID??null,sessionStatus:current?.error&&!active?"session_record_invalid":status,
     sessions:sessions.map(row=>({...row,status:row.error?"session_record_invalid":row.current?status:"historical"})),
-    mode,active:workerActive||executionActive||manualOpen,manualOpen,handoff:manualOpen?"manual_open":mode==="auto"?null:handoff.handoff,
+    mode,active,manualOpen,handoff:manualOpen?"manual_open":draining?"draining":mode==="auto"?null:handoff.handoff,
     checkout:handoff.checkout,lastTurn:turn,retryAt:job.retryAt??null}
 }

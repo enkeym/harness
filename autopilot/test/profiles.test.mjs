@@ -70,7 +70,7 @@ test("global admission is atomic across controllers and reclaims only dead reser
   const deps = { now: () => now, busy: file => held.has(file), resources: () => ({ cpu: 2, memory: 8, disk: 8 }) }
   const a = createAdmission(root,deps), b = createAdmission(root,deps)
   t.after(() => { a.close(); b.close() })
-  const request = key => ({ key, lockfile: key+"-lock", execution: key+"-execution", memory: 4, disk: 4 })
+  const request = key => ({ key, lockfile: path.join(root,key,"job.lock"), execution: key+"-execution", memory: 4, disk: 4 })
   const one = a.reserve(request("a")), two = b.reserve(request("b"))
   assert.ok(one && two)
   assert.equal(b.reserve(request("a")), null)
@@ -81,6 +81,13 @@ test("global admission is atomic across controllers and reclaims only dead reser
   now += 31000
   assert.ok(b.reserve(request("c")))
   assert.deepEqual(a.list().map(row => row.key).sort(), ["a","c"])
+  fs.mkdirSync(path.dirname(request("a").lockfile))
+  fs.writeFileSync(path.join(root,"a","execution.json"),"{incomplete")
+  held.clear()
+  a.release("a",one)
+  now += 31000
+  assert.ok(b.reserve(request("d")))
+  assert.deepEqual(a.list().map(row => row.key).sort(), ["a","d"])
 })
 test("ordinary branch parsing stays STR; autonomous prefix is scoped", t => {
   const original = { mode: process.env.HARNESS_AUTOPILOT_ISOLATED_ENV, prefix: process.env.GANTUS_TASK_KEY_PREFIX }

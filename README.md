@@ -48,7 +48,7 @@ node bin/mcp-sync.mjs --check
 доступным инструментом редактирования; разрешения и sandbox остаются под
 управлением активного клиента.
 
-[Проверки](docs/verification/README.md): сценарии и фактические результаты; история изменений — в Git.
+[Проверки](docs/verification/): сценарии и фактические результаты; история изменений — в Git.
 
 [Autopilot (опциональный автономный режим Gantus → OpenCode → GitLab)](autopilot/README.md).
 

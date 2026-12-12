@@ -1,23 +1,44 @@
 import fs from "node:fs"
 import path from "node:path"
+import { spawnSync } from "node:child_process"
 import { hash } from "./state.mjs"
 
 export function lockIdentity(c) {
   return { board: hash([c.gantus.origin, c.gantus.teamId]), repository: hash([c.host.toLowerCase(), c.project]) }
 }
-export function lockFiles(root, c) {
-  const identity = lockIdentity(c)
+export function privateLockDirectory(root) {
   const directory = path.join(root, "locks")
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 })
-  if (!fs.lstatSync(directory).isDirectory() || (fs.statSync(directory).mode & 0o077)) throw Error("Lock directory must be private")
-  const ensure = (kind,id) => {
-    const file = path.join(directory, kind + "-" + id + ".lock")
-    try { fs.closeSync(fs.openSync(file, "wx", 0o600)) } catch (e) { if (e.code !== "EEXIST") throw e }
-    const stat = fs.lstatSync(file)
-    if (!stat.isFile() || (stat.mode & 0o077) || (process.getuid && stat.uid !== process.getuid())) throw Error("Invalid shared lock file")
-    return file
+  const dirStat = fs.lstatSync(directory)
+  if (!dirStat.isDirectory() || (dirStat.mode & 0o077) || (process.getuid && dirStat.uid !== process.getuid()))
+    throw Error("Lock directory must be private")
+  return directory
+}
+function ensureLockFile(root, name) {
+  const file = path.join(privateLockDirectory(root), name + ".lock")
+  try { fs.closeSync(fs.openSync(file, "wx", 0o600)) } catch (e) { if (e.code !== "EEXIST") throw e }
+  const stat = fs.lstatSync(file)
+  if (!stat.isFile() || (stat.mode & 0o077) || (process.getuid && stat.uid !== process.getuid()))
+    throw Error("Invalid shared lock file")
+  return file
+}
+export function withLifecycleLock(root, container, operation) {
+  const file = ensureLockFile(root, "lifecycle-" + container)
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)
+  try {
+    const conflict = 75
+    const result = spawnSync("flock", ["-n", "-E", String(conflict), "3"], { stdio: ["ignore", "ignore", "inherit", fd] })
+    if (result.status === conflict) throw Error("Another Docker lifecycle operation is active")
+    if (result.error || result.status !== 0) throw Error("Could not lock Docker lifecycle")
+    return operation(fd)
+  } finally {
+    fs.closeSync(fd)
   }
-  return { ...identity, boardFile: ensure("board",identity.board), repositoryFile: ensure("repository",identity.repository) }
+}
+export function lockFiles(root, c) {
+  const identity = lockIdentity(c)
+  return { ...identity, boardFile: ensureLockFile(root, "board-" + identity.board),
+    repositoryFile: ensureLockFile(root, "repository-" + identity.repository) }
 }
 export function runtimeLocks(c, env = process.env) {
   const identity = lockIdentity(c)

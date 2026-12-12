@@ -55,6 +55,23 @@ test("manual handoff reports draining until real kernel lock is released",async 
   state.save(state.get("3"),{phase:"awaiting_review"})
   assert.equal(handoffStatus(c,state,"STR-3").handoff,"idle")
 })
+test("explicit auto from pause verifies handback before releasing ownership", t=>{
+  const {c,state}=fixture(t)
+  state.add({id:"4",key:"STR-4",phase:"ready",cycle:1})
+  changeOwnership(c,state,"pause","STR-4")
+
+  assert.throws(()=>changeOwnership(c,state,"auto","STR-4",()=>{
+    throw Error("changed remote")
+  }),/changed remote/)
+  assert.equal(state.mode("STR-4"),"paused")
+
+  let verified
+  const status=changeOwnership(c,state,"auto","STR-4",(_config,_state,job)=>{
+    verified=job.id
+  })
+  assert.equal(verified,"4")
+  assert.equal(status.mode,"auto")
+})
 test("supervisor bounds repeated startup failures and resets on new container",()=>{
   let state=nextCrashState(null,"a",1000)
   for(let i=1;i<=3;i++)state=nextCrashState(state,"a",1000+i*10000)

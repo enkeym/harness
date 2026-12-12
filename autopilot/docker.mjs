@@ -2,13 +2,172 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
-import { createHash } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { profileFile, profileRoot } from "./profiles.mjs"
 import { config } from "./project.mjs"
-import { lockFiles } from "./locks.mjs"
+import { lockFiles, privateLockDirectory } from "./locks.mjs"
+import { syncDirectory } from "./state.mjs"
 
 const composeFile = fileURLToPath(new URL("./docker/compose.yml", import.meta.url))
 export const dockerName = name => "harness-autopilot-" + createHash("sha256").update(name).digest("hex").slice(0, 20)
+export const isDockerContainerId = id => typeof id === "string" && /^[a-f0-9]{64}$/.test(id)
+export const writerTurnPattern = "[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}"
+const writerTurnId = new RegExp(`^${writerTurnPattern}$`)
+function recordExists(file) {
+  let stat
+  try { stat = fs.lstatSync(file) } catch (error) {
+    if (error.code === "ENOENT") return false
+    throw error
+  }
+  if (!stat.isFile() || (stat.mode & 0o077) || (process.getuid && stat.uid !== process.getuid()))
+    throw new Error("Invalid Docker lifecycle record")
+  return true
+}
+function writeLifecycleRecord(file, contents) {
+  const directory = path.dirname(file)
+  const temporary = path.join(directory, ".lifecycle-" + randomUUID())
+  const fd = fs.openSync(temporary, "wx", 0o600)
+  try {
+    try {
+      fs.writeFileSync(fd, contents)
+      fs.fsyncSync(fd)
+    } finally { fs.closeSync(fd) }
+    fs.renameSync(temporary, file)
+    syncDirectory(directory)
+  } finally {
+    try { fs.unlinkSync(temporary) } catch (error) { if (error.code !== "ENOENT") throw error }
+  }
+}
+export function profileStopMarker(name, root = profileRoot()) {
+  const directory = privateLockDirectory(root)
+  const file = path.join(directory, "profile-stop-" + dockerName(name))
+  const pending = recordExists(file)
+  const controllerId = pending ? fs.readFileSync(file, "utf8") || null : null
+  if (controllerId !== null && !isDockerContainerId(controllerId)) throw new Error("Invalid Docker controller stop record")
+  return {
+    pending,
+    controllerId,
+    begin() {
+      if (!pending) fs.closeSync(fs.openSync(file, "wx", 0o600))
+      syncDirectory(directory)
+      syncDirectory(root)
+    },
+    bind(id) {
+      if (controllerId === null) writeLifecycleRecord(file, id)
+      else if (controllerId !== id) throw new Error("Docker controller identity changed")
+    },
+    complete() {
+      fs.unlinkSync(file)
+      syncDirectory(directory)
+    }
+  }
+}
+export function writerStopJournal(name, root = profileRoot()) {
+  const directory = privateLockDirectory(root)
+  const prefix = "writer-stop-" + dockerName(name) + "-"
+  const fileFor = id => {
+    if (!isDockerContainerId(id)) throw new Error("Invalid Docker writer stop record")
+    return path.join(directory, prefix + id)
+  }
+  const pending = new Set()
+  for (const entry of fs.readdirSync(directory)) {
+    if (!entry.startsWith(prefix)) continue
+    const id = entry.slice(prefix.length)
+    if (!recordExists(fileFor(id))) throw new Error("Docker writer stop record disappeared")
+    pending.add(id)
+  }
+  return {
+    pending,
+    record(id) {
+      if (pending.has(id)) return
+      fs.closeSync(fs.openSync(fileFor(id), "wx", 0o600))
+      pending.add(id)
+    },
+    flush() {
+      if (!pending.size) return
+      syncDirectory(directory)
+      syncDirectory(root)
+    },
+    confirm(id) {
+      if (!pending.has(id)) return
+      fs.unlinkSync(fileFor(id))
+      syncDirectory(directory)
+      pending.delete(id)
+    }
+  }
+}
+export function writerLaunchJournal(name, root = profileRoot()) {
+  const directory = privateLockDirectory(root)
+  const prefix = "writer-launch-" + dockerName(name) + "-"
+  const fileFor = turn => path.join(directory, prefix + turn)
+  const validBinding = ({ id, cycle, turn }) => typeof id === "string" && id.length > 0 &&
+    Number.isSafeInteger(cycle) && cycle > 0 && typeof turn === "string" && writerTurnId.test(turn)
+  function load(turn) {
+    if (!writerTurnId.test(turn)) throw new Error("Invalid Docker writer launch record")
+    const file = fileFor(turn)
+    if (!recordExists(file)) throw new Error("Docker writer launch record changed")
+    const row = JSON.parse(fs.readFileSync(file, "utf8"))
+    if (row?.version !== 1 || row.turn !== turn || !validBinding(row) || typeof row.stopped !== "boolean" ||
+        (row.startRequested !== undefined && typeof row.startRequested !== "boolean") ||
+        (row.containerId === null ? row.stopped || row.startRequested === true : !isDockerContainerId(row.containerId)))
+      throw new Error("Invalid Docker writer launch record")
+    return row
+  }
+  const records = new Map()
+  for (const entry of fs.readdirSync(directory)) {
+    if (!entry.startsWith(prefix)) continue
+    const row = load(entry.slice(prefix.length))
+    records.set(row.turn, row)
+  }
+  function current(row) {
+    const stored = load(row.turn)
+    if (stored.stopped || stored.id !== row.id || stored.cycle !== row.cycle ||
+        stored.containerId !== row.containerId || stored.startRequested !== row.startRequested)
+      throw new Error("Docker writer launch record changed")
+    return stored
+  }
+  function persist(row) {
+    writeLifecycleRecord(fileFor(row.turn), JSON.stringify(row))
+    records.set(row.turn, row)
+    return row
+  }
+  const pending = () => [...records.values()].filter(row => !row.stopped)
+  return {
+    get pending() { return pending() },
+    get records() { return [...records.values()] },
+    reserve(binding) {
+      if (!validBinding(binding)) throw new Error("Invalid Docker writer launch binding")
+      const { id, cycle, turn } = binding
+      if (recordExists(fileFor(turn)) || pending().some(row => row.id === id))
+        throw new Error("Docker writer launch already recorded")
+      const row = persist({ version: 1, id, cycle, turn, containerId: null, startRequested: false, stopped: false })
+      syncDirectory(root)
+      return row
+    },
+    flush() {
+      if (!pending().length) return
+      syncDirectory(directory)
+      syncDirectory(root)
+    },
+    bind(row, containerId) {
+      const stored = current(row)
+      if (!isDockerContainerId(containerId) || (stored.containerId !== null && stored.containerId !== containerId))
+        throw new Error("Docker writer launch identity changed")
+      return stored.containerId === containerId ? stored : persist({ ...stored, containerId })
+    },
+    armStart(row) {
+      const stored = current(row)
+      if (stored.startRequested !== false || stored.containerId === null)
+        throw new Error("Docker writer start cannot be issued")
+      persist({ ...stored, startRequested: true })
+    },
+    confirm(row) {
+      const stored = current(row)
+      if (stored.containerId === null) throw new Error("Docker writer launch has no container ID")
+      persist({ ...stored, stopped: true })
+    }
+  }
+}
 export function dockerSettings(name, raw, root = profileRoot()) {
   if ((raw.backend ?? "docker") !== "docker") throw new Error("Not a Docker profile")
   if (typeof raw.dockerImage !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9._/:@-]*$/.test(raw.dockerImage))

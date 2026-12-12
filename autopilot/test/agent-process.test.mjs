@@ -49,7 +49,7 @@ function fixture(t) {
   })
   return {c,state,job,marker}
 }
-test("native worker pause terminates its SIGTERM-resistant child before manual takeover",async t=>{
+test("native worker handoff kills its process group but keeps unconfirmed execution fenced",async t=>{
   const {c,state,job,marker}=fixture(t)
   const turn=agent(c,state,job,"fixture","build")
   await waitFor(()=>fs.existsSync(marker))
@@ -59,15 +59,27 @@ test("native worker pause terminates its SIGTERM-resistant child before manual t
   state.setMode(job.key,"manual",job.id)
   const result=await turn
   assert.equal(result.held,true)
-  await waitFor(()=>!live(pid)&&!executionBusy(c,job))
+  await waitFor(()=>!live(pid))
+  assert.equal(result.stopUnconfirmed,true)
+  assert.equal(executionBusy(c,job),true)
   assert.equal(state.mode(job.key,job.id),"manual")
 })
-test("native turn returning normally also reaps leftover members of its own process group",async t=>{
+test("native turn returning normally only confirms its leader's exit",async t=>{
   const {c,state,job,marker}=fixture(t)
   c.env.FIXTURE_EXIT="1"
   const result=await agent(c,state,job,"fixture","build")
   assert.equal(result.code,0)
   assert.equal(result.held,false)
   const pid=Number(fs.readFileSync(marker,"utf8"))
-  await waitFor(()=>!live(pid)&&!executionBusy(c,job))
+  await waitFor(()=>!live(pid))
+  assert.equal(result.stopUnconfirmed,true)
+  assert.equal(executionBusy(c,job),true)
+})
+
+test("a rejected spawn does not keep an unstarted writer fenced",async t=>{
+  const {c,state,job}=fixture(t)
+  fs.rmdirSync(checkout(c,job))
+
+  await assert.rejects(agent(c,state,job,"fixture","build"),{code:"ENOENT"})
+  assert.equal(executionBusy(c,job),false)
 })

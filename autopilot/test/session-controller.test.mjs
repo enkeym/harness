@@ -9,7 +9,7 @@ import {setTimeout as sleep} from "node:timers/promises"
 import {openState,hash} from "../state.mjs"
 import {checkout} from "../project.mjs"
 import {cycleDir} from "../sessions.mjs"
-import {atomicJSON,jobLock,executionLock} from "../runtime.mjs"
+import {agent,atomicJSON,jobLock,executionLock,lockBusy,publish} from "../runtime.mjs"
 
 const controller=new URL("../controller.mjs",import.meta.url).pathname
 function fixture(t) {
@@ -26,7 +26,8 @@ function fixture(t) {
     'const fs=require("node:fs"),path=require("node:path")',
     'const args=process.argv.slice(2)',
     'if(args.includes("--help")){console.log("--session --standalone");process.exit(0)}',
-    'if(args[0]==="session"&&args[1]==="export"){console.log(JSON.stringify({id:args[2],sanitized:args.includes("--sanitize")}));process.exit(0)}',
+    'if(args[0]==="session"&&args[1]==="export"){console.log(JSON.stringify({id:args[2],sanitized:args.includes("--sanitize"),standalone:args.includes("--standalone")}));process.exit(0)}',
+    'if(args[0]==="run"){fs.writeFileSync(path.join(process.env.HOME,"leader.pid"),String(process.pid));setInterval(()=>{},1000);return}',
     'const marker=path.join(process.env.HOME,"manual.json")',
     'fs.writeFileSync(marker,JSON.stringify({args,cwd:process.cwd(),scope:process.env.HARNESS_AUTOPILOT_SCOPE??null}))',
     'const timer=setInterval(()=>{if(fs.existsSync(path.join(process.env.HOME,"exit-manual"))){clearInterval(timer);process.exit(0)}},25)'
@@ -46,7 +47,7 @@ function fixture(t) {
   const run=(op,...args)=>spawnSync(process.execPath,[controller,op,file,...args],{env,encoding:"utf8",timeout:10000})
   const start=(op,...args)=>spawn(process.execPath,[controller,op,file,...args],{env,stdio:["ignore","pipe","pipe"]})
   const status=()=>{const out=run("status","--json");assert.equal(out.status,0,out.stderr);return JSON.parse(out.stdout).jobs[0]}
-  return {c,home,marker,dir,state,job,run,start,status}
+  return {c,home,marker,dir,state,job,run,start,status,env}
 }
 async function waitFor(fn,timeout=5000) {
   const end=Date.now()+timeout
@@ -83,7 +84,7 @@ test("controller takeover waits for worker; exclusive manual client survives clo
   assert.equal(state.mode(job.key,job.id),"manual")
   const old=run("inspect","ses_cycle1")
   assert.equal(old.status,0,old.stderr)
-  assert.deepEqual(JSON.parse(old.stdout),{id:"ses_cycle1",sanitized:true})
+  assert.deepEqual(JSON.parse(old.stdout),{id:"ses_cycle1",sanitized:true,standalone:true})
   assert.equal(state.mode(job.key,job.id),"manual")
   assert.deepEqual(status().sessions.map(s=>s.sessionID),["ses_cycle2","ses_cycle1"])
 })
@@ -104,4 +105,71 @@ test("interrupted publication requires reconciliation before opening a manual cl
   assert.equal(status().sessionStatus,"reconcile_required")
   assert.notEqual(run("open","ses_cycle2").status,0)
   assert.equal(state.mode(job.key,job.id),"manual")
+})
+
+test("a legacy turn in an earlier cycle still fences the current checkout",t=>{
+  const {c,marker,job,run,status}=fixture(t)
+  const previous=path.join(cycleDir(c,job,1),"turn.json")
+  const outcomes=["running","returned"]
+
+  assert.equal(run("pause","ses_cycle2").status,0)
+  assert.equal(lockBusy(jobLock(c,job)),false)
+  assert.equal(lockBusy(executionLock(c,job)),false)
+  for(const outcome of outcomes){
+    const turn={phase:"build",outcome}
+    atomicJSON(previous,turn)
+    assert.equal(status().sessionStatus,"draining")
+    assert.notEqual(run("resume","ses_cycle2").status,0)
+    assert.deepEqual(JSON.parse(fs.readFileSync(previous,"utf8")),turn)
+  }
+  fs.writeFileSync(previous,"{incomplete")
+  assert.equal(status().sessionStatus,"draining")
+  assert.notEqual(run("inspect","ses_cycle1").status,0)
+  assert.equal(status().sessionID,"ses_cycle2")
+  assert.equal(fs.existsSync(marker),false)
+})
+
+test("worker crash leaves the checkout draining after both process locks disappear",async t=>{
+  const {c,home,marker,state,job,run,status,env}=fixture(t)
+  const runtime=new URL("../runtime.mjs",import.meta.url).href
+  const stateURL=new URL("../state.mjs",import.meta.url).href
+  const program=`
+    import {agent} from ${JSON.stringify(runtime)}
+    import {openState} from ${JSON.stringify(stateURL)}
+    const state=openState(${JSON.stringify(c.root)})
+    await agent({root:${JSON.stringify(c.root)},timeout:30000,env:process.env},state,state.get("one"),"fixture","build")
+  `
+  const file=jobLock(c,job), execution=executionLock(c,job)
+  const worker=spawn("flock",["-n","--no-fork",file,process.execPath,"--input-type=module","-e",program],{env,stdio:"ignore"})
+  const done=once(worker,"close")
+  t.after(async()=>{worker.kill("SIGKILL");await done})
+  const leaderFile=path.join(home,"leader.pid")
+  await waitFor(()=>fs.existsSync(leaderFile))
+  const leader=Number(fs.readFileSync(leaderFile,"utf8"))
+  try {
+    assert.equal(run("pause",job.key).status,0)
+    worker.kill("SIGKILL")
+    await done
+  } finally {
+    try { process.kill(leader,"SIGKILL") } catch (error) { if (error.code!=="ESRCH") throw error }
+  }
+  await waitFor(()=>!lockBusy(file)&&!lockBusy(execution))
+
+  assert.equal(status().sessionStatus,"draining")
+  assert.notEqual(run("resume",job.key).status,0)
+  assert.equal(run("manual",job.key).status,0)
+  assert.notEqual(run("open",job.key).status,0)
+  assert.notEqual(run("inspect","ses_cycle2").status,0)
+  assert.equal(fs.existsSync(marker),false)
+  state.save(state.get(job.id),{phase:"blocked",blockedFrom:"building",cycle:job.cycle+1})
+  assert.equal(status().sessionStatus,"draining")
+  state.setMode(job.key,"auto",job.id)
+  const retry=run("retry",job.key)
+  assert.notEqual(retry.status,0)
+  assert.match(retry.stderr,/Job is still active/)
+  assert.equal(state.get(job.id).phase,"blocked")
+  const ready=state.save(state.get(job.id),{phase:"ready"})
+  assert.throws(()=>agent(c,state,ready,"fixture","build"),/Previous OpenCode process/)
+  const offline={...c,get gantus(){assert.fail("Publication attempted a board read while the checkout was fenced")}}
+  assert.equal(await publish(offline,state,ready),ready)
 })
