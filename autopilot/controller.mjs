@@ -203,7 +203,7 @@ async function serve(c, state) {
         const token = admission.reserve({ key, lockfile: file, execution: executionLock(c, job), memory: c.memory, disk: c.disk })
         if (!token) break
         const log = fs.openSync(path.join(folder(c, job), "worker.log"), "a", 0o600)
-        const child = spawn("flock", ["-n", file, process.execPath, script, "worker", c.file, job.id], { stdio: ["ignore", log, log], detached: false })
+        const child = spawn("flock", ["-n", "-E", "75", file, process.execPath, script, "worker", c.file, job.id], { stdio: ["ignore", log, log], detached: false })
         fs.closeSync(log)
         children.set(job.id, child)
         const release = () => {
@@ -213,7 +213,7 @@ async function serve(c, state) {
         child.on("error", err => { release(); if (!stopping) state.meta("workerError", { key: job.key, reason: errorText(err), at: Date.now() }) })
         child.on("close", (code, signal) => {
           release()
-          if (stopping || code === 0 || state.mode(job.key, job.id) !== "auto") return
+          if (stopping || code === 0 || code === 75 || state.mode(job.key, job.id) !== "auto") return
           // An unexpected worker exit must not cause a 5-second respawn loop.
           try {
             const current = state.get(job.id)
@@ -308,8 +308,7 @@ async function main() {
       const {job,session}=resolveSession(c,state,arg,{allowKeyWithoutSession:true})
       const cycle=cycleDir(c,job,session?.cycle??job.cycle)
       const logs=[path.join(folder(c,job),"worker.log"),path.join(cycle,"build.log"),path.join(cycle,"publish.log")]
-      const existing=logs.filter(file=>fs.existsSync(file))
-      if(id==="--follow"&&!existing.length) fail("No logs yet; retry after the first turn starts")
+      const existing=id==="--follow"?logs:logs.filter(file=>fs.existsSync(file))
       if(!existing.length) {console.log("No logs yet");return}
       const result=spawnSync("tail",["-n","80",...(id==="--follow"?["-F"]:[]),"--",...existing],{stdio:"inherit"})
       if(result.error) throw result.error
@@ -328,14 +327,15 @@ async function main() {
       const key=selectorKey(c,state,arg)
       if(operation==="takeover") {
         // Commit explicit intent before asking OpenCode to stop; no implicit auto-return.
-        lockedCommand([controlLock(c,key)],["ownership",c.file,"manual",key])
+        lockedCommand([controlLock(c,key)],["ownership",c.file,"manual",arg])
         const deadline=Date.now()+30000
         while(handoffStatus(c,state,key).handoff==="draining" && Date.now()<deadline) await sleep(500)
-        openManual(c,state,key)
-      } else lockedCommand([controlLock(c,key)],["ownership",c.file,operation,key])
+        openManual(c,state,arg)
+      } else lockedCommand([controlLock(c,key)],["ownership",c.file,operation,arg])
     } else if (operation === "ownership") {
-      if(!["manual","pause","auto","resume"].includes(arg)||!isStrictTaskKey(id,c.taskKeyPrefix)||!lockBusy(controlLock(c,id))) fail("Invalid ownership operation")
-      console.log(JSON.stringify(changeOwnership(c,state,arg,id)))
+      const key=selectorKey(c,state,id)
+      if(!["manual","pause","auto","resume"].includes(arg)||!lockBusy(controlLock(c,key))) fail("Invalid ownership operation")
+      console.log(JSON.stringify(changeOwnership(c,state,arg,key)))
     } else if (operation === "open") {
       openManual(c,state,arg)
     } else if (operation === "manual-session") {

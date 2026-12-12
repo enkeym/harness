@@ -25,6 +25,13 @@ jobs:
           test -n "$binary"
           "$binary" --version
           dirname "$binary" >> "$GITHUB_PATH"
+      - name: Verify native session CLI support
+        run: |
+          opencode mini --help | tee "$RUNNER_TEMP/mini-help"
+          grep -q -- --standalone "$RUNNER_TEMP/mini-help"
+          grep -q -- --session "$RUNNER_TEMP/mini-help"
+          opencode session export --help | tee "$RUNNER_TEMP/export-help"
+          grep -q -- --sanitize "$RUNNER_TEMP/export-help"
       - name: Full Harness regression including installed OpenCode
         run: |
           opencode --version

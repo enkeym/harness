@@ -124,12 +124,12 @@ function scope(c, job, phase) {
   return f
 }
 function agent(c, state, job, prompt, phase) {
-  if (state.mode(job.key, job.id) !== "auto") return Promise.resolve({ held: true })
+  if (state.mode(job.key, job.id) !== "auto") return Promise.resolve({ held: true, notStarted: true })
   if (executionBusy(c, job)) fail("Previous OpenCode process is still active")
   const f = scope(c, job, phase)
   if (readJSON(f.blocked)) fail("Operator decision required before resuming")
   const saved = readJSON(f.session)
-  if (saved && (saved.cycle !== job.cycle || saved.root !== checkout(c, job) || typeof saved.sessionID !== "string")) fail("Session identity mismatch")
+  if (saved && (saved.cycle !== job.cycle || saved.root !== checkout(c, job) || !/^ses_[A-Za-z0-9_-]+$/.test(saved.sessionID??""))) fail("Session identity mismatch")
   if (phase === "publish" && !saved) fail("No verified implementation session")
   const args = ["run", "--standalone", "--auto", "--format", "json", ...(saved ? ["--session", saved.sessionID] : ["--agent", "build"]), ...(c.model ? ["--model", c.model] : []), prompt]
   const logFile = path.join(f.base, phase + ".log")
@@ -245,6 +245,7 @@ export async function build(c, state, job) {
   if (job.turnStarted && !continuing) fail("Previous session launch did not record its identity; do not create a duplicate")
   job = state.save(job, { turnStarted: true, lastTurnAt: Date.now() })
   const result = await agent(c, state, job, buildPrompt(c, job, continuing), "build")
+  if (result.notStarted && !continuing) return state.save(job,{turnStarted:false})
   if (result.held || state.mode(job.key, job.id) !== "auto") return state.get(job.id)
   const blocked = readJSON(f.blocked)
   if (blocked) fail(blocked.reason)

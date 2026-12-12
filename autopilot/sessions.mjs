@@ -27,6 +27,7 @@ export function sessionHistory(c,job) {
   return rows.sort((a,b)=>b.cycle-a.cycle)
 }
 export function resolveSession(c,state,selector,{currentOnly=false,allowKeyWithoutSession=false}={}) {
+  if(typeof selector!=="string"||!selector) fail("Specify task or OpenCode session ID")
   const job=state.byKey(selector)
   if (job) {
     const session=sessionHistory(c,job).find(row=>row.current&&row.sessionID)

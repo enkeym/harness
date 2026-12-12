@@ -1,0 +1,122 @@
+import test from "node:test"
+import assert from "node:assert/strict"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import {spawn} from "node:child_process"
+import {once} from "node:events"
+import {openState} from "../state.mjs"
+import {checkout} from "../project.mjs"
+import {atomicJSON,jobLock,executionLock,lockBusy,classifyTurnFailure} from "../runtime.mjs"
+import {turnOutcome,recovery,sessionStatus} from "../session-policy.mjs"
+import {cycleDir,sessionHistory,resolveSession,describeSession,manualLock,controlLock} from "../sessions.mjs"
+import {changeOwnership} from "../ownership.mjs"
+
+const result=(patch={})=>({code:0,signal:null,failure:null,held:false,timedOut:false,...patch})
+test("operator intent is independent of native interruption and completion",()=>{
+  assert.equal(turnOutcome(result({held:true,signal:"SIGTERM"})),"operator_hold")
+  assert.equal(turnOutcome(result({signal:"SIGINT",code:null})),"interrupted")
+  assert.equal(turnOutcome(result({failure:"interrupted"})),"interrupted")
+  assert.equal(turnOutcome(result({signal:"SIGKILL",code:null})),"crashed")
+  assert.equal(turnOutcome(result({timedOut:true,signal:"SIGTERM"})),"timeout")
+  assert.equal(turnOutcome(result({failure:"transient"})),"provider_unavailable")
+  assert.equal(turnOutcome(result()),"returned")
+  assert.equal(turnOutcome(result({failure:"unknown"})),"crashed")
+  assert.equal(classifyTurnFailure(JSON.stringify({type:"session.execution.interrupted"})),"interrupted")
+  assert.equal(classifyTurnFailure(JSON.stringify({type:"text",text:"stop"})),null)
+})
+test("unknown crashes are bounded even with changing worktree; provider retry uses backoff",()=>{
+  const c={interval:600000,attempts:3}, crash=result({code:1})
+  const first=recovery({},crash,c,1000), second=recovery(first,crash,c,1000)
+  assert.equal(first.retryAt,16000)
+  assert.equal(second.retryAt,31000)
+  assert.equal(recovery(second,crash,c,1000).blocked,true)
+  const wait=recovery({providerRetries:20},result({failure:"transient"}),c,1000)
+  assert.equal(wait.retryAt,601000)
+  assert.equal(wait.blocked,false)
+  assert.equal(recovery({},result({failure:"auth"}),c).blocked,true)
+  assert.equal(recovery({},result({failure:"permission"}),c).blocked,true)
+  assert.equal(recovery({},result({held:true}),c),null)
+})
+test("status distinguishes locks, phases, intent, interruption and service failure",()=>{
+  const base={job:{phase:"building"},mode:"auto",running:true,health:"healthy",sessionID:"ses_example",now:1000}
+  const status=patch=>sessionStatus({...base,...patch})
+  const rows=[
+    [{executionActive:true},"running"],
+    [{executionActive:true,turn:{phase:"publish"}},"publishing"],
+    [{workerActive:true},"preparing"],
+    [{mode:"manual",executionActive:true},"draining"],
+    [{mode:"manual",manualOpen:true},"manual_open"],
+    [{mode:"manual"},"manual_idle"],
+    [{mode:"manual",handoff:"reconcile_required"},"reconcile_required"],
+    [{mode:"paused"},"paused"],
+    [{running:false},"service_offline"],
+    [{health:"auth_required"},"auth_required"],
+    [{job:{phase:"building",retryAt:2000},turn:{outcome:"provider_unavailable"}},"waiting_provider"],
+    [{job:{phase:"building",retryAt:2000},turn:{outcome:"timeout"}},"retry_wait"],
+    [{turn:{outcome:"running"}},"recovering"],
+    [{turn:{outcome:"interrupted"}},"recovering"],
+    [{job:{phase:"blocked"}},"blocked"],
+    [{job:{phase:"awaiting_review"}},"awaiting_review"],
+    [{job:{phase:"done"}},"completed"],
+    [{job:{phase:"ready"}},"ready_to_publish"],
+    [{turn:{outcome:"returned"}},"continuation_queued"]
+  ]
+  for(const [patch,expected] of rows) assert.equal(status(patch),expected,JSON.stringify(patch))
+})
+function fixture(t) {
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),"autopilot-session-")),c={root},state=openState(root)
+  t.after(()=>{state.close();fs.rmSync(root,{recursive:true,force:true})})
+  state.add({id:"one",key:"STR-1",phase:"building",cycle:2,branch:"feature/STR-1"})
+  const job=state.get("one")
+  for(const cycle of [1,2]) {
+    const dir=cycleDir(c,job,cycle)
+    fs.mkdirSync(dir,{recursive:true})
+    atomicJSON(path.join(dir,"session.json"),{cycle,root:checkout(c,job),sessionID:"ses_cycle"+cycle})
+    atomicJSON(path.join(dir,"scope.json"),{branch:"feature/STR-1"})
+  }
+  return {c,state,job}
+}
+test("history survives new cycle and database reopen; historical ID cannot take over",t=>{
+  const {c,state,job}=fixture(t)
+  const reader=openState(c.root)
+  try {
+    assert.deepEqual(sessionHistory(c,reader.get(job.id)).map(x=>[x.sessionID,x.current]),[["ses_cycle2",true],["ses_cycle1",false]])
+    assert.equal(resolveSession(c,reader,"ses_cycle1").session.cycle,1)
+    assert.throws(()=>resolveSession(c,reader,"ses_cycle1",{currentOnly:true}),/Historical session/)
+    assert.equal(resolveSession(c,reader,"STR-1").session.sessionID,"ses_cycle2")
+    assert.throws(()=>resolveSession(c,reader,"ses_other"),/Unknown or ambiguous/)
+    assert.throws(()=>resolveSession(c,reader,undefined),/Specify/)
+  } finally {reader.close()}
+  atomicJSON(path.join(cycleDir(c,job),"session.json"),{cycle:2,root:"/unrelated",sessionID:"ses_other"})
+  assert.equal(describeSession(c,state,job,{running:true,health:"healthy"}).sessionStatus,"session_record_invalid")
+})
+test("manual lock plus job lock prevents auto return; closing TUI does not change mode",async t=>{
+  const {c,state,job}=fixture(t)
+  changeOwnership(c,state,"manual",job.key)
+  for(const file of [controlLock(c,job.key),jobLock(c,job),manualLock(c,job)])fs.mkdirSync(path.dirname(file),{recursive:true})
+  const holder=spawn("flock",["-n",controlLock(c,job.key),"flock","-n",jobLock(c,job),"flock","-n",manualLock(c,job),"sh","-c","echo held; sleep 1"],{stdio:["ignore","pipe","ignore"]})
+  const done=once(holder,"close")
+  await once(holder.stdout,"data")
+  assert.equal(lockBusy(controlLock(c,job.key)),true)
+  assert.equal(describeSession(c,state,job,{running:true,health:"healthy"}).sessionStatus,"manual_open")
+  assert.throws(()=>changeOwnership(c,state,"auto",job.key,()=>assert.fail("TUI active")),/draining/)
+  await done
+  assert.equal(describeSession(c,state,job,{running:true,health:"healthy"}).sessionStatus,"manual_idle")
+  assert.equal(state.mode(job.key,job.id),"manual")
+})
+test("unexpected loss of execution lock is recovery, explicit pause is durable",async t=>{
+  const {c,state,job}=fixture(t)
+  atomicJSON(path.join(cycleDir(c,job),"turn.json"),{phase:"build",outcome:"running"})
+  const file=executionLock(c,job), holder=spawn("flock",["-n",file,"sh","-c","echo held; sleep 1"],{stdio:["ignore","pipe","ignore"]})
+  const done=once(holder,"close")
+  await once(holder.stdout,"data")
+  assert.equal(describeSession(c,state,job,{running:true,health:"healthy"}).sessionStatus,"running")
+  await done
+  assert.equal(describeSession(c,state,job,{running:true,health:"healthy"}).sessionStatus,"recovering")
+  changeOwnership(c,state,"pause",job.key)
+  assert.equal(describeSession(c,state,job,{running:false,health:"stopped"}).sessionStatus,"paused")
+  changeOwnership(c,state,"resume",job.key)
+  assert.equal(describeSession(c,state,job,{running:true,health:"healthy"}).sessionStatus,"recovering")
+  assert.equal(resolveSession(c,state,job.key).session.sessionID,"ses_cycle2")
+})
