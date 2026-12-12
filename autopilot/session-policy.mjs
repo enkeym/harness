@@ -35,6 +35,7 @@ export function sessionStatus({job,mode,manualOpen,workerActive,executionActive,
   if (health !== "healthy") return health === "auth_required" ? "auth_required" : "waiting_service"
   if ((job.retryAt ?? 0) > now) return turn?.outcome === "provider_unavailable" ? "waiting_provider" : "retry_wait"
   if (["claiming","publishing"].includes(job.phase)) return "reconciling"
+  if (job.phase === "ready") return "ready_to_publish"
   if (turn?.outcome === "running" || (sessionID && ["crashed","interrupted","timeout"].includes(turn?.outcome))) return "recovering"
-  return job.phase === "ready" ? "ready_to_publish" : job.phase === "queued" ? "queued" : sessionID ? "continuation_queued" : "queued"
+  return job.phase === "queued" ? "queued" : sessionID ? "continuation_queued" : "queued"
 }

@@ -24,6 +24,8 @@ test("operator intent is independent of native interruption and completion",()=>
   assert.equal(turnOutcome(result({failure:"unknown"})),"crashed")
   assert.equal(classifyTurnFailure(JSON.stringify({type:"session.execution.interrupted"})),"interrupted")
   assert.equal(classifyTurnFailure(JSON.stringify({type:"text",text:"stop"})),null)
+  assert.equal(classifyTurnFailure(JSON.stringify({type:"session.execution.interrupted",sessionID:"ses_child"}),"ses_root"),null)
+  assert.equal(classifyTurnFailure(JSON.stringify({type:"session.execution.interrupted",sessionID:"ses_root"}),"ses_root"),"interrupted")
 })
 test("unknown crashes are bounded even with changing worktree; provider retry uses backoff",()=>{
   const c={interval:600000,attempts:3}, crash=result({code:1})
@@ -60,6 +62,7 @@ test("status distinguishes locks, phases, intent, interruption and service failu
     [{job:{phase:"awaiting_review"}},"awaiting_review"],
     [{job:{phase:"done"}},"completed"],
     [{job:{phase:"ready"}},"ready_to_publish"],
+    [{job:{phase:"ready"},turn:{outcome:"crashed"}},"ready_to_publish"],
     [{turn:{outcome:"returned"}},"continuation_queued"]
   ]
   for(const [patch,expected] of rows) assert.equal(status(patch),expected,JSON.stringify(patch))
