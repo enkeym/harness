@@ -21,7 +21,9 @@ export function sessionHistory(c,job) {
       if (!session) continue
       if (session.cycle!==cycle || session.root!==checkout(c,job) || !/^ses_[A-Za-z0-9_-]+$/.test(session.sessionID??"")) throw Error("Session identity mismatch")
       const scope=readJSON(path.join(dir,"scope.json"))
-      rows.push({sessionID:session.sessionID,cycle,current:cycle===job.cycle,branch:scope?.branch??(cycle===job.cycle?job.branch:null),logDir:dir})
+      let lastTurn=null
+      try { lastTurn=readJSON(path.join(dir,"turn.json")) } catch { lastTurn={outcome:"invalid_turn_record"} }
+      rows.push({sessionID:session.sessionID,cycle,current:cycle===job.cycle,branch:scope?.branch??(cycle===job.cycle?job.branch:null),lastTurn,logDir:dir})
     } catch { rows.push({sessionID:null,cycle,current:cycle===job.cycle,error:"invalid_session_record",logDir:dir}) }
   }
   return rows.sort((a,b)=>b.cycle-a.cycle)
@@ -45,8 +47,8 @@ export function resolveSession(c,state,selector,{currentOnly=false,allowKeyWitho
 export function describeSession(c,state,job,{running,health,now=Date.now()}={}) {
   const sessions=sessionHistory(c,job)
   const current=sessions.find(row=>row.current)
-  let turn=null
-  try { turn=readJSON(path.join(cycleDir(c,job),"turn.json")) } catch { turn={outcome:"invalid_turn_record"} }
+  let turn=current?.lastTurn??null
+  if(!current) try { turn=readJSON(path.join(cycleDir(c,job),"turn.json")) } catch { turn={outcome:"invalid_turn_record"} }
   const mode=state.mode(job.key,job.id), manualOpen=lockBusy(manualLock(c,job))
   const workerActive=lockBusy(jobLock(c,job)), executionActive=executionBusy(c,job)
   const handoff=handoffStatus(c,state,job.key)

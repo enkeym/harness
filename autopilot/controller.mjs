@@ -270,6 +270,7 @@ function openManual(c,state,arg) {
 function manualSession(c,state,arg) {
   const {job,session}=resolveSession(c,state,arg,{currentOnly:true})
   if(![controlLock(c,job.key),jobLock(c,job),manualLock(c,job)].every(lockBusy)||state.mode(job.key,job.id)!=="manual"||executionBusy(c,job)) fail("Manual session requires exclusive ownership and locks")
+  if (["claiming","publishing"].includes(job.phase) || job.phase === "blocked" && ["claiming","publishing"].includes(job.blockedFrom)) fail("External write requires reconciliation before manual editing")
   const dir=validateWorkspace(c,job)
   // Prefer the native isolated interactive client. Do not start a second auto worker.
   const help=command("opencode",["mini","--help"])
@@ -341,7 +342,12 @@ async function main() {
     } else if (operation === "manual-session") {
       manualSession(c,state,arg)
     } else if (operation === "retry") {
-      const job = state.byKey(selectorKey(c,state,arg))
+      const key=selectorKey(c,state,arg)
+      lockedCommand([controlLock(c,key)],["retry-session",c.file,arg])
+    } else if (operation === "retry-session") {
+      const key=selectorKey(c,state,arg)
+      if(!lockBusy(controlLock(c,key))) fail("Retry requires ownership lock")
+      const job = state.byKey(key)
       if (!job || job.phase !== "blocked" || !runnable.has(job.blockedFrom) && job.blockedFrom !== "awaiting_review") fail("Only a blocked execution or review phase can be retried")
       if (state.mode(job.key, job.id) !== "auto") fail("Task is not automatic")
       if (lockBusy(jobLock(c, job)) || executionBusy(c, job)) fail("Job is still active")

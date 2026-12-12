@@ -171,7 +171,7 @@ function agent(c, state, job, prompt, phase) {
           const end = fs.statSync(logFile).size, start = Math.max(logOffset, end - 131072)
           const data = Buffer.alloc(Math.max(0, end - start)), fd = fs.openSync(logFile, "r")
           try { fs.readSync(fd, data, 0, data.length, start) } finally { fs.closeSync(fd) }
-          failure = classifyTurnFailure(data.toString("utf8"))
+          failure = classifyTurnFailure(data.toString("utf8"), readJSON(f.session)?.sessionID)
         } catch { /* No reliable error observation. */ }
       }
       const result = { code, signal, failure, held, timedOut }
@@ -180,11 +180,13 @@ function agent(c, state, job, prompt, phase) {
     })
   })
 }
-export function classifyTurnFailure(output) {
+export function classifyTurnFailure(output, sessionID) {
   // Restrict classification to explicit structured error events, not arbitrary task text.
   for (const line of output.split("\n").reverse()) {
     let event
     try { event = JSON.parse(line) } catch { continue }
+    const eventSession = event.sessionID ?? event.properties?.sessionID ?? event.part?.sessionID ?? event.data?.sessionID
+    if (sessionID && eventSession && eventSession !== sessionID) continue
     if (event.type === "session.execution.interrupted") return "interrupted"
     if (!["error", "session.error", "session.execution.failed"].includes(event.type)) continue
     const detail = event.error ?? event.part?.error ?? event.data?.error ?? event.properties?.error
