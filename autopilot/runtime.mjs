@@ -123,7 +123,7 @@ function scope(c, job, phase) {
   atomicJSON(f.scope, data)
   return f
 }
-function agent(c, state, job, prompt, phase) {
+export function agent(c, state, job, prompt, phase) {
   if (state.mode(job.key, job.id) !== "auto") return Promise.resolve({ held: true, notStarted: true })
   if (executionBusy(c, job)) fail("Previous OpenCode process is still active")
   const f = scope(c, job, phase)
