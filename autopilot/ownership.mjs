@@ -10,17 +10,18 @@ export function handoffStatus(c, state, key) {
   return { key, mode, active, handoff: active && mode !== "auto" ? "draining" : unresolved && mode !== "auto" ? "reconcile_required" : "idle",
     checkout: job && fs.existsSync(checkout(c, job)) ? checkout(c, job) : null }
 }
-export function changeOwnership(c, state, operation, key, verify = verifyReturn) {
+export function changeOwnership(c, state, operation, key, verify = verifyReturn, selectedCycle = undefined) {
   const job = state.byKey(key), previous = state.mode(key, job?.id)
+  if (selectedCycle !== undefined && job?.cycle !== selectedCycle) fail("Session cycle changed; refresh sessions")
   if (operation === "manual" || operation === "pause") {
     if (operation === "pause" && previous === "manual") fail("Manual ownership cannot be converted to pause; use auto to explicitly return the task")
-    state.setMode(key, operation === "manual" ? "manual" : "paused", job?.id ?? null, previous)
+    state.setMode(key, operation === "manual" ? "manual" : "paused", job?.id ?? null, previous, selectedCycle)
   } else {
     if (operation === "resume" && previous !== "paused") fail("resume requires a paused task; use auto for manual")
     if (previous === "auto") return handoffStatus(c, state, key)
     if (handoffStatus(c, state, key).active) fail("Task still draining; wait until status is idle")
     if (previous === "manual" && job && !["queued","done"].includes(job.phase)) verify(c, state, job)
-    state.setMode(key, "auto", job?.id ?? null, previous)
+    state.setMode(key, "auto", job?.id ?? null, previous, selectedCycle)
   }
   return handoffStatus(c, state, key)
 }
@@ -38,7 +39,7 @@ function verifyReturn(c, state, job) {
     const dir = validateWorkspace(c, job)
     const head = git(dir, "ls-remote", "--heads", "origin", "refs/heads/" + job.branch).split(/\s+/)[0]
     if (head !== (job.publishedHead ?? job.previousHead ?? "")) fail("Manual work changed the remote branch; automatic handback refused to preserve human commits")
-    invalidateReady(c, job)
   }
+  invalidateReady(c, job)
   state.save(job, { phase: job.phase === "blocked" ? "blocked" : "building", ...(job.phase === "blocked" ? {blockedFrom:"building"} : {}), proof: null, noProgress: 0, progressHistory: [], turnCrashes:0, providerRetries:0, retryAt: 0, reason: job.phase === "blocked" ? job.reason : null })
 }

@@ -21,14 +21,18 @@ export function openState(root) {
       if (row?.cardId && id && row.cardId !== id) return "manual"
       return row?.mode ?? "auto"
     },
-    setMode(key, mode, cardId = null, expected = undefined) {
+    setMode(key, mode, cardId = null, expected = undefined, expectedCycle = undefined) {
       if (!["auto", "manual", "paused"].includes(mode)) throw new Error("Invalid task ownership mode")
       db.exec("BEGIN IMMEDIATE")
       try {
         const previous = this.ownership(key)
+        if (expectedCycle !== undefined) {
+          const current = this.byKey(key)
+          if (!current || current.id !== cardId || current.cycle !== expectedCycle) throw new Error("Session cycle changed; refresh sessions before changing ownership")
+        }
         if (expected !== undefined && (previous?.mode ?? "auto") !== expected) throw new Error("Task ownership changed concurrently")
         if (previous?.cardId && cardId && previous.cardId !== cardId) throw new Error("Task ID changed")
-        db.prepare("INSERT INTO ownership VALUES(?,?,?,?) ON CONFLICT(task_key) DO UPDATE SET mode=excluded.mode, card_id=COALESCE(ownership.card_id,excluded.card_id), updated_at=excluded.updated_at").run(key, mode, cardId, Date.now())
+        db.prepare("INSERT INTO ownership VALUES(?,?,?,?) ON CONFLICT(task_key) DO UPDATE SET mode=excluded.mode, card_id=COALESCE(ownership.card_id,excluded.card_id), updated_at=excluded.updated_at").run(key, mode, cardId, Math.max(Date.now(), (previous?.updatedAt ?? 0) + 1))
         db.exec("COMMIT")
         return this.ownership(key)
       } catch (error) { db.exec("ROLLBACK"); throw error }
@@ -45,6 +49,29 @@ export function openState(root) {
       const result = db.prepare("UPDATE jobs SET phase=?, revision=revision+1, data=? WHERE id=? AND revision=?").run(next.phase, JSON.stringify(next), job.id, job.revision)
       if (result.changes !== 1) throw new Error("Concurrent job update; refresh state")
       return { ...next, revision: job.revision + 1 }
+    },
+    // Poll results are read outside the transaction. Reject stale results if
+    // ownership changed in either direction while an external read was pending.
+    addAutomatic(job, ownershipVersion = null) {
+      db.exec("BEGIN IMMEDIATE")
+      try {
+        const eligible = this.mode(job.key, job.id) === "auto" &&
+          (this.ownership(job.key)?.updatedAt ?? null) === ownershipVersion
+        const result = eligible && this.add(job)
+        db.exec("COMMIT")
+        return result
+      } catch (error) { db.exec("ROLLBACK"); throw error }
+    },
+    saveAutomatic(job, patch, ownershipVersion = null) {
+      db.exec("BEGIN IMMEDIATE")
+      try {
+        const eligible = this.mode(job.key, job.id) === "auto" &&
+          (this.ownership(job.key)?.updatedAt ?? null) === ownershipVersion
+        const current = this.get(job.id)
+        const result = eligible && current?.revision === job.revision ? this.save(job, patch) : null
+        db.exec("COMMIT")
+        return result
+      } catch (error) { db.exec("ROLLBACK"); throw error }
     },
     meta(key, data) {
       if (data === undefined) {
