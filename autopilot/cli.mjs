@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from "node:fs"
+import path from "node:path"
 import { spawnSync } from "node:child_process"
 import { fileURLToPath } from "node:url"
 import { config } from "./project.mjs"
@@ -37,6 +38,7 @@ function controllerCall(operation, name, args = [], capture = false) {
   if (dockerState(name)?.Running)
     return compose(name, ["exec", "-T", "agent", "node", "/opt/harness/autopilot/controller.mjs", ...controllerArgs], capture)
   if (operation === "retry") throw new Error("Start Docker profile before retry")
+  if (operation === "doctor") return compose(name, ["run", "--rm", "--no-deps", "-T", "agent", ...controllerArgs], capture)
   return compose(name, ["run", "--rm", "--no-deps", "-T", "--entrypoint", "node", "agent", "/opt/harness/autopilot/controller.mjs", ...controllerArgs], capture)
 }
 function profileRows() {
@@ -55,19 +57,24 @@ function stateRow(name) {
     { backend(name);
       const current = dockerState(name)
       const service = { ActiveState: current?.Running ? "active" : current?.Status ?? "not-created", NRestarts: current?.RestartCount ?? "-" }
-      if (!current && !fs.existsSync(dockerSettings(name, rawProfile(name)).home)) return { name, backend: "docker", service, data: null, error: "Container not created or Docker unavailable" }
+      const home = path.join(profileRoot(), "containers", name, "home")
+      let startup = null
+      try { startup = JSON.parse(fs.readFileSync(path.join(home, ".local/state/harness/autopilot/supervisor.json"), "utf8")) } catch {}
+      if (!current && !fs.existsSync(home)) return { name, backend: "docker", service, data: null, error: "Container not created or Docker unavailable" }
       const result = controllerCall("status", name, ["--json"], true)
       let data
       try { if (result.ok) data = JSON.parse(result.stdout) } catch {}
-      return { name, backend: "docker", service, data: data ?? null, error: data ? null : "Controller status unavailable" }
+      if (data && current?.Running && startup?.state === "circuit_open") data.health = "circuit_open"
+      if (data) for (const job of data.jobs) if (job.checkout?.startsWith("/home/autopilot/")) job.checkout = path.join(home, job.checkout.slice("/home/autopilot/".length))
+      return { name, backend: "docker", service, startup, data: data ?? null, error: current?.Running && startup?.state === "circuit_open" ? "Repeated startup failures; inspect logs and restart" : data ? null : "Controller status unavailable" }
     }
   } catch (error) { return { name, service: {}, data: null, error: error.message } }
 }
 function status(names, json) {
   const rows = names.map(stateRow)
   if (json) { console.log(JSON.stringify(rows, null, 2)); return }
-  console.table(rows.map(({ name, backend, service, data, error }) => ({
-    project: name, backend: backend ?? "-", service: service.ActiveState ?? "unknown", health: data?.health ?? (data?.running ? "running" : "stopped"),
+  console.table(rows.map(({ name, backend, service, startup, data, error }) => ({
+    project: name, backend: backend ?? "-", service: service.ActiveState ?? "unknown", health: service.ActiveState === "active" && startup?.state === "circuit_open" ? "circuit_open" : data?.health ?? (data?.running ? "running" : "stopped"),
     active: data?.jobs.filter(job => job.active).length ?? 0,
     queued: data?.jobs.filter(job => job.mode === "auto" && !job.active && ["queued","claiming","building","ready","publishing"].includes(job.phase)).length ?? 0,
     manual: data?.ownership?.filter(row => row.mode === "manual").length ?? 0,
@@ -79,6 +86,7 @@ function status(names, json) {
   })))
   if (rows.length === 1 && rows[0].data) {
     console.table(rows[0].data.jobs.map(({ key, phase, mode, handoff, active, branch, mr, sessionID, reason }) => ({ key, phase, mode, handoff, active, branch, mr, sessionID, reason })))
+    for (const job of rows[0].data.jobs.filter(job => job.mode === "manual" && job.checkout)) console.log(job.key + " checkout: " + job.checkout)
     console.table(rows[0].data.ownership ?? [])
   }
 }
@@ -121,7 +129,7 @@ function main() {
         if (op === "stop") {
           // A stopped/malformed profile must still be stoppable.
           const current = dockerState(target)
-          if (current?.Running && !call("docker", ["stop", dockerName(target)]).ok) process.exitCode = 1
+          if (current && !["exited","created","dead"].includes(current.Status) && !call("docker", ["stop", dockerName(target)]).ok) process.exitCode = 1
           if (!current) {
             const engine = call("docker", ["info", "--format", "{{.ServerVersion}}"], true)
             if (!engine.ok) throw new Error("Docker daemon unavailable; stop was not confirmed")
@@ -129,7 +137,7 @@ function main() {
           continue
         }
         backend(target)
-        if (op === "restart" && dockerState(target)?.Running && !compose(target, ["stop"]).ok) throw new Error("Cannot stop container")
+        if (op === "restart" && dockerState(target) && !compose(target, ["stop"]).ok) throw new Error("Cannot stop container")
         if (!compose(target, ["up", "-d", "--no-build", ...(op === "restart" ? ["--force-recreate"] : [])]).ok) process.exitCode = 1
       } catch (error) { console.error(target + ": " + error.message); process.exitCode = 1 }
     }

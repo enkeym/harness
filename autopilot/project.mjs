@@ -32,6 +32,7 @@ export function command(binary, args, options = {}) {
 export const git = (cwd, ...args) => command("git", args, { cwd, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } })
 export function config(file, { allowDisabled = false } = {}) {
   const raw = JSON.parse(fs.readFileSync(file, "utf8"))
+  if ((raw.backend ?? "docker") !== "docker") fail("Legacy native profile; Docker migration required")
   if (!allowDisabled && raw.enabled !== true) fail("Autopilot is not explicitly enabled")
   const { env, isolated } = profileEnvironment(raw, path.resolve(file), harnessRoot)
   const gantus = loadConfig(env)

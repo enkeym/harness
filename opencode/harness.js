@@ -52,7 +52,6 @@ import {
 } from "./subagent-routing.mjs"
 import { billingPolicy, isPeakAt } from "./cost-policy.mjs"
 import { registerSetupOffers } from "./setup-offers.mjs"
-import { registerAutopilot } from "./autopilot.mjs"
 
 export async function handleSuccessfulTurn({
   sessionID,
@@ -341,7 +340,7 @@ export default {
     const loopGuard = await registerLoopGuard(context, contextCache)
     const handoff = await registerHandoff(context)
     const brief = await registerBrief(context, handoff)
-    const autopilot = await registerAutopilot(context)
+    const autopilot = process.env.HARNESS_AUTOPILOT_SCOPE ? await (await import("./autopilot.mjs")).registerAutopilot(context) : undefined
     await context.tool.hook("execute.before", async (event) => {
       if (event.tool === "subagent" && context.model?.list) {
         const route = await routeSubagentLaunch(context, event, listModels, subagentModelReference(envOptions))

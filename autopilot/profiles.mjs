@@ -25,7 +25,7 @@ function privateFile(file) {
 export function profileEnvironment(raw, file, harnessRoot, inherited = process.env) {
   const sibling = file.replace(/\.json$/, ".env")
   const envFile = raw.envFile ? path.resolve(path.dirname(file), raw.envFile) : fs.existsSync(sibling) ? sibling : null
-  if ((raw.backend ?? "docker") === "docker" && !envFile) throw new Error("Docker profile requires its own .env file")
+  if (!envFile) throw new Error("Docker profile requires its own .env file")
   const shared = raw.sharedEnv ?? []
   if (!Array.isArray(shared) || shared.some(key => typeof key !== "string" || !/^[A-Z_][A-Z0-9_]*$/.test(key) || scopedEnv.test(key) || reservedEnv.test(key)))
     throw new Error("sharedEnv accepts only explicitly selected non-company environment variable names")
@@ -34,10 +34,6 @@ export function profileEnvironment(raw, file, harnessRoot, inherited = process.e
   const common = loadEnv({ harnessRoot, env: inherited })
   const runtime = { HARNESS_AUTOPILOT_ISOLATED_ENV: "1", GANTUS_TASK_KEY_PREFIX: prefix, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "/bin/false", SSH_ASKPASS: "/bin/false" }
   const ssh = "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=2"
-  if (!envFile) {
-    // Compatibility for the original single-project installation.
-    return { env: { GIT_SSH_COMMAND: ssh, ...common, ...runtime }, isolated: false }
-  }
   privateFile(envFile)
   const local = readEnvFile(envFile)
   if (Object.keys(local).some(key => reservedEnv.test(key))) throw new Error("Autopilot runtime flags cannot be supplied by a profile")

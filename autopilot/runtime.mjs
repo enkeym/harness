@@ -41,6 +41,7 @@ const taskFiles = (c, job) => {
 }
 export const executionLock = (c, job) => taskFiles(c, job).execution
 export const executionBusy = (c, job) => lockBusy(executionLock(c, job))
+export const invalidateReady = (c, job) => { try { fs.unlinkSync(taskFiles(c, job).ready) } catch (e) { if (e.code !== "ENOENT") throw e } }
 export const clearBlock = (c, job) => { try { fs.unlinkSync(taskFiles(c, job).blocked) } catch (e) { if (e.code !== "ENOENT") throw e } }
 export function validateWorkspace(c, job) {
   const dir = checkout(c, job)
@@ -110,6 +111,7 @@ export function claim(c, state, job) {
   if (!sameRequirements(latest, job.task)) job = state.save(job, { task: { ...job.task, ...latest } })
   if (state.mode(job.key, job.id) !== "auto") return job
   job = state.save(job, { phase: "claiming" })
+  if (state.mode(job.key, job.id) !== "auto") return state.save(job, { phase: "queued" })
   if (card.columnId !== s.work.id) move(c, s, card, s.work)
   return state.save(job, { phase: "building", reason: null })
 }
@@ -159,7 +161,7 @@ function agent(c, state, job, prompt, phase) {
     child.on("close", (code, signal) => {
       stop()
       let failure = null
-      if (code !== 0) {
+      {
         try {
           const end = fs.statSync(logFile).size, start = Math.max(logOffset, end - 131072)
           const data = Buffer.alloc(Math.max(0, end - start)), fd = fs.openSync(logFile, "r")
@@ -299,7 +301,7 @@ export async function publish(c, state, job) {
   job = state.save(job, { phase: "publishing", publicationKind: "mr" })
   const prompt = "Explicit authorized publication request for " + job.key + " card ID " + job.id + ", branch " + job.branch + ", target " + c.base + ", exact verified commit " + proof.head + ". Use existing git-flow MR procedure, Gantus preflight and sync. Push once, create or update the linked non-draft MR, preserve human context, and move this exact card to configured review via sync. No code edits, merge, force-push, unrelated card writes or retries of ambiguous writes. The operator has explicitly authorized this publication. Do not rerun valid checks."
   const turn = await agent(c, state, job, prompt, "publish")
-  if (turn.held) return state.get(job.id)
+  if (turn.held) return state.save(job, { phase: "ready", publicationKind: null })
   const blocked = readJSON(taskFiles(c, job).blocked)
   if (blocked) fail(blocked.reason)
   const after = boardSnapshot(c)
