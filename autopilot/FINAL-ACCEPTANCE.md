@@ -147,6 +147,11 @@ Harness plan/receipts, один acceptance baseline, Red -> Green -> review ->
 - S09: native client exit/обрыв terminal/контейнера в manual: manual сохраняется,
   статус manual_idle, никаких новых авто-turn. stop всего сервиса отдельно
   от pause карточки; restart возобновляет только auto.
+- S11: delayed poll: пока читается Gantus/GitLab feedback, выполнить manual,
+  затем auto. Старый снимок не должен создавать новый цикл/блокировать задачу.
+  При гонке session ID -> новый cycle отклонить команду по историческому ID.
+- S12: два изменения одного MR: QA старого SHA, чужой автор, совпадающий
+  заголовок без SHA не подтверждают новую публикацию; только точный marker.
 - S10: реальный OpenCode 2.4.3: проверить mini --standalone --session,
   session export --sanitize, историю subagents, отсутствие повторного
   выполнения при open, native permissions не расширены. Проверить live

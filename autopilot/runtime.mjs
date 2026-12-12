@@ -6,7 +6,7 @@ import { spawn } from "node:child_process"
 import { turnOutcome, recovery } from "./session-policy.mjs"
 import { randomUUID } from "node:crypto"
 import { fileURLToPath } from "node:url"
-import { command, git, folder, checkout, branchName, boardSnapshot, exactCard, move, gitlab, mrForBranch, mrHead, checkMR, fail, taskSnapshot, sameRequirements, harnessRoot, publicationMR, confirmedQA, gitlabIdentity } from "./project.mjs"
+import { command, git, folder, checkout, branchName, boardSnapshot, exactCard, move, gitlab, mrForBranch, mrHead, checkMR, fail, taskSnapshot, sameRequirements, harnessRoot, publicationMR, confirmedQA, gitlabIdentity, qaPublicationMarker } from "./project.mjs"
 
 export function readJSON(file) {
   try { return JSON.parse(fs.readFileSync(file, "utf8")) } catch (e) { if (e.code === "ENOENT") return null; throw e }
@@ -317,7 +317,7 @@ export async function publish(c, state, job) {
   if ((job.publishedHead ?? "") !== remoteHead) fail("Remote branch changed before publication")
   if (state.mode(job.key, job.id) !== "auto") return job
   job = state.save(job, { phase: "publishing", publicationKind: "mr" })
-  const prompt = "Explicit authorized publication request for " + job.key + " card ID " + job.id + ", branch " + job.branch + ", target " + c.base + ", exact verified commit " + proof.head + ". Use existing git-flow MR procedure, Gantus preflight and sync. Push once, create or update the linked non-draft MR, preserve human context, and move this exact card to configured review via sync. No code edits, merge, force-push, unrelated card writes or retries of ambiguous writes. The operator has explicitly authorized this publication. Do not rerun valid checks."
+  const prompt = "Explicit authorized publication request for " + job.key + " card ID " + job.id + ", branch " + job.branch + ", target " + c.base + ", exact verified commit " + proof.head + ". Use existing git-flow MR procedure, Gantus preflight and sync. Push once, create or update the linked non-draft MR, preserve human context, and move this exact card to configured review via sync. No code edits, merge, force-push, unrelated card writes or retries of ambiguous writes. The operator has explicitly authorized this publication. Include the following exact standalone line in the existing Gantus QA body (not in the MR description): " + qaPublicationMarker(job) + "\nUse this SHA-bound QA body for sync deduplication. Do not rerun valid checks."
   const turn = await agent(c, state, job, prompt, "publish")
   if (turn.held) return state.save(job, { phase: "ready", publicationKind: null })
   const blocked = readJSON(taskFiles(c, job).blocked)

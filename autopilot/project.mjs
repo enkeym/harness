@@ -151,10 +151,19 @@ export function publicationMR(c, job) {
   if (matches.length !== 1) fail("Cannot uniquely reconcile published MR at verified SHA")
   return matches[0]
 }
-export function confirmedQA(c, s, card, mr, job) {
+export function qaPublicationMarker(job) {
+  const sha = job.proof?.head
+  if (!/^[a-f0-9]{40,64}$/.test(sha ?? "")) fail("Missing verified publication SHA")
+  return "Autopilot-Commit: " + sha
+}
+export function matchesPublicationQA(comment, authorId, mr, job) {
   const header = "Проверка MR !" + mr.iid + " (" + job.branch + ")\n"
-  return fetchComments(c.gantus, card).some(comment =>
-    String(comment.authorId) === String(s.identity.id) && comment.body.replace(/\r\n/g, "\n").startsWith(header))
+  if (String(comment.authorId) !== String(authorId) || typeof comment.body !== "string") return false
+  const body = comment.body.replace(/\r\n/g, "\n")
+  return body.startsWith(header) && body.split("\n").includes(qaPublicationMarker(job))
+}
+export function confirmedQA(c, s, card, mr, job) {
+  return fetchComments(c.gantus, card).some(comment => matchesPublicationQA(comment, s.identity.id, mr, job))
 }
 export function checkMR(c, mr, job) {
   if (!mr || mr.source_branch !== job.branch || mr.target_branch !== c.base || !Number.isSafeInteger(mr.source_project_id) || mr.source_project_id !== mr.target_project_id || !Number.isSafeInteger(mr.iid)) fail("Unexpected MR identity or target")

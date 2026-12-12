@@ -55,36 +55,40 @@ function observe(c, state) {
   const counts = new Map()
   for (const card of board.cards) counts.set(card.taskKey, (counts.get(card.taskKey) ?? 0) + 1)
   for (const card of cards.filter(card => card.columnId === todo.id).sort((a,b) => (a.priority ?? "P9").localeCompare(b.priority ?? "P9") || a.order - b.order)) {
+    const ownershipVersion = state.ownership(card.taskKey)?.updatedAt ?? null
     if (counts.get(card.taskKey) !== 1 || state.get(card.id) || state.byKey(card.taskKey) || state.mode(card.taskKey, card.id) !== "auto") continue
     try {
       if (!card.commentsEnabled) fail("Gantus comments are required for publication")
       const comments = fingerprintFeedback(collectFeedback(c, snapshot, card, null, user))
-      state.add({ id: card.id, key: card.taskKey, phase: "queued", cycle: 1, generation: 1, sourceColumn: card.columnId,
-        task: { ...taskSnapshot(c, card), comments }, feedback: [], seen: comments.map(item => item.event), createdAt: Date.now() })
+      state.addAutomatic({ id: card.id, key: card.taskKey, phase: "queued", cycle: 1, generation: 1, sourceColumn: card.columnId,
+        task: { ...taskSnapshot(c, card), comments }, feedback: [], seen: comments.map(item => item.event), createdAt: Date.now() }, ownershipVersion)
     } catch (error) {
       state.meta("feedbackError", { key: card.taskKey, at: Date.now(), reason: errorText(error) })
     }
   }
-  for (let job of state.all().filter(item => item.phase === "awaiting_review")) {
+  for (const job of state.all().filter(item => item.phase === "awaiting_review")) {
+    const ownershipVersion = state.ownership(job.key)?.updatedAt ?? null
+    const save = patch => state.saveAutomatic(job, patch, ownershipVersion)
+    const blockObservation = reason => save({ phase: "blocked", blockedFrom: job.phase, reason })
     if (state.mode(job.key, job.id) !== "auto" || lockBusy(jobLock(c, job)) || executionBusy(c, job)) continue
     try {
       const card = exactCard(snapshot, job)
       const column = board.columns.find(col => col.id === card.columnId)
       if (column?.status === "done") {
-        state.save(job, { phase: "done", lastColumn: card.columnId, reason: null })
+        save({ phase: "done", lastColumn: card.columnId, reason: null })
         continue
       }
       if (!feedback.has(card.columnId) && card.columnId !== work.id) {
-        block(state, job, new Error("Card moved outside the authorized review / feedback workflow"))
+        blockObservation("Card moved outside the authorized review / feedback workflow")
         continue
       }
       const mr = checkMR(c, gitlab(c, "merge_requests/" + job.mr), job)
       if (mrHead(mr) !== job.publishedHead) {
-        block(state, job, new Error("MR head changed externally; preserve other work"))
+        blockObservation("MR head changed externally; preserve other work")
         continue
       }
       if (!["opened", "merged"].includes(mr.state)) {
-        block(state, job, new Error("MR was closed without merging"))
+        blockObservation("MR was closed without merging")
         continue
       }
       const items = collectFeedback(c, snapshot, card, mr, user)
@@ -96,13 +100,13 @@ function observe(c, state) {
         items.push({ source: "requirements", id: job.cycle, body: JSON.stringify(currentTask) })
       const fresh = newFeedback(items, job.seen)
       if (!fresh.length) {
-        if (job.lastColumn !== card.columnId) state.save(job, { lastColumn: card.columnId })
+        if (job.lastColumn !== card.columnId) save({ lastColumn: card.columnId })
         continue
       }
       // A new MR branch is required only after the previous MR was merged.
       const merged = mr.state === "merged"
       const previousPublication = { branch: job.branch, mr: job.mr, publishedHead: job.publishedHead, generation: job.generation }
-      state.save(job, {
+      save({
         phase: "queued", cycle: job.cycle + 1, generation: job.generation + (merged ? 1 : 0),
         branch: merged ? null : job.branch, mr: merged ? null : job.mr, publishedHead: merged ? null : job.publishedHead,
         previousPublication, previousHead: merged ? null : job.publishedHead, startHead: null,
@@ -336,7 +340,8 @@ async function main() {
     } else if (operation === "ownership") {
       const key=selectorKey(c,state,id)
       if(!["manual","pause","auto","resume"].includes(arg)||!lockBusy(controlLock(c,key))) fail("Invalid ownership operation")
-      console.log(JSON.stringify(changeOwnership(c,state,arg,key)))
+      const selected = isStrictTaskKey(id,c.taskKeyPrefix) ? undefined : resolveSession(c,state,id,{currentOnly:true}).session.cycle
+      console.log(JSON.stringify(changeOwnership(c,state,arg,key,undefined,selected)))
     } else if (operation === "open") {
       openManual(c,state,arg)
     } else if (operation === "manual-session") {

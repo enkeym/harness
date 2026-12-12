@@ -24,6 +24,30 @@ test("durable queue has no card cap, rejects duplicate IDs and keys", t => {
   state.close()
 })
 
+test("ownership fences slow discovery and review observations across connections", t => {
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),"autopilot-fence-"))
+  const a=openState(root), b=openState(root)
+  t.after(()=>{a.close();b.close();fs.rmSync(root,{recursive:true,force:true})})
+  const card={id:"1",key:"STR-1",phase:"queued",cycle:1}
+  b.setMode(card.key,"manual")
+  assert.equal(a.addAutomatic(card,null),false)
+  b.setMode(card.key,"auto")
+  assert.equal(a.addAutomatic(card,null),false)
+  const version=b.ownership(card.key).updatedAt
+  assert.equal(a.addAutomatic(card,version),true)
+  const first=a.save(a.get(card.id),{phase:"awaiting_review"})
+  b.setMode(card.key,"manual",card.id,"auto",1)
+  assert.equal(a.saveAutomatic(first,{phase:"queued",cycle:2},version),null)
+  b.setMode(card.key,"auto",card.id,"manual",1)
+  assert.equal(a.saveAutomatic(first,{phase:"queued",cycle:2},version),null)
+  const latest=b.ownership(card.key).updatedAt
+  assert.ok(latest>version)
+  assert.equal(a.saveAutomatic(first,{phase:"queued",cycle:2},latest).cycle,2)
+  assert.throws(()=>b.setMode(card.key,"manual",card.id,"auto",1),/Session cycle changed/)
+  assert.equal(b.mode(card.key,card.id),"auto")
+  assert.equal(a.saveAutomatic(first,{phase:"done"},latest),null)
+})
+
 test("feedback dedup survives repeated polls, handles edits and equal comments", () => {
   const first = { source: "gantus", id: "a", author: "2", body: "error" }
   const other = { source: "gantus", id: "b", author: "2", body: "error" }
