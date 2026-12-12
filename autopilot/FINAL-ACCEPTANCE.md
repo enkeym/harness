@@ -120,11 +120,43 @@ Harness plan/receipts, один acceptance baseline, Red -> Green -> review ->
   автора, чужое назначение/перемещение карточки, истекший токен.
   Не перезаписать, не force push, не изменить чужие карточки.
 
+## S. Session lifecycle / manual takeover
+
+- S01: status без имени — все профили, полный sessionID и независимые mode,
+  phase, sessionStatus; sessions — текущие и прежние циклы; JSON те же поля.
+- S02: до записи ID — preparing/running без выдуманного ID; потеря worker
+  после bind — recovering/retry_wait и тот же ID, не дубликат.
+- S03: native interrupt, SIGINT, SIGTERM, nonzero, timeout, provider 429,
+  auth/deny, успешный exit без readiness; различить retry/wait/block/ready.
+  Повторные crashes даже при изменении файлов ограничены; provider retry
+  имеет backoff. Не трактовать случайное слово stop в тексте как команду.
+- S04: pause по task/session ID при работающем Build; после остановки
+  paused сохраняется между poll/restart; resume сохраняет ID.
+- S05: takeover по ID во время Build: manual -> draining -> manual_open;
+  тот же native ID и checkout, без --auto, без autonomous scope. Закрыть TUI:
+  manual_idle, 3 poll и restart без auto-resume. auto во время TUI — отказ.
+- S06: два одновременных open, auto vs open, takeover vs publish, заблокированная
+  задача/неопределенная запись; один writer, ручная работа не начинается
+  при reconcile_required. Проверить реальные process locks.
+- S07: logs --follow активной сессии не передает ownership и не посылает
+  prompt. inspect завершенной сессии возвращает sanitized native export,
+  не запускает LLM, сохраняет ID/историю.
+- S08: завершение/feedback/new cycle/пересоздание контейнера: прежние ID
+  остаются доступны. Управление по старому ID отвергается; одинаковый ID в
+  разных профилях не пересекается. Поврежденный/утраченный ID не угадывается.
+- S09: native client exit/обрыв terminal/контейнера в manual: manual сохраняется,
+  статус manual_idle, никаких новых авто-turn. stop всего сервиса отдельно
+  от pause карточки; restart возобновляет только auto.
+- S10: реальный OpenCode 2.4.3: проверить mini --standalone --session,
+  session export --sanitize, историю subagents, отсутствие повторного
+  выполнения при open, native permissions не расширены. Проверить live
+  logs и TUI вручную на тестовой карточке.
+
 ## F. Итоговый gate
 
 Для каждого ID: PASS / FAIL / BLOCKED / NOT RUN, точная команда, observed
 result, artifact/log, SHA; отличать synthetic fixture и реальный E2E.
-Нельзя объявлять READY при FAIL/BLOCKED/NOT RUN критических A/B/C/D/E.
+Нельзя объявлять READY при FAIL/BLOCKED/NOT RUN критических A/B/C/D/E/S.
 Нельзя заменять live test проверкой текста или обещанием. При найденном баге
 добавить Red regression, исправить причину, Green, независимый review и
 affected/full suite. Принять только подтвержденный commit. Если доступы

@@ -8,7 +8,7 @@ import { profileNames, profileFile, profileRoot, assertDistinctProfiles } from "
 import { dockerSettings, dockerName } from "./docker.mjs"
 
 const template = fileURLToPath(new URL("./config.example.json", import.meta.url))
-const usage = "autopilot projects | init NAME | status [NAME] [--json] | start/stop/restart NAME|--all | doctor NAME | logs NAME [TASK|--follow] | retry/manual/auto/pause/resume NAME TASK"
+const usage = "autopilot projects | init NAME | status [NAME] [--json] | start/stop/restart NAME|--all | doctor NAME | sessions [NAME] [--json] | logs NAME [TASK/SESSION] [--follow] | inspect/open/takeover NAME TASK/SESSION | retry/manual/auto/pause/resume NAME TASK/SESSION"
 function call(binary, args, capture = false, env = process.env) {
   const result = spawnSync(binary, args, { env, encoding: "utf8", stdio: capture ? ["ignore", "pipe", "pipe"] : "inherit", timeout: capture ? 30000 : 0 })
   return { ok: !result.error && result.status === 0, stdout: result.stdout ?? "", error: result.error?.code ?? (result.status === 0 ? null : "exit " + result.status) }
@@ -35,8 +35,10 @@ function controllerCall(operation, name, args = [], capture = false) {
   backend(name)
   const settings = dockerSettings(name, rawProfile(name))
   const controllerArgs = [operation, settings.profilePath, ...args]
+  const interactive = ["open","takeover"].includes(operation)
   if (dockerState(name)?.Running)
-    return compose(name, ["exec", "-T", "agent", "node", "/opt/harness/autopilot/controller.mjs", ...controllerArgs], capture)
+    return compose(name, ["exec", ...(interactive?[]:["-T"]), "agent", "node", "/opt/harness/autopilot/controller.mjs", ...controllerArgs], capture)
+  if(interactive) throw new Error("Start Docker profile before opening an interactive session")
   if (operation === "retry") throw new Error("Start Docker profile before retry")
   if (operation === "doctor") return compose(name, ["run", "--rm", "--no-deps", "-T", "agent", ...controllerArgs], capture)
   return compose(name, ["run", "--rm", "--no-deps", "-T", "--entrypoint", "node", "agent", "/opt/harness/autopilot/controller.mjs", ...controllerArgs], capture)
@@ -70,7 +72,7 @@ function stateRow(name) {
     }
   } catch (error) { return { name, service: {}, data: null, error: error.message } }
 }
-function status(names, json) {
+function status(names, json, showHistory = false) {
   const rows = names.map(stateRow)
   if (json) { console.log(JSON.stringify(rows, null, 2)); return }
   console.table(rows.map(({ name, backend, service, startup, data, error }) => ({
@@ -84,11 +86,12 @@ function status(names, json) {
     restarts: service.NRestarts ?? "-", lastPoll: data?.lastPoll ? new Date(data.lastPoll.at).toISOString() : "-",
     nextPoll: data?.nextPollAt ? new Date(data.nextPollAt).toISOString() : "-", problem: data?.pollError?.reason ?? error ?? ""
   })))
-  if (rows.length === 1 && rows[0].data) {
-    console.table(rows[0].data.jobs.map(({ key, phase, mode, handoff, active, branch, mr, sessionID, reason }) => ({ key, phase, mode, handoff, active, branch, mr, sessionID, reason })))
-    for (const job of rows[0].data.jobs.filter(job => job.mode === "manual" && job.checkout)) console.log(job.key + " checkout: " + job.checkout)
-    console.table(rows[0].data.ownership ?? [])
-  }
+  const jobs=rows.flatMap(row=>(row.data?.jobs??[]).map(job=>({project:row.name,...job})))
+  if(jobs.length) console.table(jobs.map(({project,key,phase,mode,sessionStatus,sessionID,cycle,retryAt,reason})=>({project,key,phase,mode,status:sessionStatus??"unknown",sessionID,cycle,retryAt:retryAt?new Date(retryAt).toISOString():null,reason})))
+  if(showHistory) console.table(jobs.flatMap(job=>(job.sessions??[]).map(s=>({project:job.project,key:job.key,cycle:s.cycle,status:s.status,sessionID:s.sessionID,branch:s.branch}))))
+  for(const job of jobs.filter(job=>job.mode==="manual"&&job.checkout)) console.log(job.project+"/"+job.key+" checkout: "+job.checkout)
+  const ownership=rows.flatMap(row=>(row.data?.ownership??[]).map(item=>({project:row.name,...item})))
+  if(ownership.length) console.table(ownership)
 }
 function init(name) {
   const file = profileFile(name)
@@ -109,10 +112,10 @@ function main() {
   if (op === "projects") { console.table(profileRows()); return }
   if (op === "init" && (args.length === 1 || (args.length === 2 && args[1] === "--docker"))) { init(args[0]); return }
   const names = profileNames()
-  if (op === "status") {
+  if (op === "status" || op === "sessions") {
     const positional = args.filter(arg => arg !== "--json")
     if (positional.length > 1 || (positional.length && !names.includes(positional[0]))) throw new Error("Unknown profile")
-    status(positional.length ? positional : names, args.includes("--json"))
+    status(positional.length ? positional : names, args.includes("--json"), op==="sessions")
     return
   }
   const [name, task] = args
@@ -148,10 +151,11 @@ function main() {
     backend(name)
     if (!task || task === "--follow") {
       if (!call("docker", ["logs", "--tail", "80", ...(task === "--follow" ? ["--follow"] : []), dockerName(name)]).ok) process.exitCode = 1
-    } else if (!controllerCall("logs", name, [task]).ok) process.exitCode = 1
+    } else if (args.length>3 || (args[2]&&args[2]!=="--follow")) throw new Error(usage)
+    else if (!controllerCall("logs", name, [task,...(args[2]?[args[2]]:[])]).ok) process.exitCode = 1
   } else if (op === "doctor" && args.length === 1) {
     if (!controllerCall("doctor", name).ok) process.exitCode = 1
-  } else if (["retry","manual","auto","pause","resume"].includes(op) && args.length === 2) {
+  } else if (["retry","manual","auto","pause","resume","open","takeover","inspect"].includes(op) && args.length === 2) {
     if (!controllerCall(op, name, [task]).ok) process.exitCode = 1
   } else throw new Error(usage)
 }

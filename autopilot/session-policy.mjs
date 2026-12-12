@@ -1,0 +1,40 @@
+// Runtime observations never change task ownership or prove completion.
+export function turnOutcome({code,signal,failure,held,timedOut}) {
+  if (held) return "operator_hold"
+  if (timedOut) return "timeout"
+  if (failure === "permission" || failure === "auth") return failure
+  if (failure === "transient") return "provider_unavailable"
+  if (failure === "interrupted" || signal === "SIGINT" || code === 130) return "interrupted"
+  if (signal || code !== 0 || failure) return "crashed"
+  return "returned"
+}
+export function recovery(job, result, c, now = Date.now()) {
+  const outcome = turnOutcome(result)
+  if (outcome === "operator_hold" || outcome === "returned") return null
+  if (outcome === "auth" || outcome === "permission")
+    return { blocked: true, reason: "OpenCode " + outcome + " rejected; inspect the task log" }
+  const transient = outcome === "provider_unavailable"
+  const count = (transient ? job.providerRetries ?? 0 : job.turnCrashes ?? 0) + 1
+  const reason = transient ? "OpenCode provider temporarily unavailable; resume existing session" : "OpenCode " + outcome + "; resume existing session"
+  if (!transient && count >= c.attempts) return { blocked: true, reason: "Repeated " + outcome + "; inspect the existing session and logs", turnCrashes: count }
+  return { blocked: false, reason, retryAt: now + Math.min(c.interval, 15000 * 2 ** Math.min(count-1,8)),
+    ...(transient ? { providerRetries: count } : { turnCrashes: count }) }
+}
+export function sessionStatus({job,mode,manualOpen,workerActive,executionActive,running,health,turn,sessionID,now=Date.now(),handoff}) {
+  if (manualOpen) return "manual_open"
+  if (mode !== "auto" && (workerActive || executionActive)) return "draining"
+  if (mode !== "auto" && handoff === "reconcile_required") return "reconcile_required"
+  if (mode === "manual") return "manual_idle"
+  if (mode === "paused") return "paused"
+  if (job.phase === "blocked") return "blocked"
+  if (job.phase === "done") return "completed"
+  if (executionActive) return turn?.phase === "publish" ? "publishing" : "running"
+  if (workerActive) return job.phase === "claiming" ? "claiming" : job.phase === "publishing" ? "reconciling" : "preparing"
+  if (job.phase === "awaiting_review") return "awaiting_review"
+  if (!running) return "service_offline"
+  if (health !== "healthy") return health === "auth_required" ? "auth_required" : "waiting_service"
+  if ((job.retryAt ?? 0) > now) return turn?.outcome === "provider_unavailable" ? "waiting_provider" : "retry_wait"
+  if (["claiming","publishing"].includes(job.phase)) return "reconciling"
+  if (turn?.outcome === "running" || (sessionID && ["crashed","interrupted","timeout"].includes(turn?.outcome))) return "recovering"
+  return job.phase === "ready" ? "ready_to_publish" : job.phase === "queued" ? "queued" : sessionID ? "continuation_queued" : "queued"
+}
