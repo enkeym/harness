@@ -50,7 +50,7 @@ function profileRows() {
   })
 }
 function enabledProfiles() {
-  return profileRows().filter(row => row.enabled).map(({ name }) => { backend(name); return { name, config: config(profileFile(name)) } })
+  return profileRows().filter(row => row.enabled).map(({ name }) => { backend(name); return { name, config: config(profileFile(name), { host: true }) } })
 }
 function stateRow(name) {
   try {

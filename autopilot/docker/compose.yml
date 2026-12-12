@@ -11,6 +11,8 @@ services:
       USER: autopilot
       SHELL: /bin/bash
       PATH: /home/autopilot/.local/bin:/usr/local/bin:/usr/bin:/bin
+      HARNESS_AUTOPILOT_DOCKER_BOARD: ${AUTOPILOT_BOARD_ID}
+      HARNESS_AUTOPILOT_DOCKER_REPOSITORY: ${AUTOPILOT_REPOSITORY_ID}
     working_dir: /opt/harness
     command: ["run", "/run/autopilot/${AUTOPILOT_PROFILE_NAME}.json"]
     cpus: ${AUTOPILOT_CPUS}
@@ -34,6 +36,16 @@ services:
         source: ${AUTOPILOT_ENV}
         target: /run/autopilot/${AUTOPILOT_ENV_NAME}
         read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${AUTOPILOT_BOARD_LOCK}
+        target: /run/autopilot/locks/board.lock
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${AUTOPILOT_REPOSITORY_LOCK}
+        target: /run/autopilot/locks/repository.lock
         bind:
           create_host_path: false
     logging:

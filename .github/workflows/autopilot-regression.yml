@@ -15,8 +15,18 @@ jobs:
         with:
           node-version: '24'
       - run: npm ci --prefix opencode
-      - name: Harness regression (native installed fixture separately)
+      - name: Install pinned OpenCode V2 runtime
         run: |
-          mapfile -t tests < <(find ai-hooks/test -maxdepth 1 -name 'test-*.mjs' ! -name test-opencode-installed.mjs | sort)
-          node --test --test-concurrency=2 "${tests[@]}"
+          mkdir -p "$RUNNER_TEMP/opencode-v2"
+          curl --fail --location --retry 2 -o "$RUNNER_TEMP/opencode.tar.gz" https://github.com/anomalyco/opencode/releases/download/v2.4.3/opencode-linux-x64.tar.gz
+          echo "1bf509e8055b00693bf14d1623fd74712a7c6c107565e2acf38044944e7535d7  $RUNNER_TEMP/opencode.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/opencode.tar.gz" -C "$RUNNER_TEMP/opencode-v2"
+          binary=$(find "$RUNNER_TEMP/opencode-v2" -type f -name opencode -print -quit)
+          test -n "$binary"
+          "$binary" --version
+          dirname "$binary" >> "$GITHUB_PATH"
+      - name: Full Harness regression including installed OpenCode
+        run: |
+          opencode --version
+          node --test --test-concurrency=2 ai-hooks/test/test-*.mjs
       - run: node --test autopilot/test/*.test.mjs skills/gantus/test/*.test.mjs

@@ -11,6 +11,7 @@ import { activateEnvironment } from "./profiles.mjs"
 import { createAdmission } from "./admission.mjs"
 import { isStrictTaskKey } from "../skills/gantus/scripts/keys.mjs"
 import { changeOwnership, handoffStatus } from "./ownership.mjs"
+import { runtimeLocks } from "./locks.mjs"
 
 const errorText = error => String(error?.message ?? error).slice(0, 1000)
 function block(state, job, error) {
@@ -261,13 +262,13 @@ async function main() {
   fs.mkdirSync(c.root, { recursive: true, mode: 0o700 })
   if (operation === "run") {
     localDoctor(c)
-    const boardService = path.join(path.dirname(boardLock(c)), "service.lock")
-    fs.mkdirSync(path.dirname(boardService), { recursive: true, mode: 0o700 })
-    const result = spawnSync("flock", ["-n", boardService, "flock", "-n", path.join(c.root, "service.lock"), process.execPath, script, "serve", c.file], { stdio: "inherit" })
+    const [repositoryService, boardService] = runtimeLocks(c)
+    const result = spawnSync("flock", ["-n", repositoryService, "flock", "-n", boardService, "flock", "-n", path.join(c.root, "service.lock"), process.execPath, script, "serve", c.file], { stdio: "inherit" })
     if (result.error) throw result.error
     process.exitCode = result.status ?? 1
     return
   }
+  if (["serve","worker","internal"].includes(operation) && (!runtimeLocks(c).every(lockBusy) || !lockBusy(path.join(c.root,"service.lock")))) fail("Autopilot service locks are not held")
   const state = openState(c.root)
   try {
     const owner = state.meta("owner")
