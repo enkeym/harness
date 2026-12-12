@@ -8,7 +8,7 @@ import {once} from "node:events"
 import {openState} from "../state.mjs"
 import {checkout} from "../project.mjs"
 import {atomicJSON,jobLock,executionLock,lockBusy,classifyTurnFailure} from "../runtime.mjs"
-import {turnOutcome,recovery,sessionStatus} from "../session-policy.mjs"
+import {turnOutcome,recovery,sessionStatus,completedBuildTurn} from "../session-policy.mjs"
 import {cycleDir,sessionHistory,resolveSession,describeSession,manualLock,controlLock} from "../sessions.mjs"
 import {changeOwnership} from "../ownership.mjs"
 
@@ -122,4 +122,21 @@ test("unexpected loss of execution lock is recovery, explicit pause is durable",
   changeOwnership(c,state,"resume",job.key)
   assert.equal(describeSession(c,state,job,{running:true,health:"healthy"}).sessionStatus,"recovering")
   assert.equal(resolveSession(c,state,job.key).session.sessionID,"ses_cycle2")
+})
+
+test("readiness requires a successful native build turn covering the exact receipt time",()=>{
+  const proof={verifiedAt:20}, turn={phase:"build",outcome:"returned",code:0,signal:null,failure:null,startedAt:10,endedAt:30}
+  assert.equal(completedBuildTurn(proof,turn),true)
+  for(const patch of [{outcome:"running"},{outcome:"crashed",code:1},{outcome:"operator_hold"},{outcome:"timeout"},{failure:"permission"},{signal:"SIGTERM"},{phase:"publish"},{startedAt:21},{endedAt:19},{endedAt:null}])
+    assert.equal(completedBuildTurn(proof,{...turn,...patch}),false,JSON.stringify(patch))
+  assert.equal(completedBuildTurn(proof,null),false)
+  assert.equal(completedBuildTurn({verifiedAt:null},turn),false)
+})
+test("corrupt auxiliary scope metadata does not hide a valid historical native ID",t=>{
+  const {c,state,job}=fixture(t)
+  fs.writeFileSync(path.join(cycleDir(c,job,1),"scope.json"),"{broken")
+  const old=resolveSession(c,state,"ses_cycle1").session
+  assert.equal(old.sessionID,"ses_cycle1")
+  assert.equal(old.metadataError,"invalid_scope_record")
+  assert.throws(()=>resolveSession(c,state,"ses_cycle1",{currentOnly:true}),/Historical session/)
 })

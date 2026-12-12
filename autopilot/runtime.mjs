@@ -3,7 +3,7 @@ import path from "node:path"
 import os from "node:os"
 import { hash } from "./state.mjs"
 import { spawn } from "node:child_process"
-import { turnOutcome, recovery } from "./session-policy.mjs"
+import { turnOutcome, recovery, completedBuildTurn } from "./session-policy.mjs"
 import { randomUUID } from "node:crypto"
 import { fileURLToPath } from "node:url"
 import { command, git, folder, checkout, branchName, boardSnapshot, exactCard, move, gitlab, mrForBranch, mrHead, checkMR, fail, taskSnapshot, sameRequirements, harnessRoot, publicationMR, confirmedQA, gitlabIdentity, qaPublicationMarker } from "./project.mjs"
@@ -140,7 +140,7 @@ function agent(c, state, job, prompt, phase) {
   const env = { ...c.env, HARNESS_AUTOPILOT_SCOPE: f.scope, GIT_TERMINAL_PROMPT: "0" }
   // Build may need GitLab CI job logs during repair; use the profile-scoped credentials.
   return new Promise((resolve, reject) => {
-    const child = spawn("flock", ["-n", f.execution, "opencode", ...args], { cwd: checkout(c, job), env, stdio: ["ignore", log, log], detached: true })
+    const child = spawn("flock", ["-n", "--no-fork", f.execution, "opencode", ...args], { cwd: checkout(c, job), env, stdio: ["ignore", log, log], detached: true })
     fs.closeSync(log)
     let killTimer
     const signalGroup = signal => {
@@ -165,6 +165,9 @@ function agent(c, state, job, prompt, phase) {
     child.on("error", err => { stop(); reject(err) })
     child.on("close", (code, signal) => {
       stop()
+      // The native leader has exited. Terminate any remaining members of its
+      // dedicated process group before handing the checkout to another writer.
+      try { signalGroup("SIGKILL") } catch (error) { reject(error); return }
       let failure = null
       {
         try {
@@ -237,12 +240,16 @@ export async function build(c, state, job) {
   if (!sameRequirements(taskSnapshot(c, card), job.task)) fail("Task requirements changed; reconcile before continuing")
   job = prepare(c, state, job)
   if (state.mode(job.key, job.id) !== "auto") return job
-  const priorBlock = readJSON(taskFiles(c, job).blocked)
+  const f = taskFiles(c, job)
+  const priorBlock = readJSON(f.blocked)
   if (priorBlock) fail(priorBlock.reason)
   const existing = receipt(c, job)
-  if (existing) return state.save(job, { phase: "ready", proof: existing, reason: null })
+  const previousTurn = readJSON(path.join(f.base, "turn.json"))
+  if (completedBuildTurn(existing, previousTurn)) return state.save(job, { phase: "ready", proof: existing, reason: null, retryAt: 0 })
+  // A stale receipt is not a substitute for the successful end of its turn.
+  // Resume the same session and ask the existing native gate for fresh evidence.
+  invalidateReady(c, job)
   const before = progress(c, job)
-  const f = taskFiles(c, job)
   const continuing = Boolean(readJSON(f.session))
   if (job.turnStarted && !continuing) fail("Previous session launch did not record its identity; do not create a duplicate")
   job = state.save(job, { turnStarted: true, lastTurnAt: Date.now() })
@@ -259,7 +266,7 @@ export async function build(c, state, job) {
     return state.save(job, patch)
   }
   const proof = receipt(c, job)
-  if (proof && result.code === 0) return state.save(job, { phase: "ready", proof, reason: null, noProgress: 0, turnCrashes: 0, providerRetries: 0 })
+  if (completedBuildTurn(proof, readJSON(path.join(f.base, "turn.json")))) return state.save(job, { phase: "ready", proof, reason: null, noProgress: 0, turnCrashes: 0, providerRetries: 0, retryAt: 0 })
   const after = progress(c, job)
   const history = (job.progressHistory ?? []).slice(-12)
   const noProgress = before === after || history.includes(after) ? (job.noProgress ?? 0) + 1 : 0

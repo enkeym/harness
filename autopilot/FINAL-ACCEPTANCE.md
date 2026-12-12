@@ -157,6 +157,18 @@ Harness plan/receipts, один acceptance baseline, Red -> Green -> review ->
   выполнения при open, native permissions не расширены. Проверить live
   logs и TUI вручную на тестовой карточке.
 
+- S13: readiness записан, затем native turn падает/прерывается/зависает;
+  после restart нельзя публиковать по одному старому receipt. Повторно
+  получить readiness через native gate в той же сессии. Если завершение
+  turn уже подтверждено и SHA совпадает — не повторять валидные проверки.
+- S14: worker и его дочерние процессы при timeout/pause/manual; дочерний
+  процесс игнорирует SIGTERM. Проверить завершение process group и отсутствие
+  второго writer до освобождения execution lock. Проверить отдельно detached
+  процессы, которые вышли из process group; такие процессы не считаются
+  подтверждённо остановленными без runtime-проверки.
+- S15: повреждён только scope.json старого цикла — валидный session.json
+  остаётся доступен для inspect; повреждён session.json — отказ, ID не угадывать.
+
 ## F. Итоговый gate
 
 Для каждого ID: PASS / FAIL / BLOCKED / NOT RUN, точная команда, observed

@@ -8,6 +8,13 @@ export function turnOutcome({code,signal,failure,held,timedOut}) {
   if (signal || code !== 0 || failure) return "crashed"
   return "returned"
 }
+// A readiness receipt may precede a crash, interruption or later tool failure.
+export function completedBuildTurn(proof, turn) {
+  return Boolean(proof && Number.isFinite(proof.verifiedAt) && turn?.phase === "build" &&
+    turn.outcome === "returned" && turn.code === 0 && !turn.signal && !turn.failure &&
+    Number.isFinite(turn.startedAt) && Number.isFinite(turn.endedAt) &&
+    turn.startedAt <= proof.verifiedAt && proof.verifiedAt <= turn.endedAt)
+}
 export function recovery(job, result, c, now = Date.now()) {
   const outcome = turnOutcome(result)
   if (outcome === "operator_hold" || outcome === "returned") return null
