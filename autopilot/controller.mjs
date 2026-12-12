@@ -47,6 +47,9 @@ function verifiedGitlabUser(c, state) {
   return user
 }
 function observe(c, state) {
+  // Capture before the first network read, including the board snapshot itself.
+  const ownershipVersions = new Map(state.ownerships().map(row => [row.key, row.updatedAt]))
+  const reviewJobs = state.all().filter(item => item.phase === "awaiting_review")
   const snapshot = boardSnapshot(c)
   const { identity, board, todo, work, feedback } = snapshot
   const user = verifiedGitlabUser(c, state)
@@ -55,7 +58,7 @@ function observe(c, state) {
   const counts = new Map()
   for (const card of board.cards) counts.set(card.taskKey, (counts.get(card.taskKey) ?? 0) + 1)
   for (const card of cards.filter(card => card.columnId === todo.id).sort((a,b) => (a.priority ?? "P9").localeCompare(b.priority ?? "P9") || a.order - b.order)) {
-    const ownershipVersion = state.ownership(card.taskKey)?.updatedAt ?? null
+    const ownershipVersion = ownershipVersions.get(card.taskKey) ?? null
     if (counts.get(card.taskKey) !== 1 || state.get(card.id) || state.byKey(card.taskKey) || state.mode(card.taskKey, card.id) !== "auto") continue
     try {
       if (!card.commentsEnabled) fail("Gantus comments are required for publication")
@@ -66,8 +69,8 @@ function observe(c, state) {
       state.meta("feedbackError", { key: card.taskKey, at: Date.now(), reason: errorText(error) })
     }
   }
-  for (const job of state.all().filter(item => item.phase === "awaiting_review")) {
-    const ownershipVersion = state.ownership(job.key)?.updatedAt ?? null
+  for (const job of reviewJobs) {
+    const ownershipVersion = ownershipVersions.get(job.key) ?? null
     const save = patch => state.saveAutomatic(job, patch, ownershipVersion)
     const blockObservation = reason => save({ phase: "blocked", blockedFrom: job.phase, reason })
     if (state.mode(job.key, job.id) !== "auto" || lockBusy(jobLock(c, job)) || executionBusy(c, job)) continue
