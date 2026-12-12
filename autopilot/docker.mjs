@@ -4,6 +4,8 @@ import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { createHash } from "node:crypto"
 import { profileFile, profileRoot } from "./profiles.mjs"
+import { config } from "./project.mjs"
+import { lockFiles } from "./locks.mjs"
 
 const composeFile = fileURLToPath(new URL("./docker/compose.yml", import.meta.url))
 export const dockerName = name => "harness-autopilot-" + createHash("sha256").update(name).digest("hex").slice(0, 20)
@@ -27,6 +29,7 @@ export function dockerSettings(name, raw, root = profileRoot()) {
   const homeStat = fs.lstatSync(home)
   if (!homeStat.isDirectory() || (homeStat.mode & 0o077) || (process.getuid && homeStat.uid !== process.getuid()))
     throw new Error("Docker HOME must be a private directory")
+  const identity = lockFiles(root, config(profile, { allowDisabled: true, host: true }))
   const container = dockerName(name)
   return {
     container, home, profilePath: "/run/autopilot/" + name + ".json",
@@ -34,6 +37,8 @@ export function dockerSettings(name, raw, root = profileRoot()) {
     env: { ...process.env, AUTOPILOT_IMAGE: raw.dockerImage, AUTOPILOT_CONTAINER: container,
       AUTOPILOT_UID: String(process.getuid?.() ?? 1000), AUTOPILOT_GID: String(process.getgid?.() ?? 1000),
       AUTOPILOT_CPUS: String(cpus), AUTOPILOT_MEMORY: String(memory), AUTOPILOT_HOME: home,
-      AUTOPILOT_PROFILE: profile, AUTOPILOT_PROFILE_NAME: name, AUTOPILOT_ENV: envFile, AUTOPILOT_ENV_NAME: envName }
+      AUTOPILOT_PROFILE: profile, AUTOPILOT_PROFILE_NAME: name, AUTOPILOT_ENV: envFile, AUTOPILOT_ENV_NAME: envName,
+      AUTOPILOT_BOARD_LOCK: identity.boardFile, AUTOPILOT_REPOSITORY_LOCK: identity.repositoryFile,
+      AUTOPILOT_BOARD_ID: identity.board, AUTOPILOT_REPOSITORY_ID: identity.repository }
   }
 }

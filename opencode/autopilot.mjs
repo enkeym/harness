@@ -95,7 +95,7 @@ export async function registerAutopilot(context) {
       if (!valid.some(item => item.evidence?.kind === "command" && item.evidence?.outcome === "passed"))
         throw new Error("No current successful native verification command; use context_cache(action=verify)")
       const required = plan?.trackAcceptance ? plan.acceptance?.criteria : null
-      if (plan?.trackAcceptance && (!required?.length || required.some(item => !valid.some(result => result.text === item.text))))
+      if (plan?.trackAcceptance && (!required?.length || required.some(item => !valid.some(result => result.id === item.id && result.text === item.text))))
         throw new Error("Acceptance evidence is no longer current")
       if (git(root, "remote", "get-url", "origin") !== scope.remote || git(root, "branch", "--show-current") !== scope.branch ||
           git(root, "status", "--porcelain", "--untracked-files=normal") !== "") throw new Error("Final checkout or commit is not clean and scoped")

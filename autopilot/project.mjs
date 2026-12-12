@@ -30,7 +30,7 @@ export function command(binary, args, options = {}) {
   return result.stdout.trim()
 }
 export const git = (cwd, ...args) => command("git", args, { cwd, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } })
-export function config(file, { allowDisabled = false } = {}) {
+export function config(file, { allowDisabled = false, host: hostValidation = false } = {}) {
   const raw = JSON.parse(fs.readFileSync(file, "utf8"))
   if ((raw.backend ?? "docker") !== "docker") fail("Legacy native profile; Docker migration required")
   if (!allowDisabled && raw.enabled !== true) fail("Autopilot is not explicitly enabled")
@@ -61,7 +61,7 @@ export function config(file, { allowDisabled = false } = {}) {
   const stateRoot = path.join(os.homedir(), ".local", "state", "harness", "autopilot", hash([gantus.origin, gantus.teamId, remote]))
   const feedbackColumns = raw.feedbackColumnIds ?? []
   if (!Array.isArray(feedbackColumns) || feedbackColumns.some(id => typeof id !== "string")) fail("Invalid feedbackColumnIds")
-  if (raw.setupScript !== undefined && (!path.isAbsolute(raw.setupScript) || !fs.statSync(raw.setupScript).isFile())) fail("setupScript must be an absolute trusted executable")
+  if (raw.setupScript !== undefined && (!path.isAbsolute(raw.setupScript) || (!hostValidation && !fs.statSync(raw.setupScript).isFile()))) fail("setupScript must be an absolute trusted executable")
   return { file: path.resolve(file), enabled: raw.enabled === true, env, isolated, gantus, remote, host, project, taskKeyPrefix: env.GANTUS_TASK_KEY_PREFIX, base: raw.baseBranch, prefix: raw.branchPrefix,
     root: stateRoot, feedbackColumns, setupScript: raw.setupScript, model: raw.model,
     interval: positive(raw.pollSeconds, 600) * 1000, memory: positive(raw.memoryPerJobMiB, 2048) * 1048576,

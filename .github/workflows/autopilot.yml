@@ -24,4 +24,4 @@ jobs:
       - run: bash -n shell/harness.bash bin/autopilot autopilot/docker/entrypoint.sh
       - name: Validate Docker Compose template
         run: |
-          AUTOPILOT_IMAGE=harness-autopilot:test AUTOPILOT_CONTAINER=harness-autopilot-test AUTOPILOT_UID=$(id -u) AUTOPILOT_GID=$(id -g) AUTOPILOT_CPUS=2 AUTOPILOT_MEMORY=4096 AUTOPILOT_HOME="$RUNNER_TEMP" AUTOPILOT_PROFILE="$RUNNER_TEMP/test.json" AUTOPILOT_PROFILE_NAME=test AUTOPILOT_ENV="$RUNNER_TEMP/test.env" AUTOPILOT_ENV_NAME=test.env docker compose -f autopilot/docker/compose.yml config --quiet
+          AUTOPILOT_IMAGE=harness-autopilot:test AUTOPILOT_CONTAINER=harness-autopilot-test AUTOPILOT_UID=$(id -u) AUTOPILOT_GID=$(id -g) AUTOPILOT_CPUS=2 AUTOPILOT_MEMORY=4096 AUTOPILOT_HOME="$RUNNER_TEMP" AUTOPILOT_PROFILE="$RUNNER_TEMP/test.json" AUTOPILOT_PROFILE_NAME=test AUTOPILOT_ENV="$RUNNER_TEMP/test.env" AUTOPILOT_ENV_NAME=test.env AUTOPILOT_BOARD_ID=board AUTOPILOT_REPOSITORY_ID=repo AUTOPILOT_BOARD_LOCK="$RUNNER_TEMP/board.lock" AUTOPILOT_REPOSITORY_LOCK="$RUNNER_TEMP/repo.lock" docker compose -f autopilot/docker/compose.yml config --quiet

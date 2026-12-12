@@ -42,8 +42,8 @@ test("profile credentials are not inherited from the other company", t => {
 test("profile identity and docker HOME cannot overlap through profile names", t => {
   const root = tmp(t)
   for (const name of ["company-a","company-b"]) {
-    fs.writeFileSync(profileFile(name, root), "{}")
-    fs.writeFileSync(path.join(root, name + ".env"), "GITLAB_TOKEN=test\n", { mode: 0o600 })
+    fs.writeFileSync(profileFile(name, root), JSON.stringify({ backend:"docker", remote:"git@gitlab.test:team/"+name+".git", baseBranch:"main",branchPrefix:"feature",dockerImage:"harness:local" }))
+    fs.writeFileSync(path.join(root, name + ".env"), "GITLAB_TOKEN=test\nGANTUS_BASE_URL=https://gantus.test\nGANTUS_TEAM_ID="+name+"\nGANTUS_USER_ID=42\nGANTUS_SESSION_COOKIE=session=x\nGANTUS_REVIEW_COLUMN_ID=review\nGANTUS_REVIEW_FROM_COLUMN_IDS=work\n", { mode: 0o600 })
   }
   assert.deepEqual(profileNames(root), ["company-a","company-b"])
   assert.throws(() => profileFile("../other", root), /Invalid/)
@@ -51,6 +51,8 @@ test("profile identity and docker HOME cannot overlap through profile names", t 
   const a = dockerSettings("company-a", raw, root), b = dockerSettings("company-b", raw, root)
   assert.notEqual(a.container, b.container)
   assert.notEqual(a.home, b.home)
+  assert.notEqual(a.env.AUTOPILOT_BOARD_LOCK,b.env.AUTOPILOT_BOARD_LOCK)
+  assert.notEqual(a.env.AUTOPILOT_REPOSITORY_LOCK,b.env.AUTOPILOT_REPOSITORY_LOCK)
   assert.equal(a.container, dockerName("company-a"))
   assert.equal(a.env.AUTOPILOT_ENV, path.join(root, "company-a.env"))
   assert.throws(() => dockerSettings("company-a", { ...raw, envFile: "../other.env" }, root), /relative/)
