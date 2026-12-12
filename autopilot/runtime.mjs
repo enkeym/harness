@@ -3,6 +3,7 @@ import path from "node:path"
 import os from "node:os"
 import { hash } from "./state.mjs"
 import { spawn } from "node:child_process"
+import { turnOutcome, recovery } from "./session-policy.mjs"
 import { randomUUID } from "node:crypto"
 import { fileURLToPath } from "node:url"
 import { command, git, folder, checkout, branchName, boardSnapshot, exactCard, move, gitlab, mrForBranch, mrHead, checkMR, fail, taskSnapshot, sameRequirements, harnessRoot, publicationMR, confirmedQA, gitlabIdentity } from "./project.mjs"
@@ -134,6 +135,8 @@ function agent(c, state, job, prompt, phase) {
   const logFile = path.join(f.base, phase + ".log")
   const log = fs.openSync(logFile, "a", 0o600)
   const logOffset = fs.fstatSync(log).size
+  const turnFile = path.join(f.base, "turn.json"), startedAt = Date.now()
+  atomicJSON(turnFile, { phase, startedAt, outcome: "running" })
   const env = { ...c.env, HARNESS_AUTOPILOT_SCOPE: f.scope, GIT_TERMINAL_PROMPT: "0" }
   // Build may need GitLab CI job logs during repair; use the profile-scoped credentials.
   return new Promise((resolve, reject) => {
@@ -143,7 +146,9 @@ function agent(c, state, job, prompt, phase) {
     const signalGroup = signal => {
       if (child.pid) try { process.kill(-child.pid, signal) } catch (error) { if (error.code !== "ESRCH") throw error }
     }
+    let timedOut = false
     const timer = setTimeout(() => {
+      timedOut = true
       signalGroup("SIGTERM")
       killTimer = setTimeout(() => signalGroup("SIGKILL"), 10000)
     }, c.timeout)
@@ -169,7 +174,9 @@ function agent(c, state, job, prompt, phase) {
           failure = classifyTurnFailure(data.toString("utf8"))
         } catch { /* No reliable error observation. */ }
       }
-      resolve({ code, signal, failure, held })
+      const result = { code, signal, failure, held, timedOut }
+      try { atomicJSON(turnFile, { phase, startedAt, endedAt: Date.now(), outcome: turnOutcome(result), code, signal, failure }) } catch (error) { reject(error); return }
+      resolve(result)
     })
   })
 }
@@ -178,13 +185,16 @@ export function classifyTurnFailure(output) {
   for (const line of output.split("\n").reverse()) {
     let event
     try { event = JSON.parse(line) } catch { continue }
+    if (event.type === "session.execution.interrupted") return "interrupted"
     if (!["error", "session.error", "session.execution.failed"].includes(event.type)) continue
     const detail = event.error ?? event.part?.error ?? event.data?.error ?? event.properties?.error
     if (!detail) continue
     const value = JSON.stringify(detail)
     if (/PermissionDenied|permission denied|permission rejected|explicit deny/i.test(value)) return "permission"
     if (/AuthenticationError|invalid api key|HTTP 401|HTTP 403/i.test(value)) return "auth"
+    if (/AbortError|MessageAbortedError|interrupted|cancelled/i.test(value)) return "interrupted"
     if (/RateLimit|rate.limit|quota|insufficient.credit|Too Many Requests|HTTP 429|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|network error|HTTP 5\d\d|"status(Code)?":(429|5\d\d)/i.test(value)) return "transient"
+    return "unknown"
   }
   return null
 }
@@ -238,15 +248,20 @@ export async function build(c, state, job) {
   if (result.held || state.mode(job.key, job.id) !== "auto") return state.get(job.id)
   const blocked = readJSON(f.blocked)
   if (blocked) fail(blocked.reason)
-  if (result.failure === "permission" || result.failure === "auth") fail("OpenCode " + result.failure + " rejected; inspect the task log")
+  const decision = recovery(job,result,c)
+  if (decision) {
+    if (!readJSON(f.session)) fail("OpenCode stopped before recording its session identity; do not launch a duplicate")
+    const { blocked, ...patch } = decision
+    if (blocked) return state.save(job, { ...patch, phase: "blocked", blockedFrom: "building", retryAt: 0 })
+    return state.save(job, patch)
+  }
   const proof = receipt(c, job)
-  if (proof && result.code === 0) return state.save(job, { phase: "ready", proof, reason: null, noProgress: 0 })
-  if (result.failure === "transient" && readJSON(f.session)) return state.save(job, { reason: "OpenCode provider temporarily unavailable; resume existing session", retryAt: Date.now() + c.interval })
+  if (proof && result.code === 0) return state.save(job, { phase: "ready", proof, reason: null, noProgress: 0, turnCrashes: 0, providerRetries: 0 })
   const after = progress(c, job)
   const history = (job.progressHistory ?? []).slice(-12)
   const noProgress = before === after || history.includes(after) ? (job.noProgress ?? 0) + 1 : 0
   if (noProgress >= c.attempts) fail("No verified progress; inspect session and logs")
-  return state.save(job, { noProgress, progressHistory: [...history, after], workerCrashes: 0, reason: "Implementation has no confirmed readiness receipt", retryAt: Date.now() + (noProgress ? c.interval : 5000) })
+  return state.save(job, { noProgress, progressHistory: [...history, after], workerCrashes: 0, turnCrashes: 0, providerRetries: 0, reason: "Implementation has no confirmed readiness receipt", retryAt: Date.now() + (noProgress ? c.interval : 5000) })
 }
 function published(c, state, job, mr, s, card) {
   checkMR(c, mr, job)

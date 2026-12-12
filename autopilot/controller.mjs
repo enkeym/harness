@@ -12,6 +12,8 @@ import { createAdmission } from "./admission.mjs"
 import { isStrictTaskKey } from "../skills/gantus/scripts/keys.mjs"
 import { changeOwnership, handoffStatus } from "./ownership.mjs"
 import { runtimeLocks } from "./locks.mjs"
+import { describeSession, resolveSession, cycleDir, manualLock, controlLock } from "./sessions.mjs"
+import { validateWorkspace } from "./runtime.mjs"
 
 const errorText = error => String(error?.message ?? error).slice(0, 1000)
 function block(state, job, error) {
@@ -106,7 +108,7 @@ function observe(c, state) {
         previousPublication, previousHead: merged ? null : job.publishedHead, startHead: null,
         sourceColumn: card.columnId, returnColumn: card.columnId === work.id ? job.lastColumn : card.columnId,
         task: currentTask, feedback: fresh, seen: [...new Set([...(job.seen ?? []), ...fresh.map(item => item.event)])],
-        proof: null, turnStarted: false, noProgress: 0, progressHistory: [], workerCrashes: 0, retryAt: 0, reason: null
+        proof: null, turnStarted: false, noProgress: 0, progressHistory: [], workerCrashes: 0, turnCrashes: 0, providerRetries: 0, retryAt: 0, reason: null
       })
     } catch (error) {
       // Read failures are not evidence of a changed card. Retry the observation.
@@ -232,32 +234,54 @@ async function serve(c, state) {
   }
 }
 function status(c, state, json) {
-  const jobs = state.all().map(job => {
-    const active = runnable.has(job.phase) && (lockBusy(jobLock(c, job)) || executionBusy(c, job))
-    const cycle = path.join(folder(c, job), "cycle-" + job.cycle)
-    let sessionID = null
-    try { sessionID = readJSON(path.join(cycle, "session.json"))?.sessionID ?? null } catch {}
-    const handoff = handoffStatus(c, state, job.key)
-    return { id: job.id, key: job.key, phase: job.phase, mode: handoff.mode, handoff: handoff.mode === "auto" ? null : handoff.handoff, checkout: handoff.checkout, active, branch: job.branch ?? null, mr: job.mr ?? null,
-      sessionID, cycle: job.cycle, lastTurnAt: job.lastTurnAt ?? null, updatedAt: new Date(job.updatedAt).toISOString(), reason: job.reason ?? null,
-      log: path.join(folder(c, job), "worker.log"), buildLog: path.join(cycle, "build.log"), publishLog: path.join(cycle, "publish.log") }
+  const running=lockBusy(path.join(c.root,"service.lock")), lastPoll=state.meta("lastPoll"), pollError=state.meta("pollError")
+  const health=!running?"stopped":pollError?.kind??(state.meta("pollingSince")?"polling":lastPoll?.ok?"healthy":"starting")
+  const jobs=state.all().map(job=>{
+    const cycle=cycleDir(c,job), session=describeSession(c,state,job,{running,health})
+    return {id:job.id,key:job.key,phase:job.phase,...session,branch:job.branch??null,mr:job.mr??null,
+      cycle:job.cycle,lastTurnAt:job.lastTurnAt??null,updatedAt:new Date(job.updatedAt).toISOString(),reason:job.reason??null,
+      log:path.join(folder(c,job),"worker.log"),buildLog:path.join(cycle,"build.log"),publishLog:path.join(cycle,"publish.log")}
   })
-  const info = { running: lockBusy(path.join(c.root, "service.lock")), lastPoll: state.meta("lastPoll"), pollError: state.meta("pollError"),
-    feedbackError: state.meta("feedbackError"), capacity: state.meta("capacity"), ownership: state.ownerships(), jobs }
-  info.nextPollAt = state.meta("nextPollAt")
-  info.health = !info.running ? "stopped" : info.pollError?.kind ?? (state.meta("pollingSince") ? "polling" : info.lastPoll?.ok ? "healthy" : "starting")
-  if (json) console.log(JSON.stringify(info, null, 2))
+  const info={running,health,lastPoll,pollError,feedbackError:state.meta("feedbackError"),capacity:state.meta("capacity"),ownership:state.ownerships(),jobs,nextPollAt:state.meta("nextPollAt")}
+  if(json) console.log(JSON.stringify(info,null,2))
   else {
-    console.log("Autopilot:", info.running ? "running" : "stopped", "| last poll:", info.lastPoll ? new Date(info.lastPoll.at).toISOString() + (info.lastPoll.ok ? " OK" : " ERROR") : "never")
-    if (info.pollError) console.log("Poll error:", info.pollError.reason)
-    if (info.feedbackError) console.log("Feedback read error:", info.feedbackError.key, info.feedbackError.reason)
-    console.table(jobs.map(({ key, phase, active, branch, mr, cycle, sessionID, updatedAt, reason }) => ({ key, phase, active, branch, mr, cycle, sessionID, updatedAt, reason })))
+    console.log("Autopilot:",health,"| last poll:",lastPoll?new Date(lastPoll.at).toISOString():"never")
+    console.table(jobs.map(({key,phase,mode,sessionStatus,sessionID,cycle,reason})=>({key,phase,mode,sessionStatus,sessionID,cycle,reason})))
   }
+}
+function lockedCommand(files,args) {
+  for(const file of files) fs.mkdirSync(path.dirname(file),{recursive:true,mode:0o700})
+  const lockArgs=files.flatMap((file,index)=>[...(index?["flock"]:[]),"-n",file])
+  const result=spawnSync("flock",[...lockArgs,process.execPath,script,...args],{stdio:"inherit"})
+  if(result.error) throw result.error
+  if(result.status!==0) fail("Operation failed or session is locked; inspect status")
+}
+function selectorKey(c,state,arg) {
+  if(isStrictTaskKey(arg,c.taskKeyPrefix)) return arg
+  return resolveSession(c,state,arg,{currentOnly:true}).job.key
+}
+function openManual(c,state,arg) {
+  const {job,session}=resolveSession(c,state,arg,{currentOnly:true})
+  const status=handoffStatus(c,state,job.key)
+  if(status.mode!=="manual") fail("Explicit manual ownership required: autopilot manual or takeover PROFILE TASK/SESSION")
+  if(status.handoff!=="idle") fail("Session is draining or external write needs reconciliation")
+  lockedCommand([controlLock(c,job.key),jobLock(c,job),manualLock(c,job)],["manual-session",c.file,session.sessionID])
+}
+function manualSession(c,state,arg) {
+  const {job,session}=resolveSession(c,state,arg,{currentOnly:true})
+  if(![controlLock(c,job.key),jobLock(c,job),manualLock(c,job)].every(lockBusy)||state.mode(job.key,job.id)!=="manual"||executionBusy(c,job)) fail("Manual session requires exclusive ownership and locks")
+  const dir=validateWorkspace(c,job)
+  // Prefer the native isolated interactive client. Do not start a second auto worker.
+  const help=command("opencode",["mini","--help"])
+  if(!help.includes("--session")||!help.includes("--standalone")) fail("Installed OpenCode mini lacks --session/--standalone; manual TUI unavailable")
+  const result=spawnSync("opencode",["mini","--standalone","--session",session.sessionID],{cwd:dir,env:c.env,stdio:"inherit"})
+  if(result.error) throw result.error
+  if(result.status!==0) fail("Manual OpenCode client exited ("+(result.signal??result.status)+"); ownership remains manual")
 }
 async function main() {
   const [operation, file, arg, id] = process.argv.slice(2)
-  if (!operation || !file) fail("Usage: node autopilot/controller.mjs <run|status|doctor|logs|retry> CONFIG [--json|TASK_KEY]")
-  const c = config(file, { allowDisabled: ["status", "logs", "doctor", "manual", "pause", "auto", "resume"].includes(operation) })
+  if (!operation || !file) fail("Usage: node autopilot/controller.mjs <run|status|doctor|logs|retry|manual|auto|pause|resume|open|takeover|inspect> CONFIG [--json|TASK_KEY|SESSION_ID]")
+  const c = config(file, { allowDisabled: ["status", "logs", "doctor", "manual", "pause", "auto", "resume", "inspect", "open", "takeover", "manual-session", "ownership", "export-session"].includes(operation) })
   activateEnvironment(c.env)
   fs.mkdirSync(c.root, { recursive: true, mode: 0o700 })
   if (operation === "run") {
@@ -281,22 +305,49 @@ async function main() {
     else if (operation === "doctor") {
       console.log(JSON.stringify(doctor(c)))
     } else if (operation === "logs") {
-      const job = state.byKey(arg)
-      if (!job) fail("Unknown task key")
-      console.log(path.join(folder(c, job), "worker.log"))
-      console.log(path.join(folder(c, job), "cycle-" + job.cycle, "build.log"))
-      console.log(path.join(folder(c, job), "cycle-" + job.cycle, "publish.log"))
-    } else if (["manual","pause","auto","resume"].includes(operation)) {
-      if (!isStrictTaskKey(arg, c.taskKeyPrefix)) fail("Invalid task key for this project")
-      console.log(JSON.stringify(changeOwnership(c, state, operation, arg)))
+      const {job,session}=resolveSession(c,state,arg,{allowKeyWithoutSession:true})
+      const cycle=cycleDir(c,job,session?.cycle??job.cycle)
+      const logs=[path.join(folder(c,job),"worker.log"),path.join(cycle,"build.log"),path.join(cycle,"publish.log")]
+      const existing=logs.filter(file=>fs.existsSync(file))
+      if(id==="--follow"&&!existing.length) fail("No logs yet; retry after the first turn starts")
+      if(!existing.length) {console.log("No logs yet");return}
+      const result=spawnSync("tail",["-n","80",...(id==="--follow"?["-F"]:[]),"--",...existing],{stdio:"inherit"})
+      if(result.error) throw result.error
+      if(result.status!==0 && result.signal!=="SIGINT") fail("Log viewer exited")
+    } else if (operation === "inspect") {
+      const {job,session}=resolveSession(c,state,arg)
+      // Native export is read-only. For a live worker use logs --follow instead,
+      // avoiding a second runtime opening the same active native session.
+      lockedCommand([controlLock(c,job.key),jobLock(c,job)],["export-session",c.file,session.sessionID])
+    } else if (operation === "export-session") {
+      const {job,session}=resolveSession(c,state,arg)
+      if(!lockBusy(controlLock(c,job.key))||!lockBusy(jobLock(c,job))||executionBusy(c,job)) fail("Session busy; use logs --follow")
+      const result=spawnSync("opencode",["session","export",session.sessionID,"--sanitize"],{cwd:checkout(c,job),env:c.env,stdio:"inherit",timeout:120000})
+      if(result.error||result.status!==0) fail("Native session export failed; history has not been deleted")
+    } else if (["manual","pause","auto","resume","takeover"].includes(operation)) {
+      const key=selectorKey(c,state,arg)
+      if(operation==="takeover") {
+        // Commit explicit intent before asking OpenCode to stop; no implicit auto-return.
+        lockedCommand([controlLock(c,key)],["ownership",c.file,"manual",key])
+        const deadline=Date.now()+30000
+        while(handoffStatus(c,state,key).handoff==="draining" && Date.now()<deadline) await sleep(500)
+        openManual(c,state,key)
+      } else lockedCommand([controlLock(c,key)],["ownership",c.file,operation,key])
+    } else if (operation === "ownership") {
+      if(!["manual","pause","auto","resume"].includes(arg)||!isStrictTaskKey(id,c.taskKeyPrefix)||!lockBusy(controlLock(c,id))) fail("Invalid ownership operation")
+      console.log(JSON.stringify(changeOwnership(c,state,arg,id)))
+    } else if (operation === "open") {
+      openManual(c,state,arg)
+    } else if (operation === "manual-session") {
+      manualSession(c,state,arg)
     } else if (operation === "retry") {
-      const job = state.byKey(arg)
+      const job = state.byKey(selectorKey(c,state,arg))
       if (!job || job.phase !== "blocked" || !runnable.has(job.blockedFrom) && job.blockedFrom !== "awaiting_review") fail("Only a blocked execution or review phase can be retried")
       if (state.mode(job.key, job.id) !== "auto") fail("Task is not automatic")
       if (lockBusy(jobLock(c, job)) || executionBusy(c, job)) fail("Job is still active")
       clearBlock(c, job)
       // A retry never resets task identity, session, branch or an ambiguous write.
-      state.save(job, { phase: job.blockedFrom, reason: null, noProgress: 0, workerCrashes: 0, retryAt: 0 })
+      state.save(job, { phase: job.blockedFrom, reason: null, noProgress: 0, workerCrashes: 0, turnCrashes: 0, providerRetries: 0, retryAt: 0 })
       console.log("Queued for reconciliation:", job.key)
     } else fail("Unknown operation")
   } finally { state.close() }

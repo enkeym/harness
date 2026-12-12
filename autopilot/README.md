@@ -75,6 +75,53 @@ checkout на хосте для manual. При auto после ручной ра
 manual -> auto последовательностью pause/resume. Режимы хранятся в той же
 SQLite (ownership), не в памяти модели. Не удаляйте HOME/SQLite для retry.
 
+## Сессии OpenCode: просмотр и передача управления
+
+    autopilot status
+    autopilot sessions webgraza
+    autopilot sessions --json
+    autopilot logs webgraza ses_123 --follow
+    autopilot inspect webgraza ses_123
+    autopilot pause webgraza ses_123
+    autopilot resume webgraza ses_123
+    autopilot manual webgraza ses_123
+    autopilot open webgraza ses_123
+    autopilot takeover webgraza ses_123
+    autopilot auto webgraza ses_123
+
+status показывает все проекты и текущие задачи с полным sessionID.
+sessions дополнительно перечисляет прежние циклы. ID не удаляются после
+готовности/MR/рестарта; native storage сохраняется в HOME контейнера.
+Старый ID разрешён для logs/inspect, но не для передачи управления.
+inspect экспортирует native JSON с --sanitize, только когда job не выполняется.
+logs --follow читает текущие журналы без отправки prompt и без смены владельца.
+Это просмотр вывода, не подключение к приватному серверу работающего worker.
+При смене цикла запустите logs с новым ID. Экспорт и логи могут содержать
+конфиденциальную информацию, не публикуйте их.
+
+mode (auto/manual/paused), phase (этап карточки) и sessionStatus (наблюдаемое
+состояние) независимы. running означает удержание execution lock, а не
+гарантию активности LLM каждую секунду. preparing/claiming/reconciling
+означают работу контроллера; waiting_provider/retry_wait/recovering —
+восстановление того же session ID; service_offline — сервис недоступен;
+blocked — необходим конкретный разбор. completed/awaiting_review — задача
+завершена/ожидает ревью, а не аварийно остановлена.
+native interrupt/SIGINT/timeout без записанного намерения оператора считается
+незапланированным прерыванием: ограниченный retry с тем же ID, не manual.
+pause записывает намерение до остановки, resume возобновляет. manual запрещает
+autopilot возобновлять задачу даже после закрытия TUI/ребута.
+takeover = manual + ожидание освобождения worker (до 30 секунд) + open.
+Если операция еще draining/reconcile_required, команда завершается ошибкой,
+но manual сохраняется. Повторите open после безопасного handoff.
+open запускает native mini --standalone --session внутри того же HOME,
+без --auto и без HARNESS_AUTOPILOT_SCOPE, под исключительными locks.
+manual_open означает открытый клиент, не обязательную генерацию.
+Закрытие клиента переводит в manual_idle; только явный auto возвращает
+задачу контроллеру. Нельзя вернуть auto пока клиент открыт. Не запускайте
+второй native клиент в обход CLI и не переключайтесь из TUI на другую задачу.
+При неопределённом publish ручной takeover не разрешает редактирование до
+сверки. Native standalone mini и export необходимо подтвердить на runtime.
+
 ## Восстановление
 
 SQLite WAL, уникальные ID/key, revision CAS, отдельный checkout/branch/session

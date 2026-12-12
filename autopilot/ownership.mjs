@@ -40,5 +40,5 @@ function verifyReturn(c, state, job) {
     if (head !== (job.publishedHead ?? job.previousHead ?? "")) fail("Manual work changed the remote branch; automatic handback refused to preserve human commits")
     invalidateReady(c, job)
   }
-  state.save(job, { phase: "building", proof: null, noProgress: 0, progressHistory: [], retryAt: 0, reason: null })
+  state.save(job, { phase: job.phase === "blocked" ? "blocked" : "building", ...(job.phase === "blocked" ? {blockedFrom:"building"} : {}), proof: null, noProgress: 0, progressHistory: [], turnCrashes:0, providerRetries:0, retryAt: 0, reason: job.phase === "blocked" ? job.reason : null })
 }
