@@ -8,6 +8,10 @@ Harness plan/receipts, один acceptance baseline, Red -> Green -> review ->
 с pinned реальным OpenCode V2. Не публиковать credentials и логи с секретами.
 Все assertions привязать к SHA, task ID, cycle, sessionID, MR IID и команде.
 
+**Порядок исполнения:** [FUNCTIONAL-TEST.md](FUNCTIONAL-TEST.md) содержит
+подготовку стенда, команды, fault injection и evidence для этих же ID.
+Этот файл остаётся единственным baseline критериев, runbook его не заменяет.
+
 ## A. Статика, регрессии, зависимости
 
 - A01: diff main...HEAD, отсутствие systemd backend/новых глобальных allow

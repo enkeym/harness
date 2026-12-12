@@ -165,8 +165,10 @@ readiness проверяет native command evidence и план, не каче�
 
 ## Приемка
 
-См. [FINAL-ACCEPTANCE.md](FINAL-ACCEPTANCE.md). Не считать CI со статической
-Compose validation полноценной проверкой реального образа/провайдера.
+1. [FUNCTIONAL-TEST.md](FUNCTIONAL-TEST.md) — пошаговая полная проверка на выделенном стенде.
+2. [FINAL-ACCEPTANCE.md](FINAL-ACCEPTANCE.md) — единый baseline из 47 критериев и финальный gate.
+
+Не считать CI со статической Compose validation полноценной проверкой реального образа/провайдера.
 
 После аварии readiness из незавершённого native build-turn не даёт разрешения
 на публикацию: требуется подтверждённый успешный turn с актуальным receipt.
