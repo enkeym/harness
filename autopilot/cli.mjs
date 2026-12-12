@@ -6,18 +6,16 @@ import { config } from "./project.mjs"
 import { profileNames, profileFile, profileRoot, assertDistinctProfiles } from "./profiles.mjs"
 import { dockerSettings, dockerName } from "./docker.mjs"
 
-const controller = fileURLToPath(new URL("./controller.mjs", import.meta.url))
 const template = fileURLToPath(new URL("./config.example.json", import.meta.url))
-const usage = "autopilot projects | init NAME [--docker] | status [NAME] [--json] | start/stop/restart NAME|--all | doctor NAME | logs NAME [TASK|--follow] | retry NAME TASK"
-const unit = name => "harness-autopilot@" + name + ".service"
+const usage = "autopilot projects | init NAME | status [NAME] [--json] | start/stop/restart NAME|--all | doctor NAME | logs NAME [TASK|--follow] | retry/manual/auto/pause/resume NAME TASK"
 function call(binary, args, capture = false, env = process.env) {
   const result = spawnSync(binary, args, { env, encoding: "utf8", stdio: capture ? ["ignore", "pipe", "pipe"] : "inherit", timeout: capture ? 30000 : 0 })
   return { ok: !result.error && result.status === 0, stdout: result.stdout ?? "", error: result.error?.code ?? (result.status === 0 ? null : "exit " + result.status) }
 }
 function rawProfile(name) { return JSON.parse(fs.readFileSync(profileFile(name), "utf8")) }
 function backend(name) {
-  const value = rawProfile(name).backend ?? "systemd"
-  if (!["systemd", "docker"].includes(value)) throw new Error("Unknown profile backend: " + name)
+  const value = rawProfile(name).backend ?? "docker"
+  if (value !== "docker") throw new Error("Legacy native profile: stop the old service and migrate before enabling Docker: " + name)
   return value
 }
 function compose(name, args, capture = false) {
@@ -33,47 +31,37 @@ function dockerState(name) {
   } catch { return null }
 }
 function controllerCall(operation, name, args = [], capture = false) {
-  if (backend(name) !== "docker") return call(process.execPath, [controller, operation, profileFile(name), ...args], capture)
+  backend(name)
   const settings = dockerSettings(name, rawProfile(name))
   const controllerArgs = [operation, settings.profilePath, ...args]
   if (dockerState(name)?.Running)
     return compose(name, ["exec", "-T", "agent", "node", "/opt/harness/autopilot/controller.mjs", ...controllerArgs], capture)
   if (operation === "retry") throw new Error("Start Docker profile before retry")
-  return compose(name, ["run", "--rm", "--no-deps", "-T", "agent", ...controllerArgs], capture)
+  return compose(name, ["run", "--rm", "--no-deps", "-T", "--entrypoint", "node", "agent", "/opt/harness/autopilot/controller.mjs", ...controllerArgs], capture)
 }
-function sys(args, capture = false) { return call("systemctl", ["--user", ...args], capture) }
 function profileRows() {
   return profileNames().map(name => {
     try {
       const raw = JSON.parse(fs.readFileSync(profileFile(name), "utf8"))
-      return { name, backend: raw.backend ?? "systemd", enabled: raw.enabled === true, remote: typeof raw.remote === "string" ? raw.remote.replace(/^(https?:\/\/)[^/@]+@/, "$1[redacted]@") : null }
+      return { name, backend: raw.backend ?? "docker", enabled: raw.enabled === true, remote: typeof raw.remote === "string" ? raw.remote.replace(/^(https?:\/\/)[^/@]+@/, "$1[redacted]@") : null }
     } catch { return { name, enabled: false, error: "Invalid profile JSON" } }
   })
 }
 function enabledProfiles() {
-  return profileRows().filter(row => row.enabled).map(({ name }) => ({ name, config: config(profileFile(name)) }))
+  return profileRows().filter(row => row.enabled).map(({ name }) => { backend(name); return { name, config: config(profileFile(name)) } })
 }
 function stateRow(name) {
   try {
-    if (backend(name) === "docker") {
+    { backend(name);
       const current = dockerState(name)
       const service = { ActiveState: current?.Running ? "active" : current?.Status ?? "not-created", NRestarts: current?.RestartCount ?? "-" }
-      if (!current) return { name, backend: "docker", service, data: null, error: "Container not created or Docker unavailable" }
+      if (!current && !fs.existsSync(dockerSettings(name, rawProfile(name)).home)) return { name, backend: "docker", service, data: null, error: "Container not created or Docker unavailable" }
       const result = controllerCall("status", name, ["--json"], true)
       let data
       try { if (result.ok) data = JSON.parse(result.stdout) } catch {}
       return { name, backend: "docker", service, data: data ?? null, error: data ? null : "Controller status unavailable" }
     }
-    return systemdStateRow(name)
   } catch (error) { return { name, service: {}, data: null, error: error.message } }
-}
-function systemdStateRow(name) {
-  const service = sys(["show", unit(name), "--property=ActiveState,SubState,Result,NRestarts,UnitFileState"], true)
-  const info = Object.fromEntries(service.stdout.trim().split("\n").filter(line => line.includes("=")).map(line => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]))
-  const result = controllerCall("status", name, ["--json"], true)
-  let data
-  try { if (result.ok) data = JSON.parse(result.stdout) } catch {}
-  return { name, backend: "systemd", service: info, systemdAvailable: service.ok, data: data ?? null, error: data ? null : "Controller status unavailable; run doctor " + name }
 }
 function status(names, json) {
   const rows = names.map(stateRow)
@@ -81,25 +69,27 @@ function status(names, json) {
   console.table(rows.map(({ name, backend, service, data, error }) => ({
     project: name, backend: backend ?? "-", service: service.ActiveState ?? "unknown", health: data?.health ?? (data?.running ? "running" : "stopped"),
     active: data?.jobs.filter(job => job.active).length ?? 0,
-    queued: data?.jobs.filter(job => !job.active && ["queued","claiming","building","ready","publishing"].includes(job.phase)).length ?? 0,
+    queued: data?.jobs.filter(job => job.mode === "auto" && !job.active && ["queued","claiming","building","ready","publishing"].includes(job.phase)).length ?? 0,
+    manual: data?.ownership?.filter(row => row.mode === "manual").length ?? 0,
+    paused: data?.ownership?.filter(row => row.mode === "paused").length ?? 0,
     review: data?.jobs.filter(job => job.phase === "awaiting_review").length ?? 0,
     blocked: data?.jobs.filter(job => job.phase === "blocked").length ?? 0,
     restarts: service.NRestarts ?? "-", lastPoll: data?.lastPoll ? new Date(data.lastPoll.at).toISOString() : "-",
     nextPoll: data?.nextPollAt ? new Date(data.nextPollAt).toISOString() : "-", problem: data?.pollError?.reason ?? error ?? ""
   })))
   if (rows.length === 1 && rows[0].data) {
-    console.table(rows[0].data.jobs.map(({ key, phase, active, branch, mr, sessionID, reason }) => ({ key, phase, active, branch, mr, sessionID, reason })))
+    console.table(rows[0].data.jobs.map(({ key, phase, mode, handoff, active, branch, mr, sessionID, reason }) => ({ key, phase, mode, handoff, active, branch, mr, sessionID, reason })))
+    console.table(rows[0].data.ownership ?? [])
   }
 }
-function init(name, useDocker = false) {
+function init(name) {
   const file = profileFile(name)
   fs.mkdirSync(profileRoot(), { recursive: true, mode: 0o700 })
   const env = file.replace(/\.json$/, ".env")
   if (fs.existsSync(file) || fs.existsSync(env)) throw new Error("Profile already exists; no files overwritten")
   const example = JSON.parse(fs.readFileSync(template, "utf8"))
   example.envFile = name + ".env"
-  example.backend = useDocker ? "docker" : "systemd"
-  if (useDocker) Object.assign(example, { dockerImage: "harness-autopilot:local", dockerMemoryMiB: 4096, dockerCpus: 2 })
+  Object.assign(example, { backend: "docker", dockerImage: "harness-autopilot:local", dockerMemoryMiB: 4096, dockerCpus: 2 })
   example.sharedEnv = []
   fs.writeFileSync(file, JSON.stringify(example, null, 2) + "\n", { mode: 0o600, flag: "wx" })
   fs.writeFileSync(env, "# Fill in your project-specific credentials; never commit this file.\nGANTUS_BASE_URL=\nGANTUS_TEAM_ID=\nGANTUS_USER_ID=\nGANTUS_SESSION_COOKIE=\nGANTUS_REVIEW_COLUMN_ID=\nGANTUS_REVIEW_FROM_COLUMN_IDS=\nGITLAB_TOKEN=\n", { mode: 0o600, flag: "wx" })
@@ -109,7 +99,7 @@ function main() {
   const [op, ...args] = process.argv.slice(2)
   if (!op || ["help", "--help", "-h"].includes(op)) { console.log(usage); return }
   if (op === "projects") { console.table(profileRows()); return }
-  if (op === "init" && (args.length === 1 || (args.length === 2 && args[1] === "--docker"))) { init(args[0], args[1] === "--docker"); return }
+  if (op === "init" && (args.length === 1 || (args.length === 2 && args[1] === "--docker"))) { init(args[0]); return }
   const names = profileNames()
   if (op === "status") {
     const positional = args.filter(arg => arg !== "--json")
@@ -132,39 +122,29 @@ function main() {
           // A stopped/malformed profile must still be stoppable.
           const current = dockerState(target)
           if (current?.Running && !call("docker", ["stop", dockerName(target)]).ok) process.exitCode = 1
-          const service = sys(["show", unit(target), "--property=LoadState", "--value"], true)
-          if (service.ok && service.stdout.trim() === "loaded" && !sys(["disable", "--now", unit(target)]).ok) process.exitCode = 1
+          if (!current) {
+            const engine = call("docker", ["info", "--format", "{{.ServerVersion}}"], true)
+            if (!engine.ok) throw new Error("Docker daemon unavailable; stop was not confirmed")
+          }
           continue
         }
-        if (backend(target) === "docker") {
-          const native = sys(["is-active", unit(target)], true)
-          if (native.ok) throw new Error("Stop the systemd instance before switching backend")
-          // up reconciles image/config changes; restart also reloads the read-only profile.
-          if (op === "restart" && dockerState(target)?.Running && !compose(target, ["stop"]).ok) throw new Error("Cannot stop container")
-          if (!compose(target, ["up", "-d", "--no-build", ...(op === "restart" ? ["--force-recreate"] : [])]).ok) process.exitCode = 1
-        } else {
-          if (dockerState(target)?.Running) throw new Error("Stop the Docker instance before switching backend")
-          if (!sys(["daemon-reload"]).ok) throw new Error("Cannot reload systemd user units")
-          const command = op === "start" ? ["enable", "--now", unit(target)] : ["restart", unit(target)]
-          if (!sys(command).ok) process.exitCode = 1
-        }
+        backend(target)
+        if (op === "restart" && dockerState(target)?.Running && !compose(target, ["stop"]).ok) throw new Error("Cannot stop container")
+        if (!compose(target, ["up", "-d", "--no-build", ...(op === "restart" ? ["--force-recreate"] : [])]).ok) process.exitCode = 1
       } catch (error) { console.error(target + ": " + error.message); process.exitCode = 1 }
     }
     return
   }
   if (!names.includes(name)) throw new Error("Unknown profile")
   if (op === "logs") {
-    if (backend(name) === "docker" && (!task || task === "--follow")) {
-      if (!compose(name, ["logs", "--tail", "80", ...(task === "--follow" ? ["--follow"] : []), "agent"]).ok) process.exitCode = 1
-    } else if (task === "--follow") {
-      if (!call("journalctl", ["--user", "-u", unit(name), "-f"]).ok) process.exitCode = 1
-    } else if (task) {
-      if (!controllerCall("logs", name, [task]).ok) process.exitCode = 1
-    } else if (!call("journalctl", ["--user", "-u", unit(name), "-n", "80", "--no-pager"]).ok) process.exitCode = 1
+    backend(name)
+    if (!task || task === "--follow") {
+      if (!call("docker", ["logs", "--tail", "80", ...(task === "--follow" ? ["--follow"] : []), dockerName(name)]).ok) process.exitCode = 1
+    } else if (!controllerCall("logs", name, [task]).ok) process.exitCode = 1
   } else if (op === "doctor" && args.length === 1) {
     if (!controllerCall("doctor", name).ok) process.exitCode = 1
-  } else if (op === "retry" && args.length === 2) {
-    if (!controllerCall("retry", name, [task]).ok) process.exitCode = 1
+  } else if (["retry","manual","auto","pause","resume"].includes(op) && args.length === 2) {
+    if (!controllerCall(op, name, [task]).ok) process.exitCode = 1
   } else throw new Error(usage)
 }
 try { main() } catch (error) { console.error("Autopilot:", error.message); process.exitCode = 1 }

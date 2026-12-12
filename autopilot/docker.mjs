@@ -8,7 +8,7 @@ import { profileFile, profileRoot } from "./profiles.mjs"
 const composeFile = fileURLToPath(new URL("./docker/compose.yml", import.meta.url))
 export const dockerName = name => "harness-autopilot-" + createHash("sha256").update(name).digest("hex").slice(0, 20)
 export function dockerSettings(name, raw, root = profileRoot()) {
-  if (raw.backend !== "docker") throw new Error("Not a Docker profile")
+  if ((raw.backend ?? "docker") !== "docker") throw new Error("Not a Docker profile")
   if (typeof raw.dockerImage !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9._/:@-]*$/.test(raw.dockerImage))
     throw new Error("Configure dockerImage for " + name)
   const memory = raw.dockerMemoryMiB ?? 4096, cpus = raw.dockerCpus ?? 2

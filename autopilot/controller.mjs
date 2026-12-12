@@ -51,7 +51,7 @@ function observe(c, state) {
   const counts = new Map()
   for (const card of board.cards) counts.set(card.taskKey, (counts.get(card.taskKey) ?? 0) + 1)
   for (const card of cards.filter(card => card.columnId === todo.id).sort((a,b) => (a.priority ?? "P9").localeCompare(b.priority ?? "P9") || a.order - b.order)) {
-    if (counts.get(card.taskKey) !== 1 || state.get(card.id) || state.byKey(card.taskKey)) continue
+    if (counts.get(card.taskKey) !== 1 || state.get(card.id) || state.byKey(card.taskKey) || state.mode(card.taskKey, card.id) !== "auto") continue
     try {
       if (!card.commentsEnabled) fail("Gantus comments are required for publication")
       const comments = fingerprintFeedback(collectFeedback(c, snapshot, card, null, user))
@@ -62,7 +62,7 @@ function observe(c, state) {
     }
   }
   for (let job of state.all().filter(item => item.phase === "awaiting_review")) {
-    if (lockBusy(jobLock(c, job))) continue
+    if (state.mode(job.key, job.id) !== "auto" || lockBusy(jobLock(c, job)) || executionBusy(c, job)) continue
     try {
       const card = exactCard(snapshot, job)
       const column = board.columns.find(col => col.id === card.columnId)
@@ -104,7 +104,7 @@ function observe(c, state) {
         previousPublication, previousHead: merged ? null : job.publishedHead, startHead: null,
         sourceColumn: card.columnId, returnColumn: card.columnId === work.id ? job.lastColumn : card.columnId,
         task: currentTask, feedback: fresh, seen: [...new Set([...(job.seen ?? []), ...fresh.map(item => item.event)])],
-        proof: null, turnStarted: false, noProgress: 0, retryAt: 0, reason: null
+        proof: null, turnStarted: false, noProgress: 0, progressHistory: [], workerCrashes: 0, retryAt: 0, reason: null
       })
     } catch (error) {
       // Read failures are not evidence of a changed card. Retry the observation.
@@ -117,7 +117,9 @@ async function internal(c, state, operation, id) {
   const job = state.get(id)
   if (!job || !["claim", "publish"].includes(operation)) fail("Unknown job or operation")
   try {
+    if (state.mode(job.key, job.id) !== "auto") return
     verifiedGitlabUser(c, state)
+    if (state.mode(job.key, job.id) !== "auto") return
     if (operation === "claim") return claim(c, state, job)
     return await publish(c, state, job)
   } catch (error) {
@@ -129,16 +131,18 @@ async function internal(c, state, operation, id) {
 }
 async function worker(c, state, id) {
   let job = state.get(id)
-  if (!job || !runnable.has(job.phase) || executionBusy(c, job)) return
+  if (!job || !runnable.has(job.phase) || executionBusy(c, job) || state.mode(job.key, job.id) !== "auto" || (job.retryAt ?? 0) > Date.now()) return
   try {
     verifiedGitlabUser(c, state)
     if (["queued", "claiming"].includes(job.phase)) {
       runLocked(boardLock(c), ["internal", c.file, "claim", id])
       job = state.get(id)
     }
+    if (state.mode(job.key, job.id) !== "auto") return
     if (job.phase === "building" && (job.retryAt ?? 0) <= Date.now()) {
       job = await build(c, state, job)
     }
+    if (state.mode(job.key, job.id) !== "auto") return
     if (["ready", "publishing"].includes(job.phase) && (job.retryAt ?? 0) <= Date.now()) {
       runLocked(boardLock(c), ["internal", c.file, "publish", id])
     }
@@ -158,6 +162,7 @@ async function serve(c, state) {
   state.meta("pollingSince", null)
   state.meta("pollError", null)
   for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => { stopping = true })
+  state.meta("lastPoll", null)
   state.meta("service", { pid: process.pid, startedAt: Date.now() })
   try {
     while (!stopping) {
@@ -183,10 +188,11 @@ async function serve(c, state) {
       const active = new Set([...activeJobs(c, jobs).map(job => job.id), ...children.keys()])
       const healthy = state.meta("lastPoll")?.ok === true
       state.meta("capacity", { active: active.size, hostReservations: admission.list().length, queued: jobs.filter(job => runnable.has(job.phase) && !active.has(job.id)).length, at: Date.now() })
-      const ready = jobs.filter(job => runnable.has(job.phase) && !active.has(job.id) && (job.retryAt ?? 0) <= Date.now())
+      const ready = jobs.filter(job => runnable.has(job.phase) && state.mode(job.key, job.id) === "auto" && !active.has(job.id) && (job.retryAt ?? 0) <= Date.now())
       ready.sort((a,b) => (["publishing","ready","claiming"].includes(a.phase) ? 0 : 1) - (["publishing","ready","claiming"].includes(b.phase) ? 0 : 1) || (a.task?.priority ?? "P9").localeCompare(b.task?.priority ?? "P9") || a.createdAt - b.createdAt)
       for (const job of healthy ? ready : []) {
         if (stopping) break
+        if (state.mode(job.key, job.id) !== "auto") continue
         const file = jobLock(c, job)
         fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
         const key = hash([c.root, job.id])
@@ -201,12 +207,23 @@ async function serve(c, state) {
           if (!stopping) admission.release(key, token)
         }
         child.on("error", err => { release(); if (!stopping) state.meta("workerError", { key: job.key, reason: errorText(err), at: Date.now() }) })
-        child.on("close", release)
+        child.on("close", (code, signal) => {
+          release()
+          if (stopping || code === 0 || state.mode(job.key, job.id) !== "auto") return
+          // An unexpected worker exit must not cause a 5-second respawn loop.
+          try {
+            const current = state.get(job.id)
+            if (!current || !runnable.has(current.phase) || (current.retryAt ?? 0) > Date.now()) return
+            const crashes = (current.workerCrashes ?? 0) + 1
+            if (crashes >= c.attempts) block(state, current, new Error("Repeated unexpected worker exits; inspect worker.log"))
+            else state.save(current, { workerCrashes: crashes, retryAt: Date.now() + Math.min(c.interval, 15000 * 2 ** (crashes - 1)), reason: "Worker exited unexpectedly (" + (signal ?? code) + ")" })
+          } catch (error) { state.meta("workerError", { key: job.key, reason: errorText(error), at: Date.now() }) }
+        })
       }
       await sleep(5000)
     }
   } finally {
-    // Under systemd KillMode=control-group stops all descendants, not just this process.
+    // Docker removes the entire container process tree on stop.
     for (const child of children.values()) child.kill("SIGTERM")
     admission.close()
     state.meta("service", { stoppedAt: Date.now() })
@@ -218,12 +235,13 @@ function status(c, state, json) {
     const cycle = path.join(folder(c, job), "cycle-" + job.cycle)
     let sessionID = null
     try { sessionID = readJSON(path.join(cycle, "session.json"))?.sessionID ?? null } catch {}
-    return { id: job.id, key: job.key, phase: job.phase, active, branch: job.branch ?? null, mr: job.mr ?? null,
+    const mode = state.mode(job.key, job.id)
+    return { id: job.id, key: job.key, phase: job.phase, mode, handoff: mode !== "auto" && active ? "draining" : mode !== "auto" && ["claiming","publishing"].includes(job.phase) ? "reconcile_required" : mode !== "auto" ? "idle" : null, active, branch: job.branch ?? null, mr: job.mr ?? null,
       sessionID, cycle: job.cycle, lastTurnAt: job.lastTurnAt ?? null, updatedAt: new Date(job.updatedAt).toISOString(), reason: job.reason ?? null,
       log: path.join(folder(c, job), "worker.log"), buildLog: path.join(cycle, "build.log"), publishLog: path.join(cycle, "publish.log") }
   })
   const info = { running: lockBusy(path.join(c.root, "service.lock")), lastPoll: state.meta("lastPoll"), pollError: state.meta("pollError"),
-    feedbackError: state.meta("feedbackError"), capacity: state.meta("capacity"), jobs }
+    feedbackError: state.meta("feedbackError"), capacity: state.meta("capacity"), ownership: state.ownerships(), jobs }
   info.nextPollAt = state.meta("nextPollAt")
   info.health = !info.running ? "stopped" : info.pollError?.kind ?? (state.meta("pollingSince") ? "polling" : info.lastPoll?.ok ? "healthy" : "starting")
   if (json) console.log(JSON.stringify(info, null, 2))
@@ -237,7 +255,7 @@ function status(c, state, json) {
 async function main() {
   const [operation, file, arg, id] = process.argv.slice(2)
   if (!operation || !file) fail("Usage: node autopilot/controller.mjs <run|status|doctor|logs|retry> CONFIG [--json|TASK_KEY]")
-  const c = config(file, { allowDisabled: ["status", "logs", "doctor"].includes(operation) })
+  const c = config(file, { allowDisabled: ["status", "logs", "doctor", "manual", "pause", "auto", "resume"].includes(operation) })
   activateEnvironment(c.env)
   fs.mkdirSync(c.root, { recursive: true, mode: 0o700 })
   if (operation === "run") {
@@ -266,13 +284,34 @@ async function main() {
       console.log(path.join(folder(c, job), "worker.log"))
       console.log(path.join(folder(c, job), "cycle-" + job.cycle, "build.log"))
       console.log(path.join(folder(c, job), "cycle-" + job.cycle, "publish.log"))
+    } else if (["manual","pause","auto","resume"].includes(operation)) {
+      if (!isStrictTaskKey(arg, c.taskKeyPrefix)) fail("Invalid task key for this project")
+      const job = state.byKey(arg)
+      const active = job && (lockBusy(jobLock(c, job)) || executionBusy(c, job))
+      const mode = state.mode(arg, job?.id)
+      if (["auto","resume"].includes(operation)) {
+        if (active) fail("Task still draining; wait until status is idle")
+        if (operation === "resume" && mode !== "paused") fail("resume requires a paused task; use auto for manual")
+        // A manual owner may have changed branch/MR/card externally. Do not silently
+        // resume old receipts/session. An untouched queued job or a never-seen card is safe.
+        if (mode === "manual" && job && !["queued","done"].includes(job.phase))
+          fail("Previously claimed manual task requires explicit reconciliation; old session cannot be silently resumed. Use pause/resume for temporary holds.")
+        state.setMode(arg, "auto", job?.id ?? null, mode)
+      } else {
+        state.setMode(arg, operation === "manual" ? "manual" : "paused", job?.id ?? null)
+      }
+      const afterActive = job && (lockBusy(jobLock(c, job)) || executionBusy(c, job))
+      const latest = state.byKey(arg)
+      const unresolved = latest && ["claiming","publishing"].includes(latest.phase)
+      console.log(JSON.stringify({ key: arg, mode: state.mode(arg, latest?.id), active: Boolean(afterActive), handoff: afterActive ? "draining" : unresolved ? "reconcile_required" : "idle" }))
     } else if (operation === "retry") {
       const job = state.byKey(arg)
       if (!job || job.phase !== "blocked" || !runnable.has(job.blockedFrom) && job.blockedFrom !== "awaiting_review") fail("Only a blocked execution or review phase can be retried")
+      if (state.mode(job.key, job.id) !== "auto") fail("Task is not automatic")
       if (lockBusy(jobLock(c, job)) || executionBusy(c, job)) fail("Job is still active")
       clearBlock(c, job)
       // A retry never resets task identity, session, branch or an ambiguous write.
-      state.save(job, { phase: job.blockedFrom, reason: null, noProgress: 0, retryAt: 0 })
+      state.save(job, { phase: job.blockedFrom, reason: null, noProgress: 0, workerCrashes: 0, retryAt: 0 })
       console.log("Queued for reconciliation:", job.key)
     } else fail("Unknown operation")
   } finally { state.close() }

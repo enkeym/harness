@@ -11,5 +11,8 @@
   "feedbackColumnIds": [],
   "taskKeyPrefix": "STR",
   "sharedEnv": [],
-  "backend": "systemd"
+  "backend": "docker",
+  "dockerImage": "harness-autopilot:local",
+  "dockerMemoryMiB": 4096,
+  "dockerCpus": 2
 }
