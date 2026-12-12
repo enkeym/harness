@@ -108,7 +108,7 @@ test("manual lock plus job lock prevents auto return; closing TUI does not chang
   assert.equal(describeSession(c,state,job,{running:true,health:"healthy"}).sessionStatus,"manual_idle")
   assert.equal(state.mode(job.key,job.id),"manual")
 })
-test("unexpected loss of execution lock is recovery, explicit pause is durable",async t=>{
+test("legacy turn remains draining after execution lock disappears and across pause",async t=>{
   const {c,state,job}=fixture(t)
   atomicJSON(path.join(cycleDir(c,job),"turn.json"),{phase:"build",outcome:"running"})
   const file=executionLock(c,job), holder=spawn("flock",["-n",file,"sh","-c","echo held; sleep 1"],{stdio:["ignore","pipe","ignore"]})
@@ -116,11 +116,11 @@ test("unexpected loss of execution lock is recovery, explicit pause is durable",
   await once(holder.stdout,"data")
   assert.equal(describeSession(c,state,job,{running:true,health:"healthy"}).sessionStatus,"running")
   await done
-  assert.equal(describeSession(c,state,job,{running:true,health:"healthy"}).sessionStatus,"recovering")
+  assert.equal(describeSession(c,state,job,{running:true,health:"healthy"}).sessionStatus,"draining")
   changeOwnership(c,state,"pause",job.key)
-  assert.equal(describeSession(c,state,job,{running:false,health:"stopped"}).sessionStatus,"paused")
-  changeOwnership(c,state,"resume",job.key)
-  assert.equal(describeSession(c,state,job,{running:true,health:"healthy"}).sessionStatus,"recovering")
+  assert.equal(state.mode(job.key,job.id),"paused")
+  assert.equal(describeSession(c,state,job,{running:false,health:"stopped"}).sessionStatus,"draining")
+  assert.throws(()=>changeOwnership(c,state,"resume",job.key),/draining/)
   assert.equal(resolveSession(c,state,job.key).session.sessionID,"ses_cycle2")
 })
 

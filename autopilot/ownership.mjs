@@ -20,7 +20,7 @@ export function changeOwnership(c, state, operation, key, verify = verifyReturn,
     if (operation === "resume" && previous !== "paused") fail("resume requires a paused task; use auto for manual")
     if (previous === "auto") return handoffStatus(c, state, key)
     if (handoffStatus(c, state, key).active) fail("Task still draining; wait until status is idle")
-    if (previous === "manual" && job && !["queued","done"].includes(job.phase)) verify(c, state, job)
+    if (operation === "auto" && job && !["queued","done"].includes(job.phase)) verify(c, state, job)
     state.setMode(key, "auto", job?.id ?? null, previous, selectedCycle)
   }
   return handoffStatus(c, state, key)

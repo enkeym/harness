@@ -559,7 +559,7 @@ Reviewer проверяет фактические команды, evidence, в�
 пропусков. При FAIL: root cause, Red, исправление без расширения permissions
 и дублирования правил, Green, review, повтор затронутого сценария и полный CI.
 Сохранить redacted evidence вне Git; при необходимости добавить только
-краткий датированный итог в docs/verification/README.md по его формату.
+краткий датированный итог в `docs/verification/`.
 
 После сбора evidence восстановить сети/токены/fixture, остановить только
 A/B (autopilot stop "$A"; autopilot stop "$B"), сохранить HOME и историю.

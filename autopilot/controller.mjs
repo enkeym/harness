@@ -128,7 +128,7 @@ async function internal(c, state, operation, id) {
   const job = state.get(id)
   if (!job || !["claim", "publish"].includes(operation)) fail("Unknown job or operation")
   try {
-    if (state.mode(job.key, job.id) !== "auto") return
+    if (state.mode(job.key, job.id) !== "auto" || executionBusy(c, job)) return
     verifiedGitlabUser(c, state)
     if (state.mode(job.key, job.id) !== "auto") return
     if (operation === "claim") return claim(c, state, job)
@@ -164,7 +164,7 @@ async function worker(c, state, id) {
   }
 }
 function activeJobs(c, jobs) {
-  return jobs.filter(job => runnable.has(job.phase) && (lockBusy(jobLock(c, job)) || executionBusy(c, job)))
+  return jobs.filter(job => lockBusy(jobLock(c, job)) || executionBusy(c, job))
 }
 async function serve(c, state) {
   const children = new Map(), admission = createAdmission()
@@ -329,7 +329,7 @@ async function main() {
     } else if (operation === "export-session") {
       const {job,session}=resolveSession(c,state,arg)
       if(!lockBusy(controlLock(c,job.key))||!lockBusy(jobLock(c,job))||executionBusy(c,job)) fail("Session busy; use logs --follow")
-      const result=spawnSync("opencode",["session","export",session.sessionID,"--sanitize"],{cwd:checkout(c,job),env:c.env,stdio:"inherit",timeout:120000})
+      const result=spawnSync("opencode",["session","export",session.sessionID,"--sanitize","--standalone"],{cwd:checkout(c,job),env:c.env,stdio:"inherit",timeout:120000})
       if(result.error||result.status!==0) fail("Native session export failed; history has not been deleted")
     } else if (["manual","pause","auto","resume","takeover"].includes(operation)) {
       const key=selectorKey(c,state,arg)

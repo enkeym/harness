@@ -5,6 +5,10 @@ import { createHash } from "node:crypto"
 
 export const hash = value => createHash("sha256").update(JSON.stringify(value)).digest("hex")
 export const runnable = new Set(["queued", "claiming", "building", "ready", "publishing"])
+export function syncDirectory(directory) {
+  const fd = fs.openSync(directory, "r")
+  try { fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
+}
 export function openState(root) {
   fs.mkdirSync(root, { recursive: true, mode: 0o700 })
   const db = new DatabaseSync(path.join(root, "jobs.sqlite"))

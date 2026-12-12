@@ -7,9 +7,13 @@ import { turnOutcome, recovery, completedBuildTurn } from "./session-policy.mjs"
 import { randomUUID } from "node:crypto"
 import { fileURLToPath } from "node:url"
 import { command, git, folder, checkout, branchName, boardSnapshot, exactCard, move, gitlab, mrForBranch, mrHead, checkMR, fail, taskSnapshot, sameRequirements, harnessRoot, publicationMR, confirmedQA, gitlabIdentity, qaPublicationMarker } from "./project.mjs"
+import { beginExecution, pendingExecution } from "./execution.mjs"
 
 export function readJSON(file) {
   try { return JSON.parse(fs.readFileSync(file, "utf8")) } catch (e) { if (e.code === "ENOENT") return null; throw e }
+}
+function removeFile(file) {
+  try { fs.unlinkSync(file) } catch (error) { if (error.code !== "ENOENT") throw error }
 }
 export function atomicJSON(file, value) {
   const temp = file + "." + randomUUID()
@@ -41,9 +45,10 @@ const taskFiles = (c, job) => {
   return { base, session: path.join(base, "session.json"), ready: path.join(base, "ready.json"), scope: path.join(base, "scope.json"), blocked: path.join(base, "blocked.json"), execution: path.join(base, "execution.lock") }
 }
 export const executionLock = (c, job) => taskFiles(c, job).execution
-export const executionBusy = (c, job) => lockBusy(executionLock(c, job))
-export const invalidateReady = (c, job) => { try { fs.unlinkSync(taskFiles(c, job).ready) } catch (e) { if (e.code !== "ENOENT") throw e } }
-export const clearBlock = (c, job) => { try { fs.unlinkSync(taskFiles(c, job).blocked) } catch (e) { if (e.code !== "ENOENT") throw e } }
+export const executionPending = (c, job) => pendingExecution(jobLock(c, job))
+export const executionBusy = (c, job) => lockBusy(executionLock(c, job)) || executionPending(c, job)
+export const invalidateReady = (c, job) => removeFile(taskFiles(c, job).ready)
+export const clearBlock = (c, job) => removeFile(taskFiles(c, job).blocked)
 export function validateWorkspace(c, job) {
   const dir = checkout(c, job)
   if (fs.realpathSync(dir) !== dir || git(dir, "rev-parse", "--show-toplevel") !== dir || git(dir, "remote", "get-url", "origin") !== c.remote || git(dir, "branch", "--show-current") !== job.branch) fail("Checkout identity changed")
@@ -133,15 +138,20 @@ export function agent(c, state, job, prompt, phase) {
   if (phase === "publish" && !saved) fail("No verified implementation session")
   const args = ["run", "--standalone", "--auto", "--format", "json", ...(saved ? ["--session", saved.sessionID] : ["--agent", "build"]), ...(c.model ? ["--model", c.model] : []), prompt]
   const logFile = path.join(f.base, phase + ".log")
-  const log = fs.openSync(logFile, "a", 0o600)
-  const logOffset = fs.fstatSync(log).size
   const turnFile = path.join(f.base, "turn.json"), startedAt = Date.now()
-  atomicJSON(turnFile, { phase, startedAt, outcome: "running" })
   const env = { ...c.env, HARNESS_AUTOPILOT_SCOPE: f.scope, GIT_TERMINAL_PROMPT: "0" }
   // Build may need GitLab CI job logs during repair; use the profile-scoped credentials.
   return new Promise((resolve, reject) => {
-    const child = spawn("flock", ["-n", "--no-fork", f.execution, "opencode", ...args], { cwd: checkout(c, job), env, stdio: ["ignore", log, log], detached: true })
-    fs.closeSync(log)
+    const log = fs.openSync(logFile, "a", 0o600)
+    let logOffset, execution, child
+    try {
+      logOffset = fs.fstatSync(log).size
+      execution = beginExecution(jobLock(c, job), { root: c.root, id: job.id, cycle: job.cycle, phase })
+      atomicJSON(turnFile, { phase, startedAt, outcome: "running" })
+      child = spawn("flock", ["-n", "--no-fork", f.execution, "opencode", ...args], { cwd: checkout(c, job), env, stdio: ["ignore", log, log], detached: true })
+    } finally {
+      fs.closeSync(log)
+    }
     let killTimer
     const signalGroup = signal => {
       if (child.pid) try { process.kill(-child.pid, signal) } catch (error) { if (error.code !== "ESRCH") throw error }
@@ -161,10 +171,27 @@ export function agent(c, state, job, prompt, phase) {
         killTimer = setTimeout(() => signalGroup("SIGKILL"), 10000)
       }
     }, 1000) : null
-    const stop = () => { clearTimeout(timer); clearTimeout(killTimer); clearInterval(ownershipTimer) }
-    child.on("error", err => { stop(); reject(err) })
-    child.on("close", (code, signal) => {
-      stop()
+    let settled = false
+    const stop = () => {
+      if (settled) return false
+      settled = true
+      clearTimeout(timer)
+      clearTimeout(killTimer)
+      clearInterval(ownershipTimer)
+      return true
+    }
+    child.once("error", err => {
+      if (!stop()) return
+      try {
+        if (!child.pid) {
+          removeFile(turnFile)
+          execution.release()
+        }
+      } catch (error) { reject(error); return }
+      reject(err)
+    })
+    child.once("exit", (code, signal) => {
+      if (!stop()) return
       // The native leader has exited. Terminate any remaining members of its
       // dedicated process group before handing the checkout to another writer.
       try { signalGroup("SIGKILL") } catch (error) { reject(error); return }
@@ -177,8 +204,8 @@ export function agent(c, state, job, prompt, phase) {
           failure = classifyTurnFailure(data.toString("utf8"), readJSON(f.session)?.sessionID)
         } catch { /* No reliable error observation. */ }
       }
-      const result = { code, signal, failure, held, timedOut }
-      try { atomicJSON(turnFile, { phase, startedAt, endedAt: Date.now(), outcome: turnOutcome(result), code, signal, failure }) } catch (error) { reject(error); return }
+      const result = { code, signal, failure, held, timedOut, stopUnconfirmed: true }
+      try { atomicJSON(turnFile, { phase, startedAt, endedAt: Date.now(), outcome: "stop_unconfirmed", nativeOutcome: turnOutcome(result), code, signal, failure }) } catch (error) { reject(error); return }
       resolve(result)
     })
   })
@@ -256,6 +283,7 @@ export async function build(c, state, job) {
   const result = await agent(c, state, job, buildPrompt(c, job, continuing), "build")
   if (result.notStarted && !continuing) return state.save(job,{turnStarted:false})
   if (result.held || state.mode(job.key, job.id) !== "auto") return state.get(job.id)
+  if (result.stopUnconfirmed) fail("OpenCode writer stop is unconfirmed")
   const blocked = readJSON(f.blocked)
   if (blocked) fail(blocked.reason)
   const decision = recovery(job,result,c)
@@ -289,7 +317,7 @@ function published(c, state, job, mr, s, card) {
     lastColumn: card.columnId, task: { ...baseline, priority: current.priority }, reason: null, retryAt: 0, publicationKind: null })
 }
 export async function publish(c, state, job) {
-  if (state.mode(job.key, job.id) !== "auto") return job
+  if (state.mode(job.key, job.id) !== "auto" || executionBusy(c, job)) return job
   const s = boardSnapshot(c), card = exactCard(s, job)
   const proof = receipt(c, job)
   if (!proof || proof.head !== job.proof?.head) fail("Readiness receipt is missing or stale")
@@ -327,6 +355,7 @@ export async function publish(c, state, job) {
   const prompt = "Explicit authorized publication request for " + job.key + " card ID " + job.id + ", branch " + job.branch + ", target " + c.base + ", exact verified commit " + proof.head + ". Use existing git-flow MR procedure, Gantus preflight and sync. Push once, create or update the linked non-draft MR, preserve human context, and move this exact card to configured review via sync. No code edits, merge, force-push, unrelated card writes or retries of ambiguous writes. The operator has explicitly authorized this publication. Include the following exact standalone line in the existing Gantus QA body (not in the MR description): " + qaPublicationMarker(job) + "\nUse this SHA-bound QA body for sync deduplication. Do not rerun valid checks."
   const turn = await agent(c, state, job, prompt, "publish")
   if (turn.held) return state.save(job, { phase: "ready", publicationKind: null })
+  if (turn.stopUnconfirmed) fail("OpenCode writer stop is unconfirmed")
   const blocked = readJSON(taskFiles(c, job).blocked)
   if (blocked) fail(blocked.reason)
   const after = boardSnapshot(c)
