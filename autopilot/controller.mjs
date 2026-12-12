@@ -10,6 +10,7 @@ import { jobLock, boardLock, lockBusy, runLocked, readJSON, script, claim, build
 import { activateEnvironment } from "./profiles.mjs"
 import { createAdmission } from "./admission.mjs"
 import { isStrictTaskKey } from "../skills/gantus/scripts/keys.mjs"
+import { changeOwnership, handoffStatus } from "./ownership.mjs"
 
 const errorText = error => String(error?.message ?? error).slice(0, 1000)
 function block(state, job, error) {
@@ -175,7 +176,7 @@ async function serve(c, state) {
           state.meta("pollError", null)
         } catch (error) {
           failures++
-          const auth = error.code === "auth" || /identity changed|user does not match/i.test(errorText(error))
+          const auth = error.code === "auth" || /HTTP (401|403)\b|identity changed|user does not match/i.test(errorText(error))
           nextPoll = Date.now() + (auth ? c.interval : Math.min(c.interval, 15000 * 2 ** Math.min(failures - 1, 8)))
           state.meta("lastPoll", { at: Date.now(), ok: false })
           state.meta("pollError", { at: Date.now(), reason: errorText(error), kind: auth ? "auth_required" : "degraded", failures })
@@ -187,7 +188,7 @@ async function serve(c, state) {
       const jobs = state.all()
       const active = new Set([...activeJobs(c, jobs).map(job => job.id), ...children.keys()])
       const healthy = state.meta("lastPoll")?.ok === true
-      state.meta("capacity", { active: active.size, hostReservations: admission.list().length, queued: jobs.filter(job => runnable.has(job.phase) && !active.has(job.id)).length, at: Date.now() })
+      state.meta("capacity", { active: active.size, hostReservations: admission.list().length, queued: jobs.filter(job => runnable.has(job.phase) && state.mode(job.key, job.id) === "auto" && !active.has(job.id)).length, at: Date.now() })
       const ready = jobs.filter(job => runnable.has(job.phase) && state.mode(job.key, job.id) === "auto" && !active.has(job.id) && (job.retryAt ?? 0) <= Date.now())
       ready.sort((a,b) => (["publishing","ready","claiming"].includes(a.phase) ? 0 : 1) - (["publishing","ready","claiming"].includes(b.phase) ? 0 : 1) || (a.task?.priority ?? "P9").localeCompare(b.task?.priority ?? "P9") || a.createdAt - b.createdAt)
       for (const job of healthy ? ready : []) {
@@ -235,8 +236,8 @@ function status(c, state, json) {
     const cycle = path.join(folder(c, job), "cycle-" + job.cycle)
     let sessionID = null
     try { sessionID = readJSON(path.join(cycle, "session.json"))?.sessionID ?? null } catch {}
-    const mode = state.mode(job.key, job.id)
-    return { id: job.id, key: job.key, phase: job.phase, mode, handoff: mode !== "auto" && active ? "draining" : mode !== "auto" && ["claiming","publishing"].includes(job.phase) ? "reconcile_required" : mode !== "auto" ? "idle" : null, active, branch: job.branch ?? null, mr: job.mr ?? null,
+    const handoff = handoffStatus(c, state, job.key)
+    return { id: job.id, key: job.key, phase: job.phase, mode: handoff.mode, handoff: handoff.mode === "auto" ? null : handoff.handoff, checkout: handoff.checkout, active, branch: job.branch ?? null, mr: job.mr ?? null,
       sessionID, cycle: job.cycle, lastTurnAt: job.lastTurnAt ?? null, updatedAt: new Date(job.updatedAt).toISOString(), reason: job.reason ?? null,
       log: path.join(folder(c, job), "worker.log"), buildLog: path.join(cycle, "build.log"), publishLog: path.join(cycle, "publish.log") }
   })
@@ -286,24 +287,7 @@ async function main() {
       console.log(path.join(folder(c, job), "cycle-" + job.cycle, "publish.log"))
     } else if (["manual","pause","auto","resume"].includes(operation)) {
       if (!isStrictTaskKey(arg, c.taskKeyPrefix)) fail("Invalid task key for this project")
-      const job = state.byKey(arg)
-      const active = job && (lockBusy(jobLock(c, job)) || executionBusy(c, job))
-      const mode = state.mode(arg, job?.id)
-      if (["auto","resume"].includes(operation)) {
-        if (active) fail("Task still draining; wait until status is idle")
-        if (operation === "resume" && mode !== "paused") fail("resume requires a paused task; use auto for manual")
-        // A manual owner may have changed branch/MR/card externally. Do not silently
-        // resume old receipts/session. An untouched queued job or a never-seen card is safe.
-        if (mode === "manual" && job && !["queued","done"].includes(job.phase))
-          fail("Previously claimed manual task requires explicit reconciliation; old session cannot be silently resumed. Use pause/resume for temporary holds.")
-        state.setMode(arg, "auto", job?.id ?? null, mode)
-      } else {
-        state.setMode(arg, operation === "manual" ? "manual" : "paused", job?.id ?? null)
-      }
-      const afterActive = job && (lockBusy(jobLock(c, job)) || executionBusy(c, job))
-      const latest = state.byKey(arg)
-      const unresolved = latest && ["claiming","publishing"].includes(latest.phase)
-      console.log(JSON.stringify({ key: arg, mode: state.mode(arg, latest?.id), active: Boolean(afterActive), handoff: afterActive ? "draining" : unresolved ? "reconcile_required" : "idle" }))
+      console.log(JSON.stringify(changeOwnership(c, state, operation, arg)))
     } else if (operation === "retry") {
       const job = state.byKey(arg)
       if (!job || job.phase !== "blocked" || !runnable.has(job.blockedFrom) && job.blockedFrom !== "awaiting_review") fail("Only a blocked execution or review phase can be retried")
