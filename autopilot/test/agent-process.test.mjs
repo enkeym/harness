@@ -4,11 +4,13 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { createServer } from "node:net"
+import { createServer as createHttpServer } from "node:http"
 import { once } from "node:events"
 import {setTimeout as sleep} from "node:timers/promises"
 import {openState} from "../state.mjs"
 import {checkout, folder} from "../project.mjs"
 import {agent,executionBusy,recoverDockerWriter} from "../runtime.mjs"
+import { loadConfig } from "../../skills/gantus/scripts/config.mjs"
 
 function live(pid) {
   try {
@@ -77,6 +79,144 @@ test("native turn returning normally confirms the whole writer and releases the 
   await waitFor(()=>!live(pid))
   assert.equal(result.stopUnconfirmed,false)
   assert.equal(executionBusy(c,job),false)
+})
+
+async function serveBuildBoard(t, c, respond) {
+  const server = createHttpServer(async (request, response) => {
+    const card = await respond(request.url)
+    const payloads = {
+      "/api/auth/me": { id: 42, employeeId: "employee" },
+      "/api/data/bootstrap": {
+        departments: [{ id: "dept", tag: "STR" }],
+        tasks: [{ id: "one", taskKey: "STR-1", dept: "dept", team: "Team", assignee: card.assignee }]
+      },
+      "/api/kanban/boards/team": {
+        board: { id: "board", deptId: "dept", teamId: "team", teamName: "Team" },
+        columns: [["todo", "todo"], ["work", "inprogress"], ["review", "review"]]
+          .map(([id, status]) => ({ id, boardId: "board", status })),
+        cards: [{ id: "one", columnId: card.columnId }]
+      }
+    }
+    response.setHeader("content-type", "application/json")
+    response.statusCode = card.status ?? 200
+    response.end(JSON.stringify(payloads[request.url]))
+  })
+  server.listen(0, "127.0.0.1")
+  await once(server, "listening")
+  t.after(() => { server.closeAllConnections(); server.close() })
+  c.gantus = loadConfig({
+    GANTUS_BASE_URL: `http://127.0.0.1:${server.address().port}`,
+    GANTUS_TEAM_ID: "team", GANTUS_USER_ID: "42", GANTUS_SESSION_COOKIE: "session=fixture",
+    GANTUS_REVIEW_COLUMN_ID: "review", GANTUS_REVIEW_FROM_COLUMN_IDS: "work"
+  })
+  c.feedbackColumns = []
+}
+
+for (const [card, reason] of [
+  [{ assignee: "other", columnId: "work" }, /назначена/],
+  [{ assignee: "employee", columnId: "review" }, /no longer in work/i]
+]) {
+  test("a native Build stops and blocks on board changes: " + reason, async t => {
+    const { c, state, job, marker } = fixture(t)
+    await serveBuildBoard(t, c, async () => {
+      await waitFor(() => fs.existsSync(marker))
+      return card
+    })
+    const turn = agent(c, state, job, "fixture", "build")
+    await waitFor(() => fs.existsSync(marker))
+    const pid = Number(fs.readFileSync(marker, "utf8"))
+    const result = await Promise.race([turn, sleep(2500, null, { ref: false })])
+    if (!result) {
+      state.setMode(job.key, "manual", job.id)
+      await turn
+    }
+
+    assert.ok(result, "Build was not stopped by the board check")
+    assert.equal(result.stopUnconfirmed, false)
+    assert.equal(live(pid), false)
+    assert.equal(executionBusy(c, job), false)
+    assert.equal(state.get(job.id).phase, "blocked")
+    assert.match(state.get(job.id).reason, reason)
+    assert.equal(state.mode(job.key, job.id), "auto")
+    const record = JSON.parse(fs.readFileSync(path.join(folder(c, job), "cycle-1", "turn.json")))
+    assert.equal(record.outcome, "card_ineligible")
+    assert.equal(record.stopConfirmed, true)
+  })
+}
+
+test("a failed board read does not block or stop a native Build", async t => {
+  const { c, state, job, marker } = fixture(t)
+  const messages = t.mock.method(console, "error", () => {})
+  await serveBuildBoard(t, c, () => ({ status: 503 }))
+  const turn = agent(c, state, job, "fixture", "build")
+  try {
+    await waitFor(() => fs.existsSync(marker) && messages.mock.callCount() > 0)
+    assert.match(messages.mock.calls[0].arguments[0], /HTTP 503/)
+    assert.equal(state.get(job.id).phase, "building")
+    assert.equal(executionBusy(c, job), true)
+  } finally {
+    state.setMode(job.key, "manual", job.id)
+    await turn
+  }
+})
+
+test("local manual stops a Build even while its board request is pending", async t => {
+  const { c, state, job, marker } = fixture(t)
+  let finishRead
+  const response = new Promise(resolve => { finishRead = resolve })
+  t.after(() => finishRead({ assignee: "other", columnId: "review" }))
+  let firstRequest
+  const requested = new Promise(resolve => { firstRequest = resolve })
+  await serveBuildBoard(t, c, () => { firstRequest(); return response })
+  const turn = agent(c, state, job, "fixture", "build")
+  await Promise.race([requested, sleep(2500, undefined, { ref: false }).then(() => assert.fail("No board request"))])
+  await waitFor(() => fs.existsSync(marker))
+
+  state.setMode(job.key, "manual", job.id)
+  const result = await turn
+  finishRead({ assignee: "other", columnId: "review" })
+
+  assert.equal(result.held, true)
+  assert.equal(result.stopUnconfirmed, false)
+  assert.equal(state.get(job.id).phase, "building")
+  assert.equal(executionBusy(c, job), false)
+})
+
+test("Docker stops the same fenced writer after the card leaves work", async t => {
+  const { c, state, job } = fixture(t)
+  c.writerSocket = path.join(path.dirname(c.root), "writer.sock")
+  const containerId = "b".repeat(64)
+  const requests = []
+  let launch
+  const launched = new Promise(resolve => { launch = resolve })
+  await serveBuildBoard(t, c, async () => {
+    await launched
+    return { assignee: "employee", columnId: "review" }
+  })
+  const broker = createServer(socket => socket.once("data", data => {
+    const request = JSON.parse(data)
+    requests.push(request)
+    if (request.operation === "launch") launch()
+    const stopped = request.operation === "stop"
+    if (stopped) {
+      assert.equal(state.get(job.id).phase, "blocked")
+      assert.equal(executionBusy(c, job), true)
+    }
+    const finished = stopped || requests.length > 4
+    socket.end(JSON.stringify({ ok: true, value: { containerId, stopped: finished, started: true, code: finished ? 143 : null } }) + "\n")
+  }))
+  broker.listen(c.writerSocket)
+  await once(broker, "listening")
+  t.after(() => new Promise(resolve => broker.close(resolve)))
+
+  const result = await agent(c, state, job, "fixture", "build")
+
+  assert.equal(requests.at(-1).operation, "stop")
+  assert.ok(requests.every(request => request.turn === requests[0].turn))
+  assert.match(result.cardError, /no longer in work/i)
+  assert.equal(result.stopUnconfirmed, false)
+  assert.equal(executionBusy(c, job), false)
+  assert.equal(state.get(job.id).phase, "blocked")
 })
 
 test("a Docker build is fenced until the broker confirms the exact writer has stopped", async t => {

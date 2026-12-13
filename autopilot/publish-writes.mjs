@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process"
 import {
   boardSnapshot,
   exactCard,
+  workCard,
   taskSnapshot,
   sameRequirements,
   move,
@@ -476,12 +477,15 @@ function guardNow(c, state, intent, beforeWrite) {
     throw publicationError(changed)
 }
 
-function assertCard(c, job, s, ops) {
+function assertWorkCard(job, s, ops) {
   if (!s || s.identity == null) throw publicationError("Cannot verify the Gantus identity")
-  const card = ops.exactCard(s, job)
-  if (card.id !== job.id || card.taskKey !== job.key) throw publicationError("Card identity changed; publication cancelled")
-  if (card.columnId !== s.work.id) throw publicationError("Card is no longer in the work column")
+  const card = workCard(s, job, ops.exactCard)
   if (!card.commentsEnabled) throw publicationError("Gantus comments are required for publication")
+  return card
+}
+
+function assertCard(c, job, s, ops) {
+  const card = assertWorkCard(job, s, ops)
   if (!ops.sameRequirements(ops.task(c, card), job.task))
     throw publicationError("Task requirements changed before publication")
   return card
@@ -559,6 +563,10 @@ function ensureMr(c, state, job, intent, card, author, ops) {
     assertMr(c, existing, job, intent, author, "opened")
     return updateDescription(c, state, job, intent, card, existing, author, ops)
   }
+  const task = ops.task(c, card)
+  const latest = assertWorkCard(job, ops.snapshot(c), ops)
+  if (!ops.sameRequirements({ ...task, name: latest.name, desc: latest.desc, priority: latest.priority }, job.task))
+    throw publicationError("Task requirements changed before publication")
   guardNow(c, state, intent, "MR creation")
   let created
   try {
@@ -568,8 +576,8 @@ function ensureMr(c, state, job, intent, card, author, ops) {
       json: {
         source_branch: intent.branch,
         target_branch: intent.base,
-        title: job.key + ": " + card.name,
-        description: card.desc
+        title: job.key + ": " + latest.name,
+        description: latest.desc
       }
     })
   } catch (error) {
@@ -580,7 +588,7 @@ function ensureMr(c, state, job, intent, card, author, ops) {
   try {
     const mr = ops.gitlab(c, "merge_requests/" + created.iid)
     assertMr(c, mr, job, { ...intent, mr: created.iid }, author, "opened")
-    return updateDescription(c, state, job, intent, card, mr, author, ops)
+    return updateDescription(c, state, job, intent, latest, mr, author, ops)
   } catch (error) {
     throw uncertainWrite("mr", "MR creation could not be verified", error)
   }

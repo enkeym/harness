@@ -8,6 +8,7 @@ import { once } from "node:events"
 import { createServer } from "node:http"
 import { setTimeout as sleep } from "node:timers/promises"
 import { hash, openState } from "../state.mjs"
+import { claim } from "../runtime.mjs"
 
 const controller = new URL("../controller.mjs", import.meta.url).href
 const project = new URL("../project.mjs", import.meta.url).href
@@ -32,6 +33,11 @@ for arg do
   esac
 done
 exec ${JSON.stringify(curl)} "$@"
+`, { mode: 0o700 })
+  const git = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim()
+  fs.writeFileSync(path.join(bin, "git"), `#!/bin/sh
+if [ "$1" = "ls-remote" ]; then exit 1; fi
+exec ${JSON.stringify(git)} "$@"
 `, { mode: 0o700 })
   const file = path.join(home, "profile.json")
   fs.writeFileSync(file, JSON.stringify({
@@ -128,6 +134,41 @@ async function firstPoll(state) {
   assert.equal(state.meta("lastPoll")?.ok, true, JSON.stringify(state.meta("pollError")))
 }
 
+test("claim honors the persisted ten-minute deadline rather than the polling interval", t => {
+  const createdAt = 1_000_000
+  let now = createdAt + 599_999
+  t.mock.method(Date, "now", () => now)
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "autopilot-claim-window-"))
+  const previous = openState(root)
+  previous.add({ id: "one", key: "STR-1", phase: "queued", cycle: 1, createdAt })
+  previous.close()
+  const state = openState(root)
+  t.after(() => {
+    state.close()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  const job = state.get("one")
+  let reads = 0
+  const c = {
+    interval: 15_000,
+    get gantus() {
+      reads++
+      throw new Error("board read")
+    }
+  }
+  assert.equal(claim(c, state, job), job)
+  now++
+  state.setMode(job.key, "manual", job.id)
+  assert.equal(claim(c, state, job), job)
+  assert.equal(reads, 0)
+
+  state.setMode(job.key, "auto", job.id)
+  assert.throws(() => claim(c, state, job), /board read/)
+  assert.equal(reads, 1)
+  assert.throws(() => claim(c, state, { ...job, cycle: 2, createdAt: now }), /board read/)
+  assert.throws(() => claim(c, state, { ...job, phase: "claiming", createdAt: now }), /board read/)
+})
+
 test("board discovery fetches details and queues only the exact configured card", async t => {
   const detailReads = []
   const server = boardServer([
@@ -145,6 +186,23 @@ test("board discovery fetches details and queues only the exact configured card"
     "/api/data/tasks/selected/checklist",
     "/api/data/tasks/selected/comments"
   ])
+})
+
+test("repeated polling preserves first discovery and does not attempt early reservation", async t => {
+  const server = boardServer([{ id: "one", taskKey: "STR-1", columnId: "todo" }], () => [])
+  const { state } = await startController(t, server, { pollSeconds: 1, memoryPerJobMiB: 1, diskPerJobMiB: 1 })
+  await firstPoll(state)
+  const first = state.get("one")
+  const firstPollAt = state.meta("lastPoll").at
+  const deadline = AbortSignal.timeout(8000)
+
+  while (state.meta("lastPoll").at === firstPollAt && !deadline.aborted) await sleep(25)
+
+  assert.ok(state.meta("lastPoll").at > firstPollAt, "The completed reader must allow another poll")
+  assert.equal(state.get("one").createdAt, first.createdAt)
+  assert.equal(state.get("one").phase, "queued")
+  assert.equal(state.get("one").workerAttempt, undefined)
+  assert.equal(state.meta("capacity").hostReservations, 0)
 })
 
 test("discovery discards feedback read across a manual-to-auto ownership change", async t => {
