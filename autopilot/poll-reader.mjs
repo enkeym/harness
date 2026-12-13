@@ -1,12 +1,13 @@
 import { fork } from "node:child_process"
 import { fileURLToPath } from "node:url"
 import path from "node:path"
-import { boardSnapshot, collectFeedback, gitlab, gitlabIdentity, taskSnapshot } from "./project.mjs"
+import { boardSnapshot, buildCardObservation, collectFeedback, gitlab, gitlabIdentity, taskSnapshot } from "./project.mjs"
 
 const script = fileURLToPath(import.meta.url)
 const transportError = message => Object.assign(new Error(message), { code: "poll_reader" })
 const readers = {
   board: boardSnapshot,
+  buildCard: buildCardObservation,
   user: gitlabIdentity,
   mr: (c, iid) => gitlab(c, "merge_requests/" + iid),
   feedback: (c, identity, card, mr, user) => ({
