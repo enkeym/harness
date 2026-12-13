@@ -133,6 +133,7 @@ test("init creates two private checkout profiles from an unrelated working direc
     assert.equal(result.status, 0, result.stderr)
     for (const extension of [".json", ".env"])
       assert.equal(fs.statSync(path.join(local, project + extension)).mode & 0o777, 0o600)
+    assert.equal(JSON.parse(fs.readFileSync(path.join(local, project + ".json"), "utf8")).autoMerge, false)
     assert.match(fs.readFileSync(path.join(local, project + ".env"), "utf8"), /^AUTOPILOT_MANUAL_PRIORITIES=$/m)
   }
   assert.equal(fs.statSync(local).mode & 0o777, 0o700)
