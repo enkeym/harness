@@ -232,3 +232,72 @@ test("escaped quotes do not consume following assignments", (t) => {
   fs.writeFileSync(envFile, "FIRST=escaped\\'quote\nSECOND=keep\n")
   assert.deepEqual(readEnvFile(envFile), { FIRST: "escaped'quote", SECOND: "keep" })
 })
+
+
+test("failed replacement preserves both canonical and legacy environment files", (t) => {
+  const home = sandbox(t)
+  const root = rootWithServers(home)
+  const envFile = path.join(root, ".env.local")
+  const legacy = path.join(home, ".config/harness/env")
+  fs.mkdirSync(path.dirname(legacy), { recursive: true })
+  fs.writeFileSync(envFile, "CURRENT=keep\n")
+  fs.writeFileSync(legacy, "LEGACY=keep\n")
+  const rename = fs.renameSync
+  t.mock.method(fs, "renameSync", (from, to) => {
+    if (to === envFile) throw Error("simulated replacement failure")
+    return rename(from, to)
+  })
+  assert.throws(() => migrateEnvironment({ root, home, envFile }), /replacement failure/)
+  assert.equal(fs.readFileSync(envFile, "utf8"), "CURRENT=keep\n")
+  assert.equal(fs.readFileSync(legacy, "utf8"), "LEGACY=keep\n")
+  assert.equal(fs.readdirSync(root).some(name => name.startsWith(".env-migrate-")), false)
+})
+
+test("legacy values changed during migration are not removed", (t) => {
+  const home = sandbox(t)
+  const root = rootWithServers(home)
+  const envFile = path.join(root, ".env.local")
+  const legacy = path.join(home, ".config/harness/env")
+  fs.mkdirSync(path.dirname(legacy), { recursive: true })
+  fs.writeFileSync(envFile, "CURRENT=keep\n")
+  fs.writeFileSync(legacy, "LEGACY=old\n")
+  const rename = fs.renameSync
+  t.mock.method(fs, "renameSync", (from, to) => {
+    rename(from, to)
+    if (to === envFile) fs.writeFileSync(legacy, "LEGACY=new\n")
+  })
+  assert.throws(() => migrateEnvironment({ root, home, envFile }), /changed during migration/)
+  assert.equal(fs.readFileSync(legacy, "utf8"), "LEGACY=new\n")
+})
+
+test("a symlinked canonical env is not used to remove matching legacy values", (t) => {
+  const home = sandbox(t)
+  const root = rootWithServers(home)
+  const envFile = path.join(root, ".env.local")
+  const legacy = path.join(home, ".config/harness/env")
+  const target = path.join(home, "linked")
+  fs.mkdirSync(path.dirname(legacy), { recursive: true })
+  fs.writeFileSync(target, "VALUE=same\n")
+  fs.writeFileSync(legacy, "VALUE=same\n")
+  fs.symlinkSync(target, envFile)
+  assert.throws(() => migrateEnvironment({ root, home, envFile }))
+  assert.equal(fs.readFileSync(legacy, "utf8"), "VALUE=same\n")
+  assert.equal(fs.readFileSync(target, "utf8"), "VALUE=same\n")
+})
+
+test("a canonical FIFO is rejected without waiting for a writer", (t) => {
+  const home = sandbox(t)
+  const root = rootWithServers(home)
+  const envFile = path.join(root, ".env.local")
+  const legacy = path.join(home, ".config/harness/env")
+  fs.mkdirSync(path.dirname(legacy), { recursive: true })
+  fs.writeFileSync(legacy, "VALUE=keep\n")
+  const fifo = spawnSync("mkfifo", [envFile], { encoding: "utf8" })
+  assert.equal(fifo.status, 0, fifo.stderr)
+  const script = 'import { migrateEnvironment } from ' + JSON.stringify(new URL("../../bin/env-migrate.mjs", import.meta.url).href) +
+    '; try { migrateEnvironment(' + JSON.stringify({ root, home, envFile }) + ') } catch (error) { console.error(error.message); process.exitCode = 1 }'
+  const result = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 5000 })
+  assert.equal(result.status, 1, result.error?.message)
+  assert.match(result.stderr, /regular file/)
+  assert.equal(fs.readFileSync(legacy, "utf8"), "VALUE=keep\n")
+})
