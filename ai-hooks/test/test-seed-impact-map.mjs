@@ -116,6 +116,28 @@ function run(dir, env = {}) {
   }
 }
 
+// Sensitive matches must not escape through either indexed backend.
+{
+  for (const rag of [false, true]) {
+    const dir = project({ rag });
+    fs.writeFileSync(path.join(dir, 'credentials.json'), 'DATABASE_URL=synthetic-private-output\n');
+    fs.writeFileSync(path.join(dir, '.env.local'), 'DATABASE_URL=synthetic-private-output\n');
+    const { code, out } = run(dir);
+    check(`indexed search (RAG=${rag}): sensitive matches excluded`,
+      code === 0 && out.includes('DATABASE_URL') && !out.includes('synthetic-private-output')
+      && !out.includes('credentials.json') && !out.includes('.env.local'));
+  }
+}
+
+// Backend errors are not truncated output: do not recurse into every directory.
+{
+  const dir = project({ rag: false });
+  const log = path.join(dir, '.failed-search-calls');
+  const { code } = run(dir, { FAKE_TOKENSAVE_FAILURE_LOG: log });
+  check('failed graph search stops after one call',
+    code !== 0 && fs.readFileSync(log, 'utf8') === 'call\n');
+}
+
 // Индекс tokensave в родительском каталоге — чужой граф, поиска по нему нет.
 {
   const parent = project({ rag: false });

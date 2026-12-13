@@ -9,6 +9,10 @@ import path from 'node:path';
 const argsAt = process.argv.indexOf('--args');
 const { query, path_include = [], path_exclude = [] } = JSON.parse(process.argv[argsAt + 1]);
 const root = process.cwd();
+if (process.env.FAKE_TOKENSAVE_FAILURE_LOG) {
+  fs.appendFileSync(process.env.FAKE_TOKENSAVE_FAILURE_LOG, 'call\n');
+  process.exit(2);
+}
 
 function* files(dir) {
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
