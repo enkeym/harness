@@ -147,7 +147,7 @@ async function observe(c, state, read, signal) {
         branch: merged ? null : job.branch, mr: merged ? null : job.mr, publishedHead: merged ? null : job.publishedHead,
         previousPublication, previousHead: merged ? null : job.publishedHead, startHead: null,
         sourceColumn: card.columnId, returnColumn: card.columnId === work.id ? job.lastColumn : card.columnId,
-        task: currentTask, feedback: fresh, seen: [...new Set([...(job.seen ?? []), ...fresh.map(item => item.event)])],
+        task: currentTask, taskRevision: 0, requirementsChangedAt: null, feedback: fresh, seen: [...new Set([...(job.seen ?? []), ...fresh.map(item => item.event)])],
         proof: null, turnStarted: false, noProgress: 0, progressHistory: [], workerCrashes: 0, turnCrashes: 0, providerRetries: 0, readRetries: 0, retryAt: 0, reason: null
       })
     } catch (error) {
@@ -340,7 +340,7 @@ function status(c, state, json, includeHistory) {
   const jobs=state.all().map(job=>{
     const cycle=cycleDir(c,job), session=describeSession(c,state,job,{running,health,includeHistory})
     return {id:job.id,key:job.key,phase:job.phase,...session,inTaskScope:inTaskScope(c,job.key),branch:job.branch??null,mr:job.mr??null,
-      cycle:job.cycle,lastTurnAt:job.lastTurnAt??null,updatedAt:new Date(job.updatedAt).toISOString(),reason:job.reason??null,
+      cycle:job.cycle,priority:job.task?.priority??null,taskRevision:job.taskRevision??0,requirementsChangedAt:job.requirementsChangedAt??null,lastTurnAt:job.lastTurnAt??null,updatedAt:new Date(job.updatedAt).toISOString(),reason:job.reason??null,
       log:path.join(folder(c,job),"worker.log"),buildLog:path.join(cycle,"build.log"),publishLog:path.join(cycle,"publish.log")}
   })
   const info={running,health,lastPoll,pollError,feedbackError:state.meta("feedbackError"),capacity:state.meta("capacity"),ownership:state.ownerships(),jobs,nextPollAt:state.meta("nextPollAt")}
