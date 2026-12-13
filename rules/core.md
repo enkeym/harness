@@ -6,6 +6,7 @@ Before each task or scope change, select and briefly name the smallest applicabl
 - Substantial analysis, planning, risky implementation or uncertain debugging → task-brief; its own criteria decide whether to open a plan.
 - Installation/routing audit, missing skills/tools, repeated MCP failures or broken indexes → doctor; hook/trust/sandbox → hooks-guards; overhead → optimize; instruction changes → skill-authoring. Working in Harness alone does not trigger doctor.
 - Writing, fixing or reviewing NestJS → nestjs-backend; React → react-frontend; Next App Router → also nextjs-app; Python → python. Read-only explanations need only relevant conventions, not a development workflow.
+- Adding, changing or reviewing UI styling → `css-styles`, regardless of stack or file type.
 - Full user-requested review → review; delegated reviewers load only assigned checks; standalone quality/security → matching check; short review/commit → both.
 - New or changed behavior/tests → test-conventions; explicit coverage or MR preparation → test-coverage; explicit browser QA → test-browser; Git/MR/Jira → git-flow; commit-and-push → commit.
 - Explicit map creation → impact-map; Russian website copy → copywriting; SEO → seo; continuation/compaction → handoff.

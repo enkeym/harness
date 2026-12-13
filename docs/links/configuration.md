@@ -32,9 +32,11 @@ paths:
   - "ai-hooks/test/test-skill-context.mjs"
   - "rules/core.md"
   - "rules/skill-reminder.md"
+  - "skills/css-styles/SKILL.md"
 ---
 
 ## Каталоги и установка клиентов
+- `rules/core.md` направляет работу над оформлением интерфейса в `css-styles` независимо от типа файла. `bin/opencode-install.mjs` подключает скилл через общий каталог `skillLinks`; правила React остаются в `react-frontend`.
 - `opencode/retrieval-routing.mjs:registerRetrievalRouting` дополняет описания read/grep/glob/shell/skill/execute и прямого `tokensave_tokensave_read`, если он доступен. Для MCP-чтения сначала найти неизвестный путь; ссылки навыков разрешать от Base directory. В программе `execute` неполные вызовы `tools.tokensave_*`/`tools.rag_*` из известного набора (`read`, `search`, `status`, `context`, `files`, `callers`, `callees`, `impact`, `more`, `diff`; `rag`: `search`, `status`, `index`) получают namespace `tokensave`/`ragsave` перед штатной проверкой Code Mode; строки, комментарии и программы с локальным `tools` не меняются. Разрешения и схемы сохраняются. Проверять `test-retrieval-routing.mjs` и native `test-opencode-routing.mjs`; правила согласованы с `opencode/AGENTS.md` и `skills/tokensave-routing/SKILL.md`.
 - `opencode/subagent-routing.mjs:configureSubagentAgents` создаёт нативные профили с read-only разрешениями для исследователей и allowlist для Build и Ask. `opencode/harness.js` назначает `OPENCODE_DEFAULT_MODEL`, только если она есть в `ctx.model.list`, и обновляет профили по `model.updated` после загрузки каталога. При новом вызове без явной модели и без модели профиля `routeSubagentLaunch` подбирает вариант на семействе родительской модели по той же лестнице, что и при назначении `OPENCODE_DEFAULT_MODEL`. Согласованно проверять `test-opencode-model-default.mjs`, `test-opencode-install.mjs`, `opencode/AGENTS.md`.
 - `opencode/tui.js` после успешного ответа вызывает `opencode/setup-offers.mjs:registerSetupOffers` через RPC. Отметки общие по механизму, но различаются по области: `OPENCODE_DEFAULT_MODEL` один раз на пользователя, `/impact-map` один раз на индексированный проект без карты. Условия карты те же, что в `ai-hooks/bin/init-impact-map.mjs`; модель сохраняется в `~/.config/harness/env` только по выбору пользователя. Проверять `test-opencode-tui-cost.mjs`, `test-opencode-model-default.mjs` и `test-init-impact-map.mjs`.
