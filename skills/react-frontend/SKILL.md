@@ -1,47 +1,29 @@
 ---
 name: react-frontend
-description: "React client conventions — components, hooks, state, data fetching, forms, styling through project tokens, accessibility. Load before writing, fixing or reviewing React components, pages, hooks, stores, forms or stylesheets; a read-only explanation that changes nothing does not load it."
+description: Load before writing, fixing or reviewing React components, pages, hooks, data, state, forms or accessibility. Skip read-only explanations.
 ---
 
 # React frontend conventions
 
-Apply project conventions and [code rules](../shared/code-rules.md); this skill adds React-specific structure.
+Apply [code rules](../shared/code-rules.md) and project conventions.
 
 ## Components
-- Function components, named exports, one per file, file named after it.
-- Props = `XProps` beside the component, `type` or `interface` as the project
-  writes them; `children` typed explicitly.
-- Component renders, hook computes: loading, transformation, side effects go
-  into `useX`; the component stays markup.
-- Derivable from props/state → computed, not stored. `useEffect` syncs with
-  the outside world, never recomputes state.
-- The installed `react` decides, not memory. 19+: `ref` is a plain prop — no
-  new `forwardRef`; context rendered as `<Ctx value>`, not `<Ctx.Provider>`.
-  19.2+: a value an effect reads without reacting to it → `useEffectEvent`,
-  not a silenced deps rule. 19.3+: a client-only subtree → `use(browser())`,
-  not `useEffect` + `mounted` state or a `typeof window` check; focus or
-  listeners on a group of siblings → a Fragment ref, not a wrapper `div`.
-- React Compiler on (`reactCompiler` in the config or its Babel plugin) → no
-  new `useMemo`/`useCallback`/`memo` for speed; existing ones stay unless the
-  task is that cleanup.
+- One named export for each function component in its own matching file. Declare `XProps` beside it with the project's `type` or `interface`; type `children` explicitly.
+- Markup in components; loading, transforms and effects in `useX` hooks.
+- Compute derived values; use `useEffect` only for external sync.
+- Check installed React: 19+ → `ref` props and `<Ctx value>`; no new `forwardRef`. 19.2+ → `useEffectEvent` for nonreactive reads without silencing lint. 19.3+ → `use(browser())` for client-only subtrees, no mounted state or window guards; Fragment refs for sibling focus/listeners, no wrapper.
+- React Compiler (`reactCompiler` or Babel plugin) → no new performance `useMemo`/`useCallback`/`memo`; keep existing ones unless cleaning them up.
 
 ## Data and state
-- Call the API the way the project already does (its client, data hook or
-  store). Never a second way beside the first.
-- State as close to its use as possible; global only when several trees need it.
+- Reuse the project's API client, data hook or store. Keep state local unless several trees need it.
 
 ## Forms
-- The project's form library and validation schema; errors beside the field;
-  submit disabled while the request is in flight.
-- No form library yet and the form has validation → propose one from the
-  reuse order, don't hand-roll field state.
+- Reuse the form library and schema. Show field errors inline; disable submit while pending.
+- Validated form without a form library → propose one per the reuse order; don't hand-roll field state.
 
 ## Accessibility and UX
-- Real `button`/`a`/`input`, not `div onClick`; `aria-label` on icon buttons;
-  visible focus.
+- Use `button`/`a`/`input`, label icon buttons with `aria-label`, and keep focus visible.
 - User-facing strings where the project keeps them (i18n or constants).
 
-
 ## Types
-- API responses typed by interfaces shared with the server when the project
-  shares them.
+- Use shared server interfaces for API responses where available.

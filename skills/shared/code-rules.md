@@ -61,11 +61,7 @@ the contract rather than stopping at a name match:
 
 ## Styles
 
-- Only project tokens: colors, spacing, fonts, radii, shadows, z-index,
-  breakpoints, transitions. A raw `px`/`hex`/`rgba`/`rem` is the signal a token
-  is needed; none exists → report, don't invent.
-- One styling method — the neighbours' (CSS modules, styled, utility classes);
-  no inline style objects next to modules.
+Apply [css-styles](../css-styles/SKILL.md) to UI styling.
 
 ## Naming and shape
 
