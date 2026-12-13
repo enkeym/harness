@@ -21,9 +21,13 @@ checkout, не перезаписывайте существующие ссыл�
     autopilot init webgraza
     autopilot init company-b
 
-Заполните ~/.config/harness/autopilot/<name>.json (remote, baseBranch,
-branchPrefix, taskKeyPrefix, dockerImage, enabled=true) и отдельный
-<name>.env (chmod 600): GANTUS_BASE_URL, GANTUS_TEAM_ID, GANTUS_USER_ID,
+После установки запускайте `autopilot` на Docker-хосте из любой директории.
+`init` создаёт файлы в `.autopilot/` установленного checkout Harness.
+Этот каталог исключён из Git и контекста сборки Docker. Для каждого проекта
+заполните `.autopilot/<name>.json` (`remote`, `baseBranch`, `branchPrefix`,
+`taskKeyPrefix`, `dockerImage`, `enabled=true`) и отдельный `<name>.env`
+в том же каталоге. У обоих файлов должны быть права `600`. В env укажите
+GANTUS_BASE_URL, GANTUS_TEAM_ID, GANTUS_USER_ID,
 GANTUS_SESSION_COOKIE, GANTUS_REVIEW_COLUMN_ID, GANTUS_REVIEW_FROM_COLUMN_IDS,
 GITLAB_TOKEN; при необходимости GANTUS_TESTING_COLUMN_ID, GITLAB_USER_ID,
 GANTUS_GIT_REMOTE (совпадает с remote), model/provider/MCP environment.
@@ -31,7 +35,7 @@ GANTUS_GIT_REMOTE (совпадает с remote), model/provider/MCP environment
 включать inprogress. Для контроллера настройте SSH identity и known_hosts в
 `~/.config/harness/autopilot/containers/<name>/home/`.
 
-Для Build создайте `~/.config/harness/autopilot/<name>.writer.env` (`chmod 600`)
+Для Build создайте `.autopilot/<name>.writer.env` рядом с JSON (`chmod 600`)
 с учётными данными провайдера OpenCode. Для локальных коммитов укажите
 `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME` и
 `GIT_COMMITTER_EMAIL`. Контроллер передаёт в writer снимок требований и
@@ -69,6 +73,30 @@ doctor выполняет только preflight, а не пробную пуб�
 Docker. До подтверждения `start` и `restart` профиль не запускают.
 Удаление контейнера до подтверждения не позволяет проверить его состояние
 по ID: профиль останется заблокированным.
+
+### Перенос существующих Docker-профилей
+
+Профили с JSON в `~/.config/harness/autopilot/` работают до переноса:
+контроллер и broker берут файлы окружения рядом с выбранным JSON. Если JSON
+с одним именем есть в обоих каталогах, `autopilot projects` покажет конфликт.
+`stop` остаётся доступен при конфликте и повреждённых настройках.
+
+Чтобы перенести профиль, выполните `autopilot stop NAME`, завершите его
+процесс `writer-broker` и запустите `autopilot migrate NAME`. Команда
+скопирует JSON, его `envFile` (по умолчанию `<name>.env`) и, при наличии,
+`<name>.writer.env` в `.autopilot/`. Различающиеся файлы не перезаписываются;
+после прерывания повторите команду с тем же именем. Исходный JSON сохранится
+в закрытом каталоге `<name>.json.bak-autopilot-migrate/` рядом со старыми
+настройками. Старые env-файлы останутся на месте:
+их может использовать другой профиль.
+
+Запустите `autopilot writer-broker NAME` и `autopilot start NAME` с тем же
+именем, проверьте `autopilot sessions NAME`. После проверки можно убрать
+каталог с резервным JSON и старые env-файлы, на которые больше не ссылаются другие
+профили. С удалением checkout Harness удалятся настройки в `.autopilot/`.
+Docker-контейнеры и данные под `~/.config/harness/autopilot/`, включая HOME
+и историю сессий, остаются отдельно.
+
 Если ранее установлен systemd-unit, остановите и отключите его
 вручную перед переходом на Docker. Не запускайте новую пустую БД над
 существующими карточками в работе; миграция старого native state требует

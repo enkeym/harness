@@ -108,6 +108,9 @@ exec bash          # или перезайти в терминал
 opencode           # при первом запуске подтвердить доверие hooks, если спросит
 ```
 
+Настройки проектов Docker Autopilot хранятся в `.autopilot/` checkout Harness.
+См. [запуск и перенос профилей](../autopilot/README.md#установка-и-запуск).
+
 ## 6. Модель по умолчанию: DeepSeek V4.1 Flash (OpenCode Go)
 
 Полное имя модели: `opencode-go/deepseek-v4.1-flash`
