@@ -26,7 +26,7 @@ const FORBIDDEN_EDIT = new Set([
   "category",
   "planned"
 ])
-const PRIORITIES = Object.freeze(["P0", "P1", "P2", "P3"])
+export const PRIORITIES = Object.freeze(["P0", "P1", "P2", "P3"])
 const CATEGORIES = Object.freeze(["task", "bug"])
 
 function checkPriority(value) {

@@ -15,6 +15,8 @@ export function openState(root) {
   db.exec("PRAGMA busy_timeout=10000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL")
   db.exec("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, task_key TEXT NOT NULL UNIQUE, phase TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS ownership (task_key TEXT PRIMARY KEY, mode TEXT NOT NULL CHECK(mode IN ('auto','manual','paused')), card_id TEXT, updated_at INTEGER NOT NULL)")
   const decode = row => row && { ...JSON.parse(row.data), id: row.id, key: row.task_key, phase: row.phase, revision: row.revision }
+  const writeMode = (key, mode, cardId, previous) =>
+    db.prepare("INSERT INTO ownership VALUES(?,?,?,?) ON CONFLICT(task_key) DO UPDATE SET mode=excluded.mode, card_id=COALESCE(ownership.card_id,excluded.card_id), updated_at=excluded.updated_at").run(key, mode, cardId, Math.max(Date.now(), (previous?.updatedAt ?? 0) + 1))
   return {
     close: () => db.close(),
     ownership: key => db.prepare("SELECT task_key AS key, mode, card_id AS cardId, updated_at AS updatedAt FROM ownership WHERE task_key=?").get(key) ?? null,
@@ -36,9 +38,23 @@ export function openState(root) {
         }
         if (expected !== undefined && (previous?.mode ?? "auto") !== expected) throw new Error("Task ownership changed concurrently")
         if (previous?.cardId && cardId && previous.cardId !== cardId) throw new Error("Task ID changed")
-        db.prepare("INSERT INTO ownership VALUES(?,?,?,?) ON CONFLICT(task_key) DO UPDATE SET mode=excluded.mode, card_id=COALESCE(ownership.card_id,excluded.card_id), updated_at=excluded.updated_at").run(key, mode, cardId, Math.max(Date.now(), (previous?.updatedAt ?? 0) + 1))
+        writeMode(key, mode, cardId, previous)
         db.exec("COMMIT")
         return this.ownership(key)
+      } catch (error) { db.exec("ROLLBACK"); throw error }
+    },
+    holdAutomatic(key, cardId, job, ownershipVersion) {
+      db.exec("BEGIN IMMEDIATE")
+      try {
+        const previous = this.ownership(key)
+        const current = this.byKey(key)
+        const sameJob = job ? current?.id === cardId && current.revision === job.revision && current.phase === "queued"
+          : !current && !this.get(cardId)
+        const eligible = sameJob && (previous?.updatedAt ?? null) === ownershipVersion &&
+          (previous?.mode ?? "auto") === "auto" && (!previous?.cardId || previous.cardId === cardId)
+        if (eligible) writeMode(key, "manual", cardId, previous)
+        db.exec("COMMIT")
+        return eligible
       } catch (error) { db.exec("ROLLBACK"); throw error }
     },
     all: () => db.prepare("SELECT * FROM jobs ORDER BY rowid").all().map(decode),

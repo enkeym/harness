@@ -14,7 +14,7 @@ import { changeOwnership, handoffStatus } from "./ownership.mjs"
 import { runtimeLocks } from "./locks.mjs"
 import { describeSession, resolveSession, cycleDir, manualLock, controlLock } from "./sessions.mjs"
 import { invalidateReady, validateWorkspace } from "./runtime.mjs"
-import { claimWindowElapsed, doneObservation, readRetry, workerCrashPatch } from "./session-policy.mjs"
+import { claimWindowElapsed, initialTodoJob, doneObservation, readRetry, workerCrashPatch } from "./session-policy.mjs"
 import { withPollReader } from "./poll-reader.mjs"
 import { contactWriter } from "./writer-client.mjs"
 
@@ -69,9 +69,17 @@ async function observe(c, state, read, signal) {
   state.meta("feedbackError", null)
   const counts = new Map()
   for (const card of board.cards) counts.set(card.taskKey, (counts.get(card.taskKey) ?? 0) + 1)
-  for (const card of cards.filter(card => card.columnId === todo.id).sort((a,b) => (a.priority ?? "P9").localeCompare(b.priority ?? "P9") || a.order - b.order)) {
+  const automaticCards = cards.filter(card => {
+    if (card.columnId !== todo.id || counts.get(card.taskKey) !== 1) return false
+    if (!c.manualPriorities?.has(card.priority)) return true
+    const job = state.byKey(card.taskKey)
+    if (!job || initialTodoJob(job, todo.id))
+      state.holdAutomatic(card.taskKey, card.id, job, ownershipVersions.get(card.taskKey) ?? null)
+    return false
+  })
+  for (const card of automaticCards.sort((a,b) => (a.priority ?? "P9").localeCompare(b.priority ?? "P9") || a.order - b.order)) {
     const ownershipVersion = ownershipVersions.get(card.taskKey) ?? null
-    if (counts.get(card.taskKey) !== 1 || state.get(card.id) || state.byKey(card.taskKey) || state.mode(card.taskKey, card.id) !== "auto") continue
+    if (state.get(card.id) || state.byKey(card.taskKey) || state.mode(card.taskKey, card.id) !== "auto") continue
     try {
       if (!card.commentsEnabled) fail("Gantus comments are required for publication")
       const { items, task } = await read("feedback", identity, card, null, user)

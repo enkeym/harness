@@ -8,6 +8,7 @@ import { profileEnvironment, profileNames, profileFile, assertDistinctProfiles }
 import { dockerSettings, dockerName } from "../docker.mjs"
 import { createAdmission } from "../admission.mjs"
 import { classifyTurnFailure } from "../runtime.mjs"
+import { config } from "../project.mjs"
 import { branchKeys, isStrictTaskKey } from "../../skills/gantus/scripts/keys.mjs"
 import { loadEnv } from "../../bin/env.mjs"
 
@@ -39,6 +40,34 @@ test("profile credentials are not inherited from the other company", t => {
   fs.chmodSync(env, 0o644)
   assert.throws(() => profileEnvironment(raw, file, root, inherited), /owner-only/)
 })
+test("manual priorities are validated and scoped to the profile env file", t => {
+  const root = tmp(t)
+  const raw = { remote: "git@gitlab.test:team/project.git", baseBranch: "main", branchPrefix: "feature" }
+  const credentials = "GITLAB_TOKEN=test\nGANTUS_BASE_URL=https://gantus.test\nGANTUS_TEAM_ID=team\nGANTUS_USER_ID=42\nGANTUS_SESSION_COOKIE=session=x\nGANTUS_REVIEW_COLUMN_ID=review\nGANTUS_REVIEW_FROM_COLUMN_IDS=work\n"
+  const first = profileFile("first", root)
+  const second = profileFile("second", root)
+  const writeEnv = (file, setting = "") => fs.writeFileSync(file.replace(/\.json$/, ".env"), credentials + setting, { mode: 0o600 })
+  const load = file => config(file, { raw, allowDisabled: true })
+  const inherited = process.env.AUTOPILOT_MANUAL_PRIORITIES
+  process.env.AUTOPILOT_MANUAL_PRIORITIES = "P3"
+  t.after(() => {
+    if (inherited === undefined) delete process.env.AUTOPILOT_MANUAL_PRIORITIES
+    else process.env.AUTOPILOT_MANUAL_PRIORITIES = inherited
+  })
+  writeEnv(first, "AUTOPILOT_MANUAL_PRIORITIES=P0, P2, P0\n")
+  writeEnv(second)
+
+  assert.deepEqual(load(first).manualPriorities, new Set(["P0", "P2"]))
+  assert.deepEqual(load(second).manualPriorities, new Set())
+  writeEnv(second, "AUTOPILOT_MANUAL_PRIORITIES=\n")
+  assert.deepEqual(load(second).manualPriorities, new Set())
+  for (const invalid of ["P5", "p0", "P0,,P1", "P0,"]) {
+    writeEnv(second, `AUTOPILOT_MANUAL_PRIORITIES=${invalid}\n`)
+    assert.throws(() => load(second), /AUTOPILOT_MANUAL_PRIORITIES.*P0.*P3/)
+  }
+  assert.throws(() => profileEnvironment({ ...raw, sharedEnv: ["AUTOPILOT_MANUAL_PRIORITIES"] }, first, root), /sharedEnv/)
+})
+
 test("profile identity and docker HOME cannot overlap through profile names", t => {
   const root = tmp(t)
   for (const name of ["company-a","company-b"]) {
