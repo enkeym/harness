@@ -198,6 +198,14 @@ test("launch rejects a changed execution, loose arguments or company credentials
   assert.throws(() => secrets.run("launch"), /only provider credentials/)
 })
 
+test("launch accepts writer MCP credentials from the private profile env file", t => {
+  const setup = fixture(t, { envText: "OPENAI_API_KEY=fixture-key\nWRITER_MCP_DOCS_TOKEN=fixture-token\n" })
+  assert.equal(setup.run("launch").containerId, writerId)
+  const args = JSON.parse(fs.readFileSync(setup.createdArgs, "utf8"))
+  assert.equal(args[args.indexOf("--env-file") + 1], setup.envFile)
+  assert.ok(!args.some(arg => arg.includes("fixture-token")))
+})
+
 test("observe and stop confirm the exact container and durable journal", t => {
   const setup = fixture(t)
   setup.run("launch")

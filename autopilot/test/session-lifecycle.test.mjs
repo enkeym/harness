@@ -8,12 +8,32 @@ import {once} from "node:events"
 import {openState} from "../state.mjs"
 import {checkout} from "../project.mjs"
 import {atomicJSON,jobLock,executionLock,lockBusy,classifyTurnFailure} from "../runtime.mjs"
-import {turnOutcome,recovery,readRetry,sessionStatus,completedBuildTurn,doneObservation,mergeObservation,workerCrashPatch} from "../session-policy.mjs"
+import {turnOutcome,recovery,readRetry,sessionStatus,completedBuildTurn,doneObservation,mergeObservation,workerCrashPatch,buildProgress,buildTurnAttempt} from "../session-policy.mjs"
 import {cycleDir,sessionHistory,resolveSession,describeSession,manualLock,controlLock} from "../sessions.mjs"
 import {changeOwnership} from "../ownership.mjs"
 import {recordWorkerError} from "../controller.mjs"
 
 const result=(patch={})=>({code:0,signal:null,failure:null,held:false,timedOut:false,...patch})
+
+test("build retries terminate for unchanged, cyclic and always-changing outputs", () => {
+  const c = { interval: 600_000, attempts: 2 }
+  for (const [pattern, expected] of [["unchanged", 2], ["cycle", 4], ["churn", 6]]) {
+    let job = {}
+    let before = "start"
+    let tries = 0
+    for (let i = 0; i < 20; i++) {
+      const attempt = buildTurnAttempt(job, c)
+      if (attempt.blocked) break
+      tries++
+      const after = pattern === "unchanged" ? before : pattern === "cycle" ? String(i % 2) : String(i)
+      const progress = buildProgress(job, before, after, c)
+      if (progress.blocked) break
+      job = { ...job, ...attempt, ...progress }
+      before = after
+    }
+    assert.equal(tries, expected, pattern)
+  }
+})
 test("operator intent is independent of native interruption and completion",()=>{
   assert.equal(turnOutcome(result({held:true,signal:"SIGTERM"})),"operator_hold")
   assert.equal(turnOutcome(result({signal:"SIGINT",code:null})),"interrupted")

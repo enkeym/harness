@@ -17,6 +17,7 @@ const sessionId = /^ses_[A-Za-z0-9_-]+$/
 const modelName = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/
 const imageName = /^[a-zA-Z0-9][a-zA-Z0-9._/:@-]*$/
 const providerKey = /^(PATH|LANG|LANGUAGE|LC_[A-Z0-9_]+|TZ|TMPDIR|SSL_CERT_FILE|NODE_EXTRA_CA_CERTS|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE|HTTPS?_PROXY|NO_PROXY|ALL_PROXY|(OPENCODE|ANTHROPIC|OPENAI|GEMINI|GOOGLE|VERTEX|AZURE|AWS|XAI|DEEPSEEK|MISTRAL|GROQ|TOGETHER|OPENROUTER|CEREBRAS|FIREWORKS|COHERE|PERPLEXITY|OLLAMA|LMSTUDIO)_[A-Z0-9_]+)$/
+const writerMcpKey = /^WRITER_MCP_[A-Z0-9_]+$/
 const forbiddenKey = /^(HOME|USER|LOGNAME|SHELL|GIT_|GITLAB_|GLAB_|GANTUS_|SSH_|MCP_|HARNESS_AUTOPILOT_|XDG_|BASH_ENV|GIT_ASKPASS|SSH_ASKPASS)/
 const commitIdentityKey = /^GIT_(AUTHOR|COMMITTER)_(NAME|EMAIL)$/
 
@@ -241,8 +242,8 @@ function validateWriterEnvironment(file) {
     const match = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(line)
     if (!match) fail("Writer environment is malformed")
     const key = match[1]
-    if (!commitIdentityKey.test(key) && (forbiddenKey.test(key) || !providerKey.test(key)))
-      fail("Writer environment may contain only provider credentials, platform settings and Git commit identity: " + key)
+    if (!commitIdentityKey.test(key) && (forbiddenKey.test(key) || !(providerKey.test(key) || writerMcpKey.test(key))))
+      fail("Writer environment may contain only provider credentials, WRITER_MCP_* settings, platform settings and Git commit identity: " + key)
     keys.push(key)
   }
   if (!keys.length) fail("Writer environment is empty")

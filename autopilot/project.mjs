@@ -14,6 +14,7 @@ import { hash } from "./state.mjs"
 import { runtimeWriterSocket } from "./writer-client.mjs"
 
 export const harnessRoot = fileURLToPath(new URL("../", import.meta.url))
+const defaultMemoryPerJobMiB = 6144
 export const fail = message => { throw new Error(message) }
 export const sshRemote = /^git@([A-Za-z0-9.-]+):([A-Za-z0-9_.\/-]+)$/
 export function command(binary, args, options = {}) {
@@ -76,7 +77,7 @@ export function config(file, { allowDisabled = false, host: hostValidation = fal
     taskKeys: raw.taskKeys === undefined ? null : new Set(raw.taskKeys), manualPriorities: selectedPriorities,
     root: stateRoot, feedbackColumns, setupScript: raw.setupScript, model: raw.model,
     writerSocket: !hostValidation && env.HARNESS_AUTOPILOT_DOCKER_BOARD ? runtimeWriterSocket : null,
-    interval: positive(raw.pollSeconds, 600) * 1000, memory: positive(raw.memoryPerJobMiB, 2048) * 1048576,
+    interval: positive(raw.pollSeconds, 600) * 1000, memory: positive(raw.memoryPerJobMiB, defaultMemoryPerJobMiB) * 1048576,
     disk: positive(raw.diskPerJobMiB, 4096) * 1048576, timeout: positive(raw.turnTimeoutSeconds, 21600) * 1000,
     attempts: positive(raw.maxNoProgressAttempts, 3) }
 }

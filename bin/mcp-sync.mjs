@@ -39,6 +39,8 @@ ensureLocalEnvPermissions();
 
 const servers = {};
 const unresolved = new Set();
+const dockerWriter = process.env.HARNESS_AUTOPILOT_ISOLATED_ENV === "1" &&
+  Boolean(process.env.HARNESS_AUTOPILOT_WRITER);
 for (const [name, s] of Object.entries(readJson(SERVERS))) {
   const command = resolveCommand(s.command);
   if (!command) {
@@ -46,7 +48,9 @@ for (const [name, s] of Object.entries(readJson(SERVERS))) {
     unresolved.add(name);
     continue;
   }
-  servers[name] = { command, args: (s.args ?? []).map(expandHome), env: s.env ?? {} };
+  const args = (s.args ?? []).map(expandHome);
+  if (name === "playwright" && dockerWriter) args.splice(1, 0, "--playwright-headless");
+  servers[name] = { command, args, env: s.env ?? {} };
 }
 const canonicalJson = (value) => JSON.stringify(value, (_key, item) => (
   item && typeof item === 'object' && !Array.isArray(item)
@@ -74,6 +78,8 @@ async function syncOpenCode() {
     const command = [server.command, ...server.args];
     const desired = { ...have, type: 'local', command };
     delete desired.url;
+    if (name === 'playwright' && dockerWriter) desired.codemode = false;
+    else if (have?.command?.includes('--playwright-headless')) delete desired.codemode;
     if (Object.keys(environment).length) desired.environment = environment;
     else delete desired.environment;
     if (sameJson(have, desired)) { good(name); continue; }

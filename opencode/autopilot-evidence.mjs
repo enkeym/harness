@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto"
 import fs from "node:fs/promises"
 import path from "node:path"
+import { criterionKey } from "./plan-store.mjs"
 import { canonicalProfile, researchProfiles } from "./subagent-profiles.mjs"
 
 const version = 1
@@ -24,6 +25,12 @@ const canonical = value => {
 }
 const stableDigest = value =>
   createHash("sha256").update(JSON.stringify(canonical(value))).digest("hex")
+export const acceptanceReviewDigest = (task, plan, receipts) =>
+  stableDigest({
+    task,
+    plan: planBinding(plan && { ...plan, completedAt: null }),
+    receipts: [...receipts].sort((a, b) => a.id.localeCompare(b.id))
+  })
 export const snapshotDigest = snapshot => {
   if (!snapshot || typeof snapshot !== "object") return null
   const { digest: ignored, ...body } = snapshot
@@ -43,17 +50,14 @@ export const planBinding = plan => plan ? {
   }))
 } : null
 
-const receiptByTool = receipts => {
-  const byTool = new Map()
-  for (const receipt of Object.values(receipts ?? {})) {
-    if (receipt?.toolID && !byTool.has(receipt.toolID)) byTool.set(receipt.toolID, receipt)
-  }
-  return byTool
-}
 export const createCriteria = (statuses, receipts) => {
-  const byTool = receiptByTool(receipts)
+  const byCriterion = new Map(Object.values(receipts ?? {}).map(receipt => [
+    receipt.key ?? criterionKey(receipt.text), receipt
+  ]))
   return (statuses ?? []).map(item => {
-    const receipt = byTool.get(item.evidence?.toolID)
+    const candidate = byCriterion.get(criterionKey(item.text))
+    const receipt = item.evidence && candidate?.toolID === item.evidence.toolID &&
+      candidate?.sessionID === item.evidence.sessionID ? candidate : null
     return {
       id: item.id,
       text: item.text,
@@ -80,6 +84,7 @@ const reviewBinding = review => review ? {
   shaToolID: review.shaToolID,
   readToolID: review.readToolID,
   observedHead: review.observedHead,
+  ...(review.acceptance ? { acceptance: review.acceptance } : {}),
   at: review.at
 } : null
 
@@ -102,6 +107,7 @@ export const createEvidenceSnapshot = input => {
     noChange: Boolean(input.noChange),
     verifiedAt: input.verifiedAt,
     ...(input.taskRevision !== undefined ? { taskRevision: input.taskRevision } : {}),
+    ...(input.acceptanceTask ? { acceptanceTask: input.acceptanceTask } : {}),
     turn: input.turn ?? null,
     plan: planBinding(input.plan),
     criteria,
@@ -120,6 +126,8 @@ export function verifyEvidenceSnapshot({ snapshot, expected = {} }) {
     if (Object.hasOwn(expected, field) && snapshot[field] !== expected[field])
       return { ok: false, reason: "Evidence snapshot " + field + " does not match the current task" }
   }
+  if (expected.acceptanceTask && !bound(snapshot.acceptanceTask, expected.acceptanceTask))
+    return { ok: false, reason: "Acceptance review is for another task snapshot" }
   if (expected.plan !== undefined && !bound(snapshot.plan, expected.plan))
     return { ok: false, reason: "Plan criteria no longer match the readiness snapshot" }
   if (expected.turn !== undefined && !bound(snapshot.turn, expected.turn))
@@ -153,6 +161,16 @@ export function verifyReadyBinding({ ready, snapshot, readyFile }) {
     if (Object.hasOwn(ready, field) && ready[field] !== snapshot[field])
       return { ok: false, reason: "Readiness " + field + " does not match its evidence snapshot" }
   }
+  const task = snapshot.acceptanceTask
+  if (task && (task.id !== snapshot.id || task.key !== snapshot.key || task.cycle !== snapshot.cycle ||
+      task.taskRevision !== (snapshot.taskRevision ?? 0) || !/^[a-f0-9]{64}$/.test(task.requirements) ||
+      !/^[a-f0-9]{64}$/.test(snapshot.review?.acceptance)))
+    return { ok: false, reason: "Readiness review does not match the task snapshot" }
+  if (task && (!Array.isArray(snapshot.criteria) || !snapshot.criteria.length ||
+      (snapshot.plan?.trackAcceptance ? snapshot.criteria.length !== snapshot.plan.criteria?.length : snapshot.criteria.length !== 1) ||
+      snapshot.criteria.some(item => item.status !== "VERIFIED" || item.evidence?.outcome !== "passed" ||
+        !["command", "browser"].includes(item.evidence?.kind) || !Array.isArray(item.inputs) || !item.inputs.length)))
+    return { ok: false, reason: "Readiness has incomplete acceptance evidence" }
   return { ok: true }
 }
 
@@ -210,7 +228,7 @@ const nativeRead = (part, { root, changedFiles, commitTime, reviewTime }) => {
   return changedFiles.includes(relative)
 }
 
-const sessionReview = (messages, { sessionID, agent, root, head, changedFiles, commitTime }) => {
+const sessionReview = (messages, { sessionID, agent, root, head, changedFiles, commitTime, acceptance }) => {
   const parts = (messages ?? []).flatMap(message => message.content ?? [])
   const reviews = parts
     .filter(part => completed(part) && part.name === reviewTool && part.state.input?.sha === head)
@@ -234,6 +252,8 @@ const sessionReview = (messages, { sessionID, agent, root, head, changedFiles, c
     return { ok: false, reason: "Review artifact is not bound to the final clean commit" }
   if (artifact.reviewerSessionID !== sessionID || artifact.reviewerAgent !== agent)
     return { ok: false, reason: "Review artifact was not produced by this reviewer session" }
+  if (acceptance && artifact.acceptance !== acceptance)
+    return { ok: false, reason: "Review does not cover the current task and acceptance receipts" }
   if (part.state.input?.verdict !== artifact.verdict)
     return { ok: false, reason: "Review verdict is inconsistent" }
   if (artifact.verdict !== "approved")
@@ -255,6 +275,7 @@ const sessionReview = (messages, { sessionID, agent, root, head, changedFiles, c
       toolID: part.id,
       shaToolID: artifact.shaToolID,
       readToolID: artifact.readToolID,
+      ...(artifact.acceptance ? { acceptance: artifact.acceptance } : {}),
       at
     }
   }
@@ -312,7 +333,8 @@ export async function proveIndependentReview({
   root,
   head,
   changedFiles = [],
-  commitTime
+  commitTime,
+  acceptance
 }) {
   if (!commitPattern.test(head ?? ""))
     return { ok: false, reason: "Final commit identity is invalid" }
@@ -361,7 +383,8 @@ export async function proveIndependentReview({
       root,
       head,
       changedFiles,
-      commitTime
+      commitTime,
+      acceptance
     })
     if (result.ok) return {
       ok: true,

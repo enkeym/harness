@@ -5,7 +5,7 @@ import path from "node:path"
 import { test } from "node:test"
 import { contextPolicy } from "../bin/context-policy.mjs"
 import { registerLoopGuard } from "../../opencode/loop-guard.mjs"
-import { createPlan } from "../../opencode/plan-store.mjs"
+import { createPlan, planKey } from "../../opencode/plan-store.mjs"
 import { executeResearchEvidence, isUnchangedRead, nativeReadContinuation, readTexts, indexedReadActions, isIndexedResearchTool } from "../../opencode/read-results.mjs"
 
 async function fixture(
@@ -928,6 +928,21 @@ test("successful completion retires skills without restarting a closed task", as
   const resumed = JSON.stringify((await f.contextHook()).messages)
   assert.match(resumed, /Active skills before compaction: build/)
   assert.doesNotMatch(resumed, /review/)
+})
+
+test("compaction after a completed brief resumes the new request without the finished plan", async t => {
+  const f = await fixture(t)
+  const plan = await createPlan(f.context, {
+    sessionID: "session", directory: f.directory, objective: "Finished work"
+  })
+  await f.context.storage.set(planKey("session"), { ...plan, completedAt: Date.now() })
+  f.guard.startTurn("session")
+  await f.sessionHooks.get("compaction")({ sessionID: "session" })
+  f.guard.finishCompaction("session", true)
+
+  const resumed = JSON.stringify((await f.contextHook()).messages)
+  assert.match(resumed, /current user request/)
+  assert.doesNotMatch(resumed, /Cached context:|authorized by the plan|use the compaction summary and the plan file/)
 })
 
 

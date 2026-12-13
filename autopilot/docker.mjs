@@ -9,6 +9,7 @@ import { lockFiles, privateLockDirectory } from "./locks.mjs"
 import { syncDirectory } from "./state.mjs"
 
 const composeFile = fileURLToPath(new URL("./docker/compose.yml", import.meta.url))
+const defaultDockerMemoryMiB = 8192
 export const dockerName = name => "harness-autopilot-" + createHash("sha256").update(name).digest("hex").slice(0, 20)
 export const isDockerContainerId = id => typeof id === "string" && /^[a-f0-9]{64}$/.test(id)
 export const writerTurnPattern = "[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}"
@@ -196,7 +197,7 @@ export function dockerSettings(name, raw, root = runtimeRoot(), { file: profile 
   if ((raw.backend ?? "docker") !== "docker") throw new Error("Not a Docker profile")
   if (typeof raw.dockerImage !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9._/:@-]*$/.test(raw.dockerImage))
     throw new Error("Configure dockerImage for " + name)
-  const memory = raw.dockerMemoryMiB ?? 4096, cpus = raw.dockerCpus ?? 2
+  const memory = raw.dockerMemoryMiB ?? defaultDockerMemoryMiB, cpus = raw.dockerCpus ?? 2
   if (!Number.isSafeInteger(memory) || memory < 512 || !Number.isFinite(cpus) || cpus <= 0)
     throw new Error("Invalid Docker CPU or memory limit")
   const envName = dockerEnvName(name, raw)

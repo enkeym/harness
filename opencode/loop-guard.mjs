@@ -11,6 +11,7 @@ import { projectedTextLines } from "./instructions.mjs"
 import { boundToolResult, registerArtifactReader } from "./output-bounds.mjs"
 import { sanitizeMessageTexts } from "./dsml.mjs"
 import { inside } from "./local-state.mjs"
+import { readPlan } from "./plan-store.mjs"
 import { cacheCompletion, executeResearchEvidence, isIndexedResearchTool, isUnchangedRead, nativeReadContinuation, repeatNoticePrefix, researchEvidence, tokenSaveReadRange } from "./read-results.mjs"
 import { canonicalProfile, researchProfiles } from "./subagent-profiles.mjs"
 
@@ -376,10 +377,11 @@ export async function registerLoopGuard(
       s.resume = null
       if (event.messages.some(message => message.content?.some?.(part => resumeParts.has(part)))) return
       const projectedLines = projectedTextLines(event.messages)
-      const reference = await contextCache.reference(event.sessionID)
+      const closed = Boolean((await readPlan(context, event.sessionID))?.completedAt)
+      const reference = closed ? "" : await contextCache.reference(event.sessionID)
       const cacheInstructions = reference
         ? reference.split("\n").filter((line) => !projectedLines.has(line)).join("\n")
-        : "No cached ranges. Do not rebuild the plan; use the compaction summary and the plan file."
+        : closed ? "" : "No cached ranges. Do not rebuild the plan; use the compaction summary and the plan file."
       const resume = {
         type: "text",
         text: [
@@ -388,7 +390,9 @@ export async function registerLoopGuard(
           skills.size
             ? `Active skills before compaction: ${[...skills].join(", ")}. Select only skills relevant to the current step. Reload only a skill whose text is missing from the current context or has changed; a name alone does not prove its text is loaded.`
             : "",
-          "Resume protocol: continue the next unfinished step authorized by the plan or user request. Prefer named ranges; read a whole file only when you need the entire contract of a small file."
+          closed
+            ? "Resume protocol: the previous plan is complete. Continue only the current user request."
+            : "Resume protocol: continue the next unfinished step authorized by the plan or user request. Prefer named ranges; read a whole file only when you need the entire contract of a small file."
         ]
           .filter(Boolean)
           .join("\n")

@@ -5,6 +5,7 @@ import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import {
+  acceptanceReviewDigest,
   createCriteria,
   createEvidenceSnapshot,
   planBinding,
@@ -284,6 +285,24 @@ const reviewedSnapshot = async () => {
   return createEvidenceSnapshot(snapshotInput(result.review))
 }
 
+test("snapshot keeps an ordinary receipt after freezing the same criterion with different prose case", () => {
+  const [result] = createCriteria(
+    [{ ...statuses[0], text: "TESTS pass" }],
+    { "EV-1": { ...receipts["EV-1"], key: "tests pass" } }
+  )
+  assert.deepEqual(result.inputs, [["src/a.mjs", "file-hash"]])
+})
+
+test("closing the plan keeps the review bound to the same frozen criteria and receipts", () => {
+  const task = { id: "job-1", cycle: 2, taskRevision: 0 }
+  const recorded = Object.values(receipts)
+  const review = acceptanceReviewDigest(task, { ...plan, completedAt: null }, recorded)
+
+  assert.equal(acceptanceReviewDigest(task, plan, recorded), review)
+  assert.notEqual(acceptanceReviewDigest({ ...task, taskRevision: 1 }, plan, recorded), review)
+  assert.notEqual(acceptanceReviewDigest(task, plan, [{ ...recorded[0], toolID: "different" }]), review)
+})
+
 test("the evidence snapshot binds job, cycle, session, turn, SHA, criteria and review", async () => {
   const snapshot = await reviewedSnapshot()
   assert.equal(snapshot.digest, snapshot.digest.toLowerCase())
@@ -304,6 +323,19 @@ test("a different readiness turn is rejected", async () => {
 
   assert.equal(result.ok, false)
   assert.match(result.reason, /turn/i)
+})
+
+test("criteria backed by the same native command retain their own input fingerprints", () => {
+  const second = { ...statuses[0], id: "AC-02", text: "Units are metres" }
+  const secondInputs = [["src/units.mjs", "units-hash"]]
+  const registered = {
+    ...receipts,
+    "EV-2": { ...receipts["EV-1"], text: second.text, inputs: secondInputs }
+  }
+
+  const criteria = createCriteria([...statuses, second], registered)
+
+  assert.deepEqual(criteria.map(item => item.inputs), [receipts["EV-1"].inputs, secondInputs])
 })
 
 test("a replaced or tampered snapshot is rejected", async () => {

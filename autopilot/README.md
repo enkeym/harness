@@ -12,7 +12,8 @@
 Обычный install.sh создает ~/.local/bin/autopilot; запускайте из проверенного
 checkout, не перезаписывайте существующие ссылки. Docker daemon должен
 автоматически запускаться на хосте. Соберите образ из доверенного pinned runtime
-с Node >=22.13, OpenCode V2, git/curl/bash/flock, MCP и инструментами проекта:
+с Node >=22.13, OpenCode V2, Python >=3.12 с `venv` и расширениями SQLite,
+git/curl/bash/flock и инструментами проекта:
 
     docker build -f autopilot/docker/Dockerfile \
       --build-arg BASE_IMAGE=YOUR_PINNED_OPENCODE_RUNTIME_IMAGE \
@@ -43,11 +44,36 @@ GANTUS_GIT_REMOTE (совпадает с remote), model/provider/MCP environment
 откликов карточки. Профильные GitLab/Gantus credentials, HOME и MCP
 контроллера в writer не монтируются.
 
+Docker Build запускает тот же `install.sh`, что и обычный OpenCode: он
+подключает инструкции Harness, навыки, команды, хуки и общий реестр MCP.
+Проектные `AGENTS.md` и `opencode.json(c)` применяются из checkout в штатном
+порядке OpenCode. Autopilot добавляет управление заданием и использует
+headless Chromium. Образ содержит TokenSave и CPU-окружение RAGSave со
+штатной моделью `intfloat/multilingual-e5-large`. Для неё по умолчанию
+резервируется 6144 МиБ на writer (`memoryPerJobMiB`), а лимит контейнера
+контроллера — 8192 МиБ (`dockerMemoryMiB`). В существующих профилях с
+меньшими явными значениями обновите оба поля. Оставьте достаточно памяти на
+хосте для контроллера и одновременно запущенных writer.
+Перед началом или возобновлением Build writer обновляет индексы текущего
+checkout. Их каталоги исключаются из Git через `.git/info/exclude`, а
+`.ragsave-disable` сохраняет отказ от семантической индексации проекта.
+
 `setupScript` — абсолютный путь к исполняемому файлу в образе. Он запускается
 в writer при первой подготовке checkout, должен быть идемпотентным и
 не изменять отслеживаемые и неигнорируемые файлы. Образ writer имеет
 read-only файловую систему; для записи доступны checkout, отдельное HOME,
 каталог результатов и `/tmp`.
+
+Дополнительные MCP задаются в `mcp.servers` проектного конфига либо
+в `~/.config/opencode/opencode.json(c)` внутри HOME writer. Доверенный
+`setupScript` может добавить туда настройки и подготовить файлы, входящие в
+окружение writer. Локальный сервер должен иметь доступные в контейнере
+исполняемый файл и зависимости, удалённый — доступный адрес и отдельно
+выданную авторизацию. Для ключа в `<name>.writer.env` используйте имя вида
+`WRITER_MCP_DOCS_TOKEN` и ссылку `{env:WRITER_MCP_DOCS_TOKEN}` в конфиге.
+OAuth требует авторизации с тем же HOME; авторизация обычной сессии
+автоматически не переносится. Модель и её провайдера задавайте штатным
+конфигом OpenCode и настройкой `model` профиля.
 
 Запустите `autopilot writer-broker webgraza` на Docker-хосте в отдельном
 процессе и оставьте его работающим. Повторите для каждого активного профиля.

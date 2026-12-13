@@ -3,11 +3,12 @@ import assert from "node:assert/strict"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import {createHash} from "node:crypto"
 import {spawn,spawnSync} from "node:child_process"
 import {once} from "node:events"
 import {setTimeout as sleep} from "node:timers/promises"
 import {openState,hash} from "../state.mjs"
-import {checkout, git} from "../project.mjs"
+import {checkout, git, requirementsFingerprint} from "../project.mjs"
 import {cycleDir} from "../sessions.mjs"
 import {agent,atomicJSON,jobLock,executionLock,lockBusy,publish,receipt} from "../runtime.mjs"
 import {createEvidenceSnapshot,snapshotFileFor} from "../../opencode/autopilot-evidence.mjs"
@@ -188,7 +189,21 @@ test("an isolated build receipt rejects a replaced snapshot and a different Dock
   const readyFile = path.join(data, "ready.json")
   const evidenceFile = snapshotFileFor(readyFile)
   const proof = { version: 1, id: job.id, key: job.key, cycle: job.cycle, sessionID, root: dir, branch: job.branch, head, noChange: false, verifiedAt: 2, writerTurn }
-  const snapshot = createEvidenceSnapshot({ ...proof, startHead: head, turn: { writerTurn, messageID: "message", toolID: "tool" } })
+  const input = "local-output.txt"
+  const expected = "12 m\n"
+  fs.appendFileSync(path.join(dir, ".git/info/exclude"), `\n/${input}\n`)
+  fs.writeFileSync(path.join(dir, input), expected)
+  const check = { sessionID, toolID: "measurement", kind: "command", outcome: "passed", claim: "Reports 12 m" }
+  const evidence = {
+    ...proof,
+    startHead: head,
+    turn: { writerTurn, messageID: "message", toolID: "tool" },
+    acceptanceTask: { id: job.id, key: job.key, cycle: job.cycle, taskRevision: 0, requirements: hash([requirementsFingerprint({}), []]) },
+    statuses: [{ id: "EV-01", text: check.claim, status: "VERIFIED", evidence: check }],
+    receipts: { "EV-01": { ...check, text: check.claim, inputs: [[input, createHash("sha256").update(expected).digest("hex")]] } },
+    review: { acceptance: "a".repeat(64) }
+  }
+  const snapshot = createEvidenceSnapshot(evidence)
   proof.evidence = { version: 1, file: path.basename(evidenceFile), digest: snapshot.digest }
   atomicJSON(readyFile, proof)
   atomicJSON(evidenceFile, snapshot)
@@ -203,6 +218,27 @@ test("an isolated build receipt rejects a replaced snapshot and a different Dock
 
   assert.deepEqual(receipt(config, ready), proof)
   assert.equal(receipt(config, { ...ready, taskRevision: 1 }), null)
+  for (const invalid of [
+    { ...evidence, acceptanceTask: undefined },
+    { ...evidence, statuses: [] },
+    { ...evidence, plan: { trackAcceptance: true, acceptance: { criteria: [
+      { id: "AC-01", text: check.claim },
+      { id: "AC-02", text: "The label fits at 375 px" }
+    ] } } },
+    { ...evidence, statuses: [{ ...evidence.statuses[0], evidence: { ...check, kind: "inspection" } }] }
+  ]) {
+    const invalidSnapshot = createEvidenceSnapshot(invalid)
+    atomicJSON(evidenceFile, invalidSnapshot)
+    atomicJSON(readyFile, { ...proof, evidence: { ...proof.evidence, digest: invalidSnapshot.digest } })
+    assert.equal(receipt(config, ready), null)
+  }
+  atomicJSON(evidenceFile, snapshot)
+  atomicJSON(readyFile, proof)
+  await assert.rejects(publish(config, state, ready), /Trusted GitLab\/Gantus publisher is unavailable/)
+  fs.writeFileSync(path.join(dir, input), "12 cm\n")
+  assert.equal(git(dir, "status", "--porcelain"), "")
+  await assert.rejects(publish(config, state, ready), /Readiness receipt is missing or stale/)
+  fs.writeFileSync(path.join(dir, input), expected)
   for (const file of [readyFile, evidenceFile]) {
     fs.chmodSync(file, 0o644)
     await assert.rejects(publish(config, state, ready), /private runtime record/)

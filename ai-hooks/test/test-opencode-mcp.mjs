@@ -97,6 +97,21 @@ test("OpenCode MCP sync keeps environment variables out of a clean config", (t) 
   }
 })
 
+test("only an isolated Docker writer configures lazy headless Playwright", t => {
+  const directory = sandbox(t)
+  const sync = env => runMcpSync(directory, env)()
+  const browser = () => loadConfig(directory).current.mcp.servers.playwright.command
+
+  assert.equal(sync({ HARNESS_AUTOPILOT_ISOLATED_ENV: "1" }).status, 0)
+  assert.ok(!browser().includes("--playwright-headless"))
+  assert.equal(sync({ HARNESS_AUTOPILOT_ISOLATED_ENV: "1", HARNESS_AUTOPILOT_WRITER: "turn" }).status, 0)
+  assert.ok(browser().includes("--playwright-headless"))
+  assert.equal(loadConfig(directory).current.mcp.servers.playwright.codemode, false)
+  assert.equal(sync({}).status, 0)
+  assert.ok(!browser().includes("--playwright-headless"))
+  assert.ok(browser().includes("--extension"))
+})
+
 for (const extension of ["json", "jsonc"]) {
   test(`OpenCode MCP sync removes remote URLs from ${extension} when installing a local server`, (t) => {
     const directory = sandbox(t)
