@@ -534,6 +534,49 @@ test("ownership or phase changes before QA block the remaining writes", () => {
   assert.equal(calls.some((call) => ["comment", "move"].includes(call[0])), false)
 })
 
+for (const [change, reason] of [
+  [{ assignee: "emp-2" }, /assigned/],
+  [{ columnId: "review" }, /work/],
+  [{ id: "replacement" }, /card missing/],
+  [{ desc: "Updated requirements" }, /requirements/],
+  [{ commentsEnabled: false }, /comments/]
+]) {
+  test("a stale card prevents the first remote push: " + JSON.stringify(change), () => {
+    let pushes = 0
+    let remoteRead = false
+    const { ops, calls } = harness({
+      remoteHead: () => { remoteRead = true; return null },
+      snapshot: () => board(remoteRead ? change : {}),
+      push: () => { pushes++; throw Error("unexpected push") }
+    })
+    assert.throws(() => publishWrites(config(), state(), job(), ops), reason)
+    assert.equal(pushes, 0)
+    assert.deepEqual(calls, [["stage"], ["cleanup"]])
+  })
+}
+
+test("an existing MR is not updated if the card changed during its lookup", () => {
+  let lookedUp = false
+  let writes = 0
+  const j = job()
+  j.publicationIntent = { ...j.publicationIntent, mr: 12 }
+  const { ops } = harness({
+    remoteHead: () => HEAD,
+    snapshot: () => board(lookedUp ? { assignee: "emp-2" } : {}),
+    gitlab: () => {
+      lookedUp = true
+      return {
+        iid: 12, state: "opened", source_branch: branch, target_branch: "main",
+        source_project_id: 1, target_project_id: 1, sha: HEAD,
+        description: "Old description", author: { id: 7 }
+      }
+    },
+    gitlabWrite: () => { writes++; throw Error("unexpected PUT") }
+  })
+  assert.throws(() => publishWrites(config(), state("auto", j), j, ops), /assigned/)
+  assert.equal(writes, 0)
+})
+
 test("the card must still be the exact ID in the work column", () => {
   assert.throws(
     () => run({ snapshot: () => board({ id: "999" }) }),
