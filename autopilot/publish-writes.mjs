@@ -603,13 +603,13 @@ function ensureMr(c, state, job, intent, card, author, ops) {
   }
 }
 
-function ensureQa(c, state, job, intent, mr, author, ops) {
+function ensureQa(c, state, job, intent, mr, ops) {
   const marker = qaPublicationMarker(job)
   const header = "Проверка MR !" + mr.iid + " (" + job.branch + ")\n"
   const initial = ops.snapshot(c)
   let card = assertCard(c, job, initial, ops)
   const comments = ops.comments(c, card)
-  if (comments.some((comment) => matchesPublicationQA(comment, author, mr, job))) return "existing"
+  if (comments.some((comment) => matchesPublicationQA(comment, initial.identity.id, mr, job))) return "existing"
   const foreign = comments.some(
     (comment) =>
       typeof comment?.body === "string" &&
@@ -776,7 +776,7 @@ export function publishWrites(c, state, job, ops = productionOps(c)) {
 
     const card = assertCard(c, subject, ops.snapshot(c), ops)
     const mr = ensureMr(c, state, subject, intent, card, author, ops)
-    const qa = ensureQa(c, state, subject, intent, mr, author, ops)
+    const qa = ensureQa(c, state, subject, intent, mr, ops)
     const columnId = ensureMove(c, state, subject, intent, ops)
     const merged = ensureMerge(c, state, subject, intent, mr, author, ops)
     return { head: intent.head, branch: intent.branch, base: intent.base, push, mr: mr.iid, qa, moved: true, columnId, merged, stagedBytes: trust.bytes ?? null }
