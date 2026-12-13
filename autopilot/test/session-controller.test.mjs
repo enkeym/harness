@@ -84,6 +84,19 @@ test("a scoped profile cannot retry a saved task outside its configured keys", t
   assert.equal(state.get("two").phase, "building")
 })
 
+test("retry after a card loss discards any receipt left by the stopped turn", t => {
+  const { c, job, run, state } = fixture(t)
+  state.save(job, { phase: "blocked", blockedFrom: "building", cardError: "Card no longer in work" })
+  const ready = path.join(cycleDir(c, job, job.cycle), "ready.json")
+  atomicJSON(ready, { verifiedAt: Date.now() })
+
+  const result = run("retry", job.key)
+
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(state.get(job.id).phase, "building")
+  assert.equal(fs.existsSync(ready), false)
+})
+
 test("an invalid task scope fails configuration instead of admitting other cards", t => {
   const { run } = fixture(t, { taskKeys: ["STR-*"] })
   const result = run("status", "--json")

@@ -13,8 +13,8 @@ import { isStrictTaskKey } from "../skills/gantus/scripts/keys.mjs"
 import { changeOwnership, handoffStatus } from "./ownership.mjs"
 import { runtimeLocks } from "./locks.mjs"
 import { describeSession, resolveSession, cycleDir, manualLock, controlLock } from "./sessions.mjs"
-import { validateWorkspace } from "./runtime.mjs"
-import { doneObservation, readRetry, workerCrashPatch } from "./session-policy.mjs"
+import { invalidateReady, validateWorkspace } from "./runtime.mjs"
+import { claimWindowElapsed, doneObservation, readRetry, workerCrashPatch } from "./session-policy.mjs"
 import { withPollReader } from "./poll-reader.mjs"
 import { contactWriter } from "./writer-client.mjs"
 
@@ -62,6 +62,7 @@ async function observe(c, state, read, signal) {
   const ownershipVersions = new Map(state.ownerships().map(row => [row.key, row.updatedAt]))
   const reviewJobs = state.all().filter(item => item.phase === "awaiting_review" && inTaskScope(c, item.key))
   const snapshot = await read("board")
+  const observedAt = Date.now()
   const { identity, board, todo, work, feedback } = snapshot
   const user = pinGitlabUser(state, await read("user"))
   const cards = board.cards.filter(card => card.assignee === identity.employeeId && isStrictTaskKey(card.taskKey, c.taskKeyPrefix) && inTaskScope(c, card.taskKey))
@@ -76,7 +77,7 @@ async function observe(c, state, read, signal) {
       const { items, task } = await read("feedback", identity, card, null, user)
       const comments = fingerprintFeedback(items)
       state.addAutomatic({ id: card.id, key: card.taskKey, phase: "queued", cycle: 1, generation: 1, sourceColumn: card.columnId,
-        task: { ...task, comments }, feedback: [], seen: comments.map(item => item.event), createdAt: Date.now() }, ownershipVersion)
+        task: { ...task, comments }, feedback: [], seen: comments.map(item => item.event), createdAt: observedAt }, ownershipVersion)
     } catch (error) {
       signal.throwIfAborted()
       if (error.code === "poll_reader") throw error
@@ -155,7 +156,8 @@ async function internal(c, state, operation, id) {
   if (!job || !["claim", "publish"].includes(operation)) fail("Unknown job or operation")
   if (!inTaskScope(c, job.key)) return
   try {
-    if (state.mode(job.key, job.id) !== "auto" || executionBusy(c, job)) return
+    if (state.mode(job.key, job.id) !== "auto" || executionBusy(c, job) ||
+        (operation === "claim" && !claimWindowElapsed(job))) return
     if (operation === "claim" && job.phase === "queued" && c.writerSocket)
       await contactWriter(c.writerSocket, { operation: "ping" })
     verifiedGitlabUser(c, state)
@@ -171,7 +173,7 @@ async function internal(c, state, operation, id) {
 }
 async function worker(c, state, id, attempt) {
   let job = state.get(id)
-  if (!attempt || job?.workerAttempt !== attempt || !inTaskScope(c, job.key) || !runnable.has(job.phase) || executionBusy(c, job) || state.mode(job.key, job.id) !== "auto" || (job.retryAt ?? 0) > Date.now()) return
+  if (!attempt || job?.workerAttempt !== attempt || !inTaskScope(c, job.key) || !runnable.has(job.phase) || executionBusy(c, job) || state.mode(job.key, job.id) !== "auto" || (job.retryAt ?? 0) > Date.now() || !claimWindowElapsed(job)) return
   try {
     verifiedGitlabUser(c, state)
     if (["queued", "claiming"].includes(job.phase)) {
@@ -246,7 +248,8 @@ export async function serve(c, state) {
       const healthy = state.meta("lastPoll")?.ok === true
       const queued = jobs.filter(job => inTaskScope(c, job.key) && runnable.has(job.phase) && state.mode(job.key, job.id) === "auto" && !active.has(job.id))
       state.meta("capacity", { active: active.size, hostReservations: admission.list().length, queued: queued.length, at: Date.now() })
-      const ready = queued.filter(job => (job.retryAt ?? 0) <= Date.now())
+      const now = Date.now()
+      const ready = queued.filter(job => (job.retryAt ?? 0) <= now && claimWindowElapsed(job, now))
       ready.sort((a,b) => (["publishing","ready","claiming"].includes(a.phase) ? 0 : 1) - (["publishing","ready","claiming"].includes(b.phase) ? 0 : 1) || (a.task?.priority ?? "P9").localeCompare(b.task?.priority ?? "P9") || a.createdAt - b.createdAt)
       for (const job of healthy ? ready : []) {
         if (stopping) break
@@ -430,9 +433,10 @@ async function main() {
       if (!job || job.phase !== "blocked" || !runnable.has(job.blockedFrom) && job.blockedFrom !== "awaiting_review") fail("Only a blocked execution or review phase can be retried")
       if (state.mode(job.key, job.id) !== "auto") fail("Task is not automatic")
       if (lockBusy(jobLock(c, job)) || executionBusy(c, job)) fail("Job is still active")
+      if (job.cardError) invalidateReady(c, job)
       clearBlock(c, job)
       // A retry never resets task identity, session, branch or an ambiguous write.
-      state.save(job, { phase: job.blockedFrom, reason: null, noProgress: 0, workerAttempt: null, workerCrashes: 0, turnCrashes: 0, providerRetries: 0, readRetries: 0, retryAt: 0 })
+      state.save(job, { phase: job.blockedFrom, reason: null, cardError: null, noProgress: 0, workerAttempt: null, workerCrashes: 0, turnCrashes: 0, providerRetries: 0, readRetries: 0, retryAt: 0 })
       console.log("Queued for reconciliation:", job.key)
     } else fail("Unknown operation")
   } finally { state.close() }

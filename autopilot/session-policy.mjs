@@ -1,7 +1,14 @@
 import { isCommitHash } from "./project.mjs"
 
+const initialClaimDelayMs = 600_000
+export function claimWindowElapsed(job, now = Date.now()) {
+  return job.phase !== "queued" || job.cycle > 1 || !Number.isFinite(job.createdAt) ||
+    now >= job.createdAt + initialClaimDelayMs
+}
+
 // Runtime observations never change task ownership or prove completion.
-export function turnOutcome({code,signal,failure,held,timedOut}) {
+export function turnOutcome({code,signal,failure,held,timedOut,cardError}) {
+  if (cardError) return "card_ineligible"
   if (held) return "operator_hold"
   if (timedOut) return "timeout"
   if (failure === "permission" || failure === "auth") return failure

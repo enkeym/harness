@@ -61,6 +61,7 @@ function board(cardOverrides = {}) {
     name: "Task",
     desc: "Description",
     columnId: "work",
+    assignee: "emp-1",
     commentsEnabled: true,
     ...cardOverrides
   }
@@ -103,6 +104,7 @@ function harness(overrides = {}) {
     exactCard: (s, j) => {
       const card = s.board.cards.find((c) => c.id === j.id)
       if (!card) throw Error("card missing")
+      if (card.assignee !== s.identity.employeeId) throw Error("card is assigned to another employee")
       return card
     },
     stage: () => {
@@ -541,6 +543,50 @@ test("the card must still be the exact ID in the work column", () => {
     () => run({ snapshot: () => board({ columnId: "review" }) }),
     /work/
   )
+})
+
+for (const [change, reason] of [
+  [{ assignee: "emp-2" }, /assigned/],
+  [{ columnId: "review" }, /work/],
+  [{ id: "replacement" }, /card missing/],
+  [{ desc: "Updated requirements" }, /requirements/],
+  [null, /board unavailable/]
+]) {
+  test("MR creation rechecks the card after lookup: " + JSON.stringify(change), () => {
+    let lookupFinished = false
+    let writes = 0
+    const { ops } = harness({
+      remoteHead: () => HEAD,
+      snapshot: () => {
+        if (lookupFinished && change === null) throw Error("board unavailable")
+        return board(lookupFinished ? change : {})
+      },
+      pages: () => { lookupFinished = true; return [] },
+      gitlabWrite: () => { writes++; throw Error("unexpected POST") }
+    })
+
+    assert.throws(() => publishWrites(config(), state(), job(), ops), error => {
+      assert.match(error.message, reason)
+      assert.notEqual(error.ambiguous, true)
+      return true
+    })
+    assert.equal(writes, 0)
+  })
+}
+
+test("MR creation checks local ownership after the final board read", () => {
+  let lookupFinished = false
+  let mode = "auto"
+  const { ops } = harness({
+    remoteHead: () => HEAD,
+    pages: () => { lookupFinished = true; return [] },
+    snapshot: () => {
+      if (lookupFinished) mode = "manual"
+      return board()
+    }
+  })
+
+  assert.throws(() => publishWrites(config(), { ...state(), mode: () => mode }, job(), ops), /ownership changed before MR creation/i)
 })
 
 test("card requirements changing before the move stop publication without moving", () => {

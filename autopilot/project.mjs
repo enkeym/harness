@@ -94,6 +94,12 @@ export function exactCard(s, job) {
   assertEditAllowed(s.identity, card)
   return card
 }
+export function workCard(s, job, resolve = exactCard) {
+  const card = resolve(s, job)
+  if (card.id !== job.id || card.taskKey !== job.key) fail("Card identity changed")
+  if (card.columnId !== s.work.id) fail("Card no longer in work")
+  return card
+}
 export function taskSnapshot(c, card) {
   const checklist = fetchChecklist(c.gantus, card).map(({ id, text, position }) => ({ id, text, position })).sort((a,b) => a.position - b.position || a.id.localeCompare(b.id))
   const attachments = fetchAttachments(c.gantus, card).map(({ id, name, size, kind }) => ({ id, name, size, kind })).sort((a,b) => a.id.localeCompare(b.id))

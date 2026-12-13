@@ -29,13 +29,17 @@ export async function withPollReader(c, signal, observe) {
     }
   }
   const closed = new Promise(resolve => {
-    child.once("error", error => { failure = transportError(error.message) })
-    child.once("close", () => {
+    const exited = () => {
       failure ??= signal.aborted ? signal.reason : transportError("Polling reader exited")
       pending?.reject(failure)
       signal.removeEventListener("abort", stop)
       resolve()
+    }
+    child.once("error", error => {
+      failure = transportError(error.message)
+      if (!child.pid) exited()
     })
+    child.once("exit", exited)
   })
   signal.addEventListener("abort", stop, { once: true })
   child.on("message", response => {

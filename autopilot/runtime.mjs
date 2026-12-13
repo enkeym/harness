@@ -3,7 +3,7 @@ import path from "node:path"
 import os from "node:os"
 import { hash, syncDirectory } from "./state.mjs"
 import { spawn } from "node:child_process"
-import { turnOutcome, recovery, completedBuildTurn, doneObservation } from "./session-policy.mjs"
+import { claimWindowElapsed, turnOutcome, recovery, completedBuildTurn, doneObservation } from "./session-policy.mjs"
 import { randomUUID } from "node:crypto"
 import { fileURLToPath } from "node:url"
 import { setTimeout as sleep } from "node:timers/promises"
@@ -15,6 +15,7 @@ import {
   branchName,
   boardSnapshot,
   exactCard,
+  workCard,
   move,
   gitlab,
   mrHead,
@@ -31,6 +32,7 @@ import {
 import { beginExecution, pendingExecution } from "./execution.mjs"
 import { isDockerContainerId, writerTurnPattern } from "./docker.mjs"
 import { contactWriter } from "./writer-client.mjs"
+import { withPollReader } from "./poll-reader.mjs"
 import { snapshotFileFor, verifyReadyBinding } from "../opencode/autopilot-evidence.mjs"
 
 export function readJSON(file, { privateRecord = false } = {}) {
@@ -355,6 +357,7 @@ export function prepare(c, state, job) {
   return job
 }
 export function claim(c, state, job) {
+  if (state.mode(job.key, job.id) !== "auto" || !claimWindowElapsed(job)) return job
   const s = boardSnapshot(c),
     card = exactCard(s, job)
   if (job.phase === "claiming") {
@@ -417,6 +420,8 @@ function scope(c, job, phase, f, writer) {
   atomicJSON(f.scope, data)
 }
 const writerPollMs = 1000
+const buildBoardPollMs = 60_000
+const buildBoardTimeoutMs = 15_000
 const writerTurnId = new RegExp(`^${writerTurnPattern}$`)
 function workspaceTurn(c, job) {
   const file = path.join(folder(c, job), "execution.json")
@@ -469,7 +474,7 @@ export async function recoverDockerWriter(c, job) {
     code: confirmation.code, signal: "SIGINT", failure: null, stopUnconfirmed: false
   })
 }
-async function dockerBuild(c, state, job, f, identity, args, startedAt) {
+async function dockerBuild(c, state, job, f, identity, args, startedAt, cardStop) {
   const execution = beginExecution(jobLock(c, job), { ...identity, backend: "docker" })
   const binding = { ...identity, backend: "docker", turn: execution.turn }
   const turnFile = path.join(f.base, "turn.json")
@@ -495,13 +500,14 @@ async function dockerBuild(c, state, job, f, identity, args, startedAt) {
   while (!observation.stopped) {
     held = state.mode(job.key, job.id) !== "auto"
     timedOut = Date.now() - startedAt >= c.timeout
-    const operation = held || timedOut ? "stop" : "observe"
+    const operation = held || timedOut || cardStop.aborted ? "stop" : "observe"
     observation = await dockerObservation(c, operation, binding, containerId)
     if (!observation.stopped && operation === "stop") fail("Docker writer stop is unconfirmed")
     if (!observation.stopped) await sleep(writerPollMs)
   }
   const result = {
     code: observation.code, signal: null, held, timedOut, stopUnconfirmed: false,
+    cardError: cardStop.reason?.message,
     failure: observation.log ? classifyTurnFailure(observation.log, readJSON(f.session)?.sessionID) : null
   }
   if (observation.log) fs.appendFileSync(logFile, observation.log, { mode: 0o600 })
@@ -509,9 +515,61 @@ async function dockerBuild(c, state, job, f, identity, args, startedAt) {
   if (observation.started !== false) execution.release()
   return result
 }
+async function watchBuildCard(c, state, job, done, cardStop) {
+  while (!done.aborted) {
+    const ownershipVersion = state.ownership(job.key)?.updatedAt ?? null
+    const signal = AbortSignal.any([done, AbortSignal.timeout(buildBoardTimeoutMs)])
+    let snapshot
+    try {
+      snapshot = await withPollReader(c, signal, read => read("board"))
+    } catch (error) {
+      if (!done.aborted)
+        console.error(`Build board check for ${job.key}: ${error.message}`)
+    }
+    if (done.aborted || state.mode(job.key, job.id) !== "auto") return
+    if (snapshot && !signal.aborted) {
+      try {
+        workCard(snapshot, job)
+      } catch (error) {
+        const current = state.get(job.id)
+        if (current?.phase !== "building" || current.cycle !== job.cycle || current.workerAttempt !== job.workerAttempt) return
+        if (state.saveAutomatic(current, {
+          phase: "blocked", blockedFrom: "building", reason: error.message,
+          cardError: error.message, proof: null, retryAt: 0
+        }, ownershipVersion)) {
+          cardStop.abort(error)
+          return
+        }
+      }
+    }
+    await sleep(buildBoardPollMs, undefined, { signal: done }).catch(error => {
+      if (!done.aborted) throw error
+    })
+  }
+}
+
 export function agent(c, state, job, prompt, phase) {
   if (state.mode(job.key, job.id) !== "auto")
     return Promise.resolve({ held: true, notStarted: true })
+  const done = new AbortController(), cardStop = new AbortController()
+  const turn = runAgent(c, state, job, prompt, phase, cardStop.signal)
+  if (phase !== "build" || !c.gantus) return turn
+  let watchError
+  const watch = watchBuildCard(c, state, job, done.signal, cardStop).catch(error => {
+    watchError = error
+    cardStop.abort(error)
+  })
+  return turn.finally(() => {
+    done.abort()
+    return watch
+  }).then(result => {
+    if (watchError) throw watchError
+    if (cardStop.signal.aborted && !result.stopUnconfirmed) invalidateReady(c, job)
+    return result
+  })
+}
+
+function runAgent(c, state, job, prompt, phase, cardStop) {
   if (executionBusy(c, job)) fail("Previous OpenCode process is still active")
   const docker = Boolean(c.writerSocket && phase === "build")
   const f = phase === "build" ? buildFiles(c, job) : taskFiles(c, job)
@@ -547,7 +605,7 @@ export function agent(c, state, job, prompt, phase) {
   const identity = { root: c.root, id: job.id, cycle: job.cycle, phase }
   if (docker) {
     removeFile(f.ready)
-    return dockerBuild(c, state, job, f, identity, args, startedAt)
+    return dockerBuild(c, state, job, f, identity, args, startedAt, cardStop)
   }
   scope(c, job, phase, f)
   const writerTag = randomUUID()
@@ -621,14 +679,18 @@ export function agent(c, state, job, prompt, phase) {
       ensureKill()
     }, c.timeout)
     let held = false
+    const interrupt = () => {
+      signalGroup("SIGTERM")
+      clearTimeout(timer)
+      ensureKill()
+    }
+    cardStop.addEventListener("abort", interrupt, { once: true })
     const ownershipTimer =
       phase === "build"
         ? setInterval(() => {
             if (!held && state.mode(job.key, job.id) !== "auto") {
               held = true
-              signalGroup("SIGTERM")
-              clearTimeout(timer)
-              ensureKill()
+              interrupt()
             }
           }, 1000)
         : null
@@ -640,6 +702,7 @@ export function agent(c, state, job, prompt, phase) {
       clearTimeout(killTimer)
       killTimer = null
       clearInterval(ownershipTimer)
+      cardStop.removeEventListener("abort", interrupt)
       return true
     }
     child.once("error", (err) => {
@@ -698,6 +761,7 @@ export function agent(c, state, job, prompt, phase) {
         failure,
         held,
         timedOut,
+        cardError: cardStop.reason?.message,
         stopUnconfirmed: !stopped
       }
       const nativeOutcome = turnOutcome(result)
@@ -715,7 +779,8 @@ export function agent(c, state, job, prompt, phase) {
           signal,
           failure,
           held,
-          timedOut
+          timedOut,
+          cardError: result.cardError
         })
       } catch (error) {
         reject(error)
@@ -885,9 +950,7 @@ function progress(c, job) {
 }
 export async function build(c, state, job) {
   if (state.mode(job.key, job.id) !== "auto") return job
-  const s = boardSnapshot(c),
-    card = exactCard(s, job)
-  if (card.columnId !== s.work.id) fail("Card no longer in work")
+  const card = workCard(boardSnapshot(c), job)
   if (!sameRequirements(taskSnapshot(c, card), job.task))
     fail("Task requirements changed; reconcile before continuing")
   job = prepare(c, state, job)
@@ -916,6 +979,7 @@ export async function build(c, state, job) {
     )
   const result = await agent(c, state, job, buildPrompt(c, job, continuing), "build")
   job = state.get(job.id)
+  if (job.phase !== "building" || result.cardError) return job
   if (result.held || state.mode(job.key, job.id) !== "auto")
     return job
   if (result.stopUnconfirmed) fail("OpenCode writer stop is unconfirmed")
