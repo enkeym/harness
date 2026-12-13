@@ -53,7 +53,8 @@ const CLI_SECRET_PATH_RE = /(?:^|\/)(?:\.aws\/credentials|\.docker\/config\.json
 function isSecretPath(file) {
   const normalized = file.replaceAll('\\', '/');
   const name = normalized.split('/').at(-1);
-  return SECRET_FILE_RE.test(name) || CLI_SECRET_PATH_RE.test(normalized) ||
+  return normalized.split('/').includes('.autopilot') ||
+    SECRET_FILE_RE.test(name) || CLI_SECRET_PATH_RE.test(normalized) ||
     (/^\.env(?:[.-]|$)/i.test(name) && !ENV_EXAMPLE_RE.test(name));
 }
 // Связь живёт в коде; строка из docs/ или .md цитирует её, а не образует.

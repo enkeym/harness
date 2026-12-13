@@ -12,7 +12,7 @@ const INSIDE_RE = /\.(m?[jt]sx?|md)$/;
 
 function* files(dir) {
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (e.isDirectory() && (e.name.startsWith('.') || e.name === 'node_modules')) continue;
+    if (e.isDirectory() && ((e.name.startsWith('.') && !(process.env.FAKE_INDEX_PROFILE && e.name === '.autopilot')) || e.name === 'node_modules')) continue;
     const full = path.join(dir, e.name);
     if (e.isDirectory()) yield* files(full);
     else yield path.relative(root, full);
