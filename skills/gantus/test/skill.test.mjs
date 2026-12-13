@@ -78,7 +78,7 @@ test('direct and branch-only card creation use the same category rules', () => {
 test('configuration adds named assignments without replacing the shared env file', () => {
   const reference = read('reference/workflow.md');
   assert.doesNotMatch(reference, /Copy `\.\.\/\.env\.example` there/);
-  assert.match(reference, /append them\s+to `~\/\.config\/harness\/env`/);
+  assert.match(reference, /append them\s+to `~\/harness\/\.env\.local`/);
   assert.match(reference, /without replacing that\s+shared file/);
 });
 
