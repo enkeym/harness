@@ -1,3 +1,5 @@
+import { isCommitHash } from "./project.mjs"
+
 // Runtime observations never change task ownership or prove completion.
 export function turnOutcome({code,signal,failure,held,timedOut}) {
   if (held) return "operator_hold"
@@ -11,7 +13,7 @@ export function turnOutcome({code,signal,failure,held,timedOut}) {
 // A readiness receipt may precede a crash, interruption or later tool failure.
 export function completedBuildTurn(proof, turn) {
   return Boolean(proof && Number.isFinite(proof.verifiedAt) && turn?.phase === "build" &&
-    turn.outcome === "returned" && turn.code === 0 && !turn.signal && !turn.failure &&
+    turn.stopConfirmed === true && turn.outcome === "returned" && turn.code === 0 && !turn.signal && !turn.failure &&
     Number.isFinite(turn.startedAt) && Number.isFinite(turn.endedAt) &&
     turn.startedAt <= proof.verifiedAt && proof.verifiedAt <= turn.endedAt)
 }
@@ -23,9 +25,39 @@ export function recovery(job, result, c, now = Date.now()) {
   const transient = outcome === "provider_unavailable"
   const count = (transient ? job.providerRetries ?? 0 : job.turnCrashes ?? 0) + 1
   const reason = transient ? "OpenCode provider temporarily unavailable; resume existing session" : "OpenCode " + outcome + "; resume existing session"
-  if (!transient && count >= c.attempts) return { blocked: true, reason: "Repeated " + outcome + "; inspect the existing session and logs", turnCrashes: count }
+  if (count >= c.attempts) return {
+    blocked: true,
+    reason: transient
+      ? "OpenCode provider unavailable after " + count + " attempts; inspect credentials, quota or network"
+      : "Repeated " + outcome + "; inspect the existing session and logs",
+    ...(transient ? { providerRetries: count } : { turnCrashes: count })
+  }
   return { blocked: false, reason, retryAt: now + Math.min(c.interval, 15000 * 2 ** Math.min(count-1,8)),
     ...(transient ? { providerRetries: count } : { turnCrashes: count }) }
+}
+export function readRetry(job, c, reason, now = Date.now()) {
+  const count = (job.readRetries ?? 0) + 1
+  if (count >= c.attempts) return {
+    blocked: true,
+    readRetries: count,
+    reason: "Repeated transient read failures; inspect connectivity: " + reason
+  }
+  return { blocked: false, readRetries: count, reason, retryAt: now + c.interval }
+}
+export function workerCrashPatch(current, attempt, c, outcome, now = Date.now()) {
+  if (!attempt.workerAttempt || current.workerAttempt !== attempt.workerAttempt || current.cycle !== attempt.cycle ||
+      (current.retryAt ?? 0) > now) return null
+  const crashes = (current.workerCrashes ?? 0) + 1
+  const settled = { workerAttempt: null, workerCrashes: crashes }
+  return crashes >= c.attempts
+    ? { ...settled, phase: "blocked", blockedFrom: current.phase, reason: "Repeated unexpected worker exits; inspect worker.log" }
+    : { ...settled, retryAt: now + Math.min(c.interval, 15000 * 2 ** (crashes - 1)), reason: "Worker exited unexpectedly (" + outcome + ")" }
+}
+export function doneObservation(column, mr, publishedHead) {
+  if (column?.status !== "done") return null
+  if (!isCommitHash(publishedHead) || mr?.state !== "merged" || mr.head !== publishedHead)
+    return "Card moved to done before its MR was merged at the published head"
+  return "done"
 }
 export function sessionStatus({job,mode,manualOpen,workerActive,executionActive,running,health,turn,sessionID,now=Date.now(),handoff}) {
   if (manualOpen) return "manual_open"

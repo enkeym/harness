@@ -28,11 +28,27 @@ GANTUS_SESSION_COOKIE, GANTUS_REVIEW_COLUMN_ID, GANTUS_REVIEW_FROM_COLUMN_IDS,
 GITLAB_TOKEN; при необходимости GANTUS_TESTING_COLUMN_ID, GITLAB_USER_ID,
 GANTUS_GIT_REMOTE (совпадает с remote), model/provider/MCP environment.
 Не помещайте секреты в JSON/образ/репозиторий. Gantus reviewFrom должен
-включать inprogress. Настройте выделенные OpenCode provider credentials, SSH
-identity и known_hosts, git identity, MCP в приватном HOME:
-~/.config/harness/autopilot/containers/<name>/home/.
-Пути setupScript должны существовать внутри контейнера; setupScript
-идемпотентен и не изменяет tracked/non-ignored файлы.
+включать inprogress. Для контроллера настройте SSH identity и known_hosts в
+`~/.config/harness/autopilot/containers/<name>/home/`.
+
+Для Build создайте `~/.config/harness/autopilot/<name>.writer.env` (`chmod 600`)
+с учётными данными провайдера OpenCode. Для локальных коммитов укажите
+`GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME` и
+`GIT_COMMITTER_EMAIL`. Контроллер передаёт в writer снимок требований и
+откликов карточки. Профильные GitLab/Gantus credentials, HOME и MCP
+контроллера в writer не монтируются.
+
+`setupScript` — абсолютный путь к исполняемому файлу в образе. Он запускается
+в writer при первой подготовке checkout, должен быть идемпотентным и
+не изменять отслеживаемые и неигнорируемые файлы. Образ writer имеет
+read-only файловую систему; для записи доступны checkout, отдельное HOME,
+каталог результатов и `/tmp`.
+
+Запустите `autopilot writer-broker webgraza` на Docker-хосте в отдельном
+процессе и оставьте его работающим. Повторите для каждого активного профиля.
+Broker доступен контроллеру через приватный Unix-сокет. Перед захватом
+новой карточки контроллер проверяет доступность broker и `.writer.env`.
+После изменения JSON профиля перезапустите broker вместе с профилем.
 
     autopilot doctor webgraza
     autopilot start webgraza
@@ -67,10 +83,16 @@ Docker. До подтверждения `start` и `restart` профиль не
 
 auto по умолчанию: только назначенные текущему сотруднику карточки из todo,
 с уникальными ID/key. manual исключает карточку даже до discovery.
+Для прогона одной карточки задайте в JSON профиля `"taskKeys": ["STR-153"]`
+с её точным ключом и перезапустите профиль. `[]` исключает все карточки;
+если `taskKeys` отсутствует, действуют обычные правила отбора. Ранее записанные
+задачи вне списка остаются доступны в статусе, но не обрабатываются автоматически.
 pause временно удерживает задачу без смены владельца. resume только для paused.
 Новая карточка, которую человек уже перенес в inprogress, не захватывается.
-При manual/pause активный build получает SIGTERM/SIGKILL, состояние и checkout
-сохраняются. Начатый claim/publish не прерывается вслепую; дождитесь idle.
+При manual/pause контроллер запрашивает остановку активного Docker writer.
+Состояние и checkout сохраняются; ограждение снимается после подтверждения
+остановки контейнера с тем же полным ID. Начатый claim/publish не прерывается
+вслепую; дождитесь idle.
 draining = еще удерживается lock; reconcile_required = неопределенная
 внешняя запись, не начинайте ручной push до сверки. status показывает путь
 checkout на хосте для manual. При auto после ручной работы в известном checkout
@@ -97,11 +119,14 @@ SQLite (ownership), не в памяти модели. Не удаляйте HOM
     autopilot auto webgraza ses_123
 
 status показывает все проекты и текущие задачи с полным sessionID.
-sessions дополнительно перечисляет прежние циклы и наблюдения последнего turn. ID не удаляются самим Autopilot после
-готовности/MR/рестарта; native storage сохраняется в HOME контейнера.
-Старый ID разрешён для logs/inspect, но не для передачи управления.
-inspect экспортирует native JSON с --sanitize, только когда job не выполняется.
-logs --follow читает текущие журналы без отправки prompt и без смены владельца.
+sessions дополнительно перечисляет прежние циклы и наблюдения последнего turn.
+Native storage Docker writer сохраняется в его отдельном HOME на хосте.
+Старый ID разрешён для logs. Для прежних неизолированных сессий `inspect`
+экспортирует native JSON с `--sanitize`, только когда job не выполняется.
+Изолированные сессии пока не поддерживают `inspect`, `open` и интерактивную
+часть `takeover`; команда `manual` сохраняет владение.
+`logs --follow` читает журналы без отправки prompt и смены владельца.
+Вывод отдельного writer попадает в `build.log` после подтверждения остановки.
 Это просмотр вывода, не подключение к приватному серверу работающего worker.
 При смене цикла запустите logs с новым ID. Экспорт и логи могут содержать
 конфиденциальную информацию, не публикуйте их.
@@ -117,11 +142,11 @@ native interrupt/SIGINT/timeout без записанного намерения
 незапланированным прерыванием: ограниченный retry с тем же ID, не manual.
 pause записывает намерение до остановки, resume возобновляет. manual запрещает
 autopilot возобновлять задачу даже после закрытия TUI/ребута.
-takeover = manual + ожидание освобождения worker (до 30 секунд) + open.
-Если операция еще draining/reconcile_required, команда завершается ошибкой,
-но manual сохраняется. Повторите open после безопасного handoff.
-open запускает native mini --standalone --session внутри того же HOME,
-без --auto и без HARNESS_AUTOPILOT_SCOPE, под исключительными locks.
+Если операция ещё `draining`/`reconcile_required`, `takeover` завершается
+ошибкой, но `manual` сохраняется. Для прежних неизолированных сессий
+`takeover` ждёт освобождения worker до 30 секунд, затем вызывает `open`.
+В этих сессиях `open` запускает `mini --standalone --session` внутри того же
+HOME, без `--auto` и без `HARNESS_AUTOPILOT_SCOPE`, под исключительными locks.
 manual_open означает открытый клиент, не обязательную генерацию.
 Закрытие клиента переводит в manual_idle; только явный auto возвращает
 задачу контроллеру. Нельзя вернуть auto пока клиент открыт. Не запускайте
@@ -138,8 +163,10 @@ SQLite WAL, уникальные ID/key, revision CAS, отдельный checko
 Не удаляйте lock-файлы при работающих контейнерах. Все карточки могут
 оставаться в очереди; dockerMemoryMiB, dockerCpus и cgroup v2 ограничивают
 допуск новых worker, не размер очереди. Суммарный бюджет контейнеров выбирает
-оператор. MR/перенос карточки сериализованы на доску. Сетевой опрос использует
-backoff 15,30,60... до pollSeconds; HTTP 401/403 требуют обновления credentials.
+оператор. MR/перенос карточки сериализованы на доску. Сетевые чтения идут в
+отменяемом дочернем процессе; очередь и остановка не ждут ответа API.
+Опрос использует backoff 15,30,60... до pollSeconds; HTTP 401/403 требуют
+обновления credentials.
 Известные временные ошибки LLM сохраняют sessionID, неизвестные ошибки
 и повторяющиеся fingerprints блокируются после maxNoProgressAttempts.
 Неизвестный результат POST/PUT/PATCH только сверяется; не повторяется вслепую.
@@ -160,20 +187,25 @@ auto-approves ask, сохраняя explicit deny. Harness не заменяет
 не меняет глобальные правила и не включает YOLO для обычной сессии.
 Scope требует приватного файла и живых service/execution locks, проверяет
 repo, branch, checkout, root session. Build авторизован только на реализацию,
-native test receipts, review и local commit; publish после readiness отдельно
-авторизован на push/MR/Gantus sync. Merge, force push, deployment, чужие
-задачи и изменение секретов не авторизованы. Существующий acceptanceStatus
-переиспользуется; нет второго планового валидатора.
-Ограничение: модель выполняет публикацию по инструкциям git-flow/gantus;
-это не универсальная sandbox для произвольного shell, а native permissions
-и scoped credentials. Независимое ревью требуется правилами Harness;
-readiness проверяет native command evidence и план, не качество ревью.
-Живой сценарий и реальные серверные deny нужно подтвердить до production.
+native test receipts, review и local commit. Merge, force push, deployment,
+чужие задачи и изменение секретов не авторизованы. Существующий
+acceptanceStatus переиспользуется. Readiness проверяет native command evidence,
+план и запись ревью от дочерней сессии `explore` на финальном SHA.
+`autopilot_review` проверяет SHA без выдачи shell ревьюеру. Снимок
+доказательств связывается с сессией и Docker turn. Для автоматической
+публикации требуется подтвердить происхождение доказательств вне writer.
+
+Новые автоматические push/MR/Gantus sync заблокированы до подключения
+доверенного publisher с проверкой происхождения доказательств. Уже начатая
+публикация сверяется чтением. Возврат карточки для feedback `noChange`
+сохраняется для прежнего локального пути; для Docker writer он тоже ожидает
+доверенного gate.
 
 ## Приемка
 
-1. [FUNCTIONAL-TEST.md](FUNCTIONAL-TEST.md) — пошаговая полная проверка на выделенном стенде.
-2. [FINAL-ACCEPTANCE.md](FINAL-ACCEPTANCE.md) — единый baseline из 47 критериев и финальный gate.
+1. [REMARKS.md](REMARKS.md), Приложение A — единый baseline из 47 критериев и финальный gate.
+2. [REMARKS.md](REMARKS.md), Приложение B — пошаговая полная проверка на выделенном стенде.
+3. [REMARKS.md](REMARKS.md) — замечания, статусы исправлений и открытые блокеры.
 
 Не считать CI со статической Compose validation полноценной проверкой реального образа/провайдера.
 

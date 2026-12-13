@@ -5,6 +5,7 @@ import { profileRoot, validProfile } from "./profiles.mjs"
 import { hash } from "./state.mjs"
 
 const dockerCaptureTimeoutMs = 30000
+const dockerCaptureMaxBuffer = 32 * 1024 * 1024
 export const writerProfileLabel = "org.harness.autopilot.profile"
 const writerJobLabel = "org.harness.autopilot.job"
 const writerCycleLabel = "org.harness.autopilot.cycle"
@@ -12,7 +13,7 @@ const writerCycleLabel = "org.harness.autopilot.cycle"
 export function dockerCall(args, capture = false, env = process.env, lifecycleLock) {
   const stdio = capture ? ["ignore", "pipe", "pipe"] : ["inherit", "inherit", "inherit"]
   if (lifecycleLock !== undefined) stdio.push(lifecycleLock)
-  const result = spawnSync("docker", args, { env, encoding: "utf8", stdio, timeout: capture ? dockerCaptureTimeoutMs : 0 })
+  const result = spawnSync("docker", args, { env, encoding: "utf8", stdio, timeout: capture ? dockerCaptureTimeoutMs : 0, maxBuffer: dockerCaptureMaxBuffer })
   return { ok: !result.error && result.status === 0, stdout: result.stdout ?? "", error: result.error?.code ?? (result.status === 0 ? null : "exit " + result.status) }
 }
 function parseContainerState(json) {

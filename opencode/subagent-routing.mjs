@@ -140,20 +140,21 @@ const samePermission = (left, right) =>
   left.resource === right.resource &&
   left.effect === right.effect
 
-export function mergeResearchPermissions(existing = []) {
+export function mergeResearchPermissions(existing = [], extraReadActions = []) {
   const rules = Array.isArray(existing) ? existing : []
   const user = rules.filter(
     (rule) =>
       !researchSessionPermissions.some((policy) =>
         samePermission(policy, rule)
-      )
+      ) && !(rule.effect === "allow" && rule.resource === "*" && extraReadActions.includes(rule.action))
   )
   return [
     ...user.filter((rule) => rule.effect === "allow" && rule.action !== "external_directory"),
     ...researchReadPermissions,
+    ...extraReadActions.map(action => ({ action, resource: "*", effect: "allow" })),
     ...user.filter(rule => rule.action === "external_directory" && rule.effect === "allow"),
     ...user.filter((rule) => rule.effect === "ask").flatMap((rule) =>
-      [...researchReadActions, "external_directory"]
+      [...researchReadActions, ...extraReadActions, "external_directory"]
         .filter((action) => path.matchesGlob(action, rule.action))
         .map((action) => ({ ...rule, action }))
     ),
@@ -165,7 +166,7 @@ export function mergeResearchPermissions(existing = []) {
 export const inheritedPermissionKey = sessionID => `subagent-inherited-permissions:${sessionID}`
 const permissionWrites = new Map()
 
-export async function applyResearchPermissions(context, sessionID, agent) {
+export async function applyResearchPermissions(context, sessionID, agent, extraReadActions = []) {
   if (!sessionID) return false
   const key = inheritedPermissionKey(sessionID)
   return serializeWrite(permissionWrites, sessionID, async () => {
@@ -184,7 +185,7 @@ export async function applyResearchPermissions(context, sessionID, agent) {
         rule.action === "external_directory"))
     const combined = [...inherited.filter(rule => rule.effect === "allow"), ...own,
       ...inherited.filter(rule => rule.effect !== "allow")]
-    const merged = research ? mergeResearchPermissions(combined) : combined
+    const merged = research ? mergeResearchPermissions(combined, parent ? extraReadActions : []) : combined
     const permissions = merged.filter((rule, index) =>
       merged.findLastIndex(other => samePermission(rule, other)) === index)
     const injected = permissions.filter(rule => rule.effect === "allow" &&

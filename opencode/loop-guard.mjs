@@ -3,6 +3,7 @@ import { createHash } from "node:crypto"
 import fs from "node:fs/promises"
 import path from "node:path"
 import { createInterface } from "node:readline"
+import { artifactReaderName, mcpArtifactReaderName } from "../ai-hooks/bin/context-artifact.mjs"
 import { contextPolicy } from "../ai-hooks/bin/context-policy.mjs"
 import { briefEditTargets, isFileEdit } from "./brief-edits.mjs"
 import { deduplicateContext } from "./context-cache.mjs"
@@ -24,6 +25,11 @@ const repeatTools = new Set([
   "websearch",
   "ragsave_rag_search"
 ])
+const isArtifactReader = (name) =>
+  name === artifactReaderName ||
+  name === mcpArtifactReaderName ||
+  name?.endsWith(`.${mcpArtifactReaderName}`) ||
+  name?.endsWith(`_${mcpArtifactReaderName}`)
 const resumeParts = new WeakSet()
 const stableKey = (value) => {
   if (Array.isArray(value)) return `[${value.map(stableKey).join(",")}]`
@@ -178,7 +184,7 @@ async function researchActionPrompt(event, messages, retainedCalls, directory) {
       const error = toolErrorMessage(part)
       if (!error) continue
       const indexed = /^(?:tokensave_|ragsave_)/.test(part.name ?? "") || part.name === "execute"
-      const artifact = part.name === "harness_read_artifact" || part.name === "tokensave_harness_read_result"
+      const artifact = isArtifactReader(part.name)
       const denied = /permission (?:denied|rejected)|cannot ask the user for permission, so the request was rejected|access denied|not allowed|external_directory/i.test(error)
       const disconnected = /MCP server [^\r\n]+ lost its connection|\bMCP backend exited\b/i.test(error)
       if (indexed && /outside (?:the )?selected graph root|outside (?:the )?graph root|graph root.*(?:not initialized|not indexed)|(?:index|graph).*not (?:initialized|found)|not an indexed project/i.test(error))
@@ -422,7 +428,7 @@ export async function registerLoopGuard(
     if (
       event.status === "completed" &&
       !event.error && !event.result?.isError &&
-      (repeatTools.has(event.tool) || isIndexedResearchTool(event.tool)) &&
+      (repeatTools.has(event.tool) || isIndexedResearchTool(event.tool) || isArtifactReader(event.tool)) &&
       event.input &&
       typeof event.input === "object"
     ) {

@@ -14,7 +14,7 @@ import {
   sessionExists,
   writePrivateJSON
 } from "./local-state.mjs"
-import { acceptanceStatus, verifyAcceptance, verificationReference, completePlan, planTarget, prunePlans, readPlan } from "./plan-store.mjs"
+import { acceptanceStatus, recentCommandObservations, verifyAcceptance, verificationReference, completePlan, planTarget, prunePlans, readPlan } from "./plan-store.mjs"
 
 export const contextCacheKey = (sessionID) => `context-cache:${sessionID}`
 export const legacyContextCacheKey = (sessionID) => `task-context:${sessionID}`
@@ -367,11 +367,11 @@ export async function registerContextCache(context, projectCompaction) {
     const cacheTool = {
       name: "context_cache",
       description:
-        "Save/restore observed native Read and TokenSave ranges; status/verify share check evidence for work and review; complete closes verified plans. cancelled=true only for explicit cancellation.",
+        "Save/restore observed native Read and TokenSave ranges; observations lists recent command IDs, command previews, times and exit codes from this session for verify; status shows evidence; complete closes verified plans. cancelled=true only for explicit cancellation.",
       input: {
         type: "object",
         properties: {
-          action: { type: "string", enum: ["save", "restore", "status", "verify", "complete"] },
+          action: { type: "string", enum: ["save", "restore", "status", "observations", "verify", "complete"] },
           criterion: { type: "string", description: "Acceptance ID, or specific claim for ordinary work/review." },
           claim: { type: "string", description: "What the actual observation establishes and its limits." },
           toolID: { type: "string", description: "Observed native check tool ID." },
@@ -402,6 +402,7 @@ export async function registerContextCache(context, projectCompaction) {
       execute: async ({ action, sources, cancelled, criterion, toolID, evidenceSession, files, claim }, invocation) => {
         const { sessionID } = invocation
         if (action === "status") return { content: JSON.stringify(await acceptanceStatus(context, sessionID, invocation, criterion)) }
+        if (action === "observations") return { content: JSON.stringify(await recentCommandObservations(context, sessionID)) }
         if (action === "verify") return { content: JSON.stringify(await verifyAcceptance(context, sessionID, { criterion, toolID, evidenceSession, files, claim }, invocation)) }
         if (
           sources !== undefined &&

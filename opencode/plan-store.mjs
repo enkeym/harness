@@ -315,6 +315,37 @@ export async function verificationReference(context, sessionID) {
   return "Verification evidence: use context_cache(action=status) or context_cache_restore(status=true); recheck only invalidated inputs."
 }
 
+const completedNativeTool = part => part?.type === "tool" &&
+  part.state?.status === "completed" && part.state.isError !== true
+const nativeInterval = part => ({
+  startedAt: part.time?.created ?? part.state.time?.start,
+  finishedAt: part.time?.completed ?? part.state.time?.end
+})
+const reliableInterval = ({ startedAt, finishedAt }) =>
+  Number.isFinite(startedAt) && Number.isFinite(finishedAt) && startedAt <= finishedAt
+const shellTool = part => part.name === "shell" || part.name === "bash"
+const commandResult = ({ input, metadata }) => {
+  const command = input?.command
+  const exitCode = metadata?.exitCode ?? metadata?.exit
+  return Number.isInteger(exitCode) && typeof command === "string" && command.trim()
+    ? { command, exitCode }
+    : null
+}
+
+export async function recentCommandObservations(context, sessionID) {
+  const messages = await context.session.context({ sessionID })
+  const observations = []
+  for (const part of messages.flatMap(message => message.content ?? []).reverse()) {
+    if (!completedNativeTool(part) || !shellTool(part) || !part.id) continue
+    const interval = nativeInterval(part)
+    const result = commandResult(part.state)
+    if (!result || !reliableInterval(interval)) continue
+    observations.push({ toolID: part.id, ...interval, exitCode: result.exitCode, command: result.command.slice(0, 240) })
+    if (observations.length === 12) break
+  }
+  return observations
+}
+
 export async function verifyAcceptance(context, sessionID, input, invocation = { sessionID }) {
   // Serialize coordinator registrations, including independent tool calls.
   return serializeWrite(verificationWrites, sessionID, async () => {
@@ -346,24 +377,24 @@ export async function verifyAcceptance(context, sessionID, input, invocation = {
     const messages = await context.session.context({ sessionID: sourceID })
     const part = messages.flatMap(message => message.content ?? [])
       .find(part => part.type === "tool" && part.id === toolID)
-    const native = part?.state
-    if (!native || native.status !== "completed" || native.isError === true)
+    if (!completedNativeTool(part))
       throw new Error("No completed native observation for that tool ID; retain the gap.")
-    const started = part.time?.created ?? native.time?.start
-    const finished = part.time?.completed ?? native.time?.end
-    if (!Number.isFinite(started) || !Number.isFinite(finished) || started > finished)
+    const native = part.state
+    const interval = nativeInterval(part)
+    if (!reliableInterval(interval))
       throw new Error("Native observation has no reliable execution interval; retain the gap.")
+    const { startedAt: started, finishedAt: finished } = interval
     const cwd = await fs.realpath(path.resolve(sourceSession?.location?.directory ?? owner.root,
       native.input?.workdir ?? native.input?.cwd ?? "."))
     if (cwd !== owner.root && !inside(owner.root, cwd))
       throw new Error("Observation is from another working directory.")
     let kind, outcome, range, command
-    if (["shell", "bash"].includes(part.name)) {
-      const exit = native.metadata?.exitCode ?? native.metadata?.exit
-      command = native.input?.command
-      if (!Number.isInteger(exit) || typeof command !== "string" || !command.trim())
+    if (shellTool(part)) {
+      const result = commandResult(native)
+      if (!result)
         throw new Error("Expected an observed native check command with explicit exit status.")
-      kind = "command"; outcome = exit === 0 ? "passed" : "failed"
+      command = result.command
+      kind = "command"; outcome = result.exitCode === 0 ? "passed" : "failed"
     } else if (part.name === "read" || part.name === "tokensave_tokensave_read") {
       const result = { type: typeof native.content === "string" ? "text" : "content", value: native.content }
       range = part.name === "read" ? nativeReadContinuation(result, true) : tokenSaveReadRange(result)

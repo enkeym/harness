@@ -156,7 +156,7 @@ const matches = (pattern, value) =>
 const effect = (permissions, action, resource = "*") =>
   permissions.findLast(
     (rule) =>
-      (rule.action === "*" || rule.action === action) &&
+      matches(rule.action, action) &&
       matches(rule.resource, resource)
   )?.effect
 
@@ -583,6 +583,19 @@ test("research external read permits temporary files and installed skills but pr
   assert.equal(effect(merged, "external_directory", tmp + "/restricted/*"), "ask")
   assert.equal(effect(merged, "external_directory", "/approved/reference/a/*"), "allow")
   assert.deepEqual(mergeResearchPermissions(merged), merged)
+})
+
+test("a scoped reviewer tool does not enable shell or override explicit restrictions", () => {
+  const action = "autopilot_review"
+  const scoped = mergeResearchPermissions([], [action])
+  assert.equal(effect(mergeResearchPermissions(), action), "deny")
+  assert.equal(effect(scoped, action), "allow")
+  assert.equal(effect(scoped, "shell"), "deny")
+  assert.deepEqual(mergeResearchPermissions(scoped, [action]), scoped)
+  for (const restricted of ["ask", "deny"]) {
+    const user = [{ action: "autopilot_*", resource: "*", effect: restricted }]
+    assert.equal(effect(mergeResearchPermissions(user, [action]), action), restricted)
+  }
 })
 
 test("parent profile policy is idempotent and preserves explicit restrictions", () => {

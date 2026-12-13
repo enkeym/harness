@@ -26,14 +26,18 @@ export function withLifecycleLock(root, container, operation) {
   const file = ensureLockFile(root, "lifecycle-" + container)
   const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)
   try {
-    const conflict = 75
-    const result = spawnSync("flock", ["-n", "-E", String(conflict), "3"], { stdio: ["ignore", "ignore", "inherit", fd] })
-    if (result.status === conflict) throw Error("Another Docker lifecycle operation is active")
-    if (result.error || result.status !== 0) throw Error("Could not lock Docker lifecycle")
+    if (!tryExclusiveLock(fd)) throw Error("Another Docker lifecycle operation is active")
     return operation(fd)
   } finally {
     fs.closeSync(fd)
   }
+}
+export function tryExclusiveLock(fd) {
+  const conflict = 75
+  const result = spawnSync("flock", ["-n", "-E", String(conflict), "3"], { stdio: ["ignore", "ignore", "inherit", fd] })
+  if (result.status === conflict) return false
+  if (result.error || result.status !== 0) throw Error("Could not acquire Docker lock")
+  return true
 }
 export function lockFiles(root, c) {
   const identity = lockIdentity(c)

@@ -33,7 +33,11 @@ paths:
 
 - `harness_read_result` и `_meta.harnessFullResult` — пишет
   `ai-hooks/bin/context-state.mjs:boundTextResult`, читает
-  `ai-hooks/bin/mcp-proxy.mjs:artifactCall`. Путь доступен через MCP, полный ответ
+  `ai-hooks/bin/mcp-proxy.mjs:artifactCall`. MCP и `opencode/output-bounds.mjs`
+  используют `ai-hooks/bin/context-artifact.mjs:readArtifactResult`: последний
+  диапазон возвращает `nextOffset: null`, MCP дублирует курсор каждого диапазона
+  в текстовой подсказке.
+  `opencode/loop-guard.mjs` отмечает точные повторы чтения артефакта. Полный ответ
   обходит усечение; удаление свежего артефакта ломает восстановление результата.
 - `HARNESS_MCP_POLICY_FILE` — читает `ai-hooks/bin/mcp-policy.mjs:loadMcpPolicy`;
   `ai-hooks/bin/context-state.mjs:safeRead` и `ai-hooks/bin/mcp-proxy.mjs:prepareCall`

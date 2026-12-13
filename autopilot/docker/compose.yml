@@ -48,6 +48,12 @@ services:
         target: /run/autopilot/locks/repository.lock
         bind:
           create_host_path: false
+      - type: bind
+        source: ${AUTOPILOT_WRITER_DIRECTORY}
+        target: /run/autopilot/writer
+        read_only: true
+        bind:
+          create_host_path: false
     logging:
       driver: json-file
       options:
