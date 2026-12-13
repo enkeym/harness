@@ -68,6 +68,7 @@ function fixture(t, { held = true, startMarks = true, args = ["run", "--standalo
   const createdArgs = path.join(root, "created-args.json")
   const started = path.join(root, "started")
   const stopped = path.join(root, "stopped")
+  const removed = path.join(root, "removed")
   fs.writeFileSync(path.join(root, "docker"), `#!${process.execPath}
 const fs = require("node:fs")
 const assert = require("node:assert/strict")
@@ -84,15 +85,17 @@ const state = stopped
     ? { Status: "running", Running: true, Restarting: false, Pid: 321, StartedAt: observedStart }
     : { Status: "created", Running: false, Restarting: false, Pid: 0, StartedAt: observedStart }
 const controller = { Status: "running", Running: true, Restarting: false, Pid: 111, StartedAt: ${JSON.stringify(startedAt)} }
-if (operation === "create" || operation === "start" || operation === "stop") {
+if (["create", "start", "stop", "rm"].includes(operation)) {
   fs.fstatSync(3)
   const result = spawnSync("flock", ["-n", "-E", "75", ${JSON.stringify(path.join(locks, "lifecycle-" + profile + ".lock"))}, "true"])
   assert.equal(result.status, 75, "writer lifecycle lock is not held")
 }
 if (operation === "inspect") {
   const target = args.at(-1)
+  if (fs.existsSync(${JSON.stringify(removed)}) && [${JSON.stringify(writerId)}, ${JSON.stringify(writerName)}].includes(target)) process.exit(1)
+  const observedId = fs.existsSync(${JSON.stringify(path.join(root, "wrong-id"))}) ? "f".repeat(64) : ${JSON.stringify(writerId)}
   const line = target === ${JSON.stringify(writerId)} || target === ${JSON.stringify(writerName)}
-    ? ${JSON.stringify(writerId)} + " /" + ${JSON.stringify(writerName)} + " no " + ${JSON.stringify(profile)} + " " + ${JSON.stringify(hash(id))} + " " + ${cycle} + " " + JSON.stringify(state)
+    ? observedId + " /" + ${JSON.stringify(writerName)} + " no " + ${JSON.stringify(profile)} + " " + ${JSON.stringify(hash(id))} + " " + ${cycle} + " " + JSON.stringify(state)
     : ${JSON.stringify(controllerId)} + " 0 " + JSON.stringify(controller)
   console.log(line)
 } else if (operation === "create") {
@@ -102,6 +105,15 @@ if (operation === "inspect") {
   ${startMarks ? `fs.writeFileSync(${JSON.stringify(started)}, "")` : ""}
 } else if (operation === "stop") {
   fs.writeFileSync(${JSON.stringify(stopped)}, "")
+} else if (operation === "rm") {
+  assert.deepEqual(args, [${JSON.stringify(writerId)}])
+  const lock = ${JSON.stringify(path.join(cycleDir, "execution.lock"))}
+  assert.equal(spawnSync("flock", ["-n", "-E", "75", lock, "true"]).status, 75)
+  if (fs.existsSync(${JSON.stringify(path.join(root, "fail-rm"))})) process.exit(1)
+  fs.writeFileSync(${JSON.stringify(removed)}, "")
+} else if (operation === "ps") {
+  if (fs.existsSync(${JSON.stringify(path.join(root, "fail-list"))})) process.exit(1)
+  if (!fs.existsSync(${JSON.stringify(removed)})) console.log(${JSON.stringify(writerId)})
 } else if (operation === "logs") {
   console.log("writer stdout")
   console.error("writer stderr")
@@ -228,12 +240,55 @@ test("an unbound running launch is bound without settling the job", t => {
   assert.equal(record.stopped, false)
 })
 
-test("an armed launch stuck in created is never treated as stopped", t => {
+test("an armed launch stuck in created is retired by stop, not observe", t => {
   const setup = fixture(t, { startMarks: false })
   setup.run("launch")
   assert.deepEqual(resultOf(setup.run("observe")), { containerId: writerId, stopped: false, code: null, started: false })
   assert.equal(writerLaunchJournal(name, setup.root).records[0].stopped, false)
-  assert.throws(() => setup.run("stop"), /stop not confirmed|stop is not confirmed/)
+  assert.equal(setup.commands().includes("rm"), false)
+  assert.deepEqual(resultOf(setup.run("stop")), { containerId: writerId, stopped: true, code: null, started: false })
+  assert.deepEqual(resultOf(setup.run("stop")), { containerId: writerId, stopped: true, code: null, started: false })
+  assert.equal(setup.commands().filter(cmd => cmd === "rm").length, 1)
+})
+
+test("stop without a reservation retires the turn before a late launch", t => {
+  const setup = fixture(t)
+
+  assert.deepEqual(resultOf(setup.run("stop")), { containerId: null, stopped: true, code: null, started: false })
+  assert.throws(() => setup.run("launch"), /already recorded/)
+  assert.equal(setup.commands().includes("create"), false)
+})
+
+test("a failed removal leaves the journal pending and an interrupted removal proves only absence", t => {
+  const setup = fixture(t, { startMarks: false })
+  setup.run("launch")
+  fs.writeFileSync(path.join(setup.root, "fail-rm"), "")
+
+  assert.throws(() => setup.run("stop"), /remov/i)
+  assert.equal(writerLaunchJournal(name, setup.root).records[0].stopped, false)
+  fs.writeFileSync(path.join(setup.root, "removed"), "")
+  fs.writeFileSync(path.join(setup.root, "fail-list"), "")
+  assert.throws(() => setup.run("stop"), /inspect failed/)
+  assert.equal(writerLaunchJournal(name, setup.root).records[0].stopped, false)
+  fs.unlinkSync(path.join(setup.root, "fail-list"))
+
+  assert.deepEqual(resultOf(setup.run("stop")), { containerId: writerId, stopped: true, code: null, started: null })
+})
+
+test("retiring a created writer requires the recorded ID and the entrypoint lock", t => {
+  const setup = fixture(t, { startMarks: false })
+  setup.run("launch")
+  fs.writeFileSync(path.join(setup.root, "wrong-id"), "")
+  assert.throws(() => setup.run("stop"), /Invalid Docker writer identity/)
+  fs.unlinkSync(path.join(setup.root, "wrong-id"))
+
+  const lock = path.join(setup.cycleDir, "execution.lock")
+  const holder = spawn("flock", ["--no-fork", lock, "sleep", "30"], { stdio: "ignore" })
+  t.after(() => holder.kill())
+  waitLocked(lock)
+  assert.throws(() => setup.run("stop"), /execution lock is unavailable/)
+  assert.equal(setup.commands().includes("rm"), false)
+  assert.equal(writerLaunchJournal(name, setup.root).records[0].stopped, false)
 })
 
 test("preflight reports setup without exposing credential values", t => {

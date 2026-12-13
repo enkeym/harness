@@ -30,6 +30,7 @@ function fixture(t, inspect, list = { status: 1 }, afterStop = inspect, writer =
   const stopped = path.join(home, "stopped")
   const controllerRename = path.join(home, "controller-rename")
   const writerStopped = path.join(home, "writer-stopped")
+  const writerRemoved = path.join(home, "writer-removed")
   const writerRecovery = path.join(home, "writer-recovery")
   const writerHidden = path.join(home, "writer-hidden")
   const composed = path.join(home, "composed")
@@ -45,6 +46,7 @@ if (operation === "inspect") {
   if (args.at(-1) === ${JSON.stringify(dockerName("broken"))}) process.exit(1)
   if (renamed && args.at(-1) === ${JSON.stringify(dockerName(name))}) process.exit(1)
   if (writer?.name === args.at(-1) && fs.existsSync(${JSON.stringify(writerStopped)})) process.exit(1)
+  if (writer && [writer.id, writer.name].includes(args.at(-1)) && fs.existsSync(${JSON.stringify(writerRemoved)})) process.exit(1)
   const response = writer && [writer.id, writer.name].includes(args.at(-1))
     ? fs.existsSync(${JSON.stringify(writerRecovery)}) ? JSON.parse(fs.readFileSync(${JSON.stringify(writerRecovery)}, "utf8"))
       : fs.existsSync(${JSON.stringify(writerStopped)}) ? writer.afterStop : writer.beforeStop
@@ -57,8 +59,9 @@ if (operation === "inspect") {
   const filter = args[args.indexOf("--filter") + 1]
   const owner = filter?.split("=").at(-1)
   const matchingWriterLabel = filter?.startsWith("label=org.harness.autopilot.profile=") && args.includes("--no-trunc")
+  if (writer?.lock && filter === "id=" + writer.id && fs.existsSync(${JSON.stringify(writerRemoved)})) process.exit(0)
   if (!matchingWriterLabel && args.join(" ") !== ${JSON.stringify(`--all --filter name=^/?${dockerName(name)}$ --quiet`)}) process.exit(99)
-  const writerVisible = writer && !fs.existsSync(${JSON.stringify(writerHidden)})
+  const writerVisible = writer && !fs.existsSync(${JSON.stringify(writerHidden)}) && !fs.existsSync(${JSON.stringify(writerRemoved)})
   const response = matchingWriterLabel
     ? owner === ${JSON.stringify(dockerName(name))} && writerVisible ? writer.list : { status: 0 }
     : renamed ? { status: 0 } : ${JSON.stringify(list)}
@@ -66,6 +69,11 @@ if (operation === "inspect") {
   process.exitCode = response.status
 } else if (operation === "stop") {
   fs.writeFileSync(writer && args[0] === writer.id ? ${JSON.stringify(writerStopped)} : ${JSON.stringify(stopped)}, args[0])
+} else if (operation === "rm" && writer?.lock) {
+  const { spawnSync } = require("node:child_process")
+  const lock = require("node:path").join(${JSON.stringify(profiles)}, writer.lock)
+  if (args.length !== 1 || args[0] !== writer.id || spawnSync("flock", ["-n", "-E", "75", lock, "true"]).status !== 75) process.exit(99)
+  fs.writeFileSync(${JSON.stringify(writerRemoved)}, args[0])
 } else if (operation === "compose") {
   fs.writeFileSync(${JSON.stringify(composed)}, JSON.stringify(args))
 } else {
@@ -78,7 +86,7 @@ if (operation === "inspect") {
     timeout: 5000
   })
   const run = (...args) => runNode([], args)
-  return { name, profiles, run, runNode, stopped, controllerRename, writerStopped, writerRecovery, writerHidden, composed }
+  return { name, profiles, run, runNode, stopped, controllerRename, writerStopped, writerRemoved, writerRecovery, writerHidden, composed }
 }
 
 function enableProfile({ name, profiles }, dockerImage) {
@@ -509,6 +517,37 @@ test("stop can settle a listed writer proven created when start was never armed"
     assert.equal(JSON.parse(fs.readFileSync(record, "utf8")).stopped, true)
     assert.equal(fs.existsSync(setup.writerStopped), false)
   }
+})
+
+test("profile stop retires an armed created writer through the bound execution lock", t => {
+  const profile = dockerName("acceptance"), id = "fixture-card", cycle = 2
+  const name = `${profile}-writer-${writerTurn}`
+  const project = hash("fixture-project")
+  const containerRoot = "/home/autopilot/.local/state/harness/autopilot/" + project
+  const created = { ...statePayload("created"), StartedAt: "0001-01-01T00:00:00Z" }
+  const beforeStop = { status: 0, output: `${writerId} /${name} no ${profile} ${hash(id)} ${cycle} ${JSON.stringify(created)}\n` }
+  const jobPath = path.join("containers", "acceptance", "home", containerRoot.slice("/home/autopilot/".length), "jobs", hash(id))
+  const writer = { id: writerId, name, beforeStop, list: { status: 0, output: writerId }, lock: path.join(jobPath, "cycle-" + cycle, "execution.lock") }
+  const setup = fixture(t, { status: 1 }, { status: 0 }, undefined, writer)
+  const job = path.join(setup.profiles, jobPath)
+  const cycleDir = path.join(job, "cycle-" + cycle)
+  fs.mkdirSync(cycleDir, { recursive: true, mode: 0o700 })
+  fs.chmodSync(job, 0o700)
+  const binding = { version: 1, id, cycle, turn: writerTurn }
+  fs.writeFileSync(path.join(job, "execution.json"), JSON.stringify({ ...binding, root: containerRoot, backend: "docker", phase: "build" }), { mode: 0o600 })
+  const lock = path.join(cycleDir, "execution.lock")
+  fs.writeFileSync(lock, "", { mode: 0o600 })
+  const locks = path.join(setup.profiles, "locks")
+  fs.mkdirSync(locks, { mode: 0o700 })
+  const record = path.join(locks, `writer-launch-${profile}-${writerTurn}`)
+  fs.writeFileSync(record, JSON.stringify({ ...binding, containerId: writerId, startRequested: true, stopped: false }), { mode: 0o600 })
+
+  const stopped = setup.run("stop", setup.name)
+
+  assert.equal(stopped.status, 0, stopped.stderr)
+  assert.equal(fs.readFileSync(setup.writerRemoved, "utf8"), writerId)
+  assert.equal(JSON.parse(fs.readFileSync(record, "utf8")).retirement, "unstarted")
+  assert.equal(setup.run("stop", setup.name).status, 0)
 })
 
 test("retry does not stop a writer until its recovered record is durable", t => {

@@ -149,9 +149,95 @@ test("a lost Docker observation stays fenced until recovery confirms the origina
   await recoverDockerWriter(c, job)
 
   assert.equal(executionBusy(c, job), false)
+  assert.throws(() => agent(c, state, state.get(job.id), "fixture", "build"), /do not create a duplicate/)
   assert.deepEqual(calls.map(({ operation }) => operation), ["launch", "observe", "stop", "stop"])
   assert.equal(new Set(calls.map(({ turn }) => turn)).size, 1)
 })
+
+test("a lost Docker launch cannot be retried until the broker confirms the turn never started", async t => {
+  const { c, state, job } = fixture(t)
+  c.writerSocket = path.join(path.dirname(c.root), "writer.sock")
+  const calls = []
+  const server = createServer(socket => {
+    socket.once("data", data => {
+      const request = JSON.parse(data)
+      calls.push(request)
+      if (calls.length === 1) return socket.destroy()
+      if (calls.length === 5) {
+        const requestFile = path.join(folder(c, job), "cycle-1", "writer-request.json")
+        const { args } = JSON.parse(fs.readFileSync(requestFile))
+        assert.deepEqual(args.slice(5, 7), ["--session", "ses_existing"])
+      }
+      const value = request.operation === "stop"
+        ? { containerId: null, stopped: true, started: false, code: null }
+        : { containerId: "b".repeat(64), stopped: request.operation === "observe",
+          started: true, code: request.operation === "observe" ? 0 : null }
+      socket.end(JSON.stringify({ ok: true, value }) + "\n")
+    })
+  })
+  server.listen(c.writerSocket)
+  await once(server, "listening")
+  t.after(() => new Promise(resolve => server.close(resolve)))
+
+  await assert.rejects(agent(c, state, job, "fixture", "build"), /closed without a response/)
+  assert.throws(() => agent(c, state, state.get(job.id), "fixture", "build"), /still active/)
+  await recoverDockerWriter(c, state.get(job.id))
+
+  assert.equal(executionBusy(c, job), false)
+  const cycle = path.join(folder(c, job), "cycle-1")
+  const turnFile = path.join(cycle, "turn.json")
+  const original = fs.readFileSync(turnFile, "utf8")
+  fs.writeFileSync(turnFile, JSON.stringify({ ...JSON.parse(original), backend: "native" }))
+  assert.throws(() => agent(c, state, state.get(job.id), "fixture", "build"), /do not create a duplicate/)
+  fs.writeFileSync(turnFile, original)
+  assert.equal((await agent(c, state, state.get(job.id), "fixture", "build")).code, 0)
+  fs.writeFileSync(path.join(cycle, "writer-output", "session.json"), JSON.stringify({ cycle: job.cycle, root: checkout(c, job), sessionID: "ses_existing" }))
+  assert.equal((await agent(c, state, state.get(job.id), "fixture", "build")).code, 0)
+  assert.deepEqual(calls.map(({ operation }) => operation), ["launch", "stop", "launch", "observe", "launch", "observe"])
+  assert.equal(calls[0].turn, calls[1].turn)
+  assert.notEqual(calls[0].turn, calls[2].turn)
+})
+
+test("a Docker timeout allows a fresh session only with confirmed no-start history", async t => {
+  const { c, state, job } = fixture(t)
+  c.writerSocket = path.join(path.dirname(c.root), "writer.sock")
+  c.timeout = 0
+  let started = null
+  const calls = []
+  const server = createServer(socket => {
+    socket.once("data", data => {
+      const { operation } = JSON.parse(data)
+      calls.push(operation)
+      socket.end(JSON.stringify({ ok: true, value: {
+        containerId: "b".repeat(64),
+        stopped: operation === "stop",
+        started: operation === "stop" ? started : true,
+        code: null
+      } }) + "\n")
+    })
+  })
+  server.listen(c.writerSocket)
+  await once(server, "listening")
+  t.after(() => new Promise(resolve => server.close(resolve)))
+
+  assert.equal((await agent(c, state, job, "fixture", "build")).timedOut, true)
+  assert.equal(executionBusy(c, job), false)
+  assert.throws(() => agent(c, state, state.get(job.id), "fixture", "build"), /do not create a duplicate/)
+
+  const next = state.save(state.get(job.id), { cycle: 2, turnStarted: false })
+  started = false
+  assert.equal((await agent(c, state, next, "fixture", "build")).timedOut, true)
+  assert.equal(executionBusy(c, next), false)
+  assert.equal((await agent(c, state, state.get(next.id), "fixture", "build")).timedOut, true)
+
+  const session = path.join(folder(c, next), "cycle-2", "writer-output", "session.json")
+  fs.writeFileSync(session, JSON.stringify({ cycle: next.cycle, root: checkout(c, next), sessionID: "ses_existing" }))
+  assert.equal((await agent(c, state, state.get(next.id), "fixture", "build")).timedOut, true)
+  fs.unlinkSync(session)
+  assert.throws(() => agent(c, state, state.get(next.id), "fixture", "build"), /do not create a duplicate/)
+  assert.deepEqual(calls, ["launch", "stop", "launch", "stop", "launch", "stop", "launch", "stop"])
+})
+
 test("a detached descendant outside the leader process group is still stopped",async t=>{
   const {c,state,job,marker}=fixture(t)
   c.env.FIXTURE_DETACHED="1"
