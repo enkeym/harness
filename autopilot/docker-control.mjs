@@ -10,9 +10,10 @@ export const writerProfileLabel = "org.harness.autopilot.profile"
 const writerJobLabel = "org.harness.autopilot.job"
 const writerCycleLabel = "org.harness.autopilot.cycle"
 
-export function dockerCall(args, capture = false, env = process.env, lifecycleLock) {
+export function dockerCall(args, capture = false, env = process.env, lifecycleLock, executionLock) {
   const stdio = capture ? ["ignore", "pipe", "pipe"] : ["inherit", "inherit", "inherit"]
   if (lifecycleLock !== undefined) stdio.push(lifecycleLock)
+  if (executionLock !== undefined) stdio.push(executionLock)
   const result = spawnSync("docker", args, { env, encoding: "utf8", stdio, timeout: capture ? dockerCaptureTimeoutMs : 0, maxBuffer: dockerCaptureMaxBuffer })
   return { ok: !result.error && result.status === 0, stdout: result.stdout ?? "", error: result.error?.code ?? (result.status === 0 ? null : "exit " + result.status) }
 }
@@ -45,13 +46,20 @@ export function stoppedContainer(state) {
   return !state.Running && !state.Restarting && state.Pid === 0 && ["created", "exited"].includes(state.Status)
 }
 const writerName = (profile, turn) => `${profile}-writer-${turn}`
-export function writerState(profile, id, launch, env = process.env) {
+export function writerState(profile, id, launch, env = process.env, allowMissing = false) {
   const name = writerName(profile, launch?.turn ?? writerTurnPattern)
   const target = id ?? name
   const labels = launch ? ` {{index .Config.Labels "${writerJobLabel}"}} {{index .Config.Labels "${writerCycleLabel}"}}` : ""
   const format = `{{.Id}} {{.Name}} {{.HostConfig.RestartPolicy.Name}} {{index .Config.Labels "${writerProfileLabel}"}}${labels} {{json .State}}`
   const result = dockerCall(["inspect", "--type", "container", "--format", format, target], true, env)
-  if (!result.ok) throw new Error("Docker writer inspect failed for " + target)
+  if (!result.ok) {
+    if (allowMissing) {
+      const filter = id === null ? `name=^/?${name}$` : "id=" + id
+      const listed = dockerCall(["ps", "--all", "--filter", filter, "--quiet", "--no-trunc"], true, env)
+      if (listed.ok && !listed.stdout.trim()) return null
+    }
+    throw new Error("Docker writer inspect failed for " + target)
+  }
   const binding = launch ? ` ${hash(launch.id)} ${launch.cycle}` : ""
   const identity = new RegExp(`^(${id ?? "[a-f0-9]{64}"}) /?${name} no ${profile}${binding} (.+)$`, "s")
   const match = identity.exec(result.stdout.trim())

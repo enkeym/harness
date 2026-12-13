@@ -426,22 +426,36 @@ function workspaceTurn(c, job) {
     return null
   return row
 }
+function canRetryInitialDockerTurn(c, job, base, turn) {
+  if (!c.writerSocket || turn?.version !== 2 || turn.started !== false || turn.stopConfirmed !== true ||
+      turn.outcome !== "not_started" || turn.code !== null || !Number.isFinite(turn.endedAt))
+    return false
+  const execution = workspaceTurn(c, job)
+  if (!execution || !["root", "id", "cycle", "phase", "backend", "turn"].every(key => execution[key] === turn[key]))
+    return false
+  const request = readJSON(path.join(base, "writer-request.json"))
+  return request?.version === 1 && ["id", "cycle", "turn"].every(key => request[key] === execution[key]) &&
+    Array.isArray(request.args) && request.args[5] === "--agent" && request.args[6] === "build"
+}
 export function recoverableWriter(c, job) {
   return Boolean(c.writerSocket && executionPending(c, job) && workspaceTurn(c, job))
 }
 async function dockerObservation(c, operation, binding, expectedId = null) {
   const { id, cycle, turn } = binding
   const result = await contactWriter(c.writerSocket, { operation, id, cycle, turn })
-  if (!isDockerContainerId(result?.containerId) || expectedId !== null && expectedId !== result.containerId ||
-      typeof result.started !== "boolean" || typeof result.stopped !== "boolean" ||
+  const noContainer = operation === "stop" && result?.containerId === null && result.stopped === true && result.started === false
+  const unknownStart = operation !== "launch" && result?.stopped === true && result.started === null
+  if ((!noContainer && !isDockerContainerId(result?.containerId)) || expectedId !== null && expectedId !== result.containerId ||
+      (!unknownStart && typeof result.started !== "boolean") || typeof result.stopped !== "boolean" ||
       (result.stopped && result.started ? !Number.isInteger(result.code) : result.code !== null))
     fail("Docker writer response did not confirm the requested container")
   return result
 }
 function settleDockerTurn(file, binding, observation, startedAt, result) {
   atomicJSON(file, {
-    ...binding, version: 2, containerId: observation.containerId,
-    startedAt, endedAt: Date.now(), outcome: turnOutcome(result), stopConfirmed: true, ...result
+    ...binding, version: 2, containerId: observation.containerId, started: observation.started,
+    startedAt, endedAt: Date.now(), outcome: observation.started === false ? "not_started" : turnOutcome(result),
+    stopConfirmed: true, ...result
   })
 }
 export async function recoverDockerWriter(c, job) {
@@ -468,12 +482,12 @@ async function dockerBuild(c, state, job, f, identity, args, startedAt) {
     })
     atomicJSON(turnFile, { ...binding, startedAt, outcome: "running" })
     rotateLog(logFile)
-    state.save(job, { turnStarted: true, lastTurnAt: startedAt })
   } catch (error) {
     removeFile(turnFile)
     execution.release()
     throw Object.assign(error, { notStarted: true })
   }
+  state.save(job, { turnStarted: true, lastTurnAt: startedAt })
   let observation = await dockerObservation(c, "launch", binding)
   const containerId = observation.containerId
   atomicJSON(turnFile, { ...binding, containerId, startedAt, outcome: "running" })
@@ -492,7 +506,7 @@ async function dockerBuild(c, state, job, f, identity, args, startedAt) {
   }
   if (observation.log) fs.appendFileSync(logFile, observation.log, { mode: 0o600 })
   settleDockerTurn(turnFile, binding, observation, startedAt, result)
-  execution.release()
+  if (observation.started !== false) execution.release()
   return result
 }
 export function agent(c, state, job, prompt, phase) {
@@ -511,6 +525,12 @@ export function agent(c, state, job, prompt, phase) {
   )
     fail("Session identity mismatch")
   if (phase === "publish" && !saved) fail("No verified implementation session")
+  if (docker && job.turnStarted && !saved) {
+    const previous = readJSON(path.join(f.base, "turn.json"))
+    if (!canRetryInitialDockerTurn(c, job, f.base, previous))
+      fail("Previous session launch did not record its identity; do not create a duplicate")
+    job = state.save(job, { turnStarted: false })
+  }
   const args = [
     "run",
     "--standalone",
@@ -890,7 +910,7 @@ export async function build(c, state, job) {
   invalidateReady(c, job)
   const before = progress(c, job)
   const continuing = Boolean(readJSON(f.session))
-  if (job.turnStarted && !continuing)
+  if (job.turnStarted && !continuing && !canRetryInitialDockerTurn(c, job, f.base, previousTurn))
     fail(
       "Previous session launch did not record its identity; do not create a duplicate"
     )

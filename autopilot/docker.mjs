@@ -109,7 +109,11 @@ export function writerLaunchJournal(name, root = profileRoot()) {
     const row = JSON.parse(fs.readFileSync(file, "utf8"))
     if (row?.version !== 1 || row.turn !== turn || !validBinding(row) || typeof row.stopped !== "boolean" ||
         (row.startRequested !== undefined && typeof row.startRequested !== "boolean") ||
-        (row.containerId === null ? row.stopped || row.startRequested === true : !isDockerContainerId(row.containerId)))
+        (row.containerId === null ? row.startRequested === true || row.stopped !== (row.retirement === "unstarted") : !isDockerContainerId(row.containerId)) ||
+        (row.retirement !== undefined && (
+          !["removing", "unstarted", "unknown"].includes(row.retirement) ||
+          row.stopped === (row.retirement === "removing") ||
+          (row.retirement !== "unstarted" && row.containerId === null))))
       throw new Error("Invalid Docker writer launch record")
     return row
   }
@@ -122,7 +126,8 @@ export function writerLaunchJournal(name, root = profileRoot()) {
   function current(row) {
     const stored = load(row.turn)
     if (stored.stopped || stored.id !== row.id || stored.cycle !== row.cycle ||
-        stored.containerId !== row.containerId || stored.startRequested !== row.startRequested)
+        stored.containerId !== row.containerId || stored.startRequested !== row.startRequested ||
+        stored.retirement !== row.retirement)
       throw new Error("Docker writer launch record changed")
     return stored
   }
@@ -144,6 +149,17 @@ export function writerLaunchJournal(name, root = profileRoot()) {
       syncDirectory(root)
       return row
     },
+    cancel(binding, row) {
+      if (!validBinding(binding)) throw new Error("Invalid Docker writer launch binding")
+      const { id, cycle, turn } = binding
+      if (row ? current(row).containerId !== null || row.startRequested !== false ||
+          row.id !== id || row.cycle !== cycle || row.turn !== turn : recordExists(fileFor(turn)))
+        throw new Error("Docker writer launch cannot be cancelled")
+      const cancelled = persist({ version: 1, id, cycle, turn, containerId: null, startRequested: false,
+        stopped: true, retirement: "unstarted" })
+      syncDirectory(root)
+      return cancelled
+    },
     flush() {
       if (!pending().length) return
       syncDirectory(directory)
@@ -161,10 +177,16 @@ export function writerLaunchJournal(name, root = profileRoot()) {
         throw new Error("Docker writer start cannot be issued")
       persist({ ...stored, startRequested: true })
     },
-    confirm(row) {
+    beginRemoval(row) {
+      const stored = current(row)
+      if (stored.containerId === null || stored.startRequested !== true)
+        throw new Error("Docker writer launch cannot be removed")
+      return stored.retirement === "removing" ? stored : persist({ ...stored, retirement: "removing" })
+    },
+    confirm(row, retirement) {
       const stored = current(row)
       if (stored.containerId === null) throw new Error("Docker writer launch has no container ID")
-      persist({ ...stored, stopped: true })
+      return persist({ ...stored, stopped: true, retirement })
     }
   }
 }

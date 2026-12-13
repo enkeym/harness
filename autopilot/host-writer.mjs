@@ -351,7 +351,7 @@ function launch(name, settings, binding, { root, env }) {
   return { containerId, stopped: false, code: null, started: true }
 }
 
-function authoritative(name, settings, binding) {
+function authoritative(settings, binding) {
   const containerHome = controllerIdentity(settings)
   const { stateRoot, job } = locateExecution(settings, binding.id)
   const record = readJSON(path.join(job, "execution.json"), "execution.json")
@@ -359,22 +359,33 @@ function authoritative(name, settings, binding) {
   return { stateRoot, job, record }
 }
 
-function recordedLaunch(name, binding, root) {
+export function writerExecutionLock(settings, row) {
+  const { job } = authoritative(settings, row)
+  privateDirectory(job, "Job directory")
+  const cycle = path.join(job, "cycle-" + row.cycle)
+  privateDirectory(cycle, "Cycle directory")
+  return path.join(cycle, "execution.lock")
+}
+
+function recordedLaunch(name, binding, root, allowMissing = false) {
   const journal = writerLaunchJournal(name, root)
   const row = journal.records.find(item => item.turn === binding.turn)
-  if (!row) fail("Writer launch is not recorded")
-  if (row.id !== binding.id || row.cycle !== binding.cycle) fail("Writer launch identity changed")
+  if (!row && !allowMissing) fail("Writer launch is not recorded")
+  if (row && (row.id !== binding.id || row.cycle !== binding.cycle)) fail("Writer launch identity changed")
   return { journal, row }
+}
+
+function neverStarted(state) {
+  return state.Status === "created" && stoppedContainer(state) &&
+    typeof state.StartedAt === "string" && Date.parse(state.StartedAt) === dockerUnsetStartTime
 }
 
 function outcome(state, row) {
   const started = typeof state.StartedAt === "string" &&
     /^\d{4}-\d{2}-\d{2}T/.test(state.StartedAt) &&
     Date.parse(state.StartedAt) > dockerUnsetStartTime
-  const unset = !started && (typeof state.StartedAt !== "string" || Date.parse(state.StartedAt) === dockerUnsetStartTime)
   const exited = state.Status === "exited" && stoppedContainer(state)
-  const created = state.Status === "created" && stoppedContainer(state) && unset
-  const stopped = (exited && started) || (created && row.startRequested === false)
+  const stopped = (exited && started) || (neverStarted(state) && row.startRequested === false)
   return { started, stopped, code: exited && started && Number.isSafeInteger(state.ExitCode) ? state.ExitCode : null }
 }
 
@@ -387,88 +398,77 @@ function containerLog(name, id, env, tail = 200, limit = 131072) {
   return logs.length > limit ? logs.slice(logs.length - limit) : logs
 }
 
-function snapshot(name, state, result, env) {
-  const value = { containerId: state.Id, stopped: result.stopped, code: result.code, started: result.started }
-  if (result.stopped) value.log = containerLog(name, state.Id, env)
+function snapshot(name, row, result, env) {
+  const value = { containerId: row.containerId, stopped: result.stopped, code: result.code, started: result.started }
+  if (result.stopped && !row.retirement) value.log = containerLog(name, row.containerId, env)
   return value
 }
 
-function resolveState(name, journal, row, env) {
-  const profile = dockerName(name)
-  const state = row.containerId === null
-    ? writerState(profile, null, row, env)
-    : writerState(profile, row.containerId, row, env)
-  if (row.stopped) {
-    if (state.Id !== row.containerId) fail("Writer container identity changed")
-    return { row, state }
-  }
-  const bound = journal.bind(row, state.Id)
-  return { row: bound, state }
+function retired(row) {
+  return { row, result: { started: row.retirement === "unstarted" ? false : null, stopped: true, code: null } }
 }
 
-function recoverLocked(name, journal, row, env) {
-  const { row: bound, state } = resolveState(name, journal, row, env)
-  const result = outcome(state, bound)
-  if (result.stopped) journal.confirm(bound)
-  return { state, row: bound, result }
+function removeCreatedWriter(profile, journal, row, lockFile, env, lifecycleLock) {
+  sharedFile(lockFile, "Execution lock")
+  const fd = fs.openSync(lockFile, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+  try {
+    if (!fs.fstatSync(fd).isFile() || !tryExclusiveLock(fd)) fail("Writer execution lock is unavailable")
+    const state = writerState(profile, row.containerId, row, env)
+    if (!neverStarted(state)) fail("Docker writer changed before removal for " + state.Id)
+    const pending = journal.beginRemoval(row)
+    const removal = dockerCall(["rm", state.Id], true, env, lifecycleLock, fd)
+    if (!removal.ok || writerState(profile, state.Id, pending, env, true))
+      fail("Docker writer removal not confirmed for " + state.Id)
+    return retired(journal.confirm(pending, "unstarted"))
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
+export function settleManagedWriter(name, journal, row, { env = process.env, lifecycleLock, executionLock } = {}) {
+  const profile = dockerName(name)
+  if (row.stopped && row.retirement) return retired(row)
+  const canCancel = lifecycleLock !== undefined && row.containerId === null && row.startRequested === false
+  const canConfirmRemoval = lifecycleLock !== undefined && row.retirement === "removing"
+  let state = writerState(profile, row.containerId, row, env, canCancel || canConfirmRemoval)
+  if (!state) {
+    const settled = canCancel ? journal.cancel(row, row) : journal.confirm(row, "unknown")
+    return retired(settled)
+  }
+  let result = outcome(state, row)
+  if (row.stopped) {
+    if (!result.stopped) fail("Writer stop is no longer confirmed for " + state.Id)
+    return { row, result }
+  }
+  row = journal.bind(row, state.Id)
+  if (!result.stopped && lifecycleLock !== undefined) {
+    if (row.startRequested === true && neverStarted(state))
+      return removeCreatedWriter(profile, journal, row, executionLock(row), env, lifecycleLock)
+    if (!dockerCall(["stop", state.Id], true, env, lifecycleLock).ok) fail("Docker writer stop failed for " + state.Id)
+    state = writerState(profile, state.Id, row, env)
+    result = outcome(state, row)
+    if (!result.stopped) fail("Docker writer stop not confirmed for " + state.Id)
+  }
+  if (result.stopped) row = journal.confirm(row)
+  return { row, result }
 }
 
 function observe(name, settings, binding, { root, env }) {
-  authoritative(name, settings, binding)
-  const { journal, row } = recordedLaunch(name, binding, root)
-  if (row.stopped) {
-    const state = writerState(dockerName(name), row.containerId, row, env)
-    const result = outcome(state, row)
-    if (!result.stopped) fail("Writer stop is no longer confirmed for " + state.Id)
-    return snapshot(name, state, { ...result, stopped: true }, env)
-  }
-  const state = row.containerId === null
-    ? writerState(dockerName(name), null, row, env)
-    : writerState(dockerName(name), row.containerId, row, env)
-  const result = outcome(state, row)
-  if (row.containerId === null || result.stopped) {
-    const settled = withLifecycleLock(root, dockerName(name), () => {
-      const current = journal.records.find(item => item.turn === binding.turn)
-      if (!current) fail("Writer launch is not recorded")
-      if (current.id !== binding.id || current.cycle !== binding.cycle) fail("Writer launch identity changed")
-      if (current.stopped) {
-        const latest = writerState(dockerName(name), current.containerId, current, env)
-        const confirmed = outcome(latest, current)
-        if (!confirmed.stopped) fail("Writer stop is not confirmed for " + latest.Id)
-        return { state: latest, result: confirmed }
-      }
-      return recoverLocked(name, journal, current, env)
-    })
-    return snapshot(name, settled.state, settled.result, env)
-  }
-  return snapshot(name, state, result, env)
+  return withLifecycleLock(root, dockerName(name), () => {
+    authoritative(settings, binding)
+    const { journal, row } = recordedLaunch(name, binding, root)
+    const settled = settleManagedWriter(name, journal, row, { env })
+    return snapshot(name, settled.row, settled.result, env)
+  })
 }
 
 function stop(name, settings, binding, { root, env }) {
-  authoritative(name, settings, binding)
-  const { journal } = recordedLaunch(name, binding, root)
   return withLifecycleLock(root, dockerName(name), fd => {
-    const row = journal.records.find(item => item.turn === binding.turn)
-    if (!row) fail("Writer launch is not recorded")
-    if (row.id !== binding.id || row.cycle !== binding.cycle) fail("Writer launch identity changed")
-    if (row.stopped) {
-      const state = writerState(dockerName(name), row.containerId, row, env)
-      const result = outcome(state, row)
-      if (!result.stopped) fail("Writer stop is no longer confirmed for " + state.Id)
-      return snapshot(name, state, { ...result, stopped: true }, env)
-    }
-    const { row: bound, state } = resolveState(name, journal, row, env)
-    let result = outcome(state, bound)
-    if (!result.stopped) {
-      if (!dockerCall(["stop", state.Id], true, env, fd).ok) fail("Docker writer stop failed for " + state.Id)
-      const after = writerState(dockerName(name), bound.containerId, bound, env)
-      result = outcome(after, bound)
-      if (!result.stopped) fail("Docker writer stop not confirmed for " + after.Id)
-      journal.confirm(bound)
-      return snapshot(name, after, { ...result, stopped: true }, env)
-    }
-    journal.confirm(bound)
-    return snapshot(name, state, { ...result, stopped: true }, env)
+    authoritative(settings, binding)
+    const { journal, row } = recordedLaunch(name, binding, root, true)
+    const settled = row ? settleManagedWriter(name, journal, row, { env, lifecycleLock: fd,
+      executionLock: current => writerExecutionLock(settings, current) }) : retired(journal.cancel(binding))
+    return snapshot(name, settled.row, settled.result, env)
   })
 }
 
@@ -580,9 +580,10 @@ export function writerLogs(name, settings, request, { root = profileRoot(), env 
   if (!Number.isSafeInteger(tail) || tail <= 0 || tail > 10000) fail("Invalid Docker log tail")
   if (!Number.isSafeInteger(limit) || limit < 1024 || limit > 1048576) fail("Invalid Docker log limit")
   const binding = bindingFrom(request)
-  authoritative(name, settings, binding)
+  authoritative(settings, binding)
   const { row } = recordedLaunch(name, binding, root)
   if (row.containerId === null) fail("Writer launch has no container identity")
+  if (row.retirement && row.stopped) fail("Writer container was removed for " + row.containerId)
   const result = spawnSync("docker", ["logs", "--tail", String(tail), row.containerId], {
     encoding: "utf8", timeout: 30000, maxBuffer: 8 * 1024 * 1024, env
   })

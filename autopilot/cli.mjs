@@ -7,7 +7,7 @@ import { profileNames, profileFile, profileRoot, assertDistinctProfiles } from "
 import { dockerSettings, dockerName, isDockerContainerId, profileStopMarker, writerLaunchJournal, writerStopJournal } from "./docker.mjs"
 import { dockerCall, dockerState, stoppedContainer, writerProfileLabel, writerState } from "./docker-control.mjs"
 import { withLifecycleLock } from "./locks.mjs"
-import { serveWriter } from "./host-writer.mjs"
+import { serveWriter, settleManagedWriter, writerExecutionLock } from "./host-writer.mjs"
 
 const template = fileURLToPath(new URL("./config.example.json", import.meta.url))
 const usage = "autopilot projects | init NAME | status [NAME] [--json] | writer-broker NAME | start/stop/restart NAME|--all | doctor NAME | sessions [NAME] [--json] | logs NAME [TASK/SESSION] [--follow] | inspect/open/takeover NAME TASK/SESSION | retry/manual/auto/pause/resume NAME TASK/SESSION"
@@ -21,23 +21,17 @@ function compose(name, args, capture = false) {
   const settings = dockerSettings(name, rawProfile(name))
   return dockerCall([...settings.args, ...args], capture, settings.env)
 }
-const dockerUnsetStartTime = Date.parse("0001-01-01T00:00:00Z")
 function writerExited(state) {
   return state.Status === "exited" && stoppedContainer(state)
 }
-function writerStarted({ StartedAt }) {
-  return typeof StartedAt === "string" && /^\d{4}-\d{2}-\d{2}T/.test(StartedAt) && Date.parse(StartedAt) > dockerUnsetStartTime
-}
-function stopWriter(profile, before, lifecycleLock, launch) {
-  if (launch?.startRequested === false && before.Status === "created" && stoppedContainer(before) &&
-      Date.parse(before.StartedAt) === dockerUnsetStartTime) return
+function stopWriter(profile, before, lifecycleLock) {
   const id = before.Id
   let after = before
   if (!writerExited(before)) {
     if (!dockerCall(["stop", id], false, process.env, lifecycleLock).ok) throw new Error("Docker writer stop failed for " + id)
-    after = writerState(profile, id, launch)
+    after = writerState(profile, id)
   }
-  if (!writerExited(after) || (launch && !writerStarted(after))) throw new Error("Docker writer stop not confirmed for " + id)
+  if (!writerExited(after)) throw new Error("Docker writer stop not confirmed for " + id)
 }
 function recordListedWriters(profile, journal) {
   const list = dockerCall(["ps", "--all", "--filter", `label=${writerProfileLabel}=${profile}`, "--quiet", "--no-trunc"], true)
@@ -56,22 +50,22 @@ function stopWriterContainers(name, lifecycleLock) {
   try { journal.flush(); launches.flush() } catch (error) { throw new Error([...failures, error.message].join("; ")) }
   const managed = new Set()
   const settled = new Map(launches.records.filter(row => row.stopped).map(row => [row.containerId, row]))
+  const settings = { home: path.join(profileRoot(), "containers", name, "home") }
+  const options = { lifecycleLock, executionLock: row => writerExecutionLock(settings, row) }
   for (const record of launches.pending) {
-    if (record.containerId !== null) managed.add(record.containerId)
     try {
-      const before = writerState(profile, record.containerId, record)
-      managed.add(before.Id)
-      const launch = launches.bind(record, before.Id)
-      stopWriter(profile, before, lifecycleLock, launch)
-      launches.confirm(launch)
-      journal.confirm(before.Id)
+      const { row } = settleManagedWriter(name, launches, record, options)
+      if (row.containerId !== null) journal.confirm(row.containerId)
     } catch (error) { failures.push(error.message) }
+    const bound = launches.records.find(row => row.turn === record.turn)
+    if (bound.containerId !== null) managed.add(bound.containerId)
   }
   for (const id of [...journal.pending]) {
     if (managed.has(id)) continue
     try {
       const launch = settled.get(id)
-      stopWriter(profile, writerState(profile, id, launch), lifecycleLock, launch)
+      if (launch) settleManagedWriter(name, launches, launch, options)
+      else stopWriter(profile, writerState(profile, id), lifecycleLock)
       journal.confirm(id)
     } catch (error) {
       failures.push(error.message)
