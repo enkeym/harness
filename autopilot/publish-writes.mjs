@@ -530,6 +530,7 @@ function findPublicationMr(c, intent, ops) {
 
 function updateDescription(c, state, job, intent, card, mr, author, ops) {
   if ((mr.description ?? "") === card.desc) return mr
+  assertCard(c, job, ops.snapshot(c), ops)
   guardNow(c, state, intent, "MR description update")
   try {
     ops.gitlabWrite(c, {
@@ -682,6 +683,8 @@ export function publishWrites(c, state, job, ops = productionOps(c)) {
     if (observed !== intent.head) {
       if (observed !== null && !ops.ancestor(trust.gitDir, observed, intent.head))
         throw publicationError("Remote branch has a foreign or divergent head; refusing to rewrite it")
+      // Remote/staging reads can outlive a card reassignment or requirement edit.
+      assertCard(c, subject, ops.snapshot(c), ops)
       guardNow(c, state, intent, "push")
       let report
       try {
