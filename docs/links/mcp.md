@@ -44,10 +44,14 @@ paths:
   используют общую retry-политику.
 - `PLAYWRIGHT_MCP_EXECUTABLE_PATH` — определяет `bin/playwright-env.mjs:playwrightEnv`,
   применяет `ai-hooks/bin/mcp-proxy.mjs:launch` при старте браузерного backend.
-- `PLAYWRIGHT_MCP_EXTENSION_TOKEN` — берётся из `~/.config/harness/env`;
-  `bin/mcp-sync.mjs:syncOpenCode` передаёт ссылку `{env:...}`. `mcp/playwright-tools.json` не должен закреплять путь, профиль
-  или токен в аргументах.
-- Ссылки на переменные окружения в env OpenCode сохраняет `bin/mcp-sync.mjs:syncOpenCode`; `ai-hooks/test/test-opencode-mcp.mjs` проверяет, что локальное значение не заменяет ссылку в opencode.jsonc.
+- `PLAYWRIGHT_MCP_EXTENSION_TOKEN` — берётся из `~/harness/.env.local`;
+  `bin/mcp-sync.mjs:syncOpenCode` не записывает переменные в конфиг OpenCode,
+  процесс наследует окружение. `mcp/playwright-tools.json` не должен закреплять
+  путь, профиль или токен в аргументах.
+- `bin/env-migrate.mjs` переносит значения из старых env-файлов и MCP-окружения
+  OpenCode в `.env.local`, а `bin/mcp-sync.mjs:syncOpenCode` удаляет ссылки
+  `{env:...}`; `ai-hooks/test/test-opencode-mcp.mjs` проверяет отсутствие
+  переменных в opencode.jsonc.
 - `project` у RAG и `graph_root` у TokenSave — `ai-hooks/bin/mcp-proxy.mjs:prepareCall`
   выбирает по ним БД для снятия защиты ошибок; отслеживание cwd вместо явно
   выбранного проекта задерживает восстановление до истечения circuit.

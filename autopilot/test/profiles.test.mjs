@@ -102,9 +102,9 @@ test("ordinary branch parsing stays STR; autonomous prefix is scoped", t => {
   assert.equal(isStrictTaskKey("APP-12","STR"),false)
 })
 test("shell startup cannot reload the default company's credentials in isolated mode", t => {
-  const root = tmp(t), conf = path.join(root,".config","harness")
+  const root = tmp(t), conf = path.join(root,".config","harness","repo")
   fs.mkdirSync(conf,{ recursive:true })
-  fs.writeFileSync(path.join(conf,"env"),"GITLAB_TOKEN=manual\n")
+  fs.writeFileSync(path.join(conf,".env.local"),"GITLAB_TOKEN=manual\n")
   const shell = new URL("../../shell/harness.bash",import.meta.url).pathname
   const run = isolated => spawnSync("bash",["-c",'source "$1"; printf "%s" "$GITLAB_TOKEN"',"_",shell],{ encoding:"utf8",
     env:{ PATH:process.env.PATH,HOME:root,GITLAB_TOKEN:"worker",...(isolated?{HARNESS_AUTOPILOT_ISOLATED_ENV:"1"}:{}) } })

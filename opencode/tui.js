@@ -316,7 +316,7 @@ export default {
         context.ui.toast.show({
           title: "Модель субагентов",
           message: saved
-            ? "Модель сохранена в ~/.config/harness/env. Для применения выполните opencode reload в терминале."
+            ? "Модель сохранена в ~/.config/harness/repo/.env.local. Для применения выполните opencode reload в терминале."
             : "Выбранная модель не сохранена: настройка или список моделей изменились.",
           variant: saved ? "success" : "warning"
         })

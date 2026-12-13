@@ -36,6 +36,7 @@ function syncProfile(t, wsl = '') {
   const env = {
     ...process.env,
     HOME: home,
+    HARNESS_ENV_FILE: path.join(home, '.env.local'),
     XDG_CONFIG_HOME: config,
     OPENCODE_CONFIG_DIR: path.join(config, 'opencode'),
     PATH: bin,
@@ -55,20 +56,27 @@ test('OpenCode MCP sync registers all servers on WSL without Windows Chrome', t 
   assert.equal(install.status, 0, install.stderr + install.stdout);
   const { mcp } = JSON.parse(fs.readFileSync(settings, 'utf8'));
   assert.deepEqual(Object.keys(mcp.servers).sort(), ['playwright', 'ragsave', 'tokensave']);
-  assert.equal(mcp.servers.playwright.environment.PLAYWRIGHT_MCP_EXTENSION_TOKEN, undefined);
+  assert.equal(mcp.servers.playwright.environment, undefined);
 
   const check = run('--check');
   assert.equal(check.status, 0, check.stderr + check.stdout);
 });
 
-test('OpenCode MCP sync preserves an existing environment alias', t => {
+test('OpenCode MCP sync removes an existing environment alias', t => {
   const { run, settings } = syncProfile(t);
   const install = run();
   assert.equal(install.status, 0, install.stderr + install.stdout);
   const { mcp } = JSON.parse(fs.readFileSync(settings, 'utf8'));
-  const tokenRef = '{env:MY_PLAYWRIGHT_TOKEN}';
-  mcp.servers.playwright.environment.PLAYWRIGHT_MCP_EXTENSION_TOKEN = tokenRef;
+  mcp.servers.playwright.environment = {
+    PLAYWRIGHT_MCP_EXTENSION_TOKEN: '{env:MY_PLAYWRIGHT_TOKEN}'
+  };
   fs.writeFileSync(settings, JSON.stringify({ mcp }));
   const withAlias = run('--check');
-  assert.equal(withAlias.status, 0, withAlias.stderr + withAlias.stdout);
+  assert.equal(withAlias.status, 1, withAlias.stderr + withAlias.stdout);
+  const synced = run();
+  assert.equal(synced.status, 0, synced.stderr + synced.stdout);
+  assert.equal(
+    JSON.parse(fs.readFileSync(settings, 'utf8')).mcp.servers.playwright.environment,
+    undefined
+  );
 });

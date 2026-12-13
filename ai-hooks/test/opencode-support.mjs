@@ -26,6 +26,7 @@ export function runInstaller(home, extraEnv = {}) {
         env: {
           ...process.env,
           HOME: home,
+          HARNESS_ENV_FILE: path.join(home, ".env.local"),
           XDG_STATE_HOME: path.join(home, ".local/state"),
           SHELL: "/bin/bash",
           OPENCODE_CONFIG_DIR: configDirectory,
@@ -63,12 +64,18 @@ export function instructionText(value) {
 }
 
 export function runMcpSync(directory, extraEnv = {}) {
+  const home = extraEnv.HOME ?? directory
   return (...args) =>
     spawnSync(
       process.execPath,
       [path.resolve(import.meta.dirname, "../../bin/mcp-sync.mjs"), ...args],
       {
-        env: { ...process.env, OPENCODE_CONFIG_DIR: directory, ...extraEnv },
+        env: {
+          ...process.env,
+          OPENCODE_CONFIG_DIR: directory,
+          HARNESS_ENV_FILE: path.join(home, ".env.local"),
+          ...extraEnv
+        },
         encoding: "utf8"
       }
     )
