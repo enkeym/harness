@@ -19,7 +19,9 @@ function quoteShellValue(value) {
 }
 
 function entriesOf(text, file) {
-  return parseEnv(text, file).map(({ line, end, ...entry }) => entry);
+  // Match readEnvFile and shell assignment semantics: the last value wins
+  // within one file; the existing precedence between files is unchanged.
+  return [...new Map(parseEnv(text, file).map(({ line, end, ...entry }) => [entry.name, entry])).values()];
 }
 
 function merge(text, incoming) {

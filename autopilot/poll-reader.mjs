@@ -53,6 +53,7 @@ export async function withPollReader(c, signal, observe) {
   const read = (operation, ...args) => {
     signal.throwIfAborted()
     if (failure) throw failure
+    if (pending) throw transportError("Polling reader already has a pending request")
     return new Promise((resolve, reject) => {
       pending = { resolve, reject }
       child.send({ operation, args, config: { gantus, host, project, feedbackColumns } }, error => {
@@ -67,6 +68,9 @@ export async function withPollReader(c, signal, observe) {
   try {
     return await observe(read)
   } finally {
+    // If observe exits with a request still running, disconnect alone cannot
+    // interrupt its synchronous child-side work.
+    if (pending) stop()
     if (child.connected) child.disconnect()
     await closed
   }
