@@ -40,6 +40,6 @@ for (const rel of files(root)) {
 }
 
 let text = JSON.stringify({ literal: true, query, count: matches.length, matches }, null, 2);
-const cap = Number(process.env.FAKE_TOKENSAVE_MAX_CHARS || 0);
+const cap = process.env.FAKE_TOKENSAVE_TRUNCATE_QUERY === query ? 1 : Number(process.env.FAKE_TOKENSAVE_MAX_CHARS || 0);
 if (cap && text.length > cap) text = `${text.slice(0, cap)}\n\n[... truncated at ${cap} chars]`;
 process.stdout.write(JSON.stringify({ content: [{ type: 'text', text }] }));

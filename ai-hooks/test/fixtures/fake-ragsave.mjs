@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const [, , , query, root] = process.argv;
+if (process.env.FAKE_RAGSAVE_FAILURE) process.exit(2);
 const INSIDE_RE = /\.(m?[jt]sx?|md)$/;
 
 function* files(dir) {

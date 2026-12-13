@@ -177,7 +177,8 @@ function children(scope) {
   const dir = path.join(root, scope);
   return fs.readdirSync(dir, { withFileTypes: true })
     .filter((e) => !e.name.startsWith('.') && e.name !== 'node_modules' && (e.isDirectory() || e.isFile()))
-    .map((e) => (scope ? `${scope}/${e.name}` : e.name));
+    .map((e) => (scope ? `${scope}/${e.name}` : e.name))
+    .filter((file) => !isSecretPath(file) && !PATH_EXCLUDE.some((p) => file.split('/').includes(p)));
 }
 
 // Полный список совпадений: обрезанный ответ пересобирается из ответов по
@@ -290,8 +291,9 @@ function ragMentions(literal) {
       timeout: SEARCH_TIMEOUT_MS,
     });
   } catch (e) {
+    if (e.code === 'ENOENT') return null;
     if (e.code === 'ETIMEDOUT') throw new Error('ragsave search timed out');
-    return e.code === 'ENOENT' ? null : [];
+    throw new Error(`ragsave search failed: ${e.code ?? e.signal ?? `exit ${e.status}`}`);
   }
   // Пустой ответ и с `--json` — строка «Ничего не найдено.», не `[]`.
   if (!raw.trimStart().startsWith('[')) return [];
@@ -331,7 +333,7 @@ for (const kind of KINDS) {
       lines.push({ key, literal, line: entry({ file: m.file, line: m.line, text, symbol: symbolOf(m) }) });
     }
   }
-  if (!lines.length) continue;
+  if (!lines.length && !truncated.length) continue;
   total += lines.length;
   const inKind = new Map();
   for (const l of lines) if (l.literal) inKind.set(l.literal, (inKind.get(l.literal) || 0) + 1);
@@ -353,7 +355,10 @@ const notes = [];
 const mentions = new Map();
 for (const literal of literals) {
   const found = new Map();
-  for (const m of search(literal).matches) {
+  const result = search(literal);
+  if (result.truncated.length)
+    notes.push(`не влезли контракты ${literal}: ${result.truncated.join(', ')} — дочитать tokensave_search по файлу`);
+  for (const m of result.matches) {
     if (CODE_FILE_RE.test(m.file) || TEST_FILE_RE.test(m.file)) continue;
     found.set(`${m.file}:${m.line}`, { file: m.file, line: m.line, text: m.text.trim() });
   }
@@ -386,7 +391,7 @@ if (migrationDirs.length) {
 
 say(`кандидаты: ${total} — ${root}${names.length ? ` — флаги из примера env: ${names.join(', ')}` : ''}`);
 for (const note of notes) say(`кандидаты: ${note}`);
-if (!total) {
+if (!sections.length) {
   say('связей, которых граф не видит, по таблице не нашлось — контракты через границу ищутся руками');
 } else {
   say(sections.join('\n\n'));

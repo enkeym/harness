@@ -244,6 +244,25 @@ function expectFull(out, label) {
   check('файл не влез — код 0 и пометка', code === 0 && /не влезло в ответ: .*\.on\( в client\/src\/hooks\/useData\.ts/.test(out), out.trim());
 }
 
+// Even a fully truncated kind must report incomplete coverage, not zero links.
+{
+  const { code, out } = run(project({ rag: false }), { FAKE_TOKENSAVE_MAX_CHARS: '1' });
+  check('all truncated results: incomplete search is reported',
+    code === 0 && out.includes('не влезло в ответ:') && !out.includes('по таблице не нашлось'), out.trim());
+}
+
+// The second-pass contract search may be truncated independently of code sides.
+{
+  const { code, out } = run(project({ rag: false }), { FAKE_TOKENSAVE_TRUNCATE_QUERY: 'DATABASE_URL' });
+  check('truncated contracts are explicitly reported',
+    code === 0 && out.includes('не влезли контракты DATABASE_URL:'), out.trim());
+}
+
+{
+  const { code } = run(project(), { FAKE_RAGSAVE_FAILURE: '1' });
+  check('failed semantic search cannot masquerade as an empty result', code !== 0);
+}
+
 // Нет rag.db — ragsave не зовётся, упоминания из индекса tokensave остаются.
 {
   const { code, out } = run(project({ rag: false }), { AI_HOOKS_RAGSAVE_CMD: '/nonexistent/ragsave' });
