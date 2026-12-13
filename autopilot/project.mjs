@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process"
 import { profileEnvironment, readProfile } from "./profiles.mjs"
 import { loadConfig } from "../skills/gantus/scripts/config.mjs"
 import { verifyIdentity, fetchBoard, fetchComments, assertAssignedTo, assertEditAllowed, statusColumn, resolveCard } from "../skills/gantus/scripts/api.mjs"
-import { moveCardToColumn } from "../skills/gantus/scripts/board.mjs"
+import { moveCardToColumn, PRIORITIES } from "../skills/gantus/scripts/board.mjs"
 import { fetchChecklist } from "../skills/gantus/scripts/checklist.mjs"
 import { fetchAttachments } from "../skills/gantus/scripts/attachments.mjs"
 import { isStrictTaskKey } from "../skills/gantus/scripts/keys.mjs"
@@ -37,6 +37,10 @@ export function config(file, { allowDisabled = false, host: hostValidation = fal
   if ((raw.backend ?? "docker") !== "docker") fail("Legacy native profile; Docker migration required")
   if (!allowDisabled && raw.enabled !== true) fail("Autopilot is not explicitly enabled")
   const { env, isolated } = profileEnvironment(raw, path.resolve(file), harnessRoot)
+  const manualPriorities = env.AUTOPILOT_MANUAL_PRIORITIES?.trim()
+  const selectedPriorities = new Set(manualPriorities ? manualPriorities.split(",").map(value => value.trim()) : [])
+  if ([...selectedPriorities].some(value => !PRIORITIES.includes(value)))
+    fail("AUTOPILOT_MANUAL_PRIORITIES must be a comma-separated list of " + PRIORITIES.join(", "))
   const gantus = loadConfig(env)
   const remote = raw.remote
   if (typeof remote !== "string" || remote !== gantus.gitRemote) fail("remote must match GANTUS_GIT_REMOTE exactly")
@@ -68,7 +72,7 @@ export function config(file, { allowDisabled = false, host: hostValidation = fal
   if (!Array.isArray(feedbackColumns) || feedbackColumns.some(id => typeof id !== "string")) fail("Invalid feedbackColumnIds")
   if (raw.setupScript !== undefined && (!path.isAbsolute(raw.setupScript) || (!hostValidation && !fs.statSync(raw.setupScript).isFile()))) fail("setupScript must be an absolute trusted executable")
   return { file: path.resolve(file), enabled: raw.enabled === true, env, isolated, gantus, remote, host, project, taskKeyPrefix, base: raw.baseBranch, prefix: raw.branchPrefix,
-    taskKeys: raw.taskKeys === undefined ? null : new Set(raw.taskKeys),
+    taskKeys: raw.taskKeys === undefined ? null : new Set(raw.taskKeys), manualPriorities: selectedPriorities,
     root: stateRoot, feedbackColumns, setupScript: raw.setupScript, model: raw.model,
     writerSocket: !hostValidation && env.HARNESS_AUTOPILOT_DOCKER_BOARD ? runtimeWriterSocket : null,
     interval: positive(raw.pollSeconds, 600) * 1000, memory: positive(raw.memoryPerJobMiB, 2048) * 1048576,

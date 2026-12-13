@@ -48,6 +48,24 @@ test("ownership fences slow discovery and review observations across connections
   assert.equal(a.saveAutomatic(first,{phase:"done"},latest),null)
 })
 
+test("automatic manual hold rejects stale job revisions and replacement bindings", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "autopilot-hold-"))
+  const reader = openState(root), writer = openState(root)
+  t.after(() => { reader.close(); writer.close(); fs.rmSync(root, { recursive: true, force: true }) })
+  const job = { id: "one", key: "STR-1", phase: "queued", cycle: 1, sourceColumn: "todo" }
+  writer.add(job)
+  const observed = reader.get(job.id)
+  const current = writer.save(observed, { workerAttempt: "attempt" })
+
+  assert.equal(reader.holdAutomatic(job.key, job.id, observed, null), false)
+  assert.equal(reader.holdAutomatic("STR-2", job.id, undefined, null), false)
+  assert.equal(reader.holdAutomatic(job.key, "replacement", current, null), false)
+  writer.save(current, { phase: "claiming" })
+  assert.equal(reader.holdAutomatic(job.key, job.id, current, null), false)
+  assert.equal(reader.ownership(job.key), null)
+  assert.equal(reader.get(job.id).phase, "claiming")
+})
+
 test("feedback dedup survives repeated polls, handles edits and equal comments", () => {
   const first = { source: "gantus", id: "a", author: "2", body: "error" }
   const other = { source: "gantus", id: "b", author: "2", body: "error" }

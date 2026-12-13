@@ -3,7 +3,7 @@ import path from "node:path"
 import os from "node:os"
 import { hash, syncDirectory } from "./state.mjs"
 import { spawn } from "node:child_process"
-import { claimWindowElapsed, turnOutcome, recovery, completedBuildTurn, doneObservation } from "./session-policy.mjs"
+import { claimWindowElapsed, initialTodoJob, turnOutcome, recovery, completedBuildTurn, doneObservation } from "./session-policy.mjs"
 import { randomUUID } from "node:crypto"
 import { fileURLToPath } from "node:url"
 import { setTimeout as sleep } from "node:timers/promises"
@@ -358,6 +358,7 @@ export function prepare(c, state, job) {
 }
 export function claim(c, state, job) {
   if (state.mode(job.key, job.id) !== "auto" || !claimWindowElapsed(job)) return job
+  const ownershipVersion = c.manualPriorities?.size ? state.ownership(job.key)?.updatedAt ?? null : null
   const s = boardSnapshot(c),
     card = exactCard(s, job)
   if (job.phase === "claiming") {
@@ -369,6 +370,10 @@ export function claim(c, state, job) {
     return job
   if (card.columnId !== job.sourceColumn)
     fail("Card moved since discovery; refusing to claim")
+  if (c.manualPriorities?.has(card.priority) && initialTodoJob(job, s.todo.id)) {
+    state.holdAutomatic(job.key, job.id, job, ownershipVersion)
+    return job
+  }
   if (card.columnId === s.work.id && !job.feedback?.length)
     fail("Never adopt another in-progress task")
   if (
