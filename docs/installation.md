@@ -81,9 +81,12 @@ tokensave --version
 git clone https://github.com/enkeym/harness.git ~/harness
 cd ~/harness
 
-./install.sh          # инструкции, skills, hooks, MCP, shell-окружение
-./install.sh --venv   # Python-окружение RAG в ~/.rag-mcp
-./install.sh --check  # проверить установку
+./install.sh             # инструкции, skills, hooks, MCP, shell-окружение
+./install.sh --venv      # Python-окружение RAG в ~/.rag-mcp
+./install.sh --check     # проверить установку
+./install.sh --restore   # перенести старые env-файлы и переустановить
+./install.sh --uninstall # убрать интеграции harness, сохранив .env.local
+./install.sh --uninstall --purge # убрать интеграции, .env.local и его бэкапы
 ```
 
 Что делает `install.sh`:
@@ -91,6 +94,9 @@ cd ~/harness
 - подключает `AGENTS.md`, skills, плагины и MCP-серверы `tokensave`, `ragsave`,
   `playwright`;
 - настраивает `~/.config/harness/bashrc` и ссылку `~/.config/harness/repo`;
+- хранит переменные только в `~/harness/.env.local`, шаблон — `~/harness/.env.example`;
+- переносит значения из старых `~/.config/harness/env` и env-файлов
+  `~/.config/opencode`, удаляя их после резервной копии;
 - существующие заменяемые файлы сохраняет в `.bak-*`;
 - не меняет авторизацию, sandbox и approval policy OpenCode.
 
@@ -134,13 +140,13 @@ opencode           # при первом запуске подтвердить �
 
 ### Модель субагентов harness
 
-В `~/.config/harness/env`:
+В `~/harness/.env.local`:
 
 ```bash
-mkdir -p ~/.config/harness
-cat >> ~/.config/harness/env <<'EOF'
+cat >> ~/harness/.env.local <<'EOF'
 OPENCODE_DEFAULT_MODEL=opencode-go/deepseek-v4.1-flash
 EOF
+chmod 600 ~/harness/.env.local
 ```
 
 Применить:
@@ -152,7 +158,7 @@ exec bash
 Проверить:
 
 ```bash
-grep OPENCODE_DEFAULT_MODEL ~/.config/harness/env
+grep OPENCODE_DEFAULT_MODEL ~/harness/.env.local
 grep '"model"' ~/.config/opencode/opencode.jsonc
 ```
 
@@ -213,15 +219,16 @@ tokensave status
 
 ## 9. Личные настройки и секреты
 
-Переменные окружения и личные параметры хранить в `~/.config/harness/env`:
+Переменные окружения и личные параметры хранить в `~/harness/.env.local`:
 
 ```bash
 PLAYWRIGHT_MCP_EXTENSION_TOKEN=...
 OPENCODE_DEFAULT_MODEL=opencode-go/deepseek-v4.1-flash
 ```
 
-Этот файл не коммитить. Персональные dotfiles и настройки клиентов держать в
-отдельном репозитории `~/personal`. Основная модель задаётся не здесь, а
+Полный список имён — в `~/harness/.env.example`. Сам `.env.local` не коммитить
+и держать с правами `600`. Персональные dotfiles и настройки клиентов держать
+в отдельном репозитории `~/personal`. Основная модель задаётся не здесь, а
 параметром `model` в `~/.config/opencode/opencode.jsonc`.
 
 ## Windows: можно ли поставить RAG нативно?
@@ -243,7 +250,7 @@ RAGSave вместе нужен WSL2 с Ubuntu.
 ./install.sh --check
 tokensave --version
 ragsave status
-grep OPENCODE_DEFAULT_MODEL ~/.config/harness/env
+grep OPENCODE_DEFAULT_MODEL ~/harness/.env.local
 grep '"model"' ~/.config/opencode/opencode.jsonc
 opencode --version
 ```

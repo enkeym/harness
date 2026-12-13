@@ -22,10 +22,10 @@ Use active-client capabilities, paths and permissions. Skills guide behavior; ho
 - Coordinator: use [short review pass](../skills/shared/review-pass.md#short-pass) before staging or reporting changed behavior; verify exact staged diff before commit. Follow task-brief for plan acceptance and handoff for continuation.
 - Complete authorized edits, checks and commits autonomously. Ask before push, publication, deployment, data deletion, irreversible Git operations or secret changes; reuse explicit scoped authorization.
 - Closed choices use the client's interactive question tool, recommended option first with reason; if unavailable say so and ask in chat. Free-form values stay in chat.
-- Never commit secrets; ignore their files or reference values in ~/.config/harness/env by name.
+- Never commit secrets; ignore their files or reference values in ~/harness/.env.local by name.
 - Continue until every requested step is complete or concretely blocked. Completed substeps do not end a task.
 
 ## Browser and internet
 - Web search/retrieval for public research; Playwright MCP for browser interaction, authenticated dashboards, UI reproduction or requested checks. Honor explicitly requested tools.
-- Start with browser_tabs action "list", reuse/create target tab, inspect URL/snapshot; fresh refs after navigation. Browser calls require PLAYWRIGHT_MCP_EXTENSION_TOKEN from ~/.config/harness/env. Never treat, navigate or close extension Welcome/about:blank as target.
+- Start with browser_tabs action "list", reuse/create target tab, inspect URL/snapshot; fresh refs after navigation. Browser calls require PLAYWRIGHT_MCP_EXTENSION_TOKEN from ~/harness/.env.local. Never treat, navigate or close extension Welcome/about:blank as target.
 - Discovery or connection alone is not completion. After repeated connection/navigation failure report the blocker; use public retrieval only where sufficient. Public search cannot verify private settings; never guess them. Omit screenshot filename unless needed; use a relative workspace path.

@@ -30,6 +30,12 @@ const model = (variants) => ({
 function offerFixture(t) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "harness-offers-"))
   t.mock.method(os, "homedir", () => home)
+  const previousEnvFile = process.env.HARNESS_ENV_FILE
+  process.env.HARNESS_ENV_FILE = path.join(home, ".config/harness/env")
+  t.after(() => {
+    if (previousEnvFile === undefined) delete process.env.HARNESS_ENV_FILE
+    else process.env.HARNESS_ENV_FILE = previousEnvFile
+  })
   let catalog = []
   async function register(directory) {
     let methods

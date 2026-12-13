@@ -1,0 +1,186 @@
+import "./env-isolate.mjs"
+import assert from "node:assert/strict"
+import { spawnSync } from "node:child_process"
+import { test } from "node:test"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import { readEnvFile } from "../../bin/env.mjs"
+import { migrateEnvironment, migrateOpencodeEnv } from "../../bin/env-migrate.mjs"
+
+function sandbox(t) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "harness-env-migrate-"))
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }))
+  return directory
+}
+
+function rootWithServers(home, servers = { playwright: {} }) {
+  const root = path.join(home, "repo")
+  fs.mkdirSync(path.join(root, "mcp"), { recursive: true })
+  fs.writeFileSync(path.join(root, "mcp/servers.json"), JSON.stringify(servers))
+  return root
+}
+
+test("moves the legacy harness env into the repository and removes it with a backup", (t) => {
+  const home = sandbox(t)
+  const root = rootWithServers(home)
+  const envFile = path.join(root, ".env.local")
+  const legacy = path.join(home, ".config/harness/env")
+  fs.mkdirSync(path.dirname(legacy), { recursive: true })
+  fs.writeFileSync(legacy, 'GANTUS_TEAM_ID=7\nOPENCODE_DEFAULT_MODEL="custom/model"\n')
+
+  const result = migrateEnvironment({ root, home, envFile })
+
+  assert.deepEqual(result.added.sort(), ["GANTUS_TEAM_ID", "OPENCODE_DEFAULT_MODEL"])
+  assert.deepEqual(result.conflicts, [])
+  assert.equal(fs.readFileSync(envFile, "utf8"), 'GANTUS_TEAM_ID=7\nOPENCODE_DEFAULT_MODEL="custom/model"\n')
+  assert.equal(fs.statSync(envFile).mode & 0o777, 0o600)
+  assert.equal(fs.existsSync(legacy), false)
+  const backups = fs.readdirSync(path.dirname(legacy)).filter((name) => name.startsWith("env.bak-"))
+  assert.equal(backups.length, 1)
+  const backup = path.join(path.dirname(legacy), backups[0])
+  assert.equal(fs.readFileSync(backup, "utf8"), 'GANTUS_TEAM_ID=7\nOPENCODE_DEFAULT_MODEL="custom/model"\n')
+  assert.equal(fs.statSync(backup).mode & 0o777, 0o600)
+})
+
+test("keeps current .env.local values and reports conflicts without writing in check mode", (t) => {
+  const home = sandbox(t)
+  const root = rootWithServers(home)
+  const envFile = path.join(root, ".env.local")
+  const legacy = path.join(home, ".config/harness/env")
+  fs.mkdirSync(path.dirname(legacy), { recursive: true })
+  fs.writeFileSync(envFile, "GANTUS_TEAM_ID=canonical\n")
+  fs.writeFileSync(legacy, "GANTUS_TEAM_ID=legacy\nGANTUS_USER_ID=7\n")
+
+  const check = migrateEnvironment({ root, home, envFile, check: true })
+  assert.equal(check.drift, 1)
+  assert.deepEqual(check.added, ["GANTUS_USER_ID"])
+  assert.deepEqual(check.conflicts, ["GANTUS_TEAM_ID"])
+  assert.equal(fs.readFileSync(envFile, "utf8"), "GANTUS_TEAM_ID=canonical\n")
+  assert.equal(fs.existsSync(legacy), true)
+
+  const applied = migrateEnvironment({ root, home, envFile })
+  assert.deepEqual(applied.added, ["GANTUS_USER_ID"])
+  assert.deepEqual(applied.conflicts, ["GANTUS_TEAM_ID"])
+  assert.equal(fs.readFileSync(envFile, "utf8"), "GANTUS_TEAM_ID=canonical\nGANTUS_USER_ID=7\n")
+  assert.equal(fs.existsSync(legacy), false)
+})
+
+test("moves literal MCP environment values into the repository and removes references", (t) => {
+  const home = sandbox(t)
+  const root = rootWithServers(home)
+  const envFile = path.join(root, ".env.local")
+  const directory = path.join(home, ".config/opencode")
+  fs.mkdirSync(directory, { recursive: true })
+  const settings = path.join(directory, "opencode.jsonc")
+  fs.writeFileSync(settings, JSON.stringify({
+    mcp: {
+      servers: {
+        playwright: {
+          type: "local",
+          command: ["node", "mcp-proxy.mjs"],
+          environment: {
+            PLAYWRIGHT_MCP_EXTENSION_TOKEN: "secret token",
+            GANTUS_TEAM_ID: "{env:GANTUS_TEAM_ID}"
+          }
+        },
+        custom: {
+          type: "local",
+          command: ["custom"],
+          environment: { CUSTOM_FLAG: "keep" }
+        }
+      }
+    }
+  }))
+
+  const result = migrateOpencodeEnv({ root, directory, envFile })
+
+  assert.deepEqual(result.added, ["PLAYWRIGHT_MCP_EXTENSION_TOKEN"])
+  assert.equal(fs.readFileSync(envFile, "utf8"), "PLAYWRIGHT_MCP_EXTENSION_TOKEN='secret token'\n")
+  const config = JSON.parse(fs.readFileSync(settings, "utf8"))
+  assert.equal(config.mcp.servers.playwright.environment, undefined)
+  assert.deepEqual(config.mcp.servers.custom.environment, { CUSTOM_FLAG: "keep" })
+})
+
+test("migrates a symlinked legacy file without touching its target", (t) => {
+  const home = sandbox(t)
+  const root = rootWithServers(home)
+  const envFile = path.join(root, ".env.local")
+  const target = path.join(home, "dotfiles-env")
+  const legacy = path.join(home, ".config/harness/env")
+  fs.mkdirSync(path.dirname(legacy), { recursive: true })
+  fs.writeFileSync(target, "GANTUS_TEAM_ID=9\n")
+  fs.symlinkSync(target, legacy)
+
+  const result = migrateEnvironment({ root, home, envFile })
+
+  assert.deepEqual(result.added, ["GANTUS_TEAM_ID"])
+  assert.deepEqual(readEnvFile(envFile), { GANTUS_TEAM_ID: "9" })
+  assert.equal(fs.existsSync(legacy), false)
+  assert.equal(fs.readFileSync(target, "utf8"), "GANTUS_TEAM_ID=9\n")
+})
+
+test("round-trips quotes, a leading tilde and multiline MCP values", (t) => {
+  const home = sandbox(t)
+  const root = rootWithServers(home)
+  const envFile = path.join(root, ".env.local")
+  const directory = path.join(home, ".config/opencode")
+  fs.mkdirSync(directory, { recursive: true })
+  const settings = path.join(directory, "opencode.jsonc")
+  const values = {
+    PLAYWRIGHT_MCP_EXTENSION_TOKEN: "token with 'quote'",
+    PLAYWRIGHT_MCP_EXECUTABLE_PATH: "~/bin/chrome",
+    GANTUS_SESSION_COOKIE: "line1\nline2"
+  }
+  fs.writeFileSync(settings, JSON.stringify({
+    mcp: { servers: { playwright: { type: "local", command: ["old"], environment: values } } }
+  }))
+
+  migrateOpencodeEnv({ root, directory, envFile })
+
+  assert.deepEqual(readEnvFile(envFile), values)
+  const shell = spawnSync(
+    "bash",
+    ["-c", 'set -a; . "$1"; printf %s "$GANTUS_SESSION_COOKIE"', "bash", envFile],
+    { encoding: "utf8" }
+  )
+  assert.equal(shell.status, 0, shell.stderr)
+  assert.equal(shell.stdout, values.GANTUS_SESSION_COOKIE)
+  const config = JSON.parse(fs.readFileSync(settings, "utf8"))
+  assert.equal(config.mcp.servers.playwright.environment, undefined)
+})
+
+test("reports a non-regular legacy env path instead of ignoring it", (t) => {
+  const home = sandbox(t)
+  const root = rootWithServers(home)
+  const envFile = path.join(root, ".env.local")
+  const legacy = path.join(home, ".config/harness/env")
+  fs.mkdirSync(legacy, { recursive: true })
+
+  const check = migrateEnvironment({ root, home, envFile, check: true })
+  assert.equal(check.drift, 1)
+  assert.equal(fs.existsSync(envFile), false)
+
+  const applied = migrateEnvironment({ root, home, envFile })
+  assert.equal(applied.drift, 1)
+  assert.equal(fs.existsSync(legacy), true)
+})
+
+test("reports MCP environment drift without writing in check mode", (t) => {
+  const home = sandbox(t)
+  const root = rootWithServers(home)
+  const envFile = path.join(root, ".env.local")
+  const directory = path.join(home, ".config/opencode")
+  fs.mkdirSync(directory, { recursive: true })
+  const settings = path.join(directory, "opencode.jsonc")
+  const original = JSON.stringify({
+    mcp: { servers: { playwright: { environment: { TOKEN: "{env:TOKEN}" } } } }
+  })
+  fs.writeFileSync(settings, original)
+
+  const result = migrateOpencodeEnv({ root, directory, envFile, check: true })
+
+  assert.equal(result.drift, 1)
+  assert.equal(fs.readFileSync(settings, "utf8"), original)
+  assert.equal(fs.existsSync(envFile), false)
+})

@@ -12,6 +12,34 @@ export const harnessInstructionEntries = files.map(
   (file) => `~/.config/harness/repo/${file}`
 )
 
+export function canonicalInstructionPath(entry) {
+  if (
+    typeof entry !== "string" ||
+    /^[a-z][a-z0-9+.-]*:\/\//i.test(entry) ||
+    entry.includes("*")
+  )
+    return null
+  const expanded = entry.startsWith("~/")
+    ? path.join(os.homedir(), entry.slice(2))
+    : entry
+  if (!path.isAbsolute(expanded)) return null
+  try {
+    return fs.realpathSync(expanded)
+  } catch {
+    return path.normalize(expanded)
+  }
+}
+
+const harnessIdentities = new Set(
+  harnessInstructionFiles.map((file) => canonicalInstructionPath(file)).filter(Boolean)
+)
+
+export function isHarnessInstruction(entry) {
+  if (harnessInstructionEntries.includes(entry)) return true
+  const identity = canonicalInstructionPath(entry)
+  return identity !== null && harnessIdentities.has(identity)
+}
+
 export function instructionPath(value) {
   if (typeof value !== "string" || !value) return null
   try {

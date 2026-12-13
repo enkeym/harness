@@ -53,7 +53,7 @@ test("OpenCode MCP sync supports both configs and comments without writing in ch
   )
   fs.writeFileSync(
     settings,
-    '{ // keep\n "mcp": { /* keep nested */ "servers": { "playwright": { "type": "local", "command": ["old"], "environment": { "PLAYWRIGHT_MCP_EXTENSION_TOKEN": "secret-token" } } } },\n}'
+    '{ // keep\n "mcp": { /* keep nested */ "servers": { "playwright": { "type": "local", "command": ["old"], "environment": { "PLAYWRIGHT_MCP_EXTENSION_TOKEN": "{env:PLAYWRIGHT_MCP_EXTENSION_TOKEN}" } } } },\n}'
   )
   const before = fs.readFileSync(settings, "utf8")
   const run = runMcpSync(directory, {
@@ -72,21 +72,12 @@ test("OpenCode MCP sync supports both configs and comments without writing in ch
   ])
   assert.match(fs.readFileSync(settings, "utf8"), /keep nested/)
   const synced = loadConfig(directory).current.mcp.servers
-  assert.equal(
-    synced.playwright.environment.PLAYWRIGHT_MCP_EXTENSION_TOKEN,
-    "{env:PLAYWRIGHT_MCP_EXTENSION_TOKEN}"
-  )
+  assert.equal(synced.playwright.environment, undefined)
   assert.ok(!synced.playwright.command.includes("--manual-extension"))
-  assert.ok(
-    Object.values(synced.playwright.environment).every((value) =>
-      /^\{env:[A-Z0-9_]+\}$/.test(value)
-    )
-  )
-  assert.ok(!fs.readFileSync(settings, "utf8").includes("secret-token"))
   assert.equal(run("--check").status, 0)
 })
 
-test("OpenCode MCP sync references the Playwright extension token in a clean config", (t) => {
+test("OpenCode MCP sync keeps environment variables out of a clean config", (t) => {
   const directory = sandbox(t)
   const settings = path.join(directory, "opencode.jsonc")
   fs.writeFileSync(settings, '{"model":"user/model"}')
@@ -95,21 +86,15 @@ test("OpenCode MCP sync references the Playwright extension token in a clean con
       PLAYWRIGHT_MCP_EXECUTABLE_PATH: "/opt/chrome",
       PLAYWRIGHT_MCP_EXTENSION_TOKEN: token
     })()
-  const missing = run("")
-  assert.equal(missing.status, 0, missing.stderr + missing.stdout)
-  assert.equal(
-    loadConfig(directory).current.mcp.servers.playwright.environment
-      .PLAYWRIGHT_MCP_EXTENSION_TOKEN,
-    undefined
-  )
-  const present = run("test-token")
-  assert.equal(present.status, 0, present.stderr + present.stdout)
-  assert.equal(
-    loadConfig(directory).current.mcp.servers.playwright.environment
-      .PLAYWRIGHT_MCP_EXTENSION_TOKEN,
-    "{env:PLAYWRIGHT_MCP_EXTENSION_TOKEN}"
-  )
-  assert.ok(!fs.readFileSync(settings, "utf8").includes("test-token"))
+  for (const token of ["", "test-token"]) {
+    const result = run(token)
+    assert.equal(result.status, 0, result.stderr + result.stdout)
+    assert.equal(
+      loadConfig(directory).current.mcp.servers.playwright.environment,
+      undefined
+    )
+    assert.ok(!fs.readFileSync(settings, "utf8").includes("test-token"))
+  }
 })
 
 for (const extension of ["json", "jsonc"]) {
