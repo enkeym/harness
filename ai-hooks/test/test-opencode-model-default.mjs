@@ -46,7 +46,7 @@ function offerFixture(t) {
     }, {
       envOptions: { env: {} },
       listModels: async () => {
-        if (catalog instanceof Error) throw catalog
+        if (typeof catalog === "function") return catalog()
         return catalog
       }
     })
@@ -62,42 +62,57 @@ function offerFixture(t) {
   return { home, register, indexed, setCatalog: (value) => { catalog = value } }
 }
 
-test("claims the map offer once per indexed project even when the model catalog fails", async (t) => {
+test("claims the map offer once per project and skips existing maps", async (t) => {
   const f = offerFixture(t)
-  f.setCatalog(new Error("catalog unavailable"))
   const root = f.indexed("first")
   const nested = path.join(root, "nested")
   fs.mkdirSync(nested)
   const fromNested = await f.register(nested)
   const fromRoot = await f.register(root)
-  const claims = await Promise.all([fromNested.claim(), fromRoot.claim()])
+  const claims = await Promise.all([fromNested.claimImpactMap(), fromRoot.claimImpactMap()])
   assert.equal(claims.filter(({ impactMap }) => impactMap).length, 1)
+  assert.equal((await (await f.register(root)).claimImpactMap()).impactMap, false)
 
   const second = await f.register(f.indexed("second"))
-  assert.deepEqual(await second.claim(), { impactMap: true, models: [] })
+  assert.deepEqual(await second.claimImpactMap(), { impactMap: true })
   const existing = f.indexed("existing")
   fs.mkdirSync(path.join(existing, "docs/links"), { recursive: true })
-  assert.equal((await (await f.register(existing)).claim()).impactMap, false)
+  assert.equal((await (await f.register(existing)).claimImpactMap()).impactMap, false)
   const legacy = f.indexed("legacy")
   fs.mkdirSync(path.join(legacy, "docs"))
   fs.writeFileSync(path.join(legacy, "docs/implicit-links.md"), "")
-  assert.equal((await (await f.register(legacy)).claim()).impactMap, false)
+  assert.equal((await (await f.register(legacy)).claimImpactMap()).impactMap, false)
   const unindexed = await f.register(path.join(f.home, "unindexed"))
-  assert.equal((await unindexed.claim()).impactMap, false)
+  assert.equal((await unindexed.claimImpactMap()).impactMap, true)
+})
+
+test("claims an unindexed project's map while a model offer is waiting for the catalog", async (t) => {
+  const f = offerFixture(t)
+  const catalog = Promise.withResolvers()
+  f.setCatalog(() => catalog.promise)
+  const methods = await f.register(f.home)
+  let mapOffer
+  const modelOffer = methods.claimModel()
+  const mapClaim = methods.claimImpactMap().then((result) => { mapOffer = result.impactMap })
+  await new Promise(setImmediate)
+  const beforeCatalog = mapOffer
+  catalog.resolve([])
+  await Promise.all([modelOffer, mapClaim])
+  assert.equal(beforeCatalog, true)
 })
 
 test("offers an available subagent model once and saves only an explicit current choice", async (t) => {
   const f = offerFixture(t)
   const methods = await f.register(f.home)
-  assert.deepEqual(await methods.claim(), { impactMap: false, models: [] })
+  assert.deepEqual(await methods.claimModel(), { models: [] })
   const available = { ...model(["low"]), name: "Available" }
   f.setCatalog([available, { ...available, id: "disabled", enabled: false }])
   const reopened = await f.register(f.home)
-  const claims = await Promise.all([methods.claim(), reopened.claim()])
+  const claims = await Promise.all([methods.claimModel(), reopened.claimModel()])
   assert.deepEqual(claims.flatMap(({ models }) => models), [
     { title: "Available", value: "custom/default" }
   ])
-  assert.deepEqual(await (await f.register(f.home)).claim(), { impactMap: false, models: [] })
+  assert.deepEqual(await (await f.register(f.home)).claimModel(), { models: [] })
   assert.equal(fs.existsSync(harnessEnvFile()), false)
   const selected = claims[0].models.length ? methods : reopened
   assert.deepEqual(await selected.saveModel({ value: "custom/disabled" }), { saved: false })
@@ -116,7 +131,7 @@ test("offers an available subagent model once and saves only an explicit current
   assert.equal(fs.readFileSync(harnessEnvFile(), "utf8"),
     "OTHER_SETTING=value\nOPENCODE_DEFAULT_MODEL=custom/default\n")
   assert.equal(fs.statSync(harnessEnvFile()).mode & 0o777, 0o600)
-  assert.deepEqual(await (await f.register(f.home)).claim(), { impactMap: false, models: [] })
+  assert.deepEqual(await (await f.register(f.home)).claimModel(), { models: [] })
 })
 
 function agents() {

@@ -67,9 +67,9 @@ const FILES = {
   'ops/nginx.conf': 'proxy_pass http://server:3000;\n',
 };
 
-function project({ tokensave = true, rag = true } = {}) {
+function project({ tokensave = true, rag = true, git = true } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seed-impact-map-test-'));
-  execFileSync('git', ['init', '-q'], { cwd: dir });
+  if (git) execFileSync('git', ['init', '-q'], { cwd: dir });
   if (tokensave) {
     fs.mkdirSync(path.join(dir, '.tokensave'));
     fs.writeFileSync(path.join(dir, '.tokensave', 'tokensave.db'), '');
@@ -94,10 +94,26 @@ function run(dir, env = {}) {
   }
 }
 
-// Нет ни графа, ни ragsave — карта не нужна.
 {
-  const { code, out } = run(project({ tokensave: false, rag: false }));
-  check('без индексов — код 1', code === 1 && out.includes('нет индекса tokensave или ragsave'), out.trim());
+  for (const git of [true, false]) {
+    const dir = project({ tokensave: false, rag: false, git });
+    for (const name of ['.env', '.env.local', '.envrc', 'credentials.json', 'secrets.yml', 'tls.key']) {
+      fs.writeFileSync(path.join(dir, name), 'DATABASE_URL=synthetic-private-output\n');
+    }
+    fs.writeFileSync(path.join(dir, '.env.dist'), 'DATABASE_URL=\n');
+    fs.mkdirSync(path.join(dir, 'src/builders'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'src/builders/config.js'), 'export const url = process.env.DATABASE_URL;\n');
+    const { code, out } = run(dir, {
+      AI_HOOKS_TOKENSAVE_CMD: '/nonexistent/tokensave',
+      AI_HOOKS_RAGSAVE_CMD: '/nonexistent/ragsave',
+    });
+    const events = section(out, 'События и очереди');
+    check(`без индексов (${git ? 'Git' : 'обычная папка'}) — обе стороны из файлов`,
+      code === 0 && events.includes('### `${group}_newData` — 2') && events.includes('client/src/hooks/useData.ts')
+      && events.includes('server/src/app.gateway.ts') && !out.includes('/nonexistent/'), out.trim());
+    check('native fallback: шаблон и исходник видны, секреты исключены',
+      out.includes('`.env.dist`') && out.includes('`src/builders/config.js`') && !out.includes('synthetic-private-output'));
+  }
 }
 
 // Индекс tokensave в родительском каталоге — чужой граф, поиска по нему нет.
@@ -106,8 +122,8 @@ function run(dir, env = {}) {
   const dir = path.join(parent, 'child');
   fs.mkdirSync(dir);
   execFileSync('git', ['init', '-q'], { cwd: dir });
-  const { code, out } = run(dir);
-  check('индекс родителя — код 1, проект не индексирован', code === 1 && out.includes('нет индекса tokensave или ragsave'), out.trim());
+  const { code, out } = run(dir, { AI_HOOKS_TOKENSAVE_CMD: '/nonexistent/tokensave' });
+  check('индекс и файлы родителя не используются', code === 0 && !out.includes('newData') && !out.includes('/nonexistent/'), out.trim());
 }
 
 // Только ragsave — стороны из git grep без символа, упоминания вне кода из

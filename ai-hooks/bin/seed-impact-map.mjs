@@ -9,19 +9,14 @@
 // группе, литерал с одной строкой помечен. Строки вне кода (доки, конфиги, SQL,
 // файлы вне графа), где стоит тот же литерал, — секция «Контракты и доки»: из
 // индекса tokensave и, при `.ragsave/rag.db`, из `ragsave search --outside`.
-// Без графа (есть только ragsave) строки ищет `git grep` по рабочему дереву:
-// те же стороны без символа, а упоминания вне кода он находит сам — ragsave
-// не зовётся, его `--outside` без индекса tokensave вернул бы весь проект.
-//
 // Использование: seed-impact-map.mjs [cwd] — проект берётся от cwd (git-корень).
-// Код 0 — кандидаты напечатаны (пусть даже ноль); 1 — нет индекса или tokensave.
 // AI_HOOKS_TOKENSAVE_CMD, AI_HOOKS_RAGSAVE_CMD — подмена бинарей в тестах.
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { repoRootOr } from '../state-core.mjs';
-import { indexesOf, hasIndex, MAP_DIR } from '../links-core.mjs';
+import { indexesOf, MAP_DIR } from '../links-core.mjs';
 
 const TOKENSAVE = process.env.AI_HOOKS_TOKENSAVE_CMD || 'tokensave';
 const LIMIT = 500;
@@ -50,7 +45,9 @@ const TEST_FILE_RE = /\.(spec|test|stories)\.[jt]sx?$|(^|\/)(test|tests|__tests_
 // Карта и документация цитируют те же строки — это не вторая сторона связи.
 const PATH_EXCLUDE = ['node_modules', 'dist', 'build', MAP_DIR];
 // Имена переменных окружения — из примера, сам `.env` гард читать не даёт.
-const ENV_EXAMPLE_RE = /^\.env(\.[\w-]+)*\.(example|sample|template)$/;
+const ENV_EXAMPLE_RE = /^\.env([.-][\w-]+)*[.-](example|sample|template|dist|tpl)$/i;
+const SECRET_FILE_RE = /^(?:\.envrc|\.?(?:npmrc|pypirc|netrc|pgpass)|\.git-credentials|id_(?:rsa|dsa|ecdsa|ed25519)(?:[_-][\w-]+)?|\.?(?:credentials|auth|secrets?|service-account[\w-]*)\.(?:json|ya?ml))$|\.(?:pem|key|p12|pfx|keystore|jks|tfstate(?:\.backup)?|tfvars(?:\.json)?)$/i;
+const CLI_SECRET_PATH_RE = /(?:^|\/)(?:\.aws\/credentials|\.docker\/config\.json|\.kube\/config|gh\/hosts\.ya?ml|glab-cli\/config\.ya?ml)$/i;
 // Связь живёт в коде; строка из docs/ или .md цитирует её, а не образует.
 const CODE_FILE_RE = /\.(m?[jt]sx?|cjs|vue)$/;
 // `.on('click')`, `.on('style.load')`, socket.io lifecycle, `process.on(SIG…)`
@@ -108,17 +105,16 @@ const say = (line) => process.stdout.write(`${line}\n`);
 
 const indexes = indexesOf(root);
 const graph = indexes.tokensave;
-if (!hasIndex(root)) {
-  say(`кандидаты: в ${root} нет индекса tokensave или ragsave — impact через grep, карта не нужна`);
-  process.exit(1);
-}
+const grepScope = fs.existsSync(path.join(root, '.git'))
+  ? ['--untracked']
+  : ['--no-index', '--exclude-standard'];
 
 // Без графа — `git grep` по отслеживаемым и неигнорируемым файлам. Ответ не
 // режется, символа у строки нет. Код 1 у git grep — ноль совпадений.
 function grep(query) {
   let raw;
   try {
-    raw = execFileSync('git', ['grep', '-n', '-z', '-I', '-F', '--untracked', '-e', query], {
+    raw = execFileSync('git', ['grep', '-n', '-z', '-I', '-F', ...grepScope, '-e', query], {
       cwd: root,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
@@ -126,12 +122,15 @@ function grep(query) {
     });
   } catch (e) {
     if (e.status === 1) return { matches: [], truncated: [] };
-    throw e;
+    throw new Error(`git grep: ${e.code ?? e.signal ?? `exit ${e.status}`}`);
   }
   const matches = [];
   for (const row of raw.split('\n')) {
     const [file, line, text] = row.split('\0');
-    if (text === undefined || PATH_EXCLUDE.some((p) => file.includes(p))) continue;
+    if (text === undefined || PATH_EXCLUDE.some((p) => `/${file}`.includes(`/${p}/`))) continue;
+    const name = path.basename(file);
+    if (SECRET_FILE_RE.test(name) || CLI_SECRET_PATH_RE.test(file) ||
+        (/^\.env(?:[.-]|$)/i.test(name) && !ENV_EXAMPLE_RE.test(name))) continue;
     matches.push({ file, line: Number(line), text });
   }
   return { matches, truncated: [] };
@@ -380,5 +379,5 @@ if (!total) {
   say('связей, которых граф не видит, по таблице не нашлось — контракты через границу ищутся руками');
 } else {
   say(sections.join('\n\n'));
-  say('\nконтракты через границу без литерала в таблице (ключи ответа, query-параметры, имена полей формы) — rag_search по имени поля');
+  say('\nконтракты через границу без литерала в таблице (ключи ответа, query-параметры, имена полей формы) — поиск по имени поля');
 }
