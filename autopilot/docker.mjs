@@ -3,7 +3,7 @@ import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { createHash, randomUUID } from "node:crypto"
-import { profileFile, profileRoot } from "./profiles.mjs"
+import { dockerEnvName, privateProfileEnv, profileFile, runtimeRoot } from "./profiles.mjs"
 import { config } from "./project.mjs"
 import { lockFiles, privateLockDirectory } from "./locks.mjs"
 import { syncDirectory } from "./state.mjs"
@@ -38,7 +38,7 @@ function writeLifecycleRecord(file, contents) {
     try { fs.unlinkSync(temporary) } catch (error) { if (error.code !== "ENOENT") throw error }
   }
 }
-export function profileStopMarker(name, root = profileRoot()) {
+export function profileStopMarker(name, root = runtimeRoot()) {
   const directory = privateLockDirectory(root)
   const file = path.join(directory, "profile-stop-" + dockerName(name))
   const pending = recordExists(file)
@@ -62,7 +62,7 @@ export function profileStopMarker(name, root = profileRoot()) {
     }
   }
 }
-export function writerStopJournal(name, root = profileRoot()) {
+export function writerStopJournal(name, root = runtimeRoot()) {
   const directory = privateLockDirectory(root)
   const prefix = "writer-stop-" + dockerName(name) + "-"
   const fileFor = id => {
@@ -96,7 +96,7 @@ export function writerStopJournal(name, root = profileRoot()) {
     }
   }
 }
-export function writerLaunchJournal(name, root = profileRoot()) {
+export function writerLaunchJournal(name, root = runtimeRoot()) {
   const directory = privateLockDirectory(root)
   const prefix = "writer-launch-" + dockerName(name) + "-"
   const fileFor = turn => path.join(directory, prefix + turn)
@@ -190,27 +190,25 @@ export function writerLaunchJournal(name, root = profileRoot()) {
     }
   }
 }
-export function dockerSettings(name, raw, root = profileRoot()) {
+export const dockerHome = (name, root = runtimeRoot()) => path.join(root, "containers", name, "home")
+
+export function dockerSettings(name, raw, root = runtimeRoot(), { file: profile = profileFile(name, root), validatedConfig } = {}) {
   if ((raw.backend ?? "docker") !== "docker") throw new Error("Not a Docker profile")
   if (typeof raw.dockerImage !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9._/:@-]*$/.test(raw.dockerImage))
     throw new Error("Configure dockerImage for " + name)
   const memory = raw.dockerMemoryMiB ?? 4096, cpus = raw.dockerCpus ?? 2
   if (!Number.isSafeInteger(memory) || memory < 512 || !Number.isFinite(cpus) || cpus <= 0)
     throw new Error("Invalid Docker CPU or memory limit")
-  const profile = profileFile(name, root)
-  const envName = raw.envFile ?? name + ".env"
-  if (typeof envName !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*\.env$/.test(envName))
-    throw new Error("Docker envFile must be a relative filename in the profile directory")
-  const envFile = path.join(root, envName)
-  const stat = fs.lstatSync(envFile)
-  if (!stat.isFile() || (stat.mode & 0o077) || (process.getuid && stat.uid !== process.getuid()))
-    throw new Error("Docker env file must be owned by the current user, chmod 600")
-  const home = path.join(root, "containers", name, "home")
+  const envName = dockerEnvName(name, raw)
+  const directory = path.dirname(profile)
+  const envFile = path.join(directory, envName)
+  privateProfileEnv(envFile)
+  const home = dockerHome(name, root)
   fs.mkdirSync(home, { recursive: true, mode: 0o700 })
   const homeStat = fs.lstatSync(home)
   if (!homeStat.isDirectory() || (homeStat.mode & 0o077) || (process.getuid && homeStat.uid !== process.getuid()))
     throw new Error("Docker HOME must be a private directory")
-  const profileConfig = config(profile, { allowDisabled: true, host: true })
+  const profileConfig = validatedConfig ?? config(profile, { allowDisabled: true, host: true })
   const identity = lockFiles(root, profileConfig)
   const container = dockerName(name)
   const writerDirectory = path.join(root, "writers", container)
@@ -220,7 +218,8 @@ export function dockerSettings(name, raw, root = profileRoot()) {
       (process.getuid && writerStat.uid !== process.getuid()) || fs.realpathSync(writerDirectory) !== writerDirectory)
     throw new Error("Docker writer control directory must be private")
   return {
-    container, home, writerDirectory, taskKeyPrefix: profileConfig.taskKeyPrefix, setupScript: profileConfig.setupScript,
+     container, home, writerDirectory, writerEnvFile: path.join(directory, name + ".writer.env"),
+     taskKeyPrefix: profileConfig.taskKeyPrefix, setupScript: profileConfig.setupScript,
     writerCpus: cpus, writerMemory: Math.min(profileConfig.memory, memory * 1048576),
     uid: process.getuid?.() ?? 1000, gid: process.getgid?.() ?? 1000, profilePath: "/run/autopilot/" + name + ".json",
     args: ["compose", "--project-name", container, "--file", composeFile],

@@ -2,23 +2,39 @@
 import fs from "node:fs"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
-import { config } from "./project.mjs"
-import { profileNames, profileFile, profileRoot, assertDistinctProfiles } from "./profiles.mjs"
-import { dockerSettings, dockerName, isDockerContainerId, profileStopMarker, writerLaunchJournal, writerStopJournal } from "./docker.mjs"
+import { config, sshRemote } from "./project.mjs"
+import { profileNames, profileLocation, readProfile, runtimeRoot, dockerEnvName, validProfile, assertDistinctProfiles } from "./profiles.mjs"
+import { dockerSettings, dockerName, dockerHome, isDockerContainerId, profileStopMarker, writerLaunchJournal, writerStopJournal } from "./docker.mjs"
 import { dockerCall, dockerState, stoppedContainer, writerProfileLabel, writerState } from "./docker-control.mjs"
 import { withLifecycleLock } from "./locks.mjs"
-import { serveWriter, settleManagedWriter, writerExecutionLock } from "./host-writer.mjs"
+import { assertWriterBrokerStopped, serveWriter, settleManagedWriter, writerExecutionLock } from "./host-writer.mjs"
+import { initProfile, migrateProfile } from "./profile-storage.mjs"
 
 const template = fileURLToPath(new URL("./config.example.json", import.meta.url))
-const usage = "autopilot projects | init NAME | status [NAME] [--json] | writer-broker NAME | start/stop/restart NAME|--all | doctor NAME | sessions [NAME] [--json] | logs NAME [TASK/SESSION] [--follow] | inspect/open/takeover NAME TASK/SESSION | retry/manual/auto/pause/resume NAME TASK/SESSION"
-function rawProfile(name) { return JSON.parse(fs.readFileSync(profileFile(name), "utf8")) }
-function backend(name) {
-  const value = rawProfile(name).backend ?? "docker"
-  if (value !== "docker") throw new Error("Legacy native profile: stop the old service and migrate before enabling Docker: " + name)
-  return value
+const usage = "autopilot projects | init NAME | migrate NAME | status [NAME] [--json] | writer-broker NAME | start/stop/restart NAME|--all | doctor NAME | sessions [NAME] [--json] | logs NAME [TASK/SESSION] [--follow] | inspect/open/takeover NAME TASK/SESSION | retry/manual/auto/pause/resume NAME TASK/SESSION"
+const profileConflict = "Profile conflict: checkout and legacy JSON both exist"
+function selectedProfile(name) {
+  const { file, conflict } = profileLocation(name)
+  if (conflict) throw new Error(profileConflict + " for " + name)
+  return { file, raw: readProfile(file) }
 }
-function compose(name, args, capture = false) {
-  const settings = dockerSettings(name, rawProfile(name))
+function requireDocker(name, raw) {
+  const value = raw.backend ?? "docker"
+  if (value !== "docker") throw new Error("Legacy native profile: stop the old service and migrate before enabling Docker: " + name)
+}
+function hostConfig(name, { file, raw }, allowDisabled = false) {
+  requireDocker(name, raw)
+  dockerEnvName(name, raw)
+  return config(file, { host: true, raw, allowDisabled })
+}
+function selectedDockerSettings(name, profile = selectedProfile(name), validatedConfig = hostConfig(name, profile, true)) {
+  return dockerSettings(name, profile.raw, runtimeRoot(), { file: profile.file, validatedConfig })
+}
+function profileLifecycle(name, operation) {
+  if (!validProfile(name)) throw new Error("Invalid profile name")
+  return withLifecycleLock(runtimeRoot(), dockerName(name), operation)
+}
+function compose(settings, args, capture = false) {
   return dockerCall([...settings.args, ...args], capture, settings.env)
 }
 function writerExited(state) {
@@ -33,24 +49,25 @@ function stopWriter(profile, before, lifecycleLock) {
   }
   if (!writerExited(after)) throw new Error("Docker writer stop not confirmed for " + id)
 }
-function recordListedWriters(profile, journal) {
+function listWriters(profile, record = () => {}) {
   const list = dockerCall(["ps", "--all", "--filter", `label=${writerProfileLabel}=${profile}`, "--quiet", "--no-trunc"], true)
   const ids = list.stdout.trim().split(/\s+/).filter(Boolean)
   const validIds = ids.filter(isDockerContainerId)
-  for (const id of validIds) journal.record(id)
+  for (const id of validIds) record(id)
   if (!list.ok) throw new Error("Docker writer list failed (" + list.error + ")")
   if (validIds.length !== ids.length) throw new Error("Invalid Docker writer list")
+  return validIds
 }
 function stopWriterContainers(name, lifecycleLock) {
   const profile = dockerName(name)
   const journal = writerStopJournal(name)
   const launches = writerLaunchJournal(name)
   const failures = []
-  try { recordListedWriters(profile, journal) } catch (error) { failures.push(error.message) }
+  try { listWriters(profile, id => journal.record(id)) } catch (error) { failures.push(error.message) }
   try { journal.flush(); launches.flush() } catch (error) { throw new Error([...failures, error.message].join("; ")) }
   const managed = new Set()
   const settled = new Map(launches.records.filter(row => row.stopped).map(row => [row.containerId, row]))
-  const settings = { home: path.join(profileRoot(), "containers", name, "home") }
+  const settings = { home: dockerHome(name) }
   const options = { lifecycleLock, executionLock: row => writerExecutionLock(settings, row) }
   for (const record of launches.pending) {
     try {
@@ -96,39 +113,68 @@ function stopProfile(name, lifecycleLock) {
   if (failures.length) throw new Error(failures.join("; "))
   stop.complete()
 }
-function controllerCall(operation, name, args = [], capture = false) {
-  backend(name)
-  const settings = dockerSettings(name, rawProfile(name))
+function assertMigrationStopped(name) {
+  const current = dockerState(name)
+  if (current && !stoppedContainer(current)) throw new Error("Stop the Docker profile before migration")
+  if (profileStopMarker(name).pending || writerStopJournal(name).pending.size || writerLaunchJournal(name).pending.length)
+    throw new Error("Stop the Docker profile and settle its writers before migration")
+  const profile = dockerName(name)
+  for (const id of listWriters(profile))
+    if (!writerExited(writerState(profile, id))) throw new Error("Stop the Docker writers before migration")
+  assertWriterBrokerStopped(name)
+}
+function controllerCall(operation, name, args = [], capture = false, settings = selectedDockerSettings(name)) {
   const controllerArgs = [operation, settings.profilePath, ...args]
   const interactive = ["open","takeover"].includes(operation)
   if (dockerState(name)?.Running)
-    return compose(name, ["exec", ...(interactive?[]:["-T"]), "agent", "node", "/opt/harness/autopilot/controller.mjs", ...controllerArgs], capture)
+    return compose(settings, ["exec", ...(interactive?[]:["-T"]), "agent", "node", "/opt/harness/autopilot/controller.mjs", ...controllerArgs], capture)
   if(interactive) throw new Error("Start Docker profile before opening an interactive session")
   if (operation === "retry") throw new Error("Start Docker profile before retry")
-  if (operation === "doctor") return compose(name, ["run", "--rm", "--no-deps", "-T", "agent", ...controllerArgs], capture)
-  return compose(name, ["run", "--rm", "--no-deps", "-T", "--entrypoint", "node", "agent", "/opt/harness/autopilot/controller.mjs", ...controllerArgs], capture)
+  if (operation === "doctor") return compose(settings, ["run", "--rm", "--no-deps", "-T", "agent", ...controllerArgs], capture)
+  return compose(settings, ["run", "--rm", "--no-deps", "-T", "--entrypoint", "node", "agent", "/opt/harness/autopilot/controller.mjs", ...controllerArgs], capture)
+}
+function displayRemote(remote) {
+  if (typeof remote !== "string") return null
+  if (sshRemote.test(remote)) return remote
+  const url = URL.parse(remote)
+  return url?.protocol === "https:" ? url.origin + url.pathname : null
 }
 function profileRows() {
   return profileNames().map(name => {
     try {
-      const raw = JSON.parse(fs.readFileSync(profileFile(name), "utf8"))
-      return { name, backend: raw.backend ?? "docker", enabled: raw.enabled === true, remote: typeof raw.remote === "string" ? raw.remote.replace(/^(https?:\/\/)[^/@]+@/, "$1[redacted]@") : null }
-    } catch { return { name, enabled: false, error: "Invalid profile JSON" } }
+      const { raw } = selectedProfile(name)
+      const backend = raw.backend ?? "docker"
+      return {
+        name, backend: ["docker", "native"].includes(backend) ? backend : "unsupported",
+        enabled: raw.enabled === true, remote: displayRemote(raw.remote)
+      }
+    } catch (error) { return { name, enabled: false, error: error.message } }
   })
 }
 function enabledProfiles() {
-  return profileRows().filter(row => row.enabled).map(({ name }) => { backend(name); return { name, config: config(profileFile(name), { host: true }) } })
+  const profiles = []
+  for (const name of profileNames()) {
+    const { file, conflict } = profileLocation(name)
+    if (conflict) throw new Error(profileConflict + " for " + name)
+    let raw
+    try { raw = readProfile(file) } catch { continue }
+    if (raw.enabled !== true) continue
+    profiles.push({ name, config: hostConfig(name, { file, raw }) })
+  }
+  assertDistinctProfiles(profiles)
+  return profiles
 }
 function stateRow(name, includeHistory) {
   try {
-    { backend(name);
+    { const profile = selectedProfile(name)
+      requireDocker(name, profile.raw)
       const current = dockerState(name)
       const service = { ActiveState: current?.Running ? "active" : current?.Status ?? "not-created", NRestarts: current?.RestartCount ?? "-" }
-      const home = path.join(profileRoot(), "containers", name, "home")
+      const home = dockerHome(name)
       let startup = null
       try { startup = JSON.parse(fs.readFileSync(path.join(home, ".local/state/harness/autopilot/supervisor.json"), "utf8")) } catch {}
       if (!current && !fs.existsSync(home)) return { name, backend: "docker", service, data: null, error: null }
-      const result = controllerCall("status", name, ["--json", ...(includeHistory ? [] : ["--current"])], true)
+      const result = controllerCall("status", name, ["--json", ...(includeHistory ? [] : ["--current"])], true, selectedDockerSettings(name, profile))
       let data
       try { if (result.ok) data = JSON.parse(result.stdout) } catch {}
       if (data && current?.Running && startup?.state === "circuit_open") data.health = "circuit_open"
@@ -160,16 +206,12 @@ function status(names, json, showHistory = false) {
   if(ownership.length) console.table(ownership)
 }
 function init(name) {
-  const file = profileFile(name)
-  fs.mkdirSync(profileRoot(), { recursive: true, mode: 0o700 })
-  const env = file.replace(/\.json$/, ".env")
-  if (fs.existsSync(file) || fs.existsSync(env)) throw new Error("Profile already exists; no files overwritten")
   const example = JSON.parse(fs.readFileSync(template, "utf8"))
   example.envFile = name + ".env"
   Object.assign(example, { backend: "docker", dockerImage: "harness-autopilot:local", dockerMemoryMiB: 4096, dockerCpus: 2 })
   example.sharedEnv = []
-  fs.writeFileSync(file, JSON.stringify(example, null, 2) + "\n", { mode: 0o600, flag: "wx" })
-  fs.writeFileSync(env, "# Fill in your project-specific credentials; never commit this file.\nGANTUS_BASE_URL=\nGANTUS_TEAM_ID=\nGANTUS_USER_ID=\nGANTUS_SESSION_COOKIE=\nGANTUS_REVIEW_COLUMN_ID=\nGANTUS_REVIEW_FROM_COLUMN_IDS=\nGITLAB_TOKEN=\n", { mode: 0o600, flag: "wx" })
+  const { file, env } = profileLifecycle(name, () => initProfile(name, example,
+    "# Fill in your project-specific credentials; never commit this file.\nGANTUS_BASE_URL=\nGANTUS_TEAM_ID=\nGANTUS_USER_ID=\nGANTUS_SESSION_COOKIE=\nGANTUS_REVIEW_COLUMN_ID=\nGANTUS_REVIEW_FROM_COLUMN_IDS=\nGITLAB_TOKEN=\n"))
   console.log(file + "\n" + env + "\nSet the project fields and credentials, then set enabled=true.")
 }
 async function main() {
@@ -177,6 +219,12 @@ async function main() {
   if (!op || ["help", "--help", "-h"].includes(op)) { console.log(usage); return }
   if (op === "projects") { console.table(profileRows()); return }
   if (op === "init" && (args.length === 1 || (args.length === 2 && args[1] === "--docker"))) { init(args[0]); return }
+  if (op === "migrate" && args.length === 1) {
+    const [name] = args
+    const moved = profileLifecycle(name, () => migrateProfile(name, () => assertMigrationStopped(name)))
+    console.log(name + (moved ? ": migrated to Harness .autopilot/" : ": already in Harness .autopilot/"))
+    return
+  }
   const names = profileNames()
   if (op === "status" || op === "sessions") {
     const positional = args.filter(arg => arg !== "--json")
@@ -190,18 +238,20 @@ async function main() {
     // Stop must work even when credentials/config are broken. Other operations
     // validate the enabled registry so two projects cannot claim one board.
     const enabled = op === "stop" ? null : enabledProfiles()
-    if (enabled) assertDistinctProfiles(enabled)
     const targets = name === "--all" ? (enabled ? enabled.map(row => row.name) : names) : [name]
     if (enabled && targets.some(target => !enabled.some(row => row.name === target))) throw new Error("Project is not enabled")
     for (const target of targets) {
       try {
-        withLifecycleLock(profileRoot(), dockerName(target), fd => {
+        profileLifecycle(target, fd => {
           if (op === "stop") {
             // A stopped/malformed profile must still be stoppable.
             stopProfile(target, fd)
             return
           }
-          const settings = dockerSettings(target, rawProfile(target))
+          const profile = selectedProfile(target)
+          const current = hostConfig(target, profile)
+          assertDistinctProfiles([...enabled.filter(row => row.name !== target), { name: target, config: current }])
+          const settings = selectedDockerSettings(target, profile, current)
           if (op === "restart") stopProfile(target, fd)
           else if (writerLaunchJournal(target).pending.length) throw new Error("Docker writer launch not settled; run autopilot stop " + target)
           else if (writerStopJournal(target).pending.size) throw new Error("Docker writer stop not confirmed; run autopilot stop " + target)
@@ -215,7 +265,7 @@ async function main() {
   }
   if (!names.includes(name)) throw new Error("Unknown profile")
   if (op === "writer-broker" && args.length === 1) {
-    const broker = serveWriter(name, dockerSettings(name, rawProfile(name)))
+    const broker = profileLifecycle(name, () => serveWriter(name, selectedDockerSettings(name)))
     try {
       await broker.listening
       process.once("SIGINT", broker.close)
@@ -226,7 +276,7 @@ async function main() {
       throw error
     }
   } else if (op === "logs") {
-    backend(name)
+    requireDocker(name, selectedProfile(name).raw)
     if (!task || task === "--follow") {
       if (!dockerCall(["logs", "--tail", "80", ...(task === "--follow" ? ["--follow"] : []), dockerName(name)]).ok) process.exitCode = 1
     } else if (args.length>3 || (args[2]&&args[2]!=="--follow")) throw new Error(usage)

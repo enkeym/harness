@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process"
 import { dockerName, isDockerContainerId, profileStopMarker, writerLaunchJournal, writerStopJournal, writerTurnPattern } from "./docker.mjs"
 import { withLifecycleLock } from "./locks.mjs"
-import { profileRoot, validProfile } from "./profiles.mjs"
+import { runtimeRoot, validProfile } from "./profiles.mjs"
 import { hash } from "./state.mjs"
 
 const dockerCaptureTimeoutMs = 30000
@@ -66,7 +66,7 @@ export function writerState(profile, id, launch, env = process.env, allowMissing
   if (!match) throw new Error("Invalid Docker writer identity for " + target)
   return { ...parseContainerState(match[2]), Id: match[1] }
 }
-export function launchWriter(name, binding, writerArgs, { root = profileRoot(), env = process.env } = {}) {
+export function launchWriter(name, binding, writerArgs, { root = runtimeRoot(), env = process.env } = {}) {
   if (!validProfile(name) || !isDockerContainerId(binding?.controllerId))
     throw new Error("Invalid Docker writer controller identity")
   const profile = dockerName(name)
