@@ -11,6 +11,7 @@ import {
   move,
   checkout,
   gitlab,
+  gitlabProject,
   pages,
   mrHead,
   checkMR,
@@ -44,6 +45,7 @@ const isBranch = (value) =>
 const PACK_FILE = /^[a-f0-9]{40,64}\.(pack|idx|rev)$/
 const LOOSE_DIR = /^[a-f0-9]{2}$/
 const LOOSE_FILE = /^[a-f0-9]{38,62}$/
+const MERGE_ACCESS_DEVELOPER = 30
 const PUBLISH_ENV_KEYS = new Set([
   "PATH",
   "HOME",
@@ -406,6 +408,12 @@ function productionOps(c) {
     exactCard,
     pages: (c, endpoint) => pages({ ...c, env: publisherEnvironment(c) }, endpoint),
     gitlab: (c, endpoint) => gitlab({ ...c, env: publisherEnvironment(c) }, endpoint),
+    mergeAccess: (c) => {
+      const project = gitlabProject({ ...c, env: publisherEnvironment(c) })
+      const levels = [project?.permissions?.project_access?.access_level, project?.permissions?.group_access?.access_level]
+        .filter(level => Number.isSafeInteger(level) && level > 0)
+      return levels.length ? Math.max(...levels) : null
+    },
     gitlabWrite: (c, mutation) => gitlabMutation(c, mutation),
     identity: (c) => gitlabIdentity({ ...c, env: publisherEnvironment(c) }),
     comments: (c, card) => fetchComments(c.gantus, card),
@@ -420,7 +428,7 @@ function productionOps(c) {
     move: (c, s, card, target) => move(c, s, card, target)
   }
 }
-function gitlabMutation(c, { method, endpoint, json }) {
+function gitlabMutation(c, { method, endpoint, json, write = "mr" }) {
   if (!["POST", "PUT"].includes(method)) throw publicationError("Unsupported GitLab mutation method")
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "autopilot-gitlab-"))
   const file = path.join(directory, "body")
@@ -435,7 +443,7 @@ function gitlabMutation(c, { method, endpoint, json }) {
     if (result.error || result.status !== 0) {
       const stderr = String(result.stderr ?? "")
       const error = publicationError("GitLab " + method + " failed; inspect the response", {
-        write: "mr",
+        write,
         ambiguous: true
       })
       if (/HTTP (400|401|403|404|405|409|422)\b/.test(stderr)) {
@@ -453,7 +461,7 @@ function gitlabMutation(c, { method, endpoint, json }) {
       return JSON.parse(result.stdout)
     } catch {
       throw publicationError("GitLab " + method + " returned an invalid JSON body", {
-        write: "mr",
+        write,
         ambiguous: true
       })
     }
@@ -641,6 +649,50 @@ function ensureMove(c, state, job, intent, ops) {
   return fresh.review.id
 }
 
+function assertMergeAccess(c, ops) {
+  if (c.autoMerge !== true) return
+  const access = ops.mergeAccess(c)
+  if (access !== null && access < MERGE_ACCESS_DEVELOPER)
+    throw publicationError(
+      "autoMerge requires Developer access or higher on the GitLab project; " +
+        "disable autoMerge or grant merge rights"
+    )
+}
+
+function ensureMerge(c, state, intent, mr, ops) {
+  if (c.autoMerge !== true) return "disabled"
+  const current = ops.gitlab(c, "merge_requests/" + mr.iid)
+  if (current.state === "merged") {
+    if (mrHead(current) !== intent.head)
+      throw publicationError("MR was merged at a different head; autoMerge cannot be confirmed", { write: "merge" })
+    return "existing"
+  }
+  if (current.state !== "opened") throw publicationError("MR is not opened; autoMerge cancelled")
+  guardNow(c, state, intent, "MR merge")
+  try {
+    ops.gitlabWrite(c, {
+      method: "PUT",
+      endpoint: "merge_requests/" + mr.iid + "/merge",
+      json: { sha: intent.head },
+      write: "merge"
+    })
+  } catch (error) {
+    const wrapped = wrapWrite("merge", error, "MR merge failed")
+    if (!wrapped.ambiguous && wrapped.code === "http")
+      wrapped.message =
+        "MR is not mergeable yet (protected branch, pipeline, approvals, discussions or conflicts); " +
+        "merge it manually or disable autoMerge in the profile"
+    throw wrapped
+  }
+  const after = ops.gitlab(c, "merge_requests/" + mr.iid)
+  if (after.state !== "merged" || mrHead(after) !== intent.head)
+    throw publicationError("MR merge was not confirmed at the verified SHA; reconcile before retrying", {
+      write: "merge",
+      ambiguous: true
+    })
+  return "merged"
+}
+
 /**
  * Perform the trusted writes for exactly one durable publication intent.
  *
@@ -661,12 +713,13 @@ function ensureMove(c, state, job, intent, ops) {
  *
  * The function re-checks the guard, ownership and exact intent before every
  * side effect. It performs at most one push, at most one MR create, at most one
- * MR description update, at most one QA comment and at most one card move. It
+ * MR description update, at most one QA comment, at most one card move and, when
+ * `c.autoMerge` is true, at most one MR merge. It
  * never retries. On an outcome that may have reached an external system it
  * throws an error with `ambiguous === true` and `write` set to
- * "push" | "mr" | "qa" | "move"; the caller must not write again and must
+ * "push" | "mr" | "qa" | "move" | "merge"; the caller must not write again and must
  * reconcile read-only. Returns { head, branch, base, push, mr, qa, moved,
- * columnId, stagedBytes }.
+ * columnId, merged, stagedBytes }.
  */
 export function publishWrites(c, state, job, ops = productionOps(c)) {
   publisherEnvironment(c)
@@ -674,6 +727,7 @@ export function publishWrites(c, state, job, ops = productionOps(c)) {
   const subject = Object.freeze({ ...job, proof: Object.freeze({ ...job.proof }), publicationIntent: intent })
   guardNow(c, state, intent)
   const author = verifyGitlabUser(c, state, ops)
+  assertMergeAccess(c, ops)
   const trust = ops.stage(subject, intent)
   try {
     if (!trust || typeof trust.gitDir !== "string" || typeof trust.cleanup !== "function")
@@ -715,7 +769,8 @@ export function publishWrites(c, state, job, ops = productionOps(c)) {
     const mr = ensureMr(c, state, subject, intent, card, author, ops)
     const qa = ensureQa(c, state, subject, intent, mr, author, ops)
     const columnId = ensureMove(c, state, subject, intent, ops)
-    return { head: intent.head, branch: intent.branch, base: intent.base, push, mr: mr.iid, qa, moved: true, columnId, stagedBytes: trust.bytes ?? null }
+    const merged = ensureMerge(c, state, intent, mr, ops)
+    return { head: intent.head, branch: intent.branch, base: intent.base, push, mr: mr.iid, qa, moved: true, columnId, merged, stagedBytes: trust.bytes ?? null }
   } finally {
     trust.cleanup()
   }

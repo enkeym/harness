@@ -8,7 +8,7 @@ import {once} from "node:events"
 import {openState} from "../state.mjs"
 import {checkout} from "../project.mjs"
 import {atomicJSON,jobLock,executionLock,lockBusy,classifyTurnFailure} from "../runtime.mjs"
-import {turnOutcome,recovery,readRetry,sessionStatus,completedBuildTurn,doneObservation,workerCrashPatch} from "../session-policy.mjs"
+import {turnOutcome,recovery,readRetry,sessionStatus,completedBuildTurn,doneObservation,mergeObservation,workerCrashPatch} from "../session-policy.mjs"
 import {cycleDir,sessionHistory,resolveSession,describeSession,manualLock,controlLock} from "../sessions.mjs"
 import {changeOwnership} from "../ownership.mjs"
 
@@ -52,6 +52,10 @@ test("unknown crashes are bounded even with changing worktree; provider retry us
   assert.match(doneObservation({status:"done"},{state:"opened",head:publishedHead},publishedHead),/merged/)
   assert.match(doneObservation({status:"done"},{state:"merged",head:"b".repeat(40)},publishedHead),/published head/)
   assert.equal(doneObservation({status:"testing"},{state:"merged",head:publishedHead},publishedHead),null)
+  assert.equal(mergeObservation(false,{state:"opened"}),null)
+  assert.equal(mergeObservation(undefined,{state:"opened"}),null)
+  assert.equal(mergeObservation(true,{state:"merged"}),null)
+  assert.match(mergeObservation(true,{state:"opened"}),/not merged/)
 })
 
 test("a merged MR without a recorded head does not complete the card", () => {

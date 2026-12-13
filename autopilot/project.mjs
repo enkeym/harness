@@ -68,10 +68,11 @@ export function config(file, { allowDisabled = false, host: hostValidation = fal
   const taskKeyPrefix = env.GANTUS_TASK_KEY_PREFIX
   if (raw.taskKeys !== undefined && (!Array.isArray(raw.taskKeys) || raw.taskKeys.some(key => !isStrictTaskKey(key, taskKeyPrefix))))
     fail("taskKeys must be an array of exact task keys matching taskKeyPrefix")
+  if (raw.autoMerge !== undefined && typeof raw.autoMerge !== "boolean") fail("autoMerge must be true or false")
   const feedbackColumns = raw.feedbackColumnIds ?? []
   if (!Array.isArray(feedbackColumns) || feedbackColumns.some(id => typeof id !== "string")) fail("Invalid feedbackColumnIds")
   if (raw.setupScript !== undefined && (!path.isAbsolute(raw.setupScript) || (!hostValidation && !fs.statSync(raw.setupScript).isFile()))) fail("setupScript must be an absolute trusted executable")
-  return { file: path.resolve(file), enabled: raw.enabled === true, env, isolated, gantus, remote, host, project, taskKeyPrefix, base: raw.baseBranch, prefix: raw.branchPrefix,
+  return { file: path.resolve(file), enabled: raw.enabled === true, autoMerge: raw.autoMerge === true, env, isolated, gantus, remote, host, project, taskKeyPrefix, base: raw.baseBranch, prefix: raw.branchPrefix,
     taskKeys: raw.taskKeys === undefined ? null : new Set(raw.taskKeys), manualPriorities: selectedPriorities,
     root: stateRoot, feedbackColumns, setupScript: raw.setupScript, model: raw.model,
     writerSocket: !hostValidation && env.HARNESS_AUTOPILOT_DOCKER_BOARD ? runtimeWriterSocket : null,
@@ -136,6 +137,9 @@ function gitlabRead(c, endpoint) {
 }
 export function gitlab(c, endpoint) {
   return gitlabRead(c, "projects/" + encodeURIComponent(c.project) + "/" + endpoint)
+}
+export function gitlabProject(c) {
+  return gitlabRead(c, "projects/" + encodeURIComponent(c.project))
 }
 export function pages(c, endpoint) {
   const list = [], visited = new Set()

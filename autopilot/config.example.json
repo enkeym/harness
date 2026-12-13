@@ -1,5 +1,6 @@
 {
   "enabled": false,
+  "autoMerge": false,
   "remote": "git@gitlab.example.com:group/webgraza.git",
   "baseBranch": "develop",
   "branchPrefix": "feature",

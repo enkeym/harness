@@ -69,6 +69,10 @@ export function doneObservation(column, mr, publishedHead) {
     return "Card moved to done before its MR was merged at the published head"
   return "done"
 }
+export function mergeObservation(autoMerge, mr) {
+  if (autoMerge !== true || mr?.state === "merged") return null
+  return "autoMerge is enabled but the MR is not merged; merge it manually or disable autoMerge in the profile"
+}
 export function sessionStatus({job,mode,manualOpen,workerActive,executionActive,running,health,turn,sessionID,now=Date.now(),handoff}) {
   if (manualOpen) return "manual_open"
   if (mode !== "auto" && (workerActive || executionActive)) return "draining"

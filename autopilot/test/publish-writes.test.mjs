@@ -54,6 +54,24 @@ function config(overrides = {}) {
   }
 }
 
+function openMr(overrides = {}) {
+  return {
+    iid: 12,
+    state: "opened",
+    draft: false,
+    work_in_progress: false,
+    source_branch: branch,
+    target_branch: "main",
+    source_project_id: 1,
+    target_project_id: 1,
+    project_id: 1,
+    sha: HEAD,
+    description: "Description",
+    author: { id: 7 },
+    ...overrides
+  }
+}
+
 function board(cardOverrides = {}) {
   const card = {
     id: "101",
@@ -304,20 +322,7 @@ test("ls-remote and push reports accept exactly one expected ref update", () => 
 })
 
 test("new branch pushes the exact SHA, creates one MR, confirms QA and moves the card", () => {
-  const created = {
-    iid: 12,
-    state: "opened",
-    draft: false,
-    work_in_progress: false,
-    source_branch: branch,
-    target_branch: "main",
-    source_project_id: 1,
-    target_project_id: 1,
-    project_id: 1,
-    sha: HEAD,
-    description: "Description",
-    author: { id: 7 }
-  }
+  const created = openMr()
   const recorded = []
   const { result } = run({
     gitlabWrite: (c, request) => {
@@ -333,12 +338,102 @@ test("new branch pushes the exact SHA, creates one MR, confirms QA and moves the
   assert.equal(result.mr, 12)
   assert.equal(result.qa, "posted")
   assert.equal(result.moved, true)
+  assert.equal(result.merged, "disabled")
   assert.deepEqual(recorded[0], ["gitlabWrite", "POST", "merge_requests", {
     source_branch: branch,
     target_branch: "main",
     title: "STR-1: Task",
     description: "Description"
   }])
+})
+
+test("autoMerge merges the published MR after the card reaches review", () => {
+  const created = openMr()
+  const events = []
+  let merged = false
+  const { result } = run({
+    mergeAccess: () => 40,
+    move: () => events.push("move"),
+    gitlabWrite: (_c, request) => {
+      if (request.method === "POST") return created
+      events.push("merge")
+      assert.equal(request.method, "PUT")
+      assert.equal(request.endpoint, "merge_requests/12/merge")
+      assert.deepEqual(request.json, { sha: HEAD })
+      assert.equal(request.write, "merge")
+      merged = true
+      return { ...created, state: "merged" }
+    },
+    gitlab: (_c, endpoint) => {
+      assert.equal(endpoint, "merge_requests/12")
+      return merged ? { ...created, state: "merged" } : created
+    }
+  }, { c: config({ autoMerge: true }) })
+  assert.equal(result.merged, "merged")
+  assert.deepEqual(events, ["move", "merge"])
+})
+
+test("autoMerge refuses publication without merge access before any write", () => {
+  const { calls, ops } = harness({ mergeAccess: () => 20 })
+  assert.throws(
+    () => publishWrites(config({ autoMerge: true }), state(), job(), ops),
+    /Developer/
+  )
+  assert.deepEqual(calls, [])
+})
+
+test("autoMerge keeps a definite merge rejection distinct from an ambiguous write", () => {
+  const denied = Object.assign(new Error("GitLab rejected the mutation"), { code: "http", ambiguous: false })
+  const { ops } = harness({
+    mergeAccess: () => 40,
+    gitlab: () => openMr(),
+    gitlabWrite: (_c, request) => {
+      if (request.method === "POST") return openMr()
+      throw denied
+    }
+  })
+  assert.throws(
+    () => publishWrites(config({ autoMerge: true }), state(), job(), ops),
+    error =>
+      error.write === "merge" &&
+      error.ambiguous === false &&
+      error.code === "http" &&
+      /merge it manually or disable autoMerge/.test(error.message)
+  )
+})
+
+test("autoMerge does not block publication when GitLab withholds the access level", () => {
+  const created = openMr()
+  let merged = false
+  const { result } = run({
+    mergeAccess: () => null,
+    move: () => {},
+    gitlabWrite: (_c, request) => {
+      if (request.method === "POST") return created
+      merged = true
+      return { ...created, state: "merged" }
+    },
+    gitlab: () => merged ? { ...created, state: "merged" } : created
+  }, { c: config({ autoMerge: true }) })
+  assert.equal(result.merged, "merged")
+})
+
+test("autoMerge accepts a merge only at the verified published SHA", () => {
+  const created = openMr()
+  let merged = false
+  const { ops } = harness({
+    mergeAccess: () => 40,
+    gitlabWrite: (_c, request) => {
+      if (request.method === "POST") return created
+      merged = true
+      return { ...created, state: "merged" }
+    },
+    gitlab: () => merged ? { ...created, state: "merged", sha: OLD } : created
+  })
+  assert.throws(
+    () => publishWrites(config({ autoMerge: true }), state(), job(), ops),
+    error => error.write === "merge" && error.ambiguous === true
+  )
 })
 
 test("an ancestor remote head is fast-forwarded with a lease on the observed SHA", () => {

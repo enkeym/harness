@@ -68,6 +68,26 @@ test("manual priorities are validated and scoped to the profile env file", t => 
   assert.throws(() => profileEnvironment({ ...raw, sharedEnv: ["AUTOPILOT_MANUAL_PRIORITIES"] }, first, root), /sharedEnv/)
 })
 
+test("autoMerge is an explicit opt-in boolean", t => {
+  const root = tmp(t)
+  const base = { remote: "git@gitlab.test:team/project.git", baseBranch: "main", branchPrefix: "feature" }
+  const file = profileFile("merge", root)
+  fs.writeFileSync(file, JSON.stringify(base), { mode: 0o600 })
+  fs.writeFileSync(
+    file.replace(/\.json$/, ".env"),
+    "GITLAB_TOKEN=test\nGANTUS_BASE_URL=https://gantus.test\nGANTUS_TEAM_ID=team\nGANTUS_USER_ID=42\nGANTUS_SESSION_COOKIE=session=x\nGANTUS_REVIEW_COLUMN_ID=review\nGANTUS_REVIEW_FROM_COLUMN_IDS=work\n",
+    { mode: 0o600 }
+  )
+
+  assert.equal(config(file, { allowDisabled: true }).autoMerge, false)
+  assert.equal(config(file, { allowDisabled: true, raw: { ...base, autoMerge: true } }).autoMerge, true)
+  assert.equal(config(file, { allowDisabled: true, raw: { ...base, autoMerge: false } }).autoMerge, false)
+  assert.throws(
+    () => config(file, { allowDisabled: true, raw: { ...base, autoMerge: "true" } }),
+    /autoMerge/
+  )
+})
+
 test("profile identity and docker HOME cannot overlap through profile names", t => {
   const root = tmp(t)
   for (const name of ["company-a","company-b"]) {

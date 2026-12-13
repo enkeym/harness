@@ -842,7 +842,8 @@ Harness plan/receipts, один acceptance baseline, Red -> Green -> review ->
 - E06: комментарии Gantus и MR discussions, duplicate ID/text, свои notes,
   CI failed pipeline для текущего SHA, повторный poll, новые notes во время
   работы, ручная смена требований, конфликт/closed MR, MR merged -> новый
-  branch и MR. Старая обратная связь не запускается снова. Никакого auto merge.
+  branch и MR. Старая обратная связь не запускается снова. Auto merge только
+  при явном `autoMerge=true`; без него — review без merge.
 - E07: исходная manual работа в другой ветке/checkout, remote push другого
   автора, чужое назначение/перемещение карточки, истекший токен.
   Не перезаписать, не force push, не изменить чужие карточки.

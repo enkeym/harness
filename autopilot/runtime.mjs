@@ -3,7 +3,7 @@ import path from "node:path"
 import os from "node:os"
 import { hash, syncDirectory } from "./state.mjs"
 import { spawn } from "node:child_process"
-import { claimWindowElapsed, initialTodoJob, turnOutcome, recovery, completedBuildTurn, doneObservation } from "./session-policy.mjs"
+import { claimWindowElapsed, initialTodoJob, turnOutcome, recovery, completedBuildTurn, doneObservation, mergeObservation } from "./session-policy.mjs"
 import { randomUUID } from "node:crypto"
 import { fileURLToPath } from "node:url"
 import { setTimeout as sleep } from "node:timers/promises"
@@ -1075,6 +1075,8 @@ function published(c, state, job, mr, s, card) {
     fail(
       "Publication is not fully confirmed (MR identity, SHA, synchronized description, QA, or Gantus column)"
     )
+  const pendingMerge = mergeObservation(c.autoMerge, mr)
+  if (pendingMerge) fail(pendingMerge)
   const current = taskSnapshot(c, card)
   // Only the controller's known description synchronization is accepted as baseline.
   // Checklist/attachment/name changes made during publication remain detectable feedback.
