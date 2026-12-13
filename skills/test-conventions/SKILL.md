@@ -5,17 +5,16 @@ description: "Test conventions for TypeScript projects — Jest/Vitest, NestJS T
 
 # TypeScript test conventions
 
-Cross-stack rules with the stack specifics inline; `nestjs-backend` and
-`react-frontend` point here and add nothing of their own. The runner, test
-library and test-name language are the project's: a stack line below holds
-only where the project uses that tool. pytest: *What to test*, *Running* and
+Cross-stack rules; use the project's runner, library and test-name language.
+Stack-specific rules apply only to tools used by the project. pytest: *What to test*, *Running* and
 *Never* hold, the rest is in `python`. Which tests a diff or branch still
 needs: `test-coverage`.
 
 ## What to test
 - Cover normal results, errors and interactions promised by the contract.
-  Derive regression cases from reachable entry points, consumers and state
-  transitions. When event order matters, control it deterministically and
+  Derive cases from reachable entries, consumers and state transitions;
+  prioritize Critical/Important failures. For uncertain critical coverage,
+  choose a discriminating mutation, injected fault or generated counterexample. When event order matters, control it deterministically and
   assert observable state both between transitions and after completion.
 - For new or changed behaviour, follow Red → Green → Refactor. Run the
   reproducer against the old behaviour and observe the expected failure.
@@ -26,7 +25,8 @@ needs: `test-coverage`.
 - Check-only work with no behaviour change runs the named target check on the
   current code; do not invent a Red or edit runtime just to produce one.
 - A test that cannot fail (mock returns exactly what is asserted) is not a
-  test. Check it goes red against a broken implementation.
+  test. Check it goes red against a broken implementation; assert the actual
+  invariant and reject partial fixes, not just the symptom.
 
 ## Structure
 - File beside the code: `x.service.spec.ts`, `X.test.tsx`. `describe` per
