@@ -6,7 +6,6 @@
 ./install.sh
 ./install.sh --check
 ./install.sh --venv
-./install.sh --restore
 ./install.sh --uninstall
 ./install.sh --uninstall --purge
 ```

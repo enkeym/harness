@@ -43,6 +43,21 @@ test("moves the legacy harness env into the repository and removes it with a bac
   assert.equal(fs.statSync(backup).mode & 0o777, 0o600)
 })
 
+test("leaves no .env.local or backups when no legacy env file exists", (t) => {
+  const home = sandbox(t)
+  const root = rootWithServers(home)
+  const envFile = path.join(root, ".env.local")
+
+  const check = migrateEnvironment({ root, home, envFile, check: true })
+  assert.equal(check.drift, 0)
+  const applied = migrateEnvironment({ root, home, envFile })
+
+  assert.deepEqual(applied.added, [])
+  assert.deepEqual(applied.removed, [])
+  assert.deepEqual(applied.backups, [])
+  assert.equal(fs.existsSync(envFile), false)
+})
+
 test("keeps current .env.local values and reports conflicts without writing in check mode", (t) => {
   const home = sandbox(t)
   const root = rootWithServers(home)
