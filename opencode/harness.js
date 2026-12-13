@@ -162,6 +162,8 @@ export default {
     }
     let refreshSubagentModels
     const envOptions = { harnessRoot: fileURLToPath(new URL("..", import.meta.url)) }
+    if (!process.env.HARNESS_AUTOPILOT_SCOPE && context.rpc?.register)
+      await registerSetupOffers(context, { envOptions, listModels: context.model?.list ? listModels : undefined })
     if (context.agent?.transform && context.model?.list) {
       let reference
       try {
@@ -180,7 +182,6 @@ export default {
           await context.agent.reload()
         }
       }
-      if (!process.env.HARNESS_AUTOPILOT_SCOPE) await registerSetupOffers(context, { envOptions, listModels })
     }
     const refreshBudgetDay = async () => {
       if (budgetDate === null || budgetDate === localDate(Date.now())) return

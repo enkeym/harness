@@ -65,23 +65,35 @@ function run(script, dir) {
   }
 }
 
-// Нет индекса — нечего дополнять, карта не заводится.
 {
   const dir = project({ tokensave: false });
   const { code, out } = run(SCRIPT, dir);
-  check('без индекса карта не создаётся', code === 0 && out.includes('нет индекса tokensave или ragsave'), out.trim());
-  check('без индекса каталога нет', !fs.existsSync(path.join(dir, 'docs/links')));
+  check('без индекса карта создаётся', code === 0 && out.includes('создана docs/links/INDEX.md'), out.trim());
+  check('без индекса скелет проходит проверку', run(CHECK, dir).out.includes('все ссылки разрешились'));
 }
 
-// Индекс tokensave в родительском каталоге — граф чужой, проект не индексирован.
 {
   const parent = project({ authors: [] });
   const dir = path.join(parent, 'child');
   fs.mkdirSync(dir);
   git(dir, ['init', '-q']);
   const { code, out } = run(SCRIPT, dir);
-  check('индекс родителя не делает проект индексированным',
-    code === 0 && out.includes('нет индекса tokensave или ragsave') && !fs.existsSync(path.join(dir, 'docs/links')), out.trim());
+  check('у вложенного проекта свой каталог карты',
+    code === 0 && fs.existsSync(path.join(dir, 'docs/links/INDEX.md')) && !fs.existsSync(path.join(parent, 'docs/links')), out.trim());
+}
+
+{
+  const dir = project({ tokensave: false });
+  const out = execFileSync('node', [SCRIPT, dir, '--reseed'], { encoding: 'utf8' });
+  check('--reseed без карты не создаёт каталог', out.includes('карты нет') && !fs.existsSync(path.join(dir, 'docs/links')), out.trim());
+}
+
+{
+  const dir = project({ tokensave: false });
+  const missing = path.join(dir, 'nonexistent-project');
+  const result = run(SCRIPT, missing);
+  check('опечатка в пути не создаёт карту в родительском проекте',
+    result.code === 1 && !fs.existsSync(path.join(dir, 'docs/links')) && !fs.existsSync(missing), result.out.trim());
 }
 
 // Только ragsave — карта заводится, кандидатов seed соберёт через git grep.
@@ -102,6 +114,10 @@ function run(script, dir) {
   check('скелет проходит check-impact-map', checked.code === 0 && checked.out.includes('все ссылки разрешились'), checked.out.trim());
   const again = run(SCRIPT, dir);
   check('второй запуск не трогает карту', again.code === 0 && again.out.includes('уже есть'), again.out.trim());
+  fs.appendFileSync(index, 'ручная запись\n');
+  const before = fs.readFileSync(index, 'utf8');
+  const reseed = execFileSync('node', [SCRIPT, '--reseed', dir], { encoding: 'utf8' });
+  check('--reseed сохраняет существующую карту', reseed.includes('уже есть') && fs.readFileSync(index, 'utf8') === before, reseed.trim());
 }
 
 // Чужой автор в истории — карта всё равно в docs/links, рядом с доками;
