@@ -9,6 +9,7 @@ import { registerBrief } from "../../opencode/brief.mjs"
 import { registerHandoff } from "../../opencode/handoff.mjs"
 import { registerContextCache } from "../../opencode/evidence-cache.mjs"
 import {
+  acceptanceStatus,
   adoptPlan,
   checkpointHeading,
   completePlan,
@@ -22,7 +23,8 @@ import {
   remainingHeading,
   replaceSection,
   steeringKey,
-  updatePlan
+  updatePlan,
+  verificationKey
 } from "../../opencode/plan-store.mjs"
 import {
   finishCompaction,
@@ -1059,8 +1061,17 @@ test("ordinary evidence survives escalation into a managed brief without rerun",
   fs.appendFileSync(plan.file, "\n## Acceptance\n\n- [ ] **CONTRACT** remains active\n- [ ] Additional contract\n")
   await updatePlan(f.context, { sessionID: "source", stage: "implementation" })
   const statuses = JSON.parse((await run({ action: "status" })).content)
-  assert.deepEqual(statuses.map(item => item.status), ["VERIFIED", "PENDING"])
-  assert.equal(statuses[0].evidence.toolID, "contract-check")
+  assert.deepEqual(statuses.map(item => item.status), ["PENDING", "PENDING"])
+  assert.equal(statuses[0].reuseReceipt, ordinary.id)
+  await assert.rejects(run({ action: "complete" }), /AC-01/)
+  await assert.rejects(run({ action: "verify", criterion: "AC-02", reuseReceipt: ordinary.id, claim: proof.claim }), /explicit current ordinary/)
+  fs.writeFileSync(path.join(f.directory, "contract.mjs"), "export const active = false\n")
+  await assert.rejects(run({ action: "verify", criterion: "AC-01", reuseReceipt: ordinary.id, claim: proof.claim }), /inputs changed/)
+  fs.writeFileSync(path.join(f.directory, "contract.mjs"), "export const active = true\n")
+  const [reused] = JSON.parse((await run({ action: "verify", criterion: "AC-01", reuseReceipt: ordinary.id, claim: proof.claim })).content)
+  assert.equal(reused.status, "VERIFIED")
+  assert.equal(reused.evidence.toolID, "contract-check")
+  assert.notEqual(reused.evidence.receiptID, ordinary.id)
   await assert.rejects(run({ action: "complete" }), /AC-02/)
   fs.writeFileSync(path.join(f.directory, "contract.mjs"), "export const active = false\n")
   assert.deepEqual(JSON.parse((await run({ action: "status" })).content).map(item => item.status), ["PENDING", "PENDING"])
@@ -1180,6 +1191,8 @@ test("tracked receipts do not accept another plan and survive switching without 
   const second = await create("Unrelated second contract task")
   assert.notEqual(first.id, second.id)
   assert.equal((await status()).status, "PENDING")
+  await assert.rejects(verify("first-check"), /another tracked plan/)
+  await assert.rejects(run({ action: "verify", criterion: "AC-01", reuseReceipt: accepted.evidence.receiptID, claim: "Same text" }), /explicit current ordinary/)
   await assert.rejects(completePlan(f.context, "source"), /AC-01/)
   f.context.session.context = async () => [{ content: [check("second-check")] }]
   assert.equal((await verify("second-check")).status, "VERIFIED")
@@ -1194,6 +1207,12 @@ test("tracked receipts do not accept another plan and survive switching without 
   const recorded = JSON.parse((await run({ action: "status" })).content)
   assert.equal(recorded.length, 1)
   assert.equal(recorded[0].evidence.toolID, "second-check")
+  f.context.session.context = async () => [{ content: [check("ordinary-later")] }]
+  await run({ action: "verify", criterion: "The contract passes.", toolID: "ordinary-later", files: ["contract.mjs"], claim: "Unrelated ordinary check." })
+  const [completed] = await acceptanceStatus(f.context, "source", { sessionID: "source" }, undefined, { completedPlan: true })
+  assert.equal(completed.id, recorded[0].id)
+  assert.equal(completed.evidence.toolID, "second-check")
+  assert.equal(completed.evidence.receiptID, recorded[0].evidence.receiptID)
 
   await reopenAutopilotPlan(f.context, "source", { revision: 1, directory: f.directory })
   fs.appendFileSync(second.file, "- [ ] A new contract passes.\n")
@@ -1202,6 +1221,51 @@ test("tracked receipts do not accept another plan and survive switching without 
   assert.deepEqual(expanded.map(item => item.status), ["VERIFIED", "PENDING"])
   assert.equal(expanded[0].evidence.toolID, "second-check")
   await assert.rejects(completePlan(f.context, "source"), /AC-02/)
+})
+
+test("ambiguous legacy receipts cannot close a new plan", async t => {
+  const f = fixture(t)
+  await registerContextCache(f.context)
+  fs.writeFileSync(path.join(f.directory, "contract.mjs"), "contract")
+  const time = { created: Date.now() + 10, completed: Date.now() + 20 }
+  f.context.session.context = async () => [{ content: [{
+    type: "tool", id: "legacy-check", name: "shell", time,
+    state: { status: "completed", input: { command: "node --test contract.test.mjs" }, metadata: { exitCode: 0 } }
+  }] }]
+  const run = input => f.tools.get("context_cache").execute(input, { sessionID: "source" })
+  const [ordinary] = JSON.parse((await run({ action: "verify", criterion: "Contract passes", toolID: "legacy-check",
+    files: ["contract.mjs"], claim: "Observed the old result." })).content)
+  const key = verificationKey("source")
+  const record = await f.context.storage.get(key)
+  const { origin, ...legacy } = record.receipts[ordinary.id]
+  await f.context.storage.set(key, { ...record, receipts: { [ordinary.id]: legacy } })
+  assert.equal(JSON.parse((await run({ action: "status" })).content)[0].status, "OBSERVED")
+  const plan = await createPlan(f.context, { sessionID: "source", directory: f.directory,
+    objective: "Different task", stage: "planning", trackAcceptance: true })
+  fs.appendFileSync(plan.file, "\n## Acceptance\n\n- [ ] Contract passes\n")
+  await updatePlan(f.context, { sessionID: "source", stage: "implementation" })
+  const [status] = JSON.parse((await run({ action: "status" })).content)
+  assert.equal(status.status, "PENDING")
+  assert.equal(status.reuseReceipt, undefined)
+  await assert.rejects(run({ action: "verify", criterion: "AC-01", reuseReceipt: ordinary.id, claim: "Same text" }), /explicit current ordinary/)
+  await assert.rejects(run({ action: "verify", criterion: "AC-01", toolID: "legacy-check", files: ["contract.mjs"], claim: "Same text" }), /ambiguous legacy provenance/)
+  await assert.rejects(run({ action: "complete" }), /AC-01/)
+})
+
+test("older passing observation cannot erase a newer current failure", async t => {
+  const f = fixture(t)
+  await registerContextCache(f.context)
+  fs.writeFileSync(path.join(f.directory, "contract.mjs"), "contract")
+  const now = Date.now()
+  const check = (id, offset, exitCode) => ({ type: "tool", id, name: "shell",
+    time: { created: now + offset, completed: now + offset + 1 },
+    state: { status: "completed", input: { command: "node --test contract.test.mjs" }, metadata: { exitCode } } })
+  f.context.session.context = async () => [{ content: [check("old-pass", 10, 0), check("new-fail", 20, 1)] }]
+  const run = input => f.tools.get("context_cache").execute(input, { sessionID: "source" })
+  const verify = toolID => run({ action: "verify", criterion: "Contract passes", toolID, files: ["contract.mjs"], claim: "Observed contract check." })
+  await verify("new-fail")
+  await assert.rejects(verify("old-pass"), /newer current observation/)
+  assert.equal(JSON.parse((await run({ action: "status" })).content)[0].status, "FAILED")
 })
 
 test("an explicitly cancelled tracked brief closes without claiming acceptance", async (t) => {

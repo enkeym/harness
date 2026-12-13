@@ -9,12 +9,12 @@ explicit request. The main session owns both passes and keeps its model. Workers
 Focused checks; full suite only when explicitly required, once on final inputs.
 For material work/review use one evidence contract: criterion, native session/tool
 ID, relevant inputs, result and what it establishes. Children return references;
-coordinator uses context_cache(status/verify) in OpenCode. Plans add AC IDs,
-not new evidence. Ordinary answers need no plan/check. Recover evidence after
+coordinator uses context_cache(status/verify). Explicitly bind relevant ordinary
+receipts to AC IDs. Ordinary answers need no plan/check. Recover evidence after
 compaction; rerun only invalidated inputs, named gaps/failures or requested
 stability checks. Static inspection is not behavioral proof; exit zero alone
 is insufficient. Match assertions, inputs and results to original criteria;
-resolve material gaps and independent coverage. Noisy commands: `bash ~/.ai-hooks/bin/brief-output.sh <command> [args...]`;
+resolve material gaps. Noisy commands: `bash ~/.ai-hooks/bin/brief-output.sh <command> [args...]`;
 retain errors, never wrap interactive commands.
 
 ## Short pass

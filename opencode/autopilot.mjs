@@ -82,8 +82,7 @@ export function acceptanceEvidenceError(plan, valid, criterion) {
   }
   const required = plan.acceptance?.criteria
   if (!required?.length) return "Tracked acceptance criteria are missing from the completed plan"
-  // Completed plans keep frozen criteria, but their receipts are addressed by
-  // verification key (EV-...) rather than by acceptance position (AC-...).
+  // Completed plans retain their own frozen acceptance criteria and receipts.
   const missing = required.filter(item => !valid.some(result => matchesCriterion(item, result) && passed(result)))
   return missing.length ? "Acceptance evidence is no longer current: " + missing.map(item => item.id).join(", ") : null
 }
@@ -254,7 +253,7 @@ export async function registerAutopilot(context) {
       if (plan && (!plan.completedAt || plan.cancelledAt || (plan.trackAcceptance && plan.stage !== "implementation"))) throw new Error("Existing managed plan has not passed completion")
       if (acceptanceTask && !plan?.trackAcceptance && !criterion)
         throw new Error("Specify the ordinary acceptance criterion (EV ID), or finish the tracked plan")
-      const current = await acceptanceStatus(context, sessionID, invocation)
+      const current = await acceptanceStatus(context, sessionID, invocation, undefined, { completedPlan: Boolean(plan?.trackAcceptance) })
       const statuses = acceptanceTask ? scopedStatuses(plan, current, criterion) : current
       const valid = statuses.filter(item => item.status === "VERIFIED")
       const evidenceError = acceptanceEvidenceError(plan, valid, criterion)
@@ -337,7 +336,7 @@ export async function revalidateReadyEvidence({
   let plan, statuses, receipts, acceptance
   try {
     plan = await readPlan(context, ready.sessionID)
-    statuses = await acceptanceStatus(context, ready.sessionID, invocation ?? { sessionID: ready.sessionID })
+    statuses = await acceptanceStatus(context, ready.sessionID, invocation ?? { sessionID: ready.sessionID }, undefined, { completedPlan: Boolean(plan?.trackAcceptance) })
     receipts = await registeredReceipts(context, ready.sessionID, actualRoot)
     if (snapshot.acceptanceTask) {
       const criterion = snapshot.criteria[0]?.id
