@@ -293,6 +293,16 @@ test("snapshot keeps an ordinary receipt after freezing the same criterion with 
   assert.deepEqual(result.inputs, [["src/a.mjs", "file-hash"]])
 })
 
+test("snapshot selects the exact receipt when another plan has the same criterion and tool", () => {
+  const current = { ...receipts["EV-1"], id: "EV-current", planID: "current" }
+  const other = { ...current, id: "EV-other", planID: "other", inputs: [["src/other.mjs", "other-hash"]] }
+  const [status] = statuses
+  const selected = { ...status, evidence: { ...status.evidence, receiptID: current.id } }
+  const registered = { [current.id]: current, [other.id]: other }
+  assert.deepEqual(createCriteria([selected], registered)[0].inputs, current.inputs)
+  assert.equal(createCriteria([selected], { [other.id]: other })[0].inputs, null)
+})
+
 test("closing the plan keeps the review bound to the same frozen criteria and receipts", () => {
   const task = { id: "job-1", cycle: 2, taskRevision: 0 }
   const recorded = Object.values(receipts)

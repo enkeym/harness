@@ -16,10 +16,10 @@ For pre-edit or task-brief Impact use only step 4.
 
 1. Reuse scope, diff, project rules and observed checks; resolve missing
    [project facts](../shared/project-facts.md) once.
-2. Start with the highest-consequence changed invariant and the user's
-   requirement: broken behavior, data/state loss, contract and integration
-   failures before style. Look for actual reachable counterexamples, not
-   just a missing test or changed line.
+2. Prioritize changed invariants and user requirements by consequence,
+   reachability and uncertainty: broken behavior, data/state loss and
+   integration failures before style. Seek actual counterexamples, not
+   just missing tests or changed lines.
 3. Reuse and design: for new/changed logic, search beyond the diff for the
    same responsibility, operation and domain contract. If exact native search
    cannot settle reuse, use available structural similarity and semantic
@@ -58,8 +58,8 @@ consumers. For writers/synchronizers verify add/change/remove and read-back,
 defaults and repeated application. For guarantees compare instructions,
 effective configuration/guards and assertions; allowed actions do not prove
 denial. Distinguish technical enforcement from model guidance.
-Read existing tests: would an assertion fail for the counterexample or a
-partial fix? A green suite or receipt does not prove a missing case. Use
+Read existing tests: could wrong behavior pass every check? Would an assertion
+reject the counterexample or a partial fix? A green suite or receipt does not prove a missing case. Use
 matching observed results, or request the exact focused check from the
 coordinator; unexecuted cases stay unverified. Report source, trigger,
 expected/actual effects and evidence. Revisit only affected paths after fixes.

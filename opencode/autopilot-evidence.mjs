@@ -51,13 +51,15 @@ export const planBinding = plan => plan ? {
 } : null
 
 export const createCriteria = (statuses, receipts) => {
-  const byCriterion = new Map(Object.values(receipts ?? {}).map(receipt => [
-    receipt.key ?? criterionKey(receipt.text), receipt
-  ]))
+  const registered = Object.values(receipts ?? {})
   return (statuses ?? []).map(item => {
-    const candidate = byCriterion.get(criterionKey(item.text))
-    const receipt = item.evidence && candidate?.toolID === item.evidence.toolID &&
-      candidate?.sessionID === item.evidence.sessionID ? candidate : null
+    const matches = candidate => candidate && item.evidence &&
+      (candidate.key ?? criterionKey(candidate.text)) === criterionKey(item.text) &&
+      candidate.toolID === item.evidence.toolID && candidate.sessionID === item.evidence.sessionID
+    const candidate = item.evidence?.receiptID
+      ? receipts?.[item.evidence.receiptID]
+      : registered.find(matches)
+    const receipt = matches(candidate) ? candidate : null
     return {
       id: item.id,
       text: item.text,

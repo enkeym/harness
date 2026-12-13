@@ -373,10 +373,10 @@ export async function registerContextCache(context, projectCompaction) {
         properties: {
           action: { type: "string", enum: ["save", "restore", "status", "observations", "verify", "complete"] },
           criterion: { type: "string", description: "Acceptance ID, or specific claim for ordinary work/review." },
-          claim: { type: "string", description: "What the actual observation establishes and its limits." },
+          claim: { type: "string", description: "Which assertion establishes this criterion, why it is relevant, and its limits (exit zero alone is insufficient)." },
           toolID: { type: "string", description: "Observed native check tool ID." },
           evidenceSession: { type: "string", description: "Optional evidence source in this session family." },
-          files: { type: "array", items: { type: "string" }, maxItems: 100, description: "Relevant project source/test/config inputs." },
+          files: { type: "array", items: { type: "string" }, maxItems: 100, description: "Relevant project source/test/config inputs, including affected dependencies." },
           cancelled: { type: "boolean", description: "Close an explicitly cancelled plan without claiming acceptance." },
           sources: {
             type: "array",

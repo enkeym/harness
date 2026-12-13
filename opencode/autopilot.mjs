@@ -2,7 +2,7 @@ import fs from "node:fs/promises"
 import path from "node:path"
 import { execFileSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
-import { acceptanceStatus, criterionKey, readPlan, reopenAutopilotPlan, verificationKey } from "./plan-store.mjs"
+import { acceptanceStatus, criterionKey, readPlan, reopenAutopilotPlan, verificationKey, verificationReceiptFor } from "./plan-store.mjs"
 import { serializeWrite } from "./local-state.mjs"
 import {
   acceptanceReviewDigest,
@@ -95,8 +95,10 @@ const scopedStatuses = (plan, statuses, criterion) => plan?.trackAcceptance
   ? statuses.filter(item => plan.acceptance?.criteria?.some(required => matchesCriterion(required, item)))
   : statuses.filter(item => item.id === criterion?.toUpperCase())
 
-const acceptanceReceipts = (plan, receipts, criterion) =>
-  scopedStatuses(plan, Object.values(receipts), criterion)
+const acceptanceReceipts = (plan, receipts, criterion) => plan?.trackAcceptance
+  ? (plan.acceptance?.criteria ?? []).map(item =>
+      verificationReceiptFor(receipts, item.key ?? criterionKey(item.text), plan)).filter(Boolean)
+  : scopedStatuses(plan, Object.values(receipts), criterion)
 
 async function registeredReceipts(context, sessionID, root) {
   const record = await context.storage?.get?.(verificationKey(sessionID))

@@ -184,6 +184,8 @@ const acceptanceEntries = (plan, text) => {
 export const verificationKey = sessionID => `verification:${sessionID}`
 const verificationWrites = new Map()
 const evidenceID = key => "EV-" + digest(key).slice(0, 20).toUpperCase()
+const scopedEvidenceID = (key, plan) => evidenceID(plan ? JSON.stringify([plan.id, key]) : key)
+export const verificationReceiptFor = (receipts, key, plan) => receipts[scopedEvidenceID(key, plan)] ?? receipts[evidenceID(key)]
 
 async function verificationOwner(context, sessionID) {
   let id = sessionID, root
@@ -211,7 +213,7 @@ async function verificationScope(context, sessionID) {
   const saved = await context.storage.get(key)
   const record = saved?.version === 1 && saved.root === owner.root
     ? saved : { version: 1, root: owner.root, receipts: {} }
-  return { owner, plan, key, record, receipts: record.receipts ?? {} }
+  return { owner, plan, bound, key, record, receipts: record.receipts ?? {} }
 }
 
 const statOptions = { bigint: true }
@@ -276,18 +278,22 @@ const evidencePermission = (context, invocation) => context.permission?.assert
   : undefined
 
 async function currentAcceptance(context, state, invocation, selection, revisions) {
-  const { plan, receipts, owner } = state
+  const { plan, bound, receipts, owner } = state
   const child = invocation.sessionID !== owner.id
   const required = plan?.trackAcceptance && plan.stage === "implementation"
   const criteria = required
     ? child ? plan.acceptance?.criteria ?? [] : acceptanceEntries(plan, await fs.readFile(plan.file, "utf8"))
-    : Object.values(receipts)
+    : Object.values(receipts).filter(proof => {
+      if (selection) return proof.id.toUpperCase() === selection.toUpperCase()
+      if (proof.planID) return proof.planID === bound?.id
+      return !bound?.trackAcceptance || !receipts[scopedEvidenceID(proof.key, bound)]
+    })
   const selected = selection ? criteria.filter(item => item.id.toUpperCase() === selection.toUpperCase()) : criteria
   const fingerprints = new Map()
   const authorize = evidencePermission(context, invocation)
   const statuses = []
   for (const criterion of selected) {
-    const proof = receipts[evidenceID(criterion.key)]
+    const proof = required ? verificationReceiptFor(receipts, criterion.key, plan) : receipts[criterion.id]
     let status = "PENDING"
     if (proof?.key === criterion.key && proof.inputs?.length) {
       // A child reads references only; it cannot revalidate protected files.
@@ -309,7 +315,8 @@ async function currentAcceptance(context, state, invocation, selection, revision
     statuses.push({ id: criterion.id, text: criterion.text, status,
       ...(proof && status !== "PENDING" ? { evidence: {
         sessionID: proof.sessionID, toolID: proof.toolID, kind: proof.kind,
-        outcome: proof.outcome, claim: proof.claim
+        outcome: proof.outcome, claim: proof.claim, receiptID: proof.id,
+        ...(selection && !child ? { command: proof.command, files: proof.inputs.map(([file]) => file), observedAt: proof.observedAt } : {})
       }} : {})
     })
   }
@@ -327,7 +334,7 @@ export async function verificationReference(context, sessionID) {
     stored = await context.storage.get(verificationKey(owner.id))
   } catch { return "" }
   if (stored?.root !== owner.root || !Object.keys(stored.receipts ?? {}).length) return ""
-  return "Verification evidence: use context_cache(action=status) or context_cache_restore(status=true); recheck only invalidated inputs."
+  return "Verification evidence: use context_cache(action=status) or context_cache_restore(status=true); review relevance, recheck only invalidated inputs or named gaps."
 }
 
 const completedNativeTool = part => part?.type === "tool" &&
@@ -446,7 +453,8 @@ export async function verifyAcceptance(context, sessionID, input, invocation = {
       throw new Error("Inspection must reference exactly the observed file.")
     const authorize = evidencePermission(context, invocation)
     const inputs = await Promise.all(selected.map(file => inputFingerprint(owner.root, file, started, range, authorize)))
-    const proof = { ...item, id: evidenceID(item.key), sessionID: sourceID, toolID, kind, outcome,
+    const proof = { ...item, id: scopedEvidenceID(item.key, frozen ? plan : null),
+      ...(frozen ? { planID: plan.id } : {}), sessionID: sourceID, toolID, kind, outcome,
       ...(command ? { command } : {}), cwd: path.relative(owner.root, cwd) || ".",
       observedAt: finished, inputs, claim: claim.trim(), resultHash: digest(JSON.stringify(native.content ?? null)) }
     const latest = await verificationScope(context, sessionID)
@@ -462,7 +470,7 @@ export async function verifyAcceptance(context, sessionID, input, invocation = {
     }
     const next = { ...latest.receipts, [proof.id]: proof }
     await context.storage.set(key, { ...latest.record, receipts: next })
-    return currentAcceptance(context, { ...latest, receipts: next }, invocation, item.id)
+    return currentAcceptance(context, { ...latest, receipts: next }, invocation, frozen ? item.id : proof.id)
   })
 }
 
@@ -549,7 +557,7 @@ export async function completePlan(context, sessionID, { cancelled = false } = {
         throw new Error("Acceptance requirements changed during completion.")
       const changed = new Set([...revisions].filter(([, revision]) => !stillAtRevision(revision)).map(([file]) => file))
       const open = current.filter(({ key }, i) => statuses[i].status !== "VERIFIED" ||
-        state.receipts[evidenceID(key)].inputs.some(([file]) => changed.has(file)))
+        verificationReceiptFor(state.receipts, key, plan).inputs.some(([file]) => changed.has(file)))
       if (open.length)
         throw new Error("Unchecked acceptance criteria remain: " + open.map(item => item.id).join(", ") +
           ". Record observed evidence with context_cache(action=verify).")
