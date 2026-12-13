@@ -559,27 +559,23 @@ async function watchBuildCard(c, state, job, done, cardStop) {
   while (!done.aborted) {
     const ownershipVersion = state.ownership(job.key)?.updatedAt ?? null
     const signal = AbortSignal.any([done, AbortSignal.timeout(buildBoardTimeoutMs)])
-    let snapshot
+    let observation
     try {
-      snapshot = await withPollReader(c, signal, read => read("board"))
+      observation = await withPollReader(c, signal, read => read("buildCard", { id: job.id, key: job.key }))
     } catch (error) {
       if (!done.aborted)
         console.error(`Build board check for ${job.key}: ${error.message}`)
     }
     if (done.aborted || state.mode(job.key, job.id) !== "auto") return
-    if (snapshot && !signal.aborted) {
-      try {
-        workCard(snapshot, job)
-      } catch (error) {
-        const current = state.get(job.id)
-        if (current?.phase !== "building" || current.cycle !== job.cycle || current.workerAttempt !== job.workerAttempt) return
-        if (state.saveAutomatic(current, {
-          phase: "blocked", blockedFrom: "building", reason: error.message,
-          cardError: error.message, proof: null, retryAt: 0
-        }, ownershipVersion)) {
-          cardStop.abort(error)
-          return
-        }
+    if (observation && !signal.aborted && !observation.eligible) {
+      const current = state.get(job.id)
+      if (current?.phase !== "building" || current.cycle !== job.cycle || current.workerAttempt !== job.workerAttempt) return
+      if (state.saveAutomatic(current, {
+        phase: "blocked", blockedFrom: "building", reason: observation.reason,
+        cardError: observation.reason, proof: null, retryAt: 0
+      }, ownershipVersion)) {
+        cardStop.abort(new Error(observation.reason))
+        return
       }
     }
     await sleep(buildBoardPollMs, undefined, { signal: done }).catch(error => {

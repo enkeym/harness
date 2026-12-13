@@ -110,8 +110,30 @@ export function taskSnapshot(c, card) {
   const attachments = fetchAttachments(c.gantus, card).map(({ id, name, size, kind }) => ({ id, name, size, kind })).sort((a,b) => a.id.localeCompare(b.id))
   return { name: card.name, desc: card.desc, priority: card.priority, checklist, attachments }
 }
+export const requirementsFingerprint = task => hash([task.name, task.desc, task.checklist, task.attachments])
+export const cardHeaderFingerprint = task => hash([task.name, task.desc])
 export function sameRequirements(a, b) {
-  return hash([a.name, a.desc, a.checklist, a.attachments]) === hash([b.name, b.desc, b.checklist, b.attachments])
+  return requirementsFingerprint(a) === requirementsFingerprint(b)
+}
+
+// Use the existing board read, but only return a compact observation for
+// this job. Details are read on header change or a caller-requested refresh.
+export function buildCardObservation(c, job, known = null, ops = { snapshot: boardSnapshot, task: taskSnapshot }) {
+  const snapshot = ops.snapshot(c)
+  let card
+  try {
+    card = workCard(snapshot, job)
+  } catch (error) {
+    return { eligible: false, reason: error.message }
+  }
+  const header = cardHeaderFingerprint(card)
+  const result = { eligible: true, priority: card.priority, header, detailsChecked: false }
+  if (known && (known.refreshDetails || header !== known.header)) {
+    const task = ops.task(c, card)
+    result.detailsChecked = true
+    if (requirementsFingerprint(task) !== known.requirements) result.task = task
+  }
+  return result
 }
 export function move(c, s, card, target) {
   moveCardToColumn(c.gantus, s.board, card, target)
