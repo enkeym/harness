@@ -250,7 +250,7 @@ test("failed replacement preserves both canonical and legacy environment files",
   assert.throws(() => migrateEnvironment({ root, home, envFile }), /replacement failure/)
   assert.equal(fs.readFileSync(envFile, "utf8"), "CURRENT=keep\n")
   assert.equal(fs.readFileSync(legacy, "utf8"), "LEGACY=keep\n")
-  assert.equal(fs.readdirSync(root).some(name => name.startsWith(".env-migrate-")), false)
+  assert.equal(fs.readdirSync(root).some(name => name.startsWith(".env.local.bak-migrate-")), false)
 })
 
 test("legacy values changed during migration are not removed", (t) => {
