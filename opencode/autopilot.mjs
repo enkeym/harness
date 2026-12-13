@@ -2,7 +2,7 @@ import fs from "node:fs/promises"
 import path from "node:path"
 import { execFileSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
-import { acceptanceStatus, readPlan, verificationKey } from "./plan-store.mjs"
+import { acceptanceStatus, readPlan, reopenAutopilotPlan, verificationKey } from "./plan-store.mjs"
 import { serializeWrite } from "./local-state.mjs"
 import {
   createCriteria,
@@ -99,6 +99,8 @@ export async function registerAutopilot(context) {
       (scope.writerBackend === "docker" && (typeof scope.turn !== "string" || !writerTurn.test(scope.turn) ||
         scope.turn !== process.env.HARNESS_AUTOPILOT_WRITER)) ||
       !isStrictTaskKey(scope.key, scope.taskKeyPrefix) || scope.taskKeyPrefix !== process.env.GANTUS_TASK_KEY_PREFIX || !Number.isSafeInteger(scope.cycle)) throw new Error("Invalid autopilot worker scope")
+  const taskRevision = scope.taskRevision ?? 0
+  if (!Number.isSafeInteger(taskRevision) || taskRevision < 0) throw new Error("Invalid Autopilot requirements revision")
   // A stale scope cannot turn a normal session into an autonomous session.
   const held = lock => {
     try { execFileSync("flock", ["-n", lock, "true"], { stdio: "ignore", timeout: 5000 }); return false }
@@ -131,7 +133,10 @@ export async function registerAutopilot(context) {
     if (typeof reason !== "string" || !reason.trim() || reason.length > 1000) throw new Error("Provide a concise concrete blocker")
     if (!await readJSON(scope.blockFile)) await writeJSON(scope.blockFile, { reason, sessionID, cycle: scope.cycle, at: Date.now() })
   }
-  await context.session.hook("prompt", event => bind(event.sessionID))
+  await context.session.hook("prompt", async event => {
+    if (await bind(event.sessionID) && scope.phase === "build" && taskRevision > 0)
+      await reopenAutopilotPlan(context, event.sessionID, { revision: taskRevision, directory: root })
+  })
   await context.session.hook("context", async event => {
     const source = await context.session.get({ sessionID: event.sessionID })
     if (event.tools && typeof event.tools === "object") delete event.tools.question
@@ -140,6 +145,8 @@ export async function registerAutopilot(context) {
       ? "Implementation, brief transitions, tests, independent review and local commit are explicitly authorized. No publication or board writes in build. Pass the final SHA to a read-only explore reviewer. That child must read the changed files and call autopilot_review with the SHA; the tool checks the checkout HEAD itself. Use autopilot_ready only after current evidence, the recorded review and the final commit."
       : "Publication of the exact verified commit, GitLab MR create/update and the linked Gantus sync are explicitly authorized. No further code changes, merge or force-push."
     event.system.push({ type: "text", text: "Autopilot scope: " + scope.key + ". " + authorization + " Resolve ordinary decisions from project evidence without questions. All listed operations are already explicitly authorized; never ask again. For a material blocker or an explicit deny call autopilot_block and finish. Do not access unrelated projects. Keep all existing validation and explicit deny rules." })
+    if (scope.phase === "build" && taskRevision > 0)
+      event.system.push({ type: "text", text: "Authorized task requirements revision " + taskRevision + ". Reconcile the latest task data with the existing checkout and plan. In planning, preserve frozen criteria and add unique criteria for new requirements; use brief_transition(stage=implement) to freeze the expanded baseline. Do not discard existing work. Reuse only still-valid receipts. Conflicting criteria require autopilot_block, not a bypass." })
   })
   await context.tool.transform(editor => editor.add({
     name: "autopilot_block",
@@ -208,6 +215,8 @@ export async function registerAutopilot(context) {
       await fs.unlink(snapshotFileFor(scope.readyFile)).catch(error => { if (error.code !== "ENOENT") throw error })
       if (await readJSON(scope.blockFile)) throw new Error("This task has an unresolved blocker")
       const plan = await readPlan(context, sessionID)
+      if (taskRevision > 0 && (plan?.autopilotRevision !== taskRevision || !plan.trackAcceptance))
+        throw new Error("Current Autopilot requirements revision has no tracked acceptance plan")
       if (plan && (!plan.completedAt || plan.cancelledAt || (plan.trackAcceptance && plan.stage !== "implementation"))) throw new Error("Existing managed plan has not passed completion")
       const statuses = await acceptanceStatus(context, sessionID, invocation)
       const valid = statuses.filter(item => item.status === "VERIFIED")
@@ -229,16 +238,17 @@ export async function registerAutopilot(context) {
       const receipts = record?.root === root ? record.receipts ?? {} : {}
       const verifiedAt = Date.now()
       const writer = scope.writerBackend === "docker" ? { writerTurn: scope.turn } : {}
+      const revision = taskRevision > 0 ? { taskRevision } : {}
       const turn = { messageID: invocation.messageID ?? null, toolID: invocation.id ?? null, ...writer }
       const snapshot = createEvidenceSnapshot({
         id: scope.id, key: scope.key, cycle: scope.cycle, sessionID, root, branch: scope.branch,
-        head, startHead: scope.startHead, noChange, verifiedAt,
+        head, startHead: scope.startHead, noChange, verifiedAt, ...revision,
         turn,
         plan, statuses, receipts, review: reviewed.review, changedFiles
       })
       const expected = {
         id: scope.id, key: scope.key, cycle: scope.cycle, sessionID, root, branch: scope.branch,
-        head, startHead: scope.startHead, noChange, verifiedAt, turn,
+        head, startHead: scope.startHead, noChange, verifiedAt, turn, ...revision,
         plan: planBinding(plan), criteria: createCriteria(statuses, receipts),
         review: reviewed.review, changedFiles
       }
@@ -249,7 +259,7 @@ export async function registerAutopilot(context) {
       if (!binding.ok) throw new Error("Readiness evidence snapshot is not rereadable: " + binding.reason)
       await writeJSON(scope.readyFile, {
         version: 1, id: scope.id, key: scope.key, cycle: scope.cycle, sessionID, root, branch: scope.branch,
-        head, noChange, verifiedAt, ...writer,
+        head, noChange, verifiedAt, ...writer, ...revision,
         evidence: { version: 1, file: path.basename(snapshotFile), digest: snapshot.digest }
       })
       return { content: "Autopilot readiness recorded for " + head + " with a verified evidence snapshot. End the turn without more edits or publication." }
