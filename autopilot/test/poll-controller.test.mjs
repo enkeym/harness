@@ -9,13 +9,14 @@ import { createServer } from "node:http"
 import { setTimeout as sleep } from "node:timers/promises"
 import { hash, openState } from "../state.mjs"
 import { claim } from "../runtime.mjs"
+import { folder } from "../project.mjs"
 
 const controller = new URL("../controller.mjs", import.meta.url).href
 const project = new URL("../project.mjs", import.meta.url).href
 const database = new URL("../state.mjs", import.meta.url).href
 const runtime = new URL("../runtime.mjs", import.meta.url).href
 
-async function startController(t, server, profile = {}, jobs = [], { manualPriorities = "", claimId, allowClaimGit = false, ownership = [] } = {}) {
+async function startController(t, server, profile = {}, jobs = [], { manualPriorities = "", claimId, allowClaimGit = false, ownership = [], beforeStart } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "autopilot-poll-"))
   server.listen(0, "127.0.0.1")
   await once(server, "listening")
@@ -53,6 +54,7 @@ exec ${JSON.stringify(git)} "$@"
   const state = openState(root)
   for (const job of jobs) state.add(job)
   for (const row of ownership) state.setMode(...row)
+  beforeStart?.({ root, state })
   const program = `
     import { serve } from ${JSON.stringify(controller)}
     import { claim } from ${JSON.stringify(runtime)}
@@ -212,6 +214,34 @@ test("repeated polling preserves first discovery and does not attempt early rese
   assert.equal(state.get("one").workerAttempt, undefined)
   assert.equal(state.meta("capacity").hostReservations, 0)
 })
+
+for (const kind of ["directory", "fifo"]) {
+  test("invalid worker log isolates the job instead of stopping the controller: " + kind, async t => {
+    const job = { id: "one", key: "STR-1", phase: "queued", cycle: 1,
+      sourceColumn: "todo", createdAt: Date.now() - 600_000 }
+    const server = boardServer([{ id: job.id, taskKey: job.key, columnId: "todo" }], () => [])
+    const { state, child } = await startController(t, server,
+      { pollSeconds: 1, memoryPerJobMiB: 1, diskPerJobMiB: 1 }, [job], {
+        beforeStart: ({ root }) => {
+          const log = path.join(folder({ root }, job), "worker.log")
+          fs.mkdirSync(path.dirname(log), { recursive: true })
+          if (kind === "directory") fs.mkdirSync(log)
+          else assert.equal(spawnSync("mkfifo", [log]).status, 0)
+        }
+      })
+    await firstPoll(state)
+    const deadline = AbortSignal.timeout(8000)
+    while (state.get(job.id).phase !== "blocked" && !deadline.aborted) await sleep(25)
+    assert.equal(state.get(job.id).phase, "blocked")
+    assert.equal(state.get(job.id).blockedFrom, "queued")
+    assert.equal(child.exitCode, null)
+    const first = state.meta("lastPoll").at
+    const next = AbortSignal.timeout(8000)
+    while (state.meta("lastPoll").at === first && !next.aborted) await sleep(25)
+    assert.ok(state.meta("lastPoll").at > first)
+    assert.equal(state.meta("capacity").hostReservations, 0)
+  })
+}
 
 test("manual priorities persist before discovery and queued admission without reading details", async t => {
   const cards = [

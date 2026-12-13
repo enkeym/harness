@@ -5,7 +5,7 @@ import { spawn, spawnSync } from "node:child_process"
 import { setTimeout as sleep } from "node:timers/promises"
 import { openState, hash, fingerprintFeedback, newFeedback, runnable } from "./state.mjs"
 import { config, boardSnapshot, exactCard, gitlabIdentity, mrHead, checkMR, folder, fail, sameRequirements, git, command, harnessRoot, checkout } from "./project.mjs"
-import { jobLock, boardLock, lockBusy, runLocked, readJSON, script, claim, build, publish, executionBusy, executionLock, clearBlock, rotateLog, recoverableWriter, recoverDockerWriter } from "./runtime.mjs"
+import { jobLock, boardLock, lockBusy, runLocked, readJSON, script, claim, build, publish, executionBusy, executionLock, clearBlock, rotateLog, openAppendLog, recoverableWriter, recoverDockerWriter } from "./runtime.mjs"
 
 import { activateEnvironment } from "./profiles.mjs"
 import { createAdmission } from "./admission.mjs"
@@ -268,29 +268,44 @@ export async function serve(c, state) {
         if (stopping) break
         if (state.mode(job.key, job.id) !== "auto") continue
         const file = jobLock(c, job)
-        fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
+        const ownershipVersion = ownershipVersionOf(state, job)
+        try {
+          fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
+        } catch (error) {
+          recordWorkerError(c, state, job, error, ownershipVersion)
+          continue
+        }
         const key = hash([c.root, job.id])
         const token = admission.reserve({ key, lockfile: file, execution: executionLock(c, job), memory: c.memory, disk: c.disk })
         if (!token) break
-        const ownershipVersion = state.ownership(job.key)?.updatedAt ?? null
         const attempt = state.saveAutomatic(job, { workerAttempt: token }, ownershipVersion)
         if (!attempt) {
           admission.release(key, token)
           continue
         }
         const workerLog = path.join(folder(c, job), "worker.log")
-        rotateLog(workerLog)
-        const log = fs.openSync(workerLog, "a", 0o600)
-        const child = spawn("flock", ["-n", "-E", "75", file, process.execPath, script, "worker", c.file, job.id, token], { stdio: ["ignore", log, log], detached: false })
-        fs.closeSync(log)
-        children.set(job.id, child)
-        const release = () => {
-          children.delete(job.id)
-          if (!stopping) admission.release(key, token)
+        let child, log
+        try {
+          rotateLog(workerLog)
+          log = openAppendLog(workerLog)
+          child = spawn("flock", ["-n", "-E", "75", file, process.execPath, script, "worker", c.file, job.id, token], { stdio: ["ignore", log, log], detached: false })
+        } catch (error) {
+          admission.release(key, token)
+          recordWorkerError(c, state, attempt, error, ownershipVersion)
+          state.meta("workerError", { key: job.key, reason: errorText(error), at: Date.now() })
+          continue
+        } finally {
+          if (log !== undefined) fs.closeSync(log)
         }
-        child.on("error", err => { release(); if (!stopping) state.meta("workerError", { key: job.key, reason: errorText(err), at: Date.now() }) })
-        child.on("close", (code, signal) => {
-          release()
+        children.set(job.id, child)
+        child.once("error", err => {
+          if (!stopping) state.meta("workerError", { key: job.key, reason: errorText(err), at: Date.now() })
+        })
+        // Node emits close after exit or a failed spawn. Release only this
+        // child's reservation once, not from both error and close callbacks.
+        child.once("close", (code, signal) => {
+          if (children.get(job.id) === child) children.delete(job.id)
+          if (!stopping) admission.release(key, token)
           if (stopping || code === 0 || code === 75 || state.mode(job.key, job.id) !== "auto") return
           // An unexpected worker exit must not cause a 5-second respawn loop.
           // Apply the crash only to the attempt that spawned this worker; a late
