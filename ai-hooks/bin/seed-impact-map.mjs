@@ -22,6 +22,7 @@ const TOKENSAVE = process.env.AI_HOOKS_TOKENSAVE_CMD || 'tokensave';
 const LIMIT = 500;
 const RAGSAVE = process.env.AI_HOOKS_RAGSAVE_CMD || 'ragsave';
 const RAG_LIMIT = 20;
+const SEARCH_TIMEOUT_MS = 120_000;
 // Каждый вызов ragsave грузит модель эмбеддингов (~4 с) — литералов на прогон
 // столько, чтобы фон сессии уложился в несколько минут.
 const RAG_LITERALS_MAX = 50;
@@ -48,6 +49,13 @@ const PATH_EXCLUDE = ['node_modules', 'dist', 'build', MAP_DIR];
 const ENV_EXAMPLE_RE = /^\.env([.-][\w-]+)*[.-](example|sample|template|dist|tpl)$/i;
 const SECRET_FILE_RE = /^(?:\.envrc|\.?(?:npmrc|pypirc|netrc|pgpass)|\.git-credentials|id_(?:rsa|dsa|ecdsa|ed25519)(?:[_-][\w-]+)?|\.?(?:credentials|auth|secrets?|service-account[\w-]*)\.(?:json|ya?ml))$|\.(?:pem|key|p12|pfx|keystore|jks|tfstate(?:\.backup)?|tfvars(?:\.json)?)$/i;
 const CLI_SECRET_PATH_RE = /(?:^|\/)(?:\.aws\/credentials|\.docker\/config\.json|\.kube\/config|gh\/hosts\.ya?ml|glab-cli\/config\.ya?ml)$/i;
+// Apply the same path policy to native, graph and semantic search results.
+function isSecretPath(file) {
+  const normalized = file.replaceAll('\\', '/');
+  const name = normalized.split('/').at(-1);
+  return SECRET_FILE_RE.test(name) || CLI_SECRET_PATH_RE.test(normalized) ||
+    (/^\.env(?:[.-]|$)/i.test(name) && !ENV_EXAMPLE_RE.test(name));
+}
 // Связь живёт в коде; строка из docs/ или .md цитирует её, а не образует.
 const CODE_FILE_RE = /\.(m?[jt]sx?|cjs|vue)$/;
 // `.on('click')`, `.on('style.load')`, socket.io lifecycle, `process.on(SIG…)`
@@ -119,6 +127,7 @@ function grep(query) {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       maxBuffer: 64 * 1024 * 1024,
+      timeout: SEARCH_TIMEOUT_MS,
     });
   } catch (e) {
     if (e.status === 1) return { matches: [], truncated: [] };
@@ -128,9 +137,7 @@ function grep(query) {
   for (const row of raw.split('\n')) {
     const [file, line, text] = row.split('\0');
     if (text === undefined || PATH_EXCLUDE.some((p) => `/${file}`.includes(`/${p}/`))) continue;
-    const name = path.basename(file);
-    if (SECRET_FILE_RE.test(name) || CLI_SECRET_PATH_RE.test(file) ||
-        (/^\.env(?:[.-]|$)/i.test(name) && !ENV_EXAMPLE_RE.test(name))) continue;
+    if (isSecretPath(file)) continue;
     matches.push({ file, line: Number(line), text });
   }
   return { matches, truncated: [] };
@@ -146,13 +153,14 @@ function searchOnce(query, scope) {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       maxBuffer: 64 * 1024 * 1024,
+      timeout: SEARCH_TIMEOUT_MS,
     });
   } catch (e) {
     if (e.code === 'ENOENT') {
       say(`кандидаты: нет ${TOKENSAVE} в PATH — собирать вручную через tokensave_search`);
       process.exit(1);
     }
-    return null;
+    throw new Error(`tokensave search failed: ${e.code ?? e.signal ?? `exit ${e.status}`}`);
   }
   // `tool … --json` оборачивает ответ MCP: текст лежит в content[0].text.
   const text = JSON.parse(raw).content[0].text;
@@ -167,7 +175,7 @@ function searchOnce(query, scope) {
 function children(scope) {
   const dir = path.join(root, scope);
   return fs.readdirSync(dir, { withFileTypes: true })
-    .filter((e) => !e.name.startsWith('.') && e.name !== 'node_modules')
+    .filter((e) => !e.name.startsWith('.') && e.name !== 'node_modules' && (e.isDirectory() || e.isFile()))
     .map((e) => (scope ? `${scope}/${e.name}` : e.name));
 }
 
@@ -176,7 +184,7 @@ function children(scope) {
 function search(query, scope = '') {
   if (!graph) return grep(query);
   const one = searchOnce(query, scope);
-  if (one) return { matches: one.matches, truncated: [] };
+  if (one) return { matches: one.matches.filter((m) => !isSecretPath(m.file)), truncated: [] };
   const target = path.join(root, scope);
   if (scope && !fs.statSync(target).isDirectory()) return { matches: [], truncated: [scope] };
   const matches = [];
@@ -278,15 +286,17 @@ function ragMentions(literal) {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       maxBuffer: 16 * 1024 * 1024,
+      timeout: SEARCH_TIMEOUT_MS,
     });
   } catch (e) {
+    if (e.code === 'ETIMEDOUT') throw new Error('ragsave search timed out');
     return e.code === 'ENOENT' ? null : [];
   }
   // Пустой ответ и с `--json` — строка «Ничего не найдено.», не `[]`.
   if (!raw.trimStart().startsWith('[')) return [];
   const hits = [];
   for (const hit of JSON.parse(raw)) {
-    if (PATH_EXCLUDE.some((p) => hit.path.includes(p)) || TEST_FILE_RE.test(hit.path)) continue;
+    if (isSecretPath(hit.path) || PATH_EXCLUDE.some((p) => hit.path.includes(p)) || TEST_FILE_RE.test(hit.path)) continue;
     const chunk = hit.text.split('\n');
     const at = chunk.findIndex((l) => l.includes(literal));
     if (at < 0) continue;
