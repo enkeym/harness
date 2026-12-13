@@ -876,6 +876,27 @@ test("an existing matching QA comment is not duplicated", () => {
   assert.equal(result.qa, "existing")
 })
 
+for (const authorId of [42, 7]) {
+  test("QA deduplication uses Gantus identity, not GitLab identity: " + authorId, () => {
+    const body = "Проверка MR !12 (" + branch + ")\n\nAutopilot-Commit: " + HEAD
+    let comments = 0
+    const { ops } = harness({
+      snapshot: () => ({ ...board(), identity: { id: 42, employeeId: "emp-1" } }),
+      remoteHead: () => HEAD,
+      pages: () => [openMr()],
+      gitlab: () => openMr(),
+      comments: () => [{ authorId, body }],
+      comment: () => { comments++ }
+    })
+    if (authorId === 42) {
+      assert.equal(publishWrites(config(), state(), job(), ops).qa, "existing")
+    } else {
+      assert.throws(() => publishWrites(config(), state(), job(), ops), /another author/)
+    }
+    assert.equal(comments, 0)
+  })
+}
+
 test("staging copies only the object database into a trusted bare repo", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "autopilot-stage-"))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
