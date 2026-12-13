@@ -82,7 +82,7 @@ function wrapWrite(write, error, message) {
 }
 
 function uncertainWrite(write, message, error) {
-  if (error?.write === write) return error
+  if (error?.write === write && error.ambiguous === true) return error
   return publicationError(message + ": " + String(error?.message ?? error), {
     write,
     ambiguous: true,
@@ -541,15 +541,15 @@ function updateDescription(c, state, job, intent, card, mr, author, ops) {
   } catch (error) {
     throw wrapWrite("mr", error, "MR description update failed")
   }
-  const after = ops.gitlab(c, "merge_requests/" + mr.iid)
   try {
+    const after = ops.gitlab(c, "merge_requests/" + mr.iid)
     assertMr(c, after, job, { ...intent, mr: mr.iid }, author, "opened")
     if ((after.description ?? "") !== card.desc)
       throw publicationError("MR description was not confirmed after update")
+    return after
   } catch (error) {
     throw uncertainWrite("mr", "MR description update could not be verified", error)
   }
-  return after
 }
 
 function ensureMr(c, state, job, intent, card, author, ops) {
@@ -619,8 +619,12 @@ function ensureQa(c, state, job, intent, mr, author, ops) {
   } catch (error) {
     throw wrapWrite("qa", error, "Gantus QA comment failed")
   }
-  if (!ops.qa(c, fresh, card, mr, job))
-    throw publicationError("Gantus QA comment was not confirmed", { write: "qa", ambiguous: true })
+  try {
+    if (!ops.qa(c, fresh, card, mr, job))
+      throw publicationError("Gantus QA comment was not confirmed", { write: "qa", ambiguous: true })
+  } catch (error) {
+    throw uncertainWrite("qa", "Gantus QA comment could not be verified", error)
+  }
   return "posted"
 }
 
@@ -694,12 +698,16 @@ export function publishWrites(c, state, job, ops = productionOps(c)) {
         if (wrapped.code !== "auth" && wrapped.code !== "conflict") wrapped.ambiguous = true
         throw wrapped
       }
-      const after = ops.remoteHead(trust.gitDir, intent.branch)
-      if (after !== intent.head)
-        throw publicationError("Remote head does not match the pushed SHA; do not repeat the push", {
-          write: "push",
-          ambiguous: true
-        })
+      try {
+        const after = ops.remoteHead(trust.gitDir, intent.branch)
+        if (after !== intent.head)
+          throw publicationError("Remote head does not match the pushed SHA; do not repeat the push", {
+            write: "push",
+            ambiguous: true
+          })
+      } catch (error) {
+        throw uncertainWrite("push", "Push could not be verified", error)
+      }
       push = report.flag === "*" ? "created" : report.flag === " " ? "fast-forwarded" : "unchanged"
     }
 

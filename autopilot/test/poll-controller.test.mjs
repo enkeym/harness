@@ -28,9 +28,9 @@ async function startController(t, server, profile = {}, jobs = [], { manualPrior
   fs.writeFileSync(path.join(bin, "curl"), `#!/bin/sh
 for arg do
   case "$arg" in
-    https://gitlab.test/api/v4/user) printf '{"id":5}\\n200'; exit 0 ;;
-    https://gitlab.test/api/v4/*/merge_requests/1) printf '{"iid":1,"source_branch":"feature/STR-1","target_branch":"main","source_project_id":1,"target_project_id":1,"state":"opened","sha":"head"}\\n200'; exit 0 ;;
-    https://gitlab.test/*) printf '{}\\n503'; exit 0 ;;
+    https://gitlab.test/api/v4/user) cat >/dev/null; printf '{"id":5}\\n200'; exit 0 ;;
+    https://gitlab.test/api/v4/*/merge_requests/1) cat >/dev/null; printf '{"iid":1,"source_branch":"feature/STR-1","target_branch":"main","source_project_id":1,"target_project_id":1,"state":"opened","sha":"head"}\\n200'; exit 0 ;;
+    https://gitlab.test/*) cat >/dev/null; printf '{}\\n503'; exit 0 ;;
   esac
 done
 exec ${JSON.stringify(curl)} "$@"
@@ -304,6 +304,42 @@ test("a fresh claim proceeds when the board priority no longer matches", async t
   assert.equal(state.get(job.id).phase, "building")
   assert.deepEqual(moves, ["/api/kanban/cards/one"])
 })
+
+for (const change of ["priority", "ownership", "column"]) {
+  test("claim rechecks " + change + " after reading task details", async t => {
+    const card = { id: "one", taskKey: "STR-1", columnId: "todo", priority: "P2" }
+    const job = { id: card.id, key: card.taskKey, phase: "queued", cycle: 1,
+      sourceColumn: "todo", createdAt: Date.now() - 600_000, task: { priority: "P2" } }
+    let provideState
+    const stateReady = new Promise(resolve => { provideState = resolve })
+    const moves = []
+    const server = boardServer([card], async (route, method) => {
+      if (method === "PATCH") moves.push(route)
+      if (route === "/api/attachments/one") {
+        if (change === "priority") card.priority = "P0"
+        if (change === "column") card.columnId = "review"
+        if (change === "ownership") {
+          const state = await stateReady
+          state.setMode(job.key, "manual", job.id)
+          state.setMode(job.key, "auto", job.id)
+        }
+      }
+      return []
+    })
+    const { state, exited, stderr } = await startController(t, server, {}, [job], {
+      manualPriorities: "P0", claimId: job.id, allowClaimGit: true
+    })
+    provideState(state)
+    const result = await exited
+    if (change === "column") {
+      assert.equal(result[0], 1, stderr())
+      assert.match(stderr(), /Card moved since discovery/)
+    } else assert.deepEqual(result, [0, null], stderr())
+    assert.equal(state.get(job.id).phase, "queued")
+    assert.equal(state.mode(job.key, job.id), change === "priority" ? "manual" : "auto")
+    assert.deepEqual(moves, [])
+  })
+}
 
 test("a matching priority does not interrupt reconciliation of an existing claim", async t => {
   const card = { id: "one", taskKey: "STR-1", columnId: "work", priority: "P0" }

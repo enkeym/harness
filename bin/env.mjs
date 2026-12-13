@@ -15,23 +15,7 @@ export const legacyEnvFiles = (home = os.homedir()) => [
   path.join(home, '.config/opencode/env')
 ];
 
-function openQuote(raw) {
-  let quote = null;
-  for (let index = 0; index < raw.length; index++) {
-    const char = raw[index];
-    if (quote === "'") {
-      if (char === "'") quote = null;
-    } else if (quote === '"') {
-      if (char === '\\') index++;
-      else if (char === '"') quote = null;
-    } else if (char === "'" || char === '"') {
-      quote = char;
-    }
-  }
-  return quote;
-}
-
-function uncommented(raw) {
+function scanValue(raw) {
   let quote = null;
   for (let index = 0; index < raw.length; index++) {
     const char = raw[index];
@@ -39,9 +23,12 @@ function uncommented(raw) {
       if (char === "'") quote = null;
       continue;
     }
+    if (char === '\\') {
+      index++;
+      continue;
+    }
     if (quote === '"') {
-      if (char === '\\') index++;
-      else if (char === '"') quote = null;
+      if (char === '"') quote = null;
       continue;
     }
     if (char === "'" || char === '"') {
@@ -49,14 +36,14 @@ function uncommented(raw) {
       continue;
     }
     if (char === '#' && (index === 0 || /\s/.test(raw[index - 1]))) {
-      return raw.slice(0, index).trimEnd();
+      return { quote: null, text: raw.slice(0, index).trimEnd() };
     }
   }
-  return raw;
+  return { quote, text: raw };
 }
 
 export function envValue(raw) {
-  const text = uncommented(raw).trim();
+  const text = scanValue(raw).text.trim();
   let value = '';
   let quote = null;
   for (let index = 0; index < text.length; index++) {
@@ -93,9 +80,10 @@ export function parseEnv(text, file = '<env>') {
     if (!match) throw new Error(`${file}:${line + 1} — ожидается NAME=VALUE`);
     let raw = match[2].trim();
     let end = line;
-    while (openQuote(raw) !== null && end + 1 < lines.length) {
+    while (scanValue(raw).quote !== null && end + 1 < lines.length) {
       raw += `\n${lines[++end]}`;
     }
+    if (scanValue(raw).quote !== null) throw new Error(`${file}:${line + 1} — незакрытая кавычка`);
     entries.push({ name: match[1], raw, value: envValue(raw), line, end });
     line = end;
   }

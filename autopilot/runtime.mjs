@@ -358,15 +358,17 @@ export function prepare(c, state, job) {
 }
 export function claim(c, state, job) {
   if (state.mode(job.key, job.id) !== "auto" || !claimWindowElapsed(job)) return job
-  const ownershipVersion = c.manualPriorities?.size ? state.ownership(job.key)?.updatedAt ?? null : null
+  const ownershipVersion = state.ownership(job.key)?.updatedAt ?? null
+  const stillOwned = () => state.mode(job.key, job.id) === "auto" &&
+    (state.ownership(job.key)?.updatedAt ?? null) === ownershipVersion
   const s = boardSnapshot(c),
     card = exactCard(s, job)
   if (job.phase === "claiming") {
     if (card.columnId !== s.work.id)
       fail("Interrupted card move not confirmed; inspect before retrying")
-    return state.save(job, { phase: "building", reason: null })
+    return state.saveAutomatic(job, { phase: "building", reason: null }, ownershipVersion) ?? job
   }
-  if (job.phase !== "queued" || state.mode(job.key, job.id) !== "auto")
+  if (job.phase !== "queued" || !stillOwned())
     return job
   if (card.columnId !== job.sourceColumn)
     fail("Card moved since discovery; refusing to claim")
@@ -394,13 +396,28 @@ export function claim(c, state, job) {
   )
     fail("A remote branch for this card already exists; no card move performed")
   const latest = taskSnapshot(c, card)
-  if (!sameRequirements(latest, job.task))
-    job = state.save(job, { task: { ...job.task, ...latest } })
-  if (state.mode(job.key, job.id) !== "auto") return job
-  job = state.save(job, { phase: "claiming" })
-  if (state.mode(job.key, job.id) !== "auto")
-    return state.save(job, { phase: "queued" })
-  if (card.columnId !== s.work.id) move(c, s, card, s.work)
+  // Remote branch checks and detail reads can outlive a priority change,
+  // reassignment or manual handback. Revalidate before persisting the intent.
+  const fresh = boardSnapshot(c), current = exactCard(fresh, job)
+  if (!stillOwned()) return job
+  if (current.columnId !== job.sourceColumn) fail("Card moved since discovery; refusing to claim")
+  if (c.manualPriorities?.has(current.priority) && initialTodoJob(job, fresh.todo.id)) {
+    state.holdAutomatic(job.key, job.id, job, ownershipVersion)
+    return job
+  }
+  if (!current.commentsEnabled) fail("Gantus comments are required for publication")
+  if (current.columnId !== fresh.todo.id && current.columnId !== fresh.work.id &&
+      !fresh.feedback.has(current.columnId)) fail("Card is not eligible")
+  if (current.columnId === fresh.work.id && !job.feedback?.length)
+    fail("Never adopt another in-progress task")
+  const claimed = state.saveAutomatic(job, {
+    phase: "claiming",
+    task: { ...job.task, ...latest, name: current.name, desc: current.desc, priority: current.priority }
+  }, ownershipVersion)
+  if (!claimed) return job
+  job = claimed
+  if (!stillOwned()) return state.save(job, { phase: "queued" })
+  if (current.columnId !== fresh.work.id) move(c, fresh, current, fresh.work)
   return state.save(job, { phase: "building", reason: null, readRetries: 0 })
 }
 function scope(c, job, phase, f, writer) {

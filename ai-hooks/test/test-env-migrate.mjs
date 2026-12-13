@@ -199,3 +199,36 @@ test("reports MCP environment drift without writing in check mode", (t) => {
   assert.equal(fs.readFileSync(settings, "utf8"), original)
   assert.equal(fs.existsSync(envFile), false)
 })
+
+
+test("migration ignores quotes in inline comments and preserves the last assignment", (t) => {
+  const home = sandbox(t)
+  const root = rootWithServers(home)
+  const envFile = path.join(root, ".env.local")
+  const legacy = path.join(home, ".config/harness/env")
+  fs.mkdirSync(path.dirname(legacy), { recursive: true })
+  fs.writeFileSync(legacy, "FIRST=old # don't open a quote\nSECOND=keep\nFIRST=new\n")
+  migrateEnvironment({ root, home, envFile })
+  assert.deepEqual(readEnvFile(envFile), { FIRST: "new", SECOND: "keep" })
+  assert.equal(fs.existsSync(legacy), false)
+})
+
+test("unterminated quotes abort migration before deleting legacy values", (t) => {
+  const home = sandbox(t)
+  const root = rootWithServers(home)
+  const envFile = path.join(root, ".env.local")
+  const legacy = path.join(home, ".config/harness/env")
+  fs.mkdirSync(path.dirname(legacy), { recursive: true })
+  const original = 'TOKEN="unterminated\nOTHER=value\n'
+  fs.writeFileSync(legacy, original)
+  assert.throws(() => migrateEnvironment({ root, home, envFile }), /незакрытая кавычка/)
+  assert.equal(fs.readFileSync(legacy, "utf8"), original)
+  assert.equal(fs.existsSync(envFile), false)
+})
+
+test("escaped quotes do not consume following assignments", (t) => {
+  const home = sandbox(t)
+  const envFile = path.join(home, ".env.local")
+  fs.writeFileSync(envFile, "FIRST=escaped\\'quote\nSECOND=keep\n")
+  assert.deepEqual(readEnvFile(envFile), { FIRST: "escaped'quote", SECOND: "keep" })
+})

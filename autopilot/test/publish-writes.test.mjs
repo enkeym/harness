@@ -803,6 +803,43 @@ test("an MR created without confirmed identity stops before QA and move", () => 
   assert.equal(comments + moves, 0)
 })
 
+for (const write of ["push", "mr-create", "mr-update", "qa"]) {
+  test("lost confirmation after " + write + " is ambiguous and stops remaining writes", () => {
+    const mr = { iid: 12, state: "opened", source_branch: branch, target_branch: "main",
+      source_project_id: 1, target_project_id: 1, sha: HEAD,
+      description: "Description", author: { id: 7 } }
+    let writes = 0, remoteReads = 0, moves = 0, comments = 0
+    const j = job()
+    if (write === "mr-update") j.publicationIntent = { ...j.publicationIntent, mr: 12 }
+    const network = () => Object.assign(Error("confirmation read failed"), { code: "network" })
+    const { ops } = harness({
+      remoteHead: () => {
+        if (write !== "push") return HEAD
+        if (remoteReads++ === 0) return null
+        throw network()
+      },
+      push: () => { writes++; return { flag: "*" } },
+      pages: () => write === "mr-create" ? [] : [mr],
+      gitlab: () => {
+        if (write === "mr-update" && !writes) return { ...mr, description: "Old" }
+        if (write === "mr-update") throw network()
+        if (write === "mr-create") return { ...mr, sha: OLD }
+        return mr
+      },
+      gitlabWrite: () => { writes++; return mr },
+      comment: () => { comments++ },
+      qa: () => { throw network() },
+      move: () => { moves++ }
+    })
+    const expected = write.startsWith("mr") ? "mr" : write
+    assert.throws(() => publishWrites(config(), state("auto", j), j, ops),
+      error => error.ambiguous === true && error.write === expected)
+    assert.equal(writes, write === "qa" ? 0 : 1)
+    assert.equal(comments, write === "qa" ? 1 : 0)
+    assert.equal(moves, 0)
+  })
+}
+
 test("an unconfirmed card move is reported as an ambiguous move", () => {
   assert.throws(
     () =>
