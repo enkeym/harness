@@ -185,7 +185,13 @@ export const verificationKey = sessionID => `verification:${sessionID}`
 const verificationWrites = new Map()
 const evidenceID = key => "EV-" + digest(key).slice(0, 20).toUpperCase()
 const scopedEvidenceID = (key, plan) => evidenceID(plan ? JSON.stringify([plan.id, key]) : key)
-export const verificationReceiptFor = (receipts, key, plan) => receipts[scopedEvidenceID(key, plan)]
+export const verificationReceiptFor = (receipts, key, plan) => {
+  const proof = receipts[scopedEvidenceID(key, plan)]
+  return proof?.key === key && (plan ? proof.planID === plan.id : !proof.planID) ? proof : undefined
+}
+const reusableOrdinary = (proof, key) => proof?.origin === "ordinary" && !proof.planID &&
+  proof.key === key && proof.outcome === "passed" && ["command", "browser"].includes(proof.kind) &&
+  Number.isFinite(proof.observedAt) && Array.isArray(proof.inputs) && proof.inputs.length > 0
 
 async function verificationOwner(context, sessionID) {
   let id = sessionID, root
@@ -292,6 +298,17 @@ async function currentAcceptance(context, state, invocation, selection, revision
   const selected = selection ? criteria.filter(item => item.id.toUpperCase() === selection.toUpperCase()) : criteria
   const fingerprints = new Map()
   const authorize = evidencePermission(context, invocation)
+  const inputsMatch = async proof => {
+    try {
+      const values = []
+      for (const [file] of proof.inputs) {
+        if (!fingerprints.has(file))
+          fingerprints.set(file, inputFingerprint(owner.root, file, undefined, undefined, authorize, revisions))
+        values.push(await fingerprints.get(file))
+      }
+      return JSON.stringify(values) === JSON.stringify(proof.inputs)
+    } catch { return false }
+  }
   const statuses = []
   for (const criterion of selected) {
     const proof = required ? verificationReceiptFor(receipts, criterion.key, plan) : receipts[criterion.id]
@@ -299,24 +316,15 @@ async function currentAcceptance(context, state, invocation, selection, revision
     if (proof?.key === criterion.key && proof.inputs?.length) {
       // A child reads references only; it cannot revalidate protected files.
       if (child) status = "RECORDED"
-      else {
-        try {
-          const values = []
-          for (const [file] of proof.inputs) {
-            if (!fingerprints.has(file))
-              fingerprints.set(file, inputFingerprint(owner.root, file, undefined, undefined, authorize, revisions))
-            values.push(await fingerprints.get(file))
-          }
-          if (JSON.stringify(values) === JSON.stringify(proof.inputs))
-            status = proof.outcome === "failed" ? "FAILED" :
-              (required && proof.kind === "inspection") || (!proof.planID && proof.origin !== "ordinary") ? "OBSERVED" : "VERIFIED"
-        } catch { /* Missing, inaccessible or changed source is not proof. */ }
-      }
+      else if (await inputsMatch(proof))
+        status = proof.outcome === "failed" ? "FAILED" :
+          (required && proof.kind === "inspection") || (!proof.planID && proof.origin !== "ordinary") ? "OBSERVED" : "VERIFIED"
     }
-    const reusable = required && status === "PENDING" && !proof && !plan.completedAt && !child
+    const reusable = required && status === "PENDING" && !proof && !plan.completedAt && !child && !revisions
       ? receipts[evidenceID(criterion.key)] : undefined
+    const canReuse = reusableOrdinary(reusable, criterion.key) && await inputsMatch(reusable)
     statuses.push({ id: completedPlan && plan?.completedAt && proof ? proof.id : criterion.id, text: criterion.text, status,
-      ...(reusable?.origin === "ordinary" && reusable.outcome === "passed" ? {
+      ...(canReuse ? {
         reuseReceipt: reusable.id,
         ...(selection ? { reuseClaim: reusable.claim, reuseFiles: reusable.inputs.map(([file]) => file), reuseCommand: reusable.command } : {})
       } : {}),
@@ -423,9 +431,7 @@ export async function verifyAcceptance(context, sessionID, input, invocation = {
     if (reuseReceipt !== undefined) {
       const candidate = typeof reuseReceipt === "string" && receipts[reuseReceipt.toUpperCase()]
       if (!frozen || toolID !== undefined || evidenceSession !== undefined || files !== undefined ||
-          candidate?.origin !== "ordinary" || candidate.planID || candidate.key !== item.key ||
-          candidate.outcome !== "passed" || !["command", "browser"].includes(candidate.kind) ||
-          !Number.isFinite(candidate.observedAt) || !candidate.inputs?.length)
+          !reusableOrdinary(candidate, item.key))
         throw new Error("Reuse requires an explicit current ordinary receipt for this criterion; legacy or foreign tracked receipts must be reverified.")
       const inputs = await Promise.all(candidate.inputs.map(([file]) => inputFingerprint(owner.root, file, undefined, undefined, authorize)))
       if (JSON.stringify(inputs) !== JSON.stringify(candidate.inputs))

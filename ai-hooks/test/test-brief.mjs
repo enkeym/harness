@@ -1066,6 +1066,7 @@ test("ordinary evidence survives escalation into a managed brief without rerun",
   await assert.rejects(run({ action: "complete" }), /AC-01/)
   await assert.rejects(run({ action: "verify", criterion: "AC-02", reuseReceipt: ordinary.id, claim: proof.claim }), /explicit current ordinary/)
   fs.writeFileSync(path.join(f.directory, "contract.mjs"), "export const active = false\n")
+  assert.equal(JSON.parse((await run({ action: "status" })).content)[0].reuseReceipt, undefined)
   await assert.rejects(run({ action: "verify", criterion: "AC-01", reuseReceipt: ordinary.id, claim: proof.claim }), /inputs changed/)
   fs.writeFileSync(path.join(f.directory, "contract.mjs"), "export const active = true\n")
   const [reused] = JSON.parse((await run({ action: "verify", criterion: "AC-01", reuseReceipt: ordinary.id, claim: proof.claim })).content)
