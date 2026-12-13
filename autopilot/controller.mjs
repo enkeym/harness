@@ -208,7 +208,15 @@ async function worker(c, state, id, attempt) {
   }
 }
 function activeJobs(c, jobs) {
-  return jobs.filter(job => lockBusy(jobLock(c, job)) || executionBusy(c, job))
+  return jobs.filter(job => {
+    try {
+      return lockBusy(jobLock(c, job)) || executionBusy(c, job)
+    } catch {
+      // An unreadable job record must not stop the scheduler. Keep it fenced
+      // (treated as active) so it is never dispatched from a corrupt state.
+      return true
+    }
+  })
 }
 export async function serve(c, state) {
   const children = new Map(), admission = createAdmission()
@@ -248,14 +256,20 @@ export async function serve(c, state) {
       if (!polling && Date.now() >= nextPoll) polling = poll()
       const jobs = state.all()
       if (c.writerSocket) for (const job of jobs) {
-        const file = jobLock(c, job)
-        if (children.has(job.id) || (recoveries.get(job.id) ?? 0) > Date.now() || lockBusy(file) || !recoverableWriter(c, job)) continue
-        recoveries.set(job.id, Infinity)
-        const child = spawn("flock", ["-n", "-E", "75", file, process.execPath, script, "recover-writer", c.file, job.id], { stdio: "inherit" })
-        child.once("error", error => {
-          if (!stopping) state.meta("workerError", { key: job.key, reason: errorText(error), at: Date.now() })
-        })
-        child.once("close", code => code === 0 ? recoveries.delete(job.id) : recoveries.set(job.id, Date.now() + c.interval))
+        if (children.has(job.id) || (recoveries.get(job.id) ?? 0) > Date.now()) continue
+        try {
+          const file = jobLock(c, job)
+          if (lockBusy(file) || !recoverableWriter(c, job)) continue
+          recoveries.set(job.id, Infinity)
+          const child = spawn("flock", ["-n", "-E", "75", file, process.execPath, script, "recover-writer", c.file, job.id], { stdio: "inherit" })
+          child.once("error", error => {
+            if (!stopping) state.meta("workerError", { key: job.key, reason: errorText(error), at: Date.now() })
+          })
+          child.once("close", code => code === 0 ? recoveries.delete(job.id) : recoveries.set(job.id, Date.now() + c.interval))
+        } catch (error) {
+          recoveries.set(job.id, Date.now() + c.interval)
+          state.meta("workerError", { key: job.key, reason: errorText(error), at: Date.now() })
+        }
       }
       const active = new Set([...activeJobs(c, jobs).map(job => job.id), ...children.keys()])
       const healthy = state.meta("lastPoll")?.ok === true
@@ -276,7 +290,13 @@ export async function serve(c, state) {
           continue
         }
         const key = hash([c.root, job.id])
-        const token = admission.reserve({ key, lockfile: file, execution: executionLock(c, job), memory: c.memory, disk: c.disk })
+        let token
+        try {
+          token = admission.reserve({ key, lockfile: file, execution: executionLock(c, job), memory: c.memory, disk: c.disk })
+        } catch (error) {
+          recordWorkerError(c, state, job, error, ownershipVersion)
+          continue
+        }
         if (!token) break
         const attempt = state.saveAutomatic(job, { workerAttempt: token }, ownershipVersion)
         if (!attempt) {

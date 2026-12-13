@@ -243,6 +243,35 @@ for (const kind of ["directory", "fifo"]) {
   })
 }
 
+test("an unreadable job record isolates the job instead of stopping the controller", async t => {
+  const corrupt = { id: "corrupt", key: "STR-1", phase: "queued", cycle: 1, sourceColumn: "todo", createdAt: Date.now() - 600_000 }
+  const healthy = { id: "healthy", key: "STR-2", phase: "queued", cycle: 1, sourceColumn: "todo", createdAt: Date.now() - 600_000 }
+  const server = boardServer([
+    { id: corrupt.id, taskKey: corrupt.key, columnId: "todo" },
+    { id: healthy.id, taskKey: healthy.key, columnId: "todo" }
+  ], () => [])
+  const { state, child } = await startController(t, server,
+    { pollSeconds: 1, memoryPerJobMiB: 1, diskPerJobMiB: 1 }, [corrupt, healthy], {
+      beforeStart: ({ root }) => {
+        const cycle = path.join(folder({ root }, corrupt), "cycle-1")
+        fs.mkdirSync(path.dirname(cycle), { recursive: true })
+        fs.writeFileSync(cycle, "not a directory")
+      }
+    })
+  await firstPoll(state)
+  const deadline = AbortSignal.timeout(8000)
+  while ((state.get(healthy.id).workerCrashes ?? 0) === 0 && !deadline.aborted) await sleep(25)
+  // The scheduler still dispatched the healthy job while fencing the corrupt one.
+  assert.ok((state.get(healthy.id).workerCrashes ?? 0) > 0)
+  assert.equal(state.get(corrupt.id).phase, "queued")
+  assert.equal(state.get(corrupt.id).workerAttempt, undefined)
+  assert.equal(child.exitCode, null)
+  const first = state.meta("lastPoll").at
+  const next = AbortSignal.timeout(8000)
+  while (state.meta("lastPoll").at === first && !next.aborted) await sleep(25)
+  assert.ok(state.meta("lastPoll").at > first)
+})
+
 test("manual priorities persist before discovery and queued admission without reading details", async t => {
   const cards = [
     { id: "new", taskKey: "STR-1", columnId: "todo", priority: "P0" },
