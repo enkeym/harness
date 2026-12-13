@@ -1150,6 +1150,60 @@ test("freeze rejects prose case duplicates and preserves case-sensitive literals
   ])
 })
 
+test("tracked receipts do not accept another plan and survive switching without reruns", async t => {
+  const f = fixture(t)
+  await registerContextCache(f.context)
+  const binding = { sessionID: "source", directory: f.directory }
+  const create = async objective => {
+    const plan = await createPlan(f.context, { ...binding, objective, stage: "planning", trackAcceptance: true })
+    fs.appendFileSync(plan.file, "\n## Acceptance\n\n- [ ] The contract passes.\n")
+    await updatePlan(f.context, { sessionID: "source", stage: "implementation" })
+    return plan
+  }
+  fs.writeFileSync(path.join(f.directory, "contract.mjs"), "contract")
+  const time = { created: Date.now() + 10, completed: Date.now() + 20 }
+  const check = id => ({ type: "tool", id, name: "shell", time,
+    state: { status: "completed", input: { command: "node --test contract.test.mjs" }, metadata: { exitCode: 0 } } })
+  const run = input => f.tools.get("context_cache").execute(input, { sessionID: "source" })
+  const status = async () => JSON.parse((await run({ action: "status" })).content)[0]
+  const verify = async toolID => JSON.parse((await run({
+    action: "verify", criterion: "AC-01", toolID, files: ["contract.mjs"], claim: "Observed the contract check."
+  })).content)[0]
+
+  const first = await create("First contract task")
+  f.context.session.context = async () => [{ content: [check("first-check")] }]
+  const accepted = await verify("first-check")
+  assert.equal(accepted.status, "VERIFIED")
+  assert.equal(accepted.evidence.command, "node --test contract.test.mjs")
+  assert.deepEqual(accepted.evidence.files, ["contract.mjs"])
+
+  const second = await create("Unrelated second contract task")
+  assert.notEqual(first.id, second.id)
+  assert.equal((await status()).status, "PENDING")
+  await assert.rejects(completePlan(f.context, "source"), /AC-01/)
+  f.context.session.context = async () => [{ content: [check("second-check")] }]
+  assert.equal((await verify("second-check")).status, "VERIFIED")
+
+  f.context.session.context = async () => []
+  await adoptPlan(f.context, { ...binding, file: first.file })
+  assert.equal((await status()).evidence.toolID, "first-check")
+  await adoptPlan(f.context, { ...binding, file: second.file })
+  assert.equal((await status()).evidence.toolID, "second-check")
+  await completePlan(f.context, "source")
+  assert.ok((await readPlan(f.context, "source")).completedAt)
+  const recorded = JSON.parse((await run({ action: "status" })).content)
+  assert.equal(recorded.length, 1)
+  assert.equal(recorded[0].evidence.toolID, "second-check")
+
+  await reopenAutopilotPlan(f.context, "source", { revision: 1, directory: f.directory })
+  fs.appendFileSync(second.file, "- [ ] A new contract passes.\n")
+  await updatePlan(f.context, { sessionID: "source", stage: "implementation" })
+  const expanded = JSON.parse((await run({ action: "status" })).content)
+  assert.deepEqual(expanded.map(item => item.status), ["VERIFIED", "PENDING"])
+  assert.equal(expanded[0].evidence.toolID, "second-check")
+  await assert.rejects(completePlan(f.context, "source"), /AC-02/)
+})
+
 test("an explicitly cancelled tracked brief closes without claiming acceptance", async (t) => {
   const f = fixture(t)
   await registerContextCache(f.context)

@@ -2,7 +2,7 @@
 
 The short pass covers the task delta before staging or reporting changed
 behavior, including ordinary commits and `/commit`. Full `/review` requires an
-explicit request. The main session owns both passes and keeps its selected model. Workers return focused checks and evidence for their assigned delta; do not launch a second review pass.
+explicit request. The main session owns both passes and keeps its model. Workers return focused checks and evidence; do not launch a second review pass.
 
 ## Verification policy
 
@@ -12,9 +12,9 @@ ID, relevant inputs, result and what it establishes. Children return references;
 coordinator uses context_cache(status/verify) in OpenCode. Plans add AC IDs,
 not new evidence. Ordinary answers need no plan/check. Recover evidence after
 compaction; rerun only invalidated inputs, named gaps/failures or requested
-stability checks. Static inspection is not a behavior check; zero exit alone
-does not prove a contract. Reconcile original requirements and independent
-coverage. Noisy commands: `bash ~/.ai-hooks/bin/brief-output.sh <command> [args...]`;
+stability checks. Static inspection is not behavioral proof; exit zero alone
+is insufficient. Match assertions, inputs and results to original criteria;
+resolve material gaps and independent coverage. Noisy commands: `bash ~/.ai-hooks/bin/brief-output.sh <command> [args...]`;
 retain errors, never wrap interactive commands.
 
 ## Short pass
@@ -35,11 +35,11 @@ retain errors, never wrap interactive commands.
    public contract, shared logic with multiple affected consumers, or an
    unresolved cross-boundary regression risk, first
    reuse any completed or in-progress independent review of the same question
-   and inputs. Otherwise launch one read-only `explore` (low in OpenCode).
+   and inputs. Otherwise delegate one read-only reviewer; choose effort by risk.
    Give it only the relevant hunks, expected invariant, direct callers and
    observed checks using the
    [independent review brief](../review/reference/pass.md#brief). Verify findings
-   in the source; escalate to `explore-high` only for a named unresolved risk.
+   in source; escalate only for a named unresolved risk.
    If delegation is unavailable, check the boundary locally and state any gap.
 4. Run applicable project checks and focused tests, overlapping independent
    checks with the reviewer when possible. Fix confirmed in-scope defects
@@ -72,8 +72,8 @@ Secrets remain Critical; review continues, commit stops.
 ## Finding severity
 
 Rank by demonstrated consequence and reachability, not file count, rule
-wording or effort. Investigate Critical/Important risks first; only then
-minor issues. Group symptoms of one cause as one finding with affected paths.
+wording or effort. Investigate Critical/Important risks before minor ones.
+Group symptoms of one cause as one finding with affected paths.
 
 - Critical: reachable severe failure (data loss/corruption, unauthorized
   access or sensitive exposure, severe outage, confirmed secret).
