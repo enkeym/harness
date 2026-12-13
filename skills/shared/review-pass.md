@@ -29,7 +29,7 @@ retain errors, never wrap interactive commands.
    commit step if committing. A confirmed secret blocks commit and publication.
 2. Load `review-standards` and `review-security` once. Apply standards reuse,
    Impact and applicable project/code rules to changed behavior, plus security
-   secrets and affected boundaries. Reuse pre-edit evidence; refresh only
+   secrets, config and affected boundaries. Reuse pre-edit evidence; refresh only
    invalidated or missing paths.
 3. If a changed invariant involves access or ownership, sensitive data, a
    public contract, shared logic with multiple affected consumers, or an
@@ -42,8 +42,9 @@ retain errors, never wrap interactive commands.
    in the source; escalate to `explore-high` only for a named unresolved risk.
    If delegation is unavailable, check the boundary locally and state any gap.
 4. Run applicable project checks and focused tests, overlapping independent
-   checks with the reviewer when possible. Fix confirmed in-scope defects (including duplicated logic, hardcoding,
-   prohibited comments and unused scaffolding); recheck affected behavior.
+   checks with the reviewer when possible. Fix confirmed in-scope defects
+   (including duplicated logic, hardcoded paths/ids/policy values, prohibited
+   comments and unused scaffolding); recheck affected behavior.
    Apply the verification policy to matching hunks, callers, inputs and snapshot;
    worktree checks do not prove index. Report reuse, changed boundaries and
    gaps. Failed required checks, vulnerabilities, broken behavior and mandatory

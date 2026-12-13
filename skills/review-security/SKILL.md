@@ -15,8 +15,8 @@ triage and report.
 
 1. Always scan added text/new files for credentials: private-key markers,
    common token prefixes, high-entropy literals, credential URLs, config
-   secrets and sensitive fixture data. Verify candidates without exposing
-   values. Confirmed secrets block publication; previously published secrets
+   secrets and sensitive fixture data. Verify without exposing values.
+   Confirmed secrets block publication; previously published secrets
    require rotation. Continue safe review.
 2. Trace changed data/control from untrusted input through every affected
    entry (including unchanged callers, DTO/mapper/query consumers) to the
@@ -33,8 +33,8 @@ triage and report.
    Record trigger, control or missing control, impact, source and verification
    gap. Use harmless isolated checks; never production or credentials.
 4. Report by [severity](../shared/review-pass.md#finding-severity); confirmed
-   vulnerabilities and secrets block publication. Short pass checks secrets
-   and affected boundaries only; no full repeat. Authorized fixes follow
+   vulnerabilities and secrets block publication. Short pass checks secrets,
+   config and affected boundaries; no full repeat. Authorized fixes follow
    standards triage.
 
 ## Checklist
@@ -42,9 +42,9 @@ triage and report.
 **Secrets and config**
 - No literal secret in code, tests, fixtures, seeds, logs, errors, docker
   layers, CI output, comments. A "test" key that is real is real.
-- Config through the project's config layer, validated at startup; new
-  variable → `.env.example` with name only, no secret; explain in external docs.
-  Environment values in constants: `code-rules.md`.
+- No machine-specific path, host, id or tunable policy value (priority, role, limit):
+  config through the project's layer, validated at startup; new variable in
+  `.env.example` by name. `code-rules.md`.
 - A fallback that weakens protection when a variable is missing — auth or
   verification skipped, debug on, CORS open, a built-in key → Critical.
 - `.env*`, dumps, keys, `*.pem`, local DBs in `.gitignore`.
