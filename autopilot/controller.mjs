@@ -4,8 +4,8 @@ import path from "node:path"
 import { spawn, spawnSync } from "node:child_process"
 import { setTimeout as sleep } from "node:timers/promises"
 import { openState, hash, fingerprintFeedback, newFeedback, runnable } from "./state.mjs"
-import { config, boardSnapshot, exactCard, collectFeedback, gitlabIdentity, gitlab, mrHead, checkMR, folder, fail, taskSnapshot, sameRequirements, git, command, harnessRoot, checkout } from "./project.mjs"
-import { jobLock, boardLock, lockBusy, runLocked, readJSON, script, claim, build, publish, executionBusy, executionLock, clearBlock } from "./runtime.mjs"
+import { config, boardSnapshot, exactCard, gitlabIdentity, mrHead, checkMR, folder, fail, sameRequirements, git, command, harnessRoot, checkout } from "./project.mjs"
+import { jobLock, boardLock, lockBusy, runLocked, readJSON, script, claim, build, publish, executionBusy, executionLock, clearBlock, rotateLog, recoverableWriter, recoverDockerWriter } from "./runtime.mjs"
 
 import { activateEnvironment } from "./profiles.mjs"
 import { createAdmission } from "./admission.mjs"
@@ -14,17 +14,25 @@ import { changeOwnership, handoffStatus } from "./ownership.mjs"
 import { runtimeLocks } from "./locks.mjs"
 import { describeSession, resolveSession, cycleDir, manualLock, controlLock } from "./sessions.mjs"
 import { validateWorkspace } from "./runtime.mjs"
+import { doneObservation, readRetry, workerCrashPatch } from "./session-policy.mjs"
+import { withPollReader } from "./poll-reader.mjs"
+import { contactWriter } from "./writer-client.mjs"
 
 const errorText = error => String(error?.message ?? error).slice(0, 1000)
+const inTaskScope = (c, key) => c.taskKeys === null || c.taskKeys.has(key)
 function block(state, job, error) {
   return state.save(job, { phase: "blocked", blockedFrom: job.phase, reason: errorText(error) })
 }
+const transientRead = error => !error.ambiguous && (error.code === "network" || (error.code === "http" && /HTTP (429|5\d\d)/.test(error.message)))
 function handleError(c, state, job, error) {
-  const safeReadRetry = !error.ambiguous && (error.code === "network" || (error.code === "http" && /HTTP (429|5\d\d)/.test(error.message)))
   const reconcileWrite = error.ambiguous && ["claiming", "publishing"].includes(job.phase)
   // Claiming/publishing may already contain an external write. Re-entering those
   // phases is read-only reconciliation, never a repeated mutation.
-  if (safeReadRetry || reconcileWrite) return state.save(job, { reason: errorText(error), retryAt: Date.now() + c.interval })
+  if (transientRead(error) || reconcileWrite) {
+    const retry = readRetry(job, c, errorText(error))
+    if (retry.blocked) return block(state, job, new Error(retry.reason))
+    return state.save(job, { reason: retry.reason, retryAt: retry.retryAt, readRetries: retry.readRetries })
+  }
   return block(state, job, error)
 }
 function localDoctor(c) {
@@ -40,20 +48,23 @@ function doctor(c) {
   if (!git(harnessRoot, "ls-remote", "--heads", c.remote, "refs/heads/" + c.base)) fail("Configured base branch is unavailable")
   return { ok: true, board: s.board.id, todo: s.todo.id, work: s.work.id, review: s.review.id, gitlabUser: user, root: c.root }
 }
-function verifiedGitlabUser(c, state) {
-  const user = gitlabIdentity(c), pinned = state.meta("gitlabOwner")
+function pinGitlabUser(state, user) {
+  const pinned = state.meta("gitlabOwner")
   if (pinned !== null && pinned !== user) fail("GitLab identity changed; refusing to reuse this project state")
   if (pinned === null) state.meta("gitlabOwner", user)
   return user
 }
-function observe(c, state) {
+function verifiedGitlabUser(c, state) {
+  return pinGitlabUser(state, gitlabIdentity(c))
+}
+async function observe(c, state, read, signal) {
   // Capture before the first network read, including the board snapshot itself.
   const ownershipVersions = new Map(state.ownerships().map(row => [row.key, row.updatedAt]))
-  const reviewJobs = state.all().filter(item => item.phase === "awaiting_review")
-  const snapshot = boardSnapshot(c)
+  const reviewJobs = state.all().filter(item => item.phase === "awaiting_review" && inTaskScope(c, item.key))
+  const snapshot = await read("board")
   const { identity, board, todo, work, feedback } = snapshot
-  const user = verifiedGitlabUser(c, state)
-  const cards = board.cards.filter(card => card.assignee === identity.employeeId && isStrictTaskKey(card.taskKey, c.taskKeyPrefix))
+  const user = pinGitlabUser(state, await read("user"))
+  const cards = board.cards.filter(card => card.assignee === identity.employeeId && isStrictTaskKey(card.taskKey, c.taskKeyPrefix) && inTaskScope(c, card.taskKey))
   state.meta("feedbackError", null)
   const counts = new Map()
   for (const card of board.cards) counts.set(card.taskKey, (counts.get(card.taskKey) ?? 0) + 1)
@@ -62,10 +73,13 @@ function observe(c, state) {
     if (counts.get(card.taskKey) !== 1 || state.get(card.id) || state.byKey(card.taskKey) || state.mode(card.taskKey, card.id) !== "auto") continue
     try {
       if (!card.commentsEnabled) fail("Gantus comments are required for publication")
-      const comments = fingerprintFeedback(collectFeedback(c, snapshot, card, null, user))
+      const { items, task } = await read("feedback", identity, card, null, user)
+      const comments = fingerprintFeedback(items)
       state.addAutomatic({ id: card.id, key: card.taskKey, phase: "queued", cycle: 1, generation: 1, sourceColumn: card.columnId,
-        task: { ...taskSnapshot(c, card), comments }, feedback: [], seen: comments.map(item => item.event), createdAt: Date.now() }, ownershipVersion)
+        task: { ...task, comments }, feedback: [], seen: comments.map(item => item.event), createdAt: Date.now() }, ownershipVersion)
     } catch (error) {
+      signal.throwIfAborted()
+      if (error.code === "poll_reader") throw error
       state.meta("feedbackError", { key: card.taskKey, at: Date.now(), reason: errorText(error) })
     }
   }
@@ -73,19 +87,25 @@ function observe(c, state) {
     const ownershipVersion = ownershipVersions.get(job.key) ?? null
     const save = patch => state.saveAutomatic(job, patch, ownershipVersion)
     const blockObservation = reason => save({ phase: "blocked", blockedFrom: job.phase, reason })
-    if (state.mode(job.key, job.id) !== "auto" || lockBusy(jobLock(c, job)) || executionBusy(c, job)) continue
+    if ((job.retryAt ?? 0) > Date.now() || state.mode(job.key, job.id) !== "auto" || lockBusy(jobLock(c, job)) || executionBusy(c, job)) continue
     try {
       const card = exactCard(snapshot, job)
       const column = board.columns.find(col => col.id === card.columnId)
       if (column?.status === "done") {
-        save({ phase: "done", lastColumn: card.columnId, reason: null })
+        const merged = checkMR(c, await read("mr", job.mr), job)
+        const done = doneObservation(column, { state: merged.state, head: mrHead(merged) }, job.publishedHead)
+        if (done !== "done") {
+          blockObservation(done)
+          continue
+        }
+        save({ phase: "done", lastColumn: card.columnId, reason: null, readRetries: 0, retryAt: 0 })
         continue
       }
       if (!feedback.has(card.columnId) && card.columnId !== work.id) {
         blockObservation("Card moved outside the authorized review / feedback workflow")
         continue
       }
-      const mr = checkMR(c, gitlab(c, "merge_requests/" + job.mr), job)
+      const mr = checkMR(c, await read("mr", job.mr), job)
       if (mrHead(mr) !== job.publishedHead) {
         blockObservation("MR head changed externally; preserve other work")
         continue
@@ -94,16 +114,16 @@ function observe(c, state) {
         blockObservation("MR was closed without merging")
         continue
       }
-      const items = collectFeedback(c, snapshot, card, mr, user)
+      const { items, task: currentTask } = await read("feedback", identity, card, mr, user)
       // Moving a tracked card back to work is a distinct, durable event.
       if (card.columnId === work.id && job.lastColumn !== work.id)
         items.push({ source: "return", id: job.cycle, body: "Card returned to work; inspect the new QA or review requirements." })
-      const currentTask = taskSnapshot(c, card)
       if (!sameRequirements(currentTask, job.task))
         items.push({ source: "requirements", id: job.cycle, body: JSON.stringify(currentTask) })
       const fresh = newFeedback(items, job.seen)
       if (!fresh.length) {
-        if (job.lastColumn !== card.columnId) save({ lastColumn: card.columnId })
+        if (job.lastColumn !== card.columnId || job.readRetries)
+          save({ lastColumn: card.columnId, readRetries: 0, retryAt: 0, reason: null })
         continue
       }
       // A new MR branch is required only after the previous MR was merged.
@@ -115,11 +135,17 @@ function observe(c, state) {
         previousPublication, previousHead: merged ? null : job.publishedHead, startHead: null,
         sourceColumn: card.columnId, returnColumn: card.columnId === work.id ? job.lastColumn : card.columnId,
         task: currentTask, feedback: fresh, seen: [...new Set([...(job.seen ?? []), ...fresh.map(item => item.event)])],
-        proof: null, turnStarted: false, noProgress: 0, progressHistory: [], workerCrashes: 0, turnCrashes: 0, providerRetries: 0, retryAt: 0, reason: null
+        proof: null, turnStarted: false, noProgress: 0, progressHistory: [], workerCrashes: 0, turnCrashes: 0, providerRetries: 0, readRetries: 0, retryAt: 0, reason: null
       })
     } catch (error) {
-      // Read failures are not evidence of a changed card. Retry the observation.
-      state.meta("feedbackError", { key: job.key, at: Date.now(), reason: errorText(error) })
+      signal.throwIfAborted()
+      if (error.code === "poll_reader") throw error
+      const reason = errorText(error)
+      const { blocked, ...patch } = transientRead(error)
+        ? readRetry(job, c, reason)
+        : { blocked: true, reason }
+      if (save(blocked ? { ...patch, phase: "blocked", blockedFrom: job.phase, retryAt: 0 } : patch))
+        state.meta("feedbackError", { key: job.key, at: Date.now(), reason })
     }
   }
   state.meta("lastPoll", { at: Date.now(), ok: true, discovered: cards.length })
@@ -127,8 +153,11 @@ function observe(c, state) {
 async function internal(c, state, operation, id) {
   const job = state.get(id)
   if (!job || !["claim", "publish"].includes(operation)) fail("Unknown job or operation")
+  if (!inTaskScope(c, job.key)) return
   try {
     if (state.mode(job.key, job.id) !== "auto" || executionBusy(c, job)) return
+    if (operation === "claim" && job.phase === "queued" && c.writerSocket)
+      await contactWriter(c.writerSocket, { operation: "ping" })
     verifiedGitlabUser(c, state)
     if (state.mode(job.key, job.id) !== "auto") return
     if (operation === "claim") return claim(c, state, job)
@@ -140,9 +169,9 @@ async function internal(c, state, operation, id) {
     return
   }
 }
-async function worker(c, state, id) {
+async function worker(c, state, id, attempt) {
   let job = state.get(id)
-  if (!job || !runnable.has(job.phase) || executionBusy(c, job) || state.mode(job.key, job.id) !== "auto" || (job.retryAt ?? 0) > Date.now()) return
+  if (!attempt || job?.workerAttempt !== attempt || !inTaskScope(c, job.key) || !runnable.has(job.phase) || executionBusy(c, job) || state.mode(job.key, job.id) !== "auto" || (job.retryAt ?? 0) > Date.now()) return
   try {
     verifiedGitlabUser(c, state)
     if (["queued", "claiming"].includes(job.phase)) {
@@ -166,40 +195,58 @@ async function worker(c, state, id) {
 function activeJobs(c, jobs) {
   return jobs.filter(job => lockBusy(jobLock(c, job)) || executionBusy(c, job))
 }
-async function serve(c, state) {
+export async function serve(c, state) {
   const children = new Map(), admission = createAdmission()
+  const recoveries = new Map()
+  const shutdown = new AbortController()
   let stopping = false
   let nextPoll = 0, failures = 0
   state.meta("pollingSince", null)
   state.meta("pollError", null)
-  for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => { stopping = true })
+  const stop = () => { stopping = true; shutdown.abort() }
+  for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, stop)
   state.meta("lastPoll", null)
   state.meta("service", { pid: process.pid, startedAt: Date.now() })
+  let polling = null
+  const poll = async () => {
+    state.meta("pollingSince", Date.now())
+    try {
+      await withPollReader(c, shutdown.signal, read => observe(c, state, read, shutdown.signal))
+      failures = 0
+      nextPoll = Date.now() + c.interval
+      state.meta("pollError", null)
+    } catch (error) {
+      if (stopping) return
+      failures++
+      const auth = error.code === "auth" || /HTTP (401|403)\b|identity changed|user does not match/i.test(errorText(error))
+      nextPoll = Date.now() + (auth ? c.interval : Math.min(c.interval, 15000 * 2 ** Math.min(failures - 1, 8)))
+      state.meta("lastPoll", { at: Date.now(), ok: false })
+      state.meta("pollError", { at: Date.now(), reason: errorText(error), kind: auth ? "auth_required" : "degraded", failures })
+    } finally {
+      state.meta("pollingSince", null)
+      state.meta("nextPollAt", nextPoll)
+      polling = null
+    }
+  }
   try {
     while (!stopping) {
-      if (Date.now() >= nextPoll) {
-        state.meta("pollingSince", Date.now())
-        try {
-          observe(c, state)
-          failures = 0
-          nextPoll = Date.now() + c.interval
-          state.meta("pollError", null)
-        } catch (error) {
-          failures++
-          const auth = error.code === "auth" || /HTTP (401|403)\b|identity changed|user does not match/i.test(errorText(error))
-          nextPoll = Date.now() + (auth ? c.interval : Math.min(c.interval, 15000 * 2 ** Math.min(failures - 1, 8)))
-          state.meta("lastPoll", { at: Date.now(), ok: false })
-          state.meta("pollError", { at: Date.now(), reason: errorText(error), kind: auth ? "auth_required" : "degraded", failures })
-        } finally {
-          state.meta("pollingSince", null)
-          state.meta("nextPollAt", nextPoll)
-        }
-      }
+      if (!polling && Date.now() >= nextPoll) polling = poll()
       const jobs = state.all()
+      if (c.writerSocket) for (const job of jobs) {
+        const file = jobLock(c, job)
+        if (children.has(job.id) || (recoveries.get(job.id) ?? 0) > Date.now() || lockBusy(file) || !recoverableWriter(c, job)) continue
+        recoveries.set(job.id, Infinity)
+        const child = spawn("flock", ["-n", "-E", "75", file, process.execPath, script, "recover-writer", c.file, job.id], { stdio: "inherit" })
+        child.once("error", error => {
+          if (!stopping) state.meta("workerError", { key: job.key, reason: errorText(error), at: Date.now() })
+        })
+        child.once("close", code => code === 0 ? recoveries.delete(job.id) : recoveries.set(job.id, Date.now() + c.interval))
+      }
       const active = new Set([...activeJobs(c, jobs).map(job => job.id), ...children.keys()])
       const healthy = state.meta("lastPoll")?.ok === true
-      state.meta("capacity", { active: active.size, hostReservations: admission.list().length, queued: jobs.filter(job => runnable.has(job.phase) && state.mode(job.key, job.id) === "auto" && !active.has(job.id)).length, at: Date.now() })
-      const ready = jobs.filter(job => runnable.has(job.phase) && state.mode(job.key, job.id) === "auto" && !active.has(job.id) && (job.retryAt ?? 0) <= Date.now())
+      const queued = jobs.filter(job => inTaskScope(c, job.key) && runnable.has(job.phase) && state.mode(job.key, job.id) === "auto" && !active.has(job.id))
+      state.meta("capacity", { active: active.size, hostReservations: admission.list().length, queued: queued.length, at: Date.now() })
+      const ready = queued.filter(job => (job.retryAt ?? 0) <= Date.now())
       ready.sort((a,b) => (["publishing","ready","claiming"].includes(a.phase) ? 0 : 1) - (["publishing","ready","claiming"].includes(b.phase) ? 0 : 1) || (a.task?.priority ?? "P9").localeCompare(b.task?.priority ?? "P9") || a.createdAt - b.createdAt)
       for (const job of healthy ? ready : []) {
         if (stopping) break
@@ -209,8 +256,16 @@ async function serve(c, state) {
         const key = hash([c.root, job.id])
         const token = admission.reserve({ key, lockfile: file, execution: executionLock(c, job), memory: c.memory, disk: c.disk })
         if (!token) break
-        const log = fs.openSync(path.join(folder(c, job), "worker.log"), "a", 0o600)
-        const child = spawn("flock", ["-n", "-E", "75", file, process.execPath, script, "worker", c.file, job.id], { stdio: ["ignore", log, log], detached: false })
+        const ownershipVersion = state.ownership(job.key)?.updatedAt ?? null
+        const attempt = state.saveAutomatic(job, { workerAttempt: token }, ownershipVersion)
+        if (!attempt) {
+          admission.release(key, token)
+          continue
+        }
+        const workerLog = path.join(folder(c, job), "worker.log")
+        rotateLog(workerLog)
+        const log = fs.openSync(workerLog, "a", 0o600)
+        const child = spawn("flock", ["-n", "-E", "75", file, process.execPath, script, "worker", c.file, job.id, token], { stdio: ["ignore", log, log], detached: false })
         fs.closeSync(log)
         children.set(job.id, child)
         const release = () => {
@@ -222,30 +277,38 @@ async function serve(c, state) {
           release()
           if (stopping || code === 0 || code === 75 || state.mode(job.key, job.id) !== "auto") return
           // An unexpected worker exit must not cause a 5-second respawn loop.
+          // Apply the crash only to the attempt that spawned this worker; a late
+          // close must not overwrite a new cycle or a changed ownership mode.
           try {
             const current = state.get(job.id)
-            if (!current || !runnable.has(current.phase) || (current.retryAt ?? 0) > Date.now()) return
-            const crashes = (current.workerCrashes ?? 0) + 1
-            if (crashes >= c.attempts) block(state, current, new Error("Repeated unexpected worker exits; inspect worker.log"))
-            else state.save(current, { workerCrashes: crashes, retryAt: Date.now() + Math.min(c.interval, 15000 * 2 ** (crashes - 1)), reason: "Worker exited unexpectedly (" + (signal ?? code) + ")" })
+            if (!current || !runnable.has(current.phase)) return
+            const patch = workerCrashPatch(current, attempt, c, signal ?? code)
+            if (patch) state.saveAutomatic(current, patch, ownershipVersion)
           } catch (error) { state.meta("workerError", { key: job.key, reason: errorText(error), at: Date.now() }) }
         })
       }
-      await sleep(5000)
+      const tick = sleep(5000, undefined, { signal: shutdown.signal }).catch(error => {
+        if (!stopping) throw error
+      })
+      if (polling) await Promise.race([tick, polling])
+      else await tick
     }
   } finally {
+    stop()
+    await polling
     // Docker removes the entire container process tree on stop.
     for (const child of children.values()) child.kill("SIGTERM")
+    for (const signal of ["SIGINT", "SIGTERM"]) process.off(signal, stop)
     admission.close()
     state.meta("service", { stoppedAt: Date.now() })
   }
 }
-function status(c, state, json) {
+function status(c, state, json, includeHistory) {
   const running=lockBusy(path.join(c.root,"service.lock")), lastPoll=state.meta("lastPoll"), pollError=state.meta("pollError")
   const health=!running?"stopped":pollError?.kind??(state.meta("pollingSince")?"polling":lastPoll?.ok?"healthy":"starting")
   const jobs=state.all().map(job=>{
-    const cycle=cycleDir(c,job), session=describeSession(c,state,job,{running,health})
-    return {id:job.id,key:job.key,phase:job.phase,...session,branch:job.branch??null,mr:job.mr??null,
+    const cycle=cycleDir(c,job), session=describeSession(c,state,job,{running,health,includeHistory})
+    return {id:job.id,key:job.key,phase:job.phase,...session,inTaskScope:inTaskScope(c,job.key),branch:job.branch??null,mr:job.mr??null,
       cycle:job.cycle,lastTurnAt:job.lastTurnAt??null,updatedAt:new Date(job.updatedAt).toISOString(),reason:job.reason??null,
       log:path.join(folder(c,job),"worker.log"),buildLog:path.join(cycle,"build.log"),publishLog:path.join(cycle,"publish.log")}
   })
@@ -272,11 +335,13 @@ function openManual(c,state,arg) {
   const status=handoffStatus(c,state,job.key)
   if(status.mode!=="manual") fail("Explicit manual ownership required: autopilot manual or takeover PROFILE TASK/SESSION")
   if(status.handoff!=="idle") fail("Session is draining or external write needs reconciliation")
+  if (session.writerBackend === "docker") fail("Isolated Docker session requires an isolated native client")
   lockedCommand([controlLock(c,job.key),jobLock(c,job),manualLock(c,job)],["manual-session",c.file,session.sessionID])
 }
 function manualSession(c,state,arg) {
   const {job,session}=resolveSession(c,state,arg,{currentOnly:true})
   if(![controlLock(c,job.key),jobLock(c,job),manualLock(c,job)].every(lockBusy)||state.mode(job.key,job.id)!=="manual"||executionBusy(c,job)) fail("Manual session requires exclusive ownership and locks")
+  if (session.writerBackend === "docker") fail("Isolated Docker session requires an isolated native client")
   if (["claiming","publishing"].includes(job.phase) || job.phase === "blocked" && ["claiming","publishing"].includes(job.blockedFrom)) fail("External write requires reconciliation before manual editing")
   const dir=validateWorkspace(c,job)
   // Prefer the native isolated interactive client. Do not start a second auto worker.
@@ -300,16 +365,20 @@ async function main() {
     process.exitCode = result.status ?? 1
     return
   }
-  if (["serve","worker","internal"].includes(operation) && (!runtimeLocks(c).every(lockBusy) || !lockBusy(path.join(c.root,"service.lock")))) fail("Autopilot service locks are not held")
+  if (["serve","worker","internal","recover-writer"].includes(operation) && (!runtimeLocks(c).every(lockBusy) || !lockBusy(path.join(c.root,"service.lock")))) fail("Autopilot service locks are not held")
   const state = openState(c.root)
   try {
     const owner = state.meta("owner")
     if (owner !== null && owner !== c.gantus.userId) fail("State belongs to a different Gantus user")
     if (owner === null) state.meta("owner", c.gantus.userId)
     if (operation === "serve") await serve(c, state)
-    else if (operation === "worker") await worker(c, state, arg)
+    else if (operation === "worker") await worker(c, state, arg, id)
+    else if (operation === "recover-writer") {
+      const job = state.get(arg)
+      if (job && lockBusy(jobLock(c, job)) && recoverableWriter(c, job)) await recoverDockerWriter(c, job)
+    }
     else if (operation === "internal") await internal(c, state, arg, id)
-    else if (operation === "status") status(c, state, arg === "--json")
+    else if (operation === "status") status(c, state, arg === "--json", arg === "--json" && id !== "--current")
     else if (operation === "doctor") {
       console.log(JSON.stringify(doctor(c)))
     } else if (operation === "logs") {
@@ -329,6 +398,7 @@ async function main() {
     } else if (operation === "export-session") {
       const {job,session}=resolveSession(c,state,arg)
       if(!lockBusy(controlLock(c,job.key))||!lockBusy(jobLock(c,job))||executionBusy(c,job)) fail("Session busy; use logs --follow")
+      if (session.writerBackend === "docker") fail("Isolated Docker session requires an isolated native client")
       const result=spawnSync("opencode",["session","export",session.sessionID,"--sanitize","--standalone"],{cwd:checkout(c,job),env:c.env,stdio:"inherit",timeout:120000})
       if(result.error||result.status!==0) fail("Native session export failed; history has not been deleted")
     } else if (["manual","pause","auto","resume","takeover"].includes(operation)) {
@@ -354,6 +424,7 @@ async function main() {
       lockedCommand([controlLock(c,key)],["retry-session",c.file,arg])
     } else if (operation === "retry-session") {
       const key=selectorKey(c,state,arg)
+      if (!inTaskScope(c, key)) fail("Task is outside the profile taskKeys")
       if(!lockBusy(controlLock(c,key))) fail("Retry requires ownership lock")
       const job = state.byKey(key)
       if (!job || job.phase !== "blocked" || !runnable.has(job.blockedFrom) && job.blockedFrom !== "awaiting_review") fail("Only a blocked execution or review phase can be retried")
@@ -361,9 +432,10 @@ async function main() {
       if (lockBusy(jobLock(c, job)) || executionBusy(c, job)) fail("Job is still active")
       clearBlock(c, job)
       // A retry never resets task identity, session, branch or an ambiguous write.
-      state.save(job, { phase: job.blockedFrom, reason: null, noProgress: 0, workerCrashes: 0, turnCrashes: 0, providerRetries: 0, retryAt: 0 })
+      state.save(job, { phase: job.blockedFrom, reason: null, noProgress: 0, workerAttempt: null, workerCrashes: 0, turnCrashes: 0, providerRetries: 0, readRetries: 0, retryAt: 0 })
       console.log("Queued for reconciliation:", job.key)
     } else fail("Unknown operation")
   } finally { state.close() }
 }
-main().catch(error => { console.error("Autopilot:", errorText(error)); process.exitCode = 1 })
+if (process.argv[1] && path.resolve(process.argv[1]) === script)
+  main().catch(error => { console.error("Autopilot:", errorText(error)); process.exitCode = 1 })

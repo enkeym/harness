@@ -359,7 +359,7 @@ export default {
         await contextCache.share(session.parentID, event.sessionID).catch((error) => {
           process.stderr.write(`Harness context cache share failed: ${error.message}\n`)
         })
-      await applyResearchPermissions(context, event.sessionID, event.agent)
+      await applyResearchPermissions(context, event.sessionID, event.agent, autopilot?.reviewTool ? [autopilot.reviewTool] : [])
     })
     const questionGuard = await registerQuestionGuard(context, { onPending: autopilot?.onQuestion })
     const emptyResponseGuard = await registerEmptyResponseGuard(context, notify)

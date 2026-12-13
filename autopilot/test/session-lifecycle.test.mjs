@@ -8,7 +8,7 @@ import {once} from "node:events"
 import {openState} from "../state.mjs"
 import {checkout} from "../project.mjs"
 import {atomicJSON,jobLock,executionLock,lockBusy,classifyTurnFailure} from "../runtime.mjs"
-import {turnOutcome,recovery,sessionStatus,completedBuildTurn} from "../session-policy.mjs"
+import {turnOutcome,recovery,readRetry,sessionStatus,completedBuildTurn,doneObservation,workerCrashPatch} from "../session-policy.mjs"
 import {cycleDir,sessionHistory,resolveSession,describeSession,manualLock,controlLock} from "../sessions.mjs"
 import {changeOwnership} from "../ownership.mjs"
 
@@ -33,13 +33,55 @@ test("unknown crashes are bounded even with changing worktree; provider retry us
   assert.equal(first.retryAt,16000)
   assert.equal(second.retryAt,31000)
   assert.equal(recovery(second,crash,c,1000).blocked,true)
-  const wait=recovery({providerRetries:20},result({failure:"transient"}),c,1000)
-  assert.equal(wait.retryAt,601000)
-  assert.equal(wait.blocked,false)
+  const transient=result({failure:"transient"})
+  const wait=recovery({},transient,c,1000)
+  assert.equal(wait.retryAt,16000)
+  assert.equal(wait.providerRetries,1)
+  const providerSecond=recovery(wait,transient,c,1000)
+  assert.equal(providerSecond.retryAt,31000)
+  assert.equal(providerSecond.blocked,false)
+  assert.equal(recovery(providerSecond,transient,c,1000).blocked,true)
+  assert.equal(recovery({providerRetries:20},transient,c,1000).blocked,true)
   assert.equal(recovery({},result({failure:"auth"}),c).blocked,true)
   assert.equal(recovery({},result({failure:"permission"}),c).blocked,true)
   assert.equal(recovery({},result({held:true}),c),null)
+  assert.equal(readRetry({},c,"network").readRetries,1)
+  assert.equal(readRetry({readRetries:2},c,"network").blocked,true)
+  const publishedHead = "a".repeat(40)
+  assert.equal(doneObservation({status:"done"},{state:"merged",head:publishedHead},publishedHead),"done")
+  assert.match(doneObservation({status:"done"},{state:"opened",head:publishedHead},publishedHead),/merged/)
+  assert.match(doneObservation({status:"done"},{state:"merged",head:"b".repeat(40)},publishedHead),/published head/)
+  assert.equal(doneObservation({status:"testing"},{state:"merged",head:publishedHead},publishedHead),null)
 })
+
+test("a merged MR without a recorded head does not complete the card", () => {
+  const done = { status: "done" }
+  assert.match(doneObservation(done, { state: "merged" }, undefined), /published head/)
+  assert.match(doneObservation(done, { state: "merged", head: null }, null), /published head/)
+  assert.match(doneObservation(done, { state: "merged", head: "" }, ""), /published head/)
+  assert.match(doneObservation(done, { state: "merged", head: "legacy" }, "legacy"), /published head/)
+})
+
+test("an unexpected worker exit counts after a state update for the same attempt", t => {
+  const { state, job } = fixture(t)
+  const c = { interval: 600000, attempts: 2 }
+  const attempt = state.save(job, { workerAttempt: "first" })
+  const current = state.save(attempt, { turnStarted: true })
+
+  const patch = workerCrashPatch(current, attempt, c, "SIGKILL", 1000)
+  assert.equal(patch?.workerCrashes, 1)
+  assert.equal(patch.retryAt, 16000)
+  const waiting = state.save(current, patch)
+  assert.equal(workerCrashPatch(waiting, attempt, c, "SIGKILL", 1001), null)
+
+  const next = state.save(waiting, { workerAttempt: "second", phase: "publishing" })
+  assert.equal(workerCrashPatch(next, attempt, c, "SIGKILL", 17000), null)
+  assert.equal(workerCrashPatch({ ...next, cycle: next.cycle + 1 }, next, c, "SIGKILL", 17000), null)
+  const blocked = workerCrashPatch(next, next, c, "SIGKILL", 17000)
+  assert.equal(blocked.phase, "blocked")
+  assert.equal(blocked.blockedFrom, "publishing")
+})
+
 test("status distinguishes locks, phases, intent, interruption and service failure",()=>{
   const base={job:{phase:"building"},mode:"auto",running:true,health:"healthy",sessionID:"ses_example",now:1000}
   const status=patch=>sessionStatus({...base,...patch})
@@ -125,9 +167,9 @@ test("legacy turn remains draining after execution lock disappears and across pa
 })
 
 test("readiness requires a successful native build turn covering the exact receipt time",()=>{
-  const proof={verifiedAt:20}, turn={phase:"build",outcome:"returned",code:0,signal:null,failure:null,startedAt:10,endedAt:30}
+  const proof={verifiedAt:20}, turn={phase:"build",stopConfirmed:true,outcome:"returned",code:0,signal:null,failure:null,startedAt:10,endedAt:30}
   assert.equal(completedBuildTurn(proof,turn),true)
-  for(const patch of [{outcome:"running"},{outcome:"crashed",code:1},{outcome:"operator_hold"},{outcome:"timeout"},{failure:"permission"},{signal:"SIGTERM"},{phase:"publish"},{startedAt:21},{endedAt:19},{endedAt:null}])
+  for(const patch of [{stopConfirmed:false},{outcome:"running"},{outcome:"crashed",code:1},{outcome:"operator_hold"},{outcome:"timeout"},{failure:"permission"},{signal:"SIGTERM"},{phase:"publish"},{startedAt:21},{endedAt:19},{endedAt:null}])
     assert.equal(completedBuildTurn(proof,{...turn,...patch}),false,JSON.stringify(patch))
   assert.equal(completedBuildTurn(proof,null),false)
   assert.equal(completedBuildTurn({verifiedAt:null},turn),false)

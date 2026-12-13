@@ -7,7 +7,7 @@ import { spawn, execFileSync } from "node:child_process"
 import { once } from "node:events"
 import { openState } from "../state.mjs"
 import { git, checkout } from "../project.mjs"
-import { prepare, jobLock, lockBusy, atomicJSON, readJSON } from "../runtime.mjs"
+import { prepare, jobLock, lockBusy, atomicJSON, readJSON, validateWorkspace } from "../runtime.mjs"
 
 test("two cards use independent checkouts and restart preserves the existing checkout", t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "autopilot-workspaces-"))
@@ -49,4 +49,42 @@ test("kernel lock prevents a second worker and releases when holder exits", asyn
   const marker = path.join(root, "state.json")
   atomicJSON(marker, { id: "123" })
   assert.deepEqual(readJSON(marker), { id: "123" })
+})
+
+test("an isolated checkout cannot supply controller Git configuration", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "autopilot-isolated-git-"))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const c = { root, remote: "git@gitlab.test:team/project.git", writerSocket: "/unused" }
+  const job = { id: "one", branch: "feature/STR-1" }
+  const dir = checkout(c, job)
+  fs.mkdirSync(dir, { recursive: true })
+  git(dir, "init", "-b", job.branch)
+  git(dir, "remote", "add", "origin", c.remote)
+  assert.equal(validateWorkspace(c, job), dir)
+
+  git(dir, "config", "core.fsmonitor", "../controller-monitor")
+
+  assert.throws(() => validateWorkspace(c, job), /unsupported checkout Git configuration/)
+})
+
+test("preparing a Docker checkout leaves the setup script for the isolated writer", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "autopilot-writer-setup-"))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const setupScript = path.join(root, "setup")
+  const marker = path.join(root, "setup-ran")
+  fs.writeFileSync(setupScript, `#!/bin/sh\n: > "${marker}"\n`, { mode: 0o700 })
+  const c = { root, setupScript, remote: "git@gitlab.test:team/project.git", writerSocket: "/unused" }
+  const state = openState(root)
+  t.after(() => state.close())
+  const job = { id: "one", key: "STR-1", phase: "building", cycle: 1, branch: "feature/STR-1" }
+  const dir = checkout(c, job)
+  fs.mkdirSync(dir, { recursive: true })
+  git(dir, "init", "-b", job.branch)
+  git(dir, "remote", "add", "origin", c.remote)
+  git(dir, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "--allow-empty", "-m", "base")
+  state.add({ ...job, startHead: git(dir, "rev-parse", "HEAD") })
+
+  prepare(c, state, state.get(job.id))
+
+  assert.equal(fs.existsSync(marker), false)
 })

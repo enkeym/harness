@@ -3,10 +3,12 @@ import assert from "node:assert/strict"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { createServer } from "node:net"
+import { once } from "node:events"
 import {setTimeout as sleep} from "node:timers/promises"
 import {openState} from "../state.mjs"
-import {checkout} from "../project.mjs"
-import {agent,executionBusy} from "../runtime.mjs"
+import {checkout, folder} from "../project.mjs"
+import {agent,executionBusy,recoverDockerWriter} from "../runtime.mjs"
 
 function live(pid) {
   try {
@@ -36,9 +38,9 @@ function fixture(t) {
     'const {spawn}=require("node:child_process");const path=require("node:path"),fs=require("node:fs")',
     'const marker=path.join(process.env.HOME,"child.pid")',
     'const script="process.on(\'SIGTERM\',()=>{}); require(\'node:fs\').writeFileSync(process.argv[1],String(process.pid)); setInterval(()=>{},1000)"',
-    'const child=spawn(process.execPath,["-e",script,marker],{stdio:"ignore"})',
+    'const child=spawn(process.execPath,["-e",script,marker],{stdio:"ignore",detached:process.env.FIXTURE_DETACHED==="1"})',
     'child.unref()',
-    'const timer=setInterval(()=>{if(fs.existsSync(marker)&&process.env.FIXTURE_EXIT==="1"){clearInterval(timer);process.exit(0)}},25)'
+    'const timer=setInterval(()=>{if(fs.existsSync(marker)&&(process.env.FIXTURE_EXIT==="1"||process.env.FIXTURE_DETACHED==="1")){clearInterval(timer);process.exit(0)}},25)'
   ].join("\n")+"\n",{mode:0o700})
   t.after(()=>{
     if(fs.existsSync(marker)){
@@ -49,22 +51,23 @@ function fixture(t) {
   })
   return {c,state,job,marker}
 }
-test("native worker handoff kills its process group but keeps unconfirmed execution fenced",async t=>{
+test("native worker handoff confirms its process group and releases the execution fence",async t=>{
   const {c,state,job,marker}=fixture(t)
   const turn=agent(c,state,job,"fixture","build")
   await waitFor(()=>fs.existsSync(marker))
   const pid=Number(fs.readFileSync(marker,"utf8"))
+  assert.equal(state.get(job.id).turnStarted,true)
   assert.equal(executionBusy(c,job),true)
   assert.equal(live(pid),true)
   state.setMode(job.key,"manual",job.id)
   const result=await turn
   assert.equal(result.held,true)
   await waitFor(()=>!live(pid))
-  assert.equal(result.stopUnconfirmed,true)
-  assert.equal(executionBusy(c,job),true)
+  assert.equal(result.stopUnconfirmed,false)
+  assert.equal(executionBusy(c,job),false)
   assert.equal(state.mode(job.key,job.id),"manual")
 })
-test("native turn returning normally only confirms its leader's exit",async t=>{
+test("native turn returning normally confirms the whole writer and releases the fence",async t=>{
   const {c,state,job,marker}=fixture(t)
   c.env.FIXTURE_EXIT="1"
   const result=await agent(c,state,job,"fixture","build")
@@ -72,14 +75,113 @@ test("native turn returning normally only confirms its leader's exit",async t=>{
   assert.equal(result.held,false)
   const pid=Number(fs.readFileSync(marker,"utf8"))
   await waitFor(()=>!live(pid))
-  assert.equal(result.stopUnconfirmed,true)
-  assert.equal(executionBusy(c,job),true)
+  assert.equal(result.stopUnconfirmed,false)
+  assert.equal(executionBusy(c,job),false)
+})
+
+test("a Docker build is fenced until the broker confirms the exact writer has stopped", async t => {
+  const { c, state, job, marker } = fixture(t)
+  c.env.FIXTURE_EXIT = "1"
+  c.writerSocket = path.join(path.dirname(c.root), "writer.sock")
+  const containerId = "b".repeat(64)
+  const calls = []
+  const cycle = path.join(folder(c, job), "cycle-1")
+  const server = createServer(socket => {
+    socket.once("data", data => {
+      const request = JSON.parse(data)
+      calls.push(request)
+      const execution = JSON.parse(fs.readFileSync(path.join(folder(c, job), "execution.json")))
+      assert.equal(execution.turn, request.turn)
+      assert.equal(execution.backend, "docker")
+      assert.equal(request.id, job.id)
+      assert.equal(request.cycle, job.cycle)
+      if (request.operation === "launch") {
+        const intent = JSON.parse(fs.readFileSync(path.join(cycle, "writer-request.json")))
+        assert.equal(intent.turn, request.turn)
+        assert.deepEqual(intent.args.slice(0, 3), ["run", "--standalone", "--auto"])
+      }
+      assert.equal(executionBusy(c, job), true)
+      const stopped = request.operation === "observe"
+      socket.end(JSON.stringify({ ok: true, value: { containerId, stopped, started: true, code: stopped ? 0 : null } }) + "\n")
+    })
+  })
+  server.listen(c.writerSocket)
+  await once(server, "listening")
+  t.after(() => new Promise(resolve => server.close(resolve)))
+
+  const result = await agent(c, state, job, "fixture", "build")
+
+  assert.deepEqual(calls.map(({ operation }) => operation), ["launch", "observe"])
+  assert.equal(result.code, 0)
+  assert.equal(fs.existsSync(marker), false)
+  assert.equal(executionBusy(c, job), false)
+  const turn = JSON.parse(fs.readFileSync(path.join(cycle, "turn.json")))
+  assert.equal(turn.containerId, containerId)
+  assert.equal(turn.turn, calls[0].turn)
+})
+
+test("a lost Docker observation stays fenced until recovery confirms the original ID", async t => {
+  const { c, state, job } = fixture(t)
+  c.writerSocket = path.join(path.dirname(c.root), "writer.sock")
+  const containerId = "b".repeat(64)
+  const calls = []
+  const server = createServer(socket => {
+    socket.once("data", data => {
+      const request = JSON.parse(data)
+      calls.push(request)
+      if (request.operation === "observe") {
+        socket.destroy()
+        return
+      }
+      const stopped = request.operation === "stop"
+      const id = calls.length === 3 ? "c".repeat(64) : containerId
+      socket.end(JSON.stringify({ ok: true, value: { containerId: id, stopped, started: true, code: stopped ? 137 : null } }) + "\n")
+    })
+  })
+  server.listen(c.writerSocket)
+  await once(server, "listening")
+  t.after(() => new Promise(resolve => server.close(resolve)))
+
+  await assert.rejects(agent(c, state, job, "fixture", "build"), /closed without a response/)
+  assert.equal(executionBusy(c, job), true)
+  await assert.rejects(recoverDockerWriter(c, job), /did not confirm/)
+  assert.equal(executionBusy(c, job), true)
+  await recoverDockerWriter(c, job)
+
+  assert.equal(executionBusy(c, job), false)
+  assert.deepEqual(calls.map(({ operation }) => operation), ["launch", "observe", "stop", "stop"])
+  assert.equal(new Set(calls.map(({ turn }) => turn)).size, 1)
+})
+test("a detached descendant outside the leader process group is still stopped",async t=>{
+  const {c,state,job,marker}=fixture(t)
+  c.env.FIXTURE_DETACHED="1"
+  const result=await agent(c,state,job,"fixture","build")
+  const pid=Number(fs.readFileSync(marker,"utf8"))
+  await waitFor(()=>!live(pid))
+  assert.equal(result.stopUnconfirmed,false)
+  assert.equal(executionBusy(c,job),false)
 })
 
 test("a rejected spawn does not keep an unstarted writer fenced",async t=>{
   const {c,state,job}=fixture(t)
   fs.rmdirSync(checkout(c,job))
 
-  await assert.rejects(agent(c,state,job,"fixture","build"),{code:"ENOENT"})
+  await assert.rejects(agent(c,state,job,"fixture","build"),error=>error.code==="ENOENT"&&error.notStarted===true)
   assert.equal(executionBusy(c,job),false)
+  assert.equal(state.get(job.id).turnStarted,false)
+})
+
+test("a log preparation failure leaves the job eligible for a first launch", async t => {
+  const { c, state, job } = fixture(t)
+  const log = path.join(folder(c, job), "cycle-1", "build.log")
+  fs.mkdirSync(log, { recursive: true })
+
+  await assert.rejects(agent(c, state, job, "fixture", "build"), { code: "EISDIR" })
+  assert.ok(!state.get(job.id).turnStarted)
+  assert.equal(executionBusy(c, job), false)
+
+  fs.rmdirSync(log)
+  c.env.FIXTURE_EXIT = "1"
+  assert.equal((await agent(c, state, state.get(job.id), "fixture", "build")).code, 0)
+  assert.equal(state.get(job.id).turnStarted, true)
 })

@@ -2,18 +2,88 @@ import fs from "node:fs/promises"
 import path from "node:path"
 import { execFileSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
-import { acceptanceStatus, readPlan } from "./plan-store.mjs"
+import { acceptanceStatus, readPlan, verificationKey } from "./plan-store.mjs"
+import { serializeWrite } from "./local-state.mjs"
+import {
+  createCriteria,
+  createEvidenceSnapshot,
+  planBinding,
+  proveIndependentReview,
+  readReadyEvidence,
+  reviewArtifactVersion,
+  reviewSupport,
+  reviewToolName,
+  reviewerRoles,
+  sessionAncestry,
+  snapshotFileFor,
+  verifyEvidenceSnapshot
+} from "./autopilot-evidence.mjs"
+import { canonicalProfile } from "./subagent-profiles.mjs"
 import { isStrictTaskKey } from "../skills/gantus/scripts/keys.mjs"
 
 async function readJSON(file) {
   try { return JSON.parse(await fs.readFile(file, "utf8")) } catch (error) { if (error.code === "ENOENT") return null; throw error }
 }
+async function syncDirectory(directory) {
+  const handle = await fs.open(directory, "r")
+  try { await handle.sync() } finally { await handle.close() }
+}
 async function writeJSON(file, data) {
   const temp = file + "." + randomUUID()
-  await fs.writeFile(temp, JSON.stringify(data), { mode: 0o600, flag: "wx" })
-  await fs.rename(temp, file)
+  try {
+    const handle = await fs.open(temp, "wx", 0o600)
+    try {
+      await handle.writeFile(JSON.stringify(data))
+      await handle.sync()
+    } finally { await handle.close() }
+    await fs.rename(temp, file)
+    await syncDirectory(path.dirname(file))
+  } catch (error) {
+    await fs.unlink(temp).catch(() => {})
+    throw error
+  }
 }
+// Publish the first binding without replacing a winner from a concurrent
+// coordinator. The temp file is already durable before the link is visible.
+export async function writeJSONExclusive(file, data) {
+  const temp = file + "." + randomUUID()
+  try {
+    const handle = await fs.open(temp, "wx", 0o600)
+    try {
+      await handle.writeFile(JSON.stringify(data))
+      await handle.sync()
+    } finally { await handle.close() }
+    try {
+      await fs.link(temp, file)
+      await syncDirectory(path.dirname(file))
+      return true
+    } catch (error) {
+      if (error.code === "EEXIST") return false
+      throw error
+    }
+  } finally {
+    await fs.unlink(temp).catch(() => {})
+  }
+}
+const readyWrites = new Map()
+const writerTurn = /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/
 const git = (root, ...args) => execFileSync("git", args, { cwd: root, encoding: "utf8", timeout: 10000 }).trim()
+
+// A completed managed plan keeps its tracked acceptance contract. Read-only
+// inspection cannot replace the command evidence that closed each criterion.
+export function acceptanceEvidenceError(plan, valid) {
+  if (!plan?.trackAcceptance)
+    return valid.some(item => item.evidence?.kind === "command" && item.evidence?.outcome === "passed")
+      ? null : "No current successful native verification command; use context_cache(action=verify)"
+  const required = plan.acceptance?.criteria
+  if (!required?.length) return "Tracked acceptance criteria are missing from the completed plan"
+  // Completed plans keep frozen criteria, but their receipts are addressed by
+  // verification key (EV-...) rather than by acceptance position (AC-...).
+  const missing = required.filter(item => !valid.some(result =>
+    result.text === item.text &&
+    result.evidence?.kind === "command" && result.evidence?.outcome === "passed"))
+  return missing.length ? "Acceptance evidence is no longer current: " + missing.map(item => item.id).join(", ") : null
+}
 
 // Inactive for all normal Harness sessions. Only a private standalone worker sets this environment variable.
 export async function registerAutopilot(context) {
@@ -25,14 +95,20 @@ export async function registerAutopilot(context) {
   const scope = await readJSON(file)
   if (!scope || scope.version !== 1 || !["build", "publish"].includes(scope.phase) || !path.isAbsolute(scope.root) ||
       path.dirname(scope.sessionFile) !== path.dirname(file) || path.dirname(scope.readyFile) !== path.dirname(file) || path.dirname(scope.blockFile) !== path.dirname(file) ||
+      (scope.writerBackend !== undefined && scope.writerBackend !== "docker") ||
+      (scope.writerBackend === "docker" && (typeof scope.turn !== "string" || !writerTurn.test(scope.turn) ||
+        scope.turn !== process.env.HARNESS_AUTOPILOT_WRITER)) ||
       !isStrictTaskKey(scope.key, scope.taskKeyPrefix) || scope.taskKeyPrefix !== process.env.GANTUS_TASK_KEY_PREFIX || !Number.isSafeInteger(scope.cycle)) throw new Error("Invalid autopilot worker scope")
   // A stale scope cannot turn a normal session into an autonomous session.
   const held = lock => {
     try { execFileSync("flock", ["-n", lock, "true"], { stdio: "ignore", timeout: 5000 }); return false }
     catch (error) { if (error.status === 1) return true; throw error }
   }
+  const serviceLock = scope.writerBackend === "docker"
+    ? path.resolve(path.dirname(file), "../../../../service.lock")
+    : path.resolve(path.dirname(file), "../../..", "service.lock")
   if (!held(path.join(path.dirname(file), "execution.lock")) ||
-      !held(path.resolve(path.dirname(file), "../../..", "service.lock"))) throw new Error("Autopilot worker/service lock is not active")
+      !held(serviceLock)) throw new Error("Autopilot worker/service lock is not active")
   const root = await fs.realpath(context.location.directory)
   if (root !== scope.root || git(root, "remote", "get-url", "origin") !== scope.remote ||
       git(root, "branch", "--show-current") !== scope.branch) throw new Error("Autopilot scope does not match checkout")
@@ -40,23 +116,28 @@ export async function registerAutopilot(context) {
     const source = await context.session.get({ sessionID })
     if (source?.parentID) return false
     if (!source?.location?.directory || await fs.realpath(source.location.directory) !== root) throw new Error("Autopilot session is outside its checkout")
-    const previous = await readJSON(scope.sessionFile)
-    if (previous && (previous.sessionID !== sessionID || previous.cycle !== scope.cycle || previous.root !== root)) throw new Error("Autopilot session already bound")
-    if (!previous) await writeJSON(scope.sessionFile, { sessionID, cycle: scope.cycle, root })
-    return true
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const previous = await readJSON(scope.sessionFile)
+      if (previous) {
+        if (previous.sessionID !== sessionID || previous.cycle !== scope.cycle || previous.root !== root) throw new Error("Autopilot session already bound")
+        return true
+      }
+      if (await writeJSONExclusive(scope.sessionFile, { sessionID, cycle: scope.cycle, root })) return true
+    }
+    throw new Error("Autopilot session binding raced repeatedly")
   }
   async function block(sessionID, reason) {
     if (!await bind(sessionID)) throw new Error("Only the coordinator can block")
     if (typeof reason !== "string" || !reason.trim() || reason.length > 1000) throw new Error("Provide a concise concrete blocker")
     if (!await readJSON(scope.blockFile)) await writeJSON(scope.blockFile, { reason, sessionID, cycle: scope.cycle, at: Date.now() })
   }
-  await context.session.hook("prompt", async event => { await bind(event.sessionID) })
+  await context.session.hook("prompt", event => bind(event.sessionID))
   await context.session.hook("context", async event => {
     const source = await context.session.get({ sessionID: event.sessionID })
     if (event.tools && typeof event.tools === "object") delete event.tools.question
     if (source?.parentID) return
     const authorization = scope.phase === "build"
-      ? "Implementation, brief transitions, tests, independent review and local commit are explicitly authorized. No publication or board writes in build. Use autopilot_ready only after current evidence and the final commit."
+      ? "Implementation, brief transitions, tests, independent review and local commit are explicitly authorized. No publication or board writes in build. Pass the final SHA to a read-only explore reviewer. That child must read the changed files and call autopilot_review with the SHA; the tool checks the checkout HEAD itself. Use autopilot_ready only after current evidence, the recorded review and the final commit."
       : "Publication of the exact verified commit, GitLab MR create/update and the linked Gantus sync are explicitly authorized. No further code changes, merge or force-push."
     event.system.push({ type: "text", text: "Autopilot scope: " + scope.key + ". " + authorization + " Resolve ordinary decisions from project evidence without questions. All listed operations are already explicitly authorized; never ask again. For a material blocker or an explicit deny call autopilot_block and finish. Do not access unrelated projects. Keep all existing validation and explicit deny rules." })
   })
@@ -81,31 +162,178 @@ export async function registerAutopilot(context) {
   })
   if (scope.phase !== "build") return { onQuestion }
   await context.tool.transform(editor => editor.add({
+    name: reviewToolName,
+    description: "Record the verdict of an explore reviewer child after reading the changed files. The tool verifies the supplied SHA against the final clean checkout HEAD.",
+    input: { type: "object", properties: { sha: { type: "string", pattern: "^[0-9a-f]{40}$" }, verdict: { type: "string", enum: ["approved", "changes_requested"] } }, required: ["sha", "verdict"], additionalProperties: false },
+    execute: async ({ sha, verdict }, invocation) => {
+      const sessionID = invocation.sessionID
+      const source = await context.session.get({ sessionID })
+      if (!source?.parentID) throw new Error("Only a reviewer child session can record an independent review")
+      if (!reviewerRoles.includes(canonicalProfile(source.agent))) throw new Error("Independent review requires an explore reviewer session")
+      if (!source.location?.directory || await fs.realpath(source.location.directory) !== root) throw new Error("Reviewer session is outside its checkout")
+      const coordinator = await readJSON(scope.sessionFile)
+      if (!coordinator?.sessionID) throw new Error("Autopilot coordinator is not bound")
+      const chain = await sessionAncestry(context, sessionID)
+      if (!chain.slice(1).some(entry => entry.sessionID === coordinator.sessionID)) throw new Error("Reviewer session is not a child of the coordinator")
+      const head = git(root, "rev-parse", "HEAD")
+      if (sha !== head) throw new Error("Review SHA is not the final checkout HEAD")
+      if (git(root, "status", "--porcelain", "--untracked-files=normal") !== "") throw new Error("Review requires a clean checkout")
+      const commitTime = Number(git(root, "show", "-s", "--format=%ct", head)) * 1000
+      const changedFiles = git(root, "diff", "--name-only", scope.startHead, head).split("\n").filter(Boolean)
+      const messages = await context.session.context({ sessionID })
+      const support = reviewSupport({ messages, root, changedFiles, commitTime })
+      if (!support.ok) throw new Error(support.reason)
+      return { content: JSON.stringify({
+        version: reviewArtifactVersion,
+        sha,
+        observedHead: head,
+        clean: true,
+        verdict,
+        reviewerSessionID: sessionID,
+        reviewerAgent: source.agent,
+        readToolID: support.readToolID,
+        at: Date.now()
+      }) }
+    }
+  }))
+  await context.tool.transform(editor => editor.add({
     name: "autopilot_ready",
-    description: "Signal readiness after the existing Harness verification, independent review, completed plan (if any), and final local commit. The controller checks the exact clean commit. noChange is only for verified feedback requiring no code change.",
+    description: "Signal readiness after the existing Harness verification, a recorded independent review from an explore reviewer child, a completed plan (if any), and the final local commit. The controller checks the exact clean commit and the bound evidence snapshot. noChange is only for verified feedback requiring no code change.",
     input: { type: "object", properties: { noChange: { type: "boolean" } }, additionalProperties: false },
-    execute: async ({ noChange = false }, invocation) => {
+    execute: async ({ noChange = false }, invocation) => serializeWrite(readyWrites, scope.readyFile, async () => {
       const sessionID = invocation.sessionID
       if (!await bind(sessionID)) throw new Error("Only the coordinator can finalize")
+      // A failed finalization must not leave an earlier readiness record behind.
+      await fs.unlink(scope.readyFile).catch(error => { if (error.code !== "ENOENT") throw error })
+      await fs.unlink(snapshotFileFor(scope.readyFile)).catch(error => { if (error.code !== "ENOENT") throw error })
       if (await readJSON(scope.blockFile)) throw new Error("This task has an unresolved blocker")
       const plan = await readPlan(context, sessionID)
       if (plan && (!plan.completedAt || plan.cancelledAt || (plan.trackAcceptance && plan.stage !== "implementation"))) throw new Error("Existing managed plan has not passed completion")
       const statuses = await acceptanceStatus(context, sessionID, invocation)
       const valid = statuses.filter(item => item.status === "VERIFIED")
-      if (!valid.some(item => item.evidence?.kind === "command" && item.evidence?.outcome === "passed"))
-        throw new Error("No current successful native verification command; use context_cache(action=verify)")
-      const required = plan?.trackAcceptance ? plan.acceptance?.criteria : null
-      if (plan?.trackAcceptance && (!required?.length || required.some(item => !valid.some(result => result.id === item.id && result.text === item.text))))
-        throw new Error("Acceptance evidence is no longer current")
+      const evidenceError = acceptanceEvidenceError(plan, valid)
+      if (evidenceError) throw new Error(evidenceError)
       if (git(root, "remote", "get-url", "origin") !== scope.remote || git(root, "branch", "--show-current") !== scope.branch ||
           git(root, "status", "--porcelain", "--untracked-files=normal") !== "") throw new Error("Final checkout or commit is not clean and scoped")
       const head = git(root, "rev-parse", "HEAD")
       git(root, "merge-base", "--is-ancestor", scope.startHead, head)
       if (noChange ? (!scope.allowNoChange || head !== scope.startHead) : head === scope.startHead)
         throw new Error("No-change is only authorized for feedback; otherwise commit the verified implementation")
-      await writeJSON(scope.readyFile, { version: 1, id: scope.id, cycle: scope.cycle, sessionID, root, branch: scope.branch, head, noChange, verifiedAt: Date.now() })
-      return { content: "Autopilot readiness recorded for " + head + ". End the turn without more edits or publication." }
-    }
+      const commitTime = Number(git(root, "show", "-s", "--format=%ct", head)) * 1000
+      const changedFiles = git(root, "diff", "--name-only", scope.startHead, head).split("\n").filter(Boolean)
+      const reviewed = await proveIndependentReview({ context, coordinatorID: sessionID, root, head, changedFiles, commitTime })
+      if (!reviewed.ok) throw new Error("Independent review is not proven on the final commit: " + reviewed.reason)
+      const record = context.storage?.get
+        ? await context.storage.get(verificationKey(sessionID))
+        : null
+      const receipts = record?.root === root ? record.receipts ?? {} : {}
+      const verifiedAt = Date.now()
+      const writer = scope.writerBackend === "docker" ? { writerTurn: scope.turn } : {}
+      const turn = { messageID: invocation.messageID ?? null, toolID: invocation.id ?? null, ...writer }
+      const snapshot = createEvidenceSnapshot({
+        id: scope.id, key: scope.key, cycle: scope.cycle, sessionID, root, branch: scope.branch,
+        head, startHead: scope.startHead, noChange, verifiedAt,
+        turn,
+        plan, statuses, receipts, review: reviewed.review, changedFiles
+      })
+      const expected = {
+        id: scope.id, key: scope.key, cycle: scope.cycle, sessionID, root, branch: scope.branch,
+        head, startHead: scope.startHead, noChange, verifiedAt, turn,
+        plan: planBinding(plan), criteria: createCriteria(statuses, receipts),
+        review: reviewed.review, changedFiles
+      }
+      const snapshotFile = snapshotFileFor(scope.readyFile)
+      await writeJSON(snapshotFile, snapshot)
+      const reread = await readJSON(snapshotFile)
+      const binding = verifyEvidenceSnapshot({ snapshot: reread, expected })
+      if (!binding.ok) throw new Error("Readiness evidence snapshot is not rereadable: " + binding.reason)
+      await writeJSON(scope.readyFile, {
+        version: 1, id: scope.id, key: scope.key, cycle: scope.cycle, sessionID, root, branch: scope.branch,
+        head, noChange, verifiedAt, ...writer,
+        evidence: { version: 1, file: path.basename(snapshotFile), digest: snapshot.digest }
+      })
+      return { content: "Autopilot readiness recorded for " + head + " with a verified evidence snapshot. End the turn without more edits or publication." }
+    })
   }))
-  return { onQuestion }
+  return { onQuestion, reviewTool: reviewToolName }
+}
+
+export async function revalidateReadyEvidence({
+  context,
+  readyFile,
+  invocation,
+  root,
+  branch,
+  head,
+  clean,
+  turn
+} = {}) {
+  const read = await readReadyEvidence({ readyFile })
+  if (!read.ok) return read
+  const { ready, snapshot } = read
+  const actualRoot = root ?? ready.root
+  let actualHead, actualBranch, actualClean
+  try {
+    if (typeof actualRoot !== "string" || !path.isAbsolute(actualRoot))
+      return { ok: false, reason: "Readiness checkout path is invalid" }
+    actualHead = head ?? git(actualRoot, "rev-parse", "HEAD")
+    actualBranch = branch ?? git(actualRoot, "branch", "--show-current")
+    actualClean = clean ?? git(actualRoot, "status", "--porcelain", "--untracked-files=normal") === ""
+  } catch (error) {
+    return { ok: false, reason: "Current checkout is unavailable: " + error.message }
+  }
+  if (actualRoot !== ready.root) return { ok: false, reason: "Readiness checkout path changed" }
+  if (actualHead !== ready.head) return { ok: false, reason: "Readiness commit is stale; HEAD moved" }
+  if (actualBranch !== ready.branch) return { ok: false, reason: "Readiness branch changed" }
+  if (actualClean !== true) return { ok: false, reason: "Readiness checkout is no longer clean" }
+  let plan, statuses, receipts = {}
+  try {
+    plan = await readPlan(context, ready.sessionID)
+    statuses = await acceptanceStatus(context, ready.sessionID, invocation ?? { sessionID: ready.sessionID })
+    const record = context.storage?.get
+      ? await context.storage.get(verificationKey(ready.sessionID))
+      : null
+    receipts = record?.root === actualRoot ? record.receipts ?? {} : {}
+  } catch (error) {
+    return { ok: false, reason: "Current acceptance evidence is unavailable: " + error.message }
+  }
+  let changedFiles, commitTime, reviewed
+  try {
+    if (!/^[0-9a-f]{40}$/.test(snapshot.startHead ?? ""))
+      return { ok: false, reason: "Readiness snapshot has no start commit" }
+    changedFiles = git(actualRoot, "diff", "--name-only", snapshot.startHead, ready.head)
+      .split("\n").filter(Boolean)
+    commitTime = Number(git(actualRoot, "show", "-s", "--format=%ct", ready.head)) * 1000
+    reviewed = await proveIndependentReview({
+      context,
+      coordinatorID: ready.sessionID,
+      root: actualRoot,
+      head: ready.head,
+      changedFiles,
+      commitTime
+    })
+  } catch (error) {
+    return { ok: false, reason: "Independent review cannot be revalidated: " + error.message }
+  }
+  if (!reviewed.ok)
+    return { ok: false, reason: "Independent review is no longer proven: " + reviewed.reason }
+  const expected = {
+    id: ready.id,
+    key: ready.key ?? snapshot.key,
+    cycle: ready.cycle,
+    sessionID: ready.sessionID,
+    root: ready.root,
+    branch: ready.branch,
+    head: ready.head,
+    startHead: snapshot.startHead,
+    noChange: ready.noChange,
+    verifiedAt: ready.verifiedAt,
+    ...(turn ? { turn } : {}),
+    plan: planBinding(plan),
+    criteria: createCriteria(statuses, receipts),
+    review: reviewed.review,
+    changedFiles
+  }
+  const verdict = verifyEvidenceSnapshot({ snapshot, expected })
+  return verdict.ok ? { ok: true, ready, snapshot } : verdict
 }

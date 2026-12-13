@@ -1,10 +1,11 @@
 import fs from "node:fs"
-import { boardSnapshot, exactCard, checkout, git, sameRequirements, taskSnapshot, fail } from "./project.mjs"
+import { boardSnapshot, exactCard, checkout, git, harnessRoot, sameRequirements, taskSnapshot, fail } from "./project.mjs"
 import { jobLock, executionBusy, lockBusy, validateWorkspace, invalidateReady } from "./runtime.mjs"
 
-export function handoffStatus(c, state, key) {
-  const job = state.byKey(key), mode = state.mode(key, job?.id)
-  const active = Boolean(job && (lockBusy(jobLock(c, job)) || executionBusy(c, job)))
+export function handoffStatus(c, state, key, observed = {}) {
+  const job = observed.job ?? state.byKey(key)
+  const mode = observed.mode ?? state.mode(key, job?.id)
+  const active = observed.active ?? Boolean(job && (lockBusy(jobLock(c, job)) || executionBusy(c, job)))
   const unresolved = job && (["claiming","publishing"].includes(job.phase) ||
     job.phase === "blocked" && ["claiming","publishing"].includes(job.blockedFrom))
   return { key, mode, active, handoff: active && mode !== "auto" ? "draining" : unresolved && mode !== "auto" ? "reconcile_required" : "idle",
@@ -36,8 +37,8 @@ function verifyReturn(c, state, job) {
   }
   if (card.columnId !== s.work.id || !sameRequirements(taskSnapshot(c, card), job.task)) fail("Manual work changed the card; reconcile requirements before handback")
   if (job.branch && fs.existsSync(checkout(c, job))) {
-    const dir = validateWorkspace(c, job)
-    const head = git(dir, "ls-remote", "--heads", "origin", "refs/heads/" + job.branch).split(/\s+/)[0]
+    validateWorkspace(c, job)
+    const head = git(harnessRoot, "ls-remote", "--heads", c.remote, "refs/heads/" + job.branch).split(/\s+/)[0]
     if (head !== (job.publishedHead ?? job.previousHead ?? "")) fail("Manual work changed the remote branch; automatic handback refused to preserve human commits")
   }
   invalidateReady(c, job)

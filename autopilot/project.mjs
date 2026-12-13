@@ -9,7 +9,9 @@ import { verifyIdentity, fetchBoard, fetchComments, assertAssignedTo, assertEdit
 import { moveCardToColumn } from "../skills/gantus/scripts/board.mjs"
 import { fetchChecklist } from "../skills/gantus/scripts/checklist.mjs"
 import { fetchAttachments } from "../skills/gantus/scripts/attachments.mjs"
+import { isStrictTaskKey } from "../skills/gantus/scripts/keys.mjs"
 import { hash } from "./state.mjs"
+import { runtimeWriterSocket } from "./writer-client.mjs"
 
 export const harnessRoot = fileURLToPath(new URL("../", import.meta.url))
 export const fail = message => { throw new Error(message) }
@@ -59,11 +61,16 @@ export function config(file, { allowDisabled = false, host: hostValidation = fal
     return n
   }
   const stateRoot = path.join(os.homedir(), ".local", "state", "harness", "autopilot", hash([gantus.origin, gantus.teamId, remote]))
+  const taskKeyPrefix = env.GANTUS_TASK_KEY_PREFIX
+  if (raw.taskKeys !== undefined && (!Array.isArray(raw.taskKeys) || raw.taskKeys.some(key => !isStrictTaskKey(key, taskKeyPrefix))))
+    fail("taskKeys must be an array of exact task keys matching taskKeyPrefix")
   const feedbackColumns = raw.feedbackColumnIds ?? []
   if (!Array.isArray(feedbackColumns) || feedbackColumns.some(id => typeof id !== "string")) fail("Invalid feedbackColumnIds")
   if (raw.setupScript !== undefined && (!path.isAbsolute(raw.setupScript) || (!hostValidation && !fs.statSync(raw.setupScript).isFile()))) fail("setupScript must be an absolute trusted executable")
-  return { file: path.resolve(file), enabled: raw.enabled === true, env, isolated, gantus, remote, host, project, taskKeyPrefix: env.GANTUS_TASK_KEY_PREFIX, base: raw.baseBranch, prefix: raw.branchPrefix,
+  return { file: path.resolve(file), enabled: raw.enabled === true, env, isolated, gantus, remote, host, project, taskKeyPrefix, base: raw.baseBranch, prefix: raw.branchPrefix,
+    taskKeys: raw.taskKeys === undefined ? null : new Set(raw.taskKeys),
     root: stateRoot, feedbackColumns, setupScript: raw.setupScript, model: raw.model,
+    writerSocket: !hostValidation && env.HARNESS_AUTOPILOT_DOCKER_BOARD ? runtimeWriterSocket : null,
     interval: positive(raw.pollSeconds, 600) * 1000, memory: positive(raw.memoryPerJobMiB, 2048) * 1048576,
     disk: positive(raw.diskPerJobMiB, 4096) * 1048576, timeout: positive(raw.turnTimeoutSeconds, 21600) * 1000,
     attempts: positive(raw.maxNoProgressAttempts, 3) }
@@ -140,6 +147,7 @@ export function mrForBranch(c, branch) {
   return gitlab(c, "merge_requests/" + mr.iid)
 }
 export function mrHead(mr) { return mr?.sha ?? mr?.diff_refs?.head_sha }
+export function isCommitHash(sha) { return typeof sha === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(sha) }
 export function publicationMR(c, job) {
   const candidates = pages(c, "merge_requests?scope=all&source_branch=" + encodeURIComponent(job.branch))
     .filter(mr => ["opened", "merged"].includes(mr.state) && mr.target_branch === c.base && (job.mr == null || mr.iid === job.mr))
@@ -153,7 +161,7 @@ export function publicationMR(c, job) {
 }
 export function qaPublicationMarker(job) {
   const sha = job.proof?.head
-  if (!/^[a-f0-9]{40,64}$/.test(sha ?? "")) fail("Missing verified publication SHA")
+  if (!isCommitHash(sha)) fail("Missing verified publication SHA")
   return "Autopilot-Commit: " + sha
 }
 export function matchesPublicationQA(comment, authorId, mr, job) {

@@ -2,6 +2,7 @@ import fs from "node:fs"
 import path from "node:path"
 
 export const artifactReaderName = "harness_read_artifact"
+export const mcpArtifactReaderName = "harness_read_result"
 
 export const artifactInput = {
   type: "object",
@@ -42,14 +43,15 @@ function readArtifact(file) {
 }
 
 export function readArtifactResult(input, directory, defaultBytes, maxBytes = Infinity) {
+  const { offset = 0 } = input
   if (
     typeof input.path !== "string" ||
     path.dirname(input.path) !== directory ||
     !/^[a-f0-9-]{36}\.json$/.test(path.basename(input.path)) ||
     Object.keys(input).some((key) => !Object.hasOwn(artifactInput.properties, key)) ||
     (input.full !== undefined && typeof input.full !== "boolean") ||
-    !Number.isSafeInteger(input.offset ?? 0) ||
-    (input.offset ?? 0) < 0 ||
+    !Number.isSafeInteger(offset) ||
+    offset < 0 ||
     !Number.isSafeInteger(input.bytes ?? defaultBytes) ||
     (input.bytes ?? defaultBytes) < 1
   )
@@ -60,7 +62,6 @@ export function readArtifactResult(input, directory, defaultBytes, maxBytes = In
   if (input.full) return { result, text: original }
 
   const data = Buffer.from(original)
-  const offset = input.offset ?? 0
   if (offset > data.length)
     throw new Error("offset must be within the artifact")
   let start = offset
@@ -73,7 +74,7 @@ export function readArtifactResult(input, directory, defaultBytes, maxBytes = In
   return {
     text: data.subarray(start, end).toString("utf8"),
     offset: start,
-    nextOffset: end,
+    nextOffset: end === data.length ? null : end,
     totalBytes: data.length
   }
 }

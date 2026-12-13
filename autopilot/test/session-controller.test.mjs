@@ -7,19 +7,20 @@ import {spawn,spawnSync} from "node:child_process"
 import {once} from "node:events"
 import {setTimeout as sleep} from "node:timers/promises"
 import {openState,hash} from "../state.mjs"
-import {checkout} from "../project.mjs"
+import {checkout, git} from "../project.mjs"
 import {cycleDir} from "../sessions.mjs"
-import {agent,atomicJSON,jobLock,executionLock,lockBusy,publish} from "../runtime.mjs"
+import {agent,atomicJSON,jobLock,executionLock,lockBusy,publish,receipt} from "../runtime.mjs"
+import {createEvidenceSnapshot,snapshotFileFor} from "../../opencode/autopilot-evidence.mjs"
 
 const controller=new URL("../controller.mjs",import.meta.url).pathname
-function fixture(t) {
+function fixture(t, profile = {}) {
   const home=fs.mkdtempSync(path.join(os.tmpdir(),"autopilot-cli-session-"))
   t.after(()=>fs.rmSync(home,{recursive:true,force:true}))
   const remote="git@gitlab.test:team/project.git", origin="https://gantus.test", team="board"
   const root=path.join(home,".local/state/harness/autopilot",hash([origin,team,remote]))
   const c={root}, file=path.join(home,"test.json"), bin=path.join(home,"bin"), marker=path.join(home,"manual.json")
   fs.mkdirSync(bin,{recursive:true})
-  fs.writeFileSync(file,JSON.stringify({enabled:true,backend:"docker",remote,baseBranch:"main",branchPrefix:"feature",envFile:"test.env"}),{mode:0o600})
+  fs.writeFileSync(file,JSON.stringify({enabled:true,backend:"docker",remote,baseBranch:"main",branchPrefix:"feature",envFile:"test.env",...profile}),{mode:0o600})
   fs.writeFileSync(path.join(home,"test.env"),"GANTUS_BASE_URL="+origin+"\nGANTUS_TEAM_ID="+team+"\nGANTUS_USER_ID=42\nGANTUS_SESSION_COOKIE=session=x\nGANTUS_REVIEW_COLUMN_ID=review\nGANTUS_REVIEW_FROM_COLUMN_IDS=work\nGITLAB_TOKEN=test-token\n",{mode:0o600})
   // A deterministic CLI fixture: native help is separately verified against pinned OpenCode in CI.
   fs.writeFileSync(path.join(bin,"opencode"),"#!/usr/bin/env node\n"+[
@@ -54,6 +55,43 @@ async function waitFor(fn,timeout=5000) {
   while(!fn()&&Date.now()<end)await sleep(25)
   assert.ok(fn(),"Expected condition not reached")
 }
+
+test("controller can report current sessions without including historical metadata", t => {
+  const { c, job, run, status } = fixture(t)
+  assert.deepEqual(status().sessions.map(row => row.sessionID), ["ses_cycle2", "ses_cycle1"])
+  fs.writeFileSync(path.join(cycleDir(c, job, 1), "scope.json"), "{invalid")
+  const result = run("status", "--json", "--current")
+
+  assert.equal(result.status, 0, result.stderr)
+  const [current] = JSON.parse(result.stdout).jobs
+  assert.equal(current.sessionID, "ses_cycle2")
+  assert.deepEqual(current.sessions.map(row => row.sessionID), ["ses_cycle2"])
+  assert.equal(status().sessions[1].metadataError, "invalid_scope_record")
+})
+
+test("a scoped profile cannot retry a saved task outside its configured keys", t => {
+  const { job, run, state } = fixture(t, { taskKeys: ["STR-2"] })
+  state.save(job, { phase: "blocked", blockedFrom: "building" })
+  state.add({ id: "two", key: "STR-2", phase: "blocked", cycle: 1, blockedFrom: "building" })
+
+  const excluded = run("retry", "STR-1")
+  const included = run("retry", "STR-2")
+
+  assert.notEqual(excluded.status, 0)
+  assert.match(excluded.stderr, /outside the profile taskKeys/)
+  assert.equal(state.get("one").phase, "blocked")
+  assert.equal(included.status, 0, included.stderr)
+  assert.equal(state.get("two").phase, "building")
+})
+
+test("an invalid task scope fails configuration instead of admitting other cards", t => {
+  const { run } = fixture(t, { taskKeys: ["STR-*"] })
+  const result = run("status", "--json")
+
+  assert.notEqual(result.status, 0)
+  assert.match(result.stderr, /taskKeys/)
+})
+
 test("controller takeover waits for worker; exclusive manual client survives closing without auto-resume",async t=>{
   const {c,home,marker,dir,state,job,run,start,status}=fixture(t)
   assert.notEqual(run("open","ses_cycle2").status,0)
@@ -105,6 +143,64 @@ test("interrupted publication requires reconciliation before opening a manual cl
   assert.equal(status().sessionStatus,"reconcile_required")
   assert.notEqual(run("open","ses_cycle2").status,0)
   assert.equal(state.mode(job.key,job.id),"manual")
+})
+
+test("new publication requires a stopped Build and a trusted publisher before reading the board", async t => {
+  const { c, dir, state, job } = fixture(t)
+  git(dir, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "--allow-empty", "-m", "verified implementation")
+  const head = git(dir, "rev-parse", "HEAD")
+  const proof = { version: 1, id: job.id, cycle: job.cycle, sessionID: "ses_cycle2", root: dir, branch: job.branch, head, noChange: false, verifiedAt: 2 }
+  const ready = state.save(job, { phase: "ready", proof })
+  const cycle = cycleDir(c, ready)
+  atomicJSON(path.join(cycle, "ready.json"), proof)
+  const offline = { ...c, remote: git(dir, "remote", "get-url", "origin"), get gantus() { assert.fail("Publication accessed the board") } }
+
+  await assert.rejects(publish(offline, state, ready), /Build turn is not confirmed/)
+  atomicJSON(path.join(cycle, "turn.json"), { version: 2, phase: "build", stopConfirmed: true, outcome: "returned", code: 0, startedAt: 1, endedAt: 3 })
+  await assert.rejects(publish(offline, state, ready), /Trusted GitLab\/Gantus publisher is unavailable/)
+  assert.equal(state.get(job.id).phase, "ready")
+})
+
+test("an isolated build receipt rejects a replaced snapshot and a different Docker turn", async t => {
+  const { c, dir, state, job } = fixture(t)
+  const remote = git(dir, "remote", "get-url", "origin")
+  git(dir, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "--allow-empty", "-m", "verified")
+  const head = git(dir, "rev-parse", "HEAD")
+  const cycle = cycleDir(c, job)
+  const data = path.join(cycle, "writer-output")
+  fs.mkdirSync(data)
+  const sessionID = "ses_cycle2"
+  atomicJSON(path.join(data, "session.json"), { sessionID, root: dir, cycle: job.cycle })
+  const writerTurn = "cc951950-4665-491a-980a-152acab5be2b"
+  const readyFile = path.join(data, "ready.json")
+  const evidenceFile = snapshotFileFor(readyFile)
+  const proof = { version: 1, id: job.id, key: job.key, cycle: job.cycle, sessionID, root: dir, branch: job.branch, head, noChange: false, verifiedAt: 2, writerTurn }
+  const snapshot = createEvidenceSnapshot({ ...proof, startHead: head, turn: { writerTurn, messageID: "message", toolID: "tool" } })
+  proof.evidence = { version: 1, file: path.basename(evidenceFile), digest: snapshot.digest }
+  atomicJSON(readyFile, proof)
+  atomicJSON(evidenceFile, snapshot)
+  const turn = {
+    version: 2, backend: "docker", containerId: "e".repeat(64), root: c.root, id: job.id, cycle: job.cycle,
+    phase: "build", turn: writerTurn, stopConfirmed: true, outcome: "returned", code: 0, startedAt: 1, endedAt: 3
+  }
+  const turnFile = path.join(cycle, "turn.json")
+  atomicJSON(turnFile, turn)
+  const config = { ...c, remote, writerSocket: "/unused", get gantus() { assert.fail("Publication accessed the board") } }
+  const ready = state.save(job, { phase: "ready", proof, startHead: head })
+
+  assert.deepEqual(receipt(config, ready), proof)
+  for (const file of [readyFile, evidenceFile]) {
+    fs.chmodSync(file, 0o644)
+    await assert.rejects(publish(config, state, ready), /private runtime record/)
+    fs.chmodSync(file, 0o600)
+  }
+  atomicJSON(evidenceFile, { ...snapshot, changedFiles: ["replaced"] })
+  assert.equal(receipt(config, ready), null)
+  await assert.rejects(publish(config, state, ready), /Readiness receipt is missing or stale/)
+
+  atomicJSON(evidenceFile, snapshot)
+  atomicJSON(turnFile, { ...turn, turn: "aa951950-4665-491a-980a-152acab5be2b" })
+  assert.equal(receipt(config, ready), null)
 })
 
 test("a legacy turn in an earlier cycle still fences the current checkout",t=>{

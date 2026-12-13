@@ -55,6 +55,14 @@ test("manual handoff reports draining until real kernel lock is released",async 
   state.save(state.get("3"),{phase:"awaiting_review"})
   assert.equal(handoffStatus(c,state,"STR-3").handoff,"idle")
 })
+test("handoff reuses the caller's active observation without another lock read", t=>{
+  const {c}=fixture(t)
+  const job={id:"5",key:"STR-5",phase:"building",cycle:1}
+  const unqueried={byKey(){throw Error("job was queried again")},mode(){throw Error("mode was queried again")}}
+  const result=handoffStatus(c,unqueried,"STR-5",{job,mode:"manual",active:true})
+  assert.equal(result.handoff,"draining")
+  assert.equal(result.checkout,null)
+})
 test("explicit auto from pause verifies handback before releasing ownership", t=>{
   const {c,state}=fixture(t)
   state.add({id:"4",key:"STR-4",phase:"ready",cycle:1})

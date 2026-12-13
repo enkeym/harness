@@ -551,6 +551,24 @@ test("a repeated identical call points at the earlier tool call", async (t) => {
   assert.match(f.notice(second), /already ran as tool call call-1/)
 })
 
+test("repeated artifact reads get a repeat notice without flagging the next range", async (t) => {
+  const f = await fixture(t)
+  for (const tool of ["harness_read_artifact", "tokensave.harness_read_result", "tokensave_harness_read_result"]) {
+    const input = { path: "/fixture/result.json", offset: 15097, bytes: 8000 }
+    const first = {}
+    await f.after(tool, input, first)
+    assert.equal(f.notice(first), "")
+
+    const repeated = {}
+    await f.after(tool, input, repeated)
+    assert.match(f.notice(repeated), /already ran as tool call/)
+
+    const nextRange = {}
+    await f.after(tool, { ...input, offset: 17097 }, nextRange)
+    assert.equal(f.notice(nextRange), "")
+  }
+})
+
 test("large repeated tool results keep a bounded prefix, an artifact and the repeat notice", async (t) => {
   const outputDir = fs.mkdtempSync(
     path.join(os.tmpdir(), "harness-output-bounds-")

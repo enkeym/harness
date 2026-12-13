@@ -52,4 +52,4 @@ node bin/mcp-sync.mjs --check
 
 [Autopilot (опциональный автономный режим Gantus → OpenCode → GitLab)](autopilot/README.md).
 
-[Пошаговая функциональная проверка Autopilot](autopilot/FUNCTIONAL-TEST.md) · [критерии финальной приёмки](autopilot/FINAL-ACCEPTANCE.md).
+[Единый реестр Autopilot: замечания, критерии приёмки и пошаговая проверка](autopilot/REMARKS.md).

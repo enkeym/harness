@@ -895,7 +895,8 @@ test("completion preserves a tracked brief until every criterion is checked", as
   fs.writeFileSync(path.join(f.directory, "replay.mjs"), "replay")
   const time = { created: Date.now() + 10, completed: Date.now() + 20 }
   f.context.session.context = async () => [{ content: [
-    { type: "tool", id: "http-check", name: "shell", time, state: { status: "completed", input: { command: "node --test http.test.mjs" }, metadata: { exitCode: 0 } } },
+    { type: "tool", id: "http-check", name: "shell", time, state: { status: "completed", input: { command: "node --test http.test.mjs" }, metadata: { exitCode: 0 }, content: [{ type: "text", text: "private stdout" }] } },
+    { type: "tool", id: "read-check", name: "read", time, state: { status: "completed", input: { path: "http.mjs" }, content: [{ type: "text", text: "private source" }] } },
     { type: "tool", id: "replay-check", name: "shell", time, state: { status: "completed", input: { command: "node --test replay.test.mjs" }, metadata: { exitCode: 0 } } },
     { type: "tool", id: "failed-check", name: "shell", time, state: { status: "completed", input: { command: "false" }, metadata: { exitCode: 1 } } },
     { type: "tool", id: "old-check", name: "shell", time: { created: 1, completed: 2 }, state: { status: "completed", input: { command: "node --test http.test.mjs" }, metadata: { exitCode: 0 } } }
@@ -904,7 +905,13 @@ test("completion preserves a tracked brief until every criterion is checked", as
   assert.equal(JSON.parse((await verify("AC-01", "failed-check", ["http.mjs"])).content)[0].status, "FAILED")
   await assert.rejects(complete(), /AC-01/)
   await assert.rejects(verify("AC-01", "old-check", ["http.mjs"]), /changed after the check started/)
-  await verify("ac-01", "http-check", ["http.mjs"])
+  const commands = JSON.parse((await run({ action: "observations" })).content)
+  assert.deepEqual(commands.map(({ toolID, exitCode }) => [toolID, exitCode]), [
+    ["old-check", 0], ["failed-check", 1], ["replay-check", 0], ["http-check", 0]
+  ])
+  assert.doesNotMatch(JSON.stringify(commands), /private stdout|private source/)
+  const httpCheck = commands.find(command => command.command === "node --test http.test.mjs" && command.finishedAt === time.completed)
+  await verify("ac-01", httpCheck.toolID, ["http.mjs"])
   await verify("AC-02", "replay-check", ["replay.mjs"])
   f.context.session.context = async () => []
   fs.writeFileSync(plan.file, initial + checked.replace("HTTP publishes", "http PUBLISHES").replace("## Acceptance", "## acceptance"))

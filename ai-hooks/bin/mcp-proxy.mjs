@@ -13,7 +13,7 @@ import {
   redactDiagnostic,
   plainTextResult
 } from "./context-state.mjs"
-import { artifactInput, readArtifactResult } from "./context-artifact.mjs"
+import { artifactInput, mcpArtifactReaderName, readArtifactResult } from "./context-artifact.mjs"
 import { mcpPolicy as policy, retryAllowed, retryDelay } from "./mcp-policy.mjs"
 import { execFileSync } from "node:child_process"
 import { playwrightEnv } from "../../bin/playwright-env.mjs"
@@ -105,9 +105,9 @@ const artifactDir = contextOutputDir()
 let generation
 let generationStamp
 const artifactTool = {
-  name: "harness_read_result",
+  name: mcpArtifactReaderName,
   description:
-    "Read a full_result artifact from this proxy. offset and bytes select a UTF-8 byte range; an offset inside a character moves forward to the next one and the reply carries the effective offset. full=true returns the complete original text as structuredContent {harnessArtifact, full, text}; returned unchanged from execute it passes the client output bound up to a hard ceiling, and larger replies are bounded like other results.",
+    "Read a full_result artifact from this proxy. offset and bytes select a UTF-8 byte range; an offset inside a character moves forward to the next one and the reply carries the effective offset. Continue at nextOffset until it is null. When it is null, the artifact is complete; do not read it again. full=true returns the complete original text as structuredContent {harnessArtifact, full, text}; returned unchanged from execute it passes the client output bound up to a hard ceiling, and larger replies are bounded like other results.",
   inputSchema: artifactInput,
   annotations: { readOnlyHint: true }
 }
@@ -133,11 +133,14 @@ function artifactCall(message) {
           text: artifact.text
         }
       })
-    else
-      replyArtifact({
-        content: [{ type: "text", text: artifact.text }],
-        structuredContent: artifact
-      })
+    else {
+      const content = artifact.text ? [{ type: "text", text: artifact.text }] : []
+      const pagination = artifact.nextOffset === null
+        ? "End of artifact (nextOffset=null). Do not read this range again."
+        : `Continue reading at nextOffset=${artifact.nextOffset}.`
+      content.push({ type: "text", text: pagination })
+      replyArtifact({ content, structuredContent: artifact })
+    }
   } catch (error) {
     send({
       jsonrpc: "2.0",

@@ -188,15 +188,25 @@ export function dockerSettings(name, raw, root = profileRoot()) {
   const homeStat = fs.lstatSync(home)
   if (!homeStat.isDirectory() || (homeStat.mode & 0o077) || (process.getuid && homeStat.uid !== process.getuid()))
     throw new Error("Docker HOME must be a private directory")
-  const identity = lockFiles(root, config(profile, { allowDisabled: true, host: true }))
+  const profileConfig = config(profile, { allowDisabled: true, host: true })
+  const identity = lockFiles(root, profileConfig)
   const container = dockerName(name)
+  const writerDirectory = path.join(root, "writers", container)
+  fs.mkdirSync(writerDirectory, { recursive: true, mode: 0o700 })
+  const writerStat = fs.lstatSync(writerDirectory)
+  if (!writerStat.isDirectory() || (writerStat.mode & 0o077) ||
+      (process.getuid && writerStat.uid !== process.getuid()) || fs.realpathSync(writerDirectory) !== writerDirectory)
+    throw new Error("Docker writer control directory must be private")
   return {
-    container, home, profilePath: "/run/autopilot/" + name + ".json",
+    container, home, writerDirectory, taskKeyPrefix: profileConfig.taskKeyPrefix, setupScript: profileConfig.setupScript,
+    writerCpus: cpus, writerMemory: Math.min(profileConfig.memory, memory * 1048576),
+    uid: process.getuid?.() ?? 1000, gid: process.getgid?.() ?? 1000, profilePath: "/run/autopilot/" + name + ".json",
     args: ["compose", "--project-name", container, "--file", composeFile],
     env: { ...process.env, AUTOPILOT_IMAGE: raw.dockerImage, AUTOPILOT_CONTAINER: container,
       AUTOPILOT_UID: String(process.getuid?.() ?? 1000), AUTOPILOT_GID: String(process.getgid?.() ?? 1000),
       AUTOPILOT_CPUS: String(cpus), AUTOPILOT_MEMORY: String(memory), AUTOPILOT_HOME: home,
       AUTOPILOT_PROFILE: profile, AUTOPILOT_PROFILE_NAME: name, AUTOPILOT_ENV: envFile, AUTOPILOT_ENV_NAME: envName,
+      AUTOPILOT_WRITER_DIRECTORY: writerDirectory,
       AUTOPILOT_BOARD_LOCK: identity.boardFile, AUTOPILOT_REPOSITORY_LOCK: identity.repositoryFile,
       AUTOPILOT_BOARD_ID: identity.board, AUTOPILOT_REPOSITORY_ID: identity.repository }
   }
