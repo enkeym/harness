@@ -202,6 +202,7 @@ test("an isolated build receipt rejects a replaced snapshot and a different Dock
   const ready = state.save(job, { phase: "ready", proof, startHead: head })
 
   assert.deepEqual(receipt(config, ready), proof)
+  assert.equal(receipt(config, { ...ready, taskRevision: 1 }), null)
   for (const file of [readyFile, evidenceFile]) {
     fs.chmodSync(file, 0o644)
     await assert.rejects(publish(config, state, ready), /private runtime record/)

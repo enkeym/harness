@@ -10,7 +10,8 @@ export function claimWindowElapsed(job, now = Date.now()) {
 }
 
 // Runtime observations never change task ownership or prove completion.
-export function turnOutcome({code,signal,failure,held,timedOut,cardError}) {
+export function turnOutcome({code,signal,failure,held,timedOut,cardError,requirementsChanged}) {
+  if (requirementsChanged) return "requirements_changed"
   if (cardError) return "card_ineligible"
   if (held) return "operator_hold"
   if (timedOut) return "timeout"
@@ -29,7 +30,7 @@ export function completedBuildTurn(proof, turn) {
 }
 export function recovery(job, result, c, now = Date.now()) {
   const outcome = turnOutcome(result)
-  if (outcome === "operator_hold" || outcome === "returned") return null
+  if (outcome === "operator_hold" || outcome === "returned" || outcome === "requirements_changed") return null
   if (outcome === "auth" || outcome === "permission")
     return { blocked: true, reason: "OpenCode " + outcome + " rejected; inspect the task log" }
   const transient = outcome === "provider_unavailable"

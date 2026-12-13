@@ -625,7 +625,7 @@ export async function reopenAutopilotPlan(context, sessionID, { revision, direct
         !(await fs.lstat(plan.file)).isFile())
       throw new Error("Existing Autopilot plan must be a regular file")
     const original = await fs.readFile(plan.file, "utf8")
-    if (plan.acceptance?.criteria?.length) acceptanceEntries(plan, original)
+    if (plan.stage !== "planning" && plan.acceptance?.criteria?.length) acceptanceEntries(plan, original)
     const { completedAt, cancelledAt, ...previous } = plan
     const updated = {
       ...previous, stage: "planning", trackAcceptance: true, autopilotRevision: revision,

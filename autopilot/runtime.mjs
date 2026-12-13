@@ -23,6 +23,8 @@ import {
   checkMR,
   fail,
   taskSnapshot,
+  cardHeaderFingerprint,
+  requirementsFingerprint,
   sameRequirements,
   harnessRoot,
   publicationMR,
@@ -447,6 +449,7 @@ function scope(c, job, phase, f, writer) {
     taskKeyPrefix: c.taskKeyPrefix,
     startHead: job.startHead,
     allowNoChange: Boolean(job.previousPublication),
+    ...(job.taskRevision ? { taskRevision: job.taskRevision } : {}),
     phase,
     ...writer,
     sessionFile: f.session,
@@ -457,6 +460,9 @@ function scope(c, job, phase, f, writer) {
 }
 const writerPollMs = 1000
 const buildBoardPollMs = 60_000
+// No verified checklist/attachment revision is exposed by the board API.
+// Re-read those lists periodically and at the readiness boundary.
+const buildDetailsRefreshMs = 5 * buildBoardPollMs
 const buildBoardTimeoutMs = 15_000
 const writerTurnId = new RegExp(`^${writerTurnPattern}$`)
 function workspaceTurn(c, job) {
@@ -544,7 +550,8 @@ async function dockerBuild(c, state, job, f, identity, args, startedAt, cardStop
   }
   const result = {
     code: observation.code, signal: null, held, timedOut, stopUnconfirmed: false,
-    cardError: cardStop.reason?.message,
+    cardError: cardStop.reason?.requirementsChanged ? undefined : cardStop.reason?.message,
+    requirementsChanged: cardStop.reason?.requirementsChanged === true,
     failure: observation.log ? classifyTurnFailure(observation.log, readJSON(f.session)?.sessionID) : null
   }
   if (observation.log) {
@@ -555,27 +562,74 @@ async function dockerBuild(c, state, job, f, identity, args, startedAt, cardStop
   if (observation.started !== false) execution.release()
   return result
 }
+// Scope edits retain the job, checkout, branch, cycle, session and local
+// commits. Only the requirements generation and its readiness change.
+export function buildTaskPatch(job, task) {
+  if (!sameRequirements(task, job.task)) {
+    return {
+      task: { ...job.task, ...task },
+      taskRevision: (job.taskRevision ?? 0) + 1,
+      requirementsChangedAt: Date.now(),
+      proof: null, noProgress: 0, progressHistory: [], workerCrashes: 0,
+      turnCrashes: 0, providerRetries: 0, readRetries: 0, retryAt: 0,
+      reason: "Task requirements updated; expand the existing plan"
+    }
+  }
+  return task.priority !== job.task.priority
+    ? { task: { ...job.task, priority: task.priority } } : null
+}
+
+function refreshBuildTask(c, state, job, ownershipVersion) {
+  const card = workCard(boardSnapshot(c), job)
+  const patch = buildTaskPatch(job, taskSnapshot(c, card))
+  if (!patch) return state.mode(job.key, job.id) === "auto" &&
+    (state.ownership(job.key)?.updatedAt ?? null) === ownershipVersion ? job : null
+  const updated = state.saveAutomatic(job, patch, ownershipVersion)
+  if (updated && patch.taskRevision) invalidateReady(c, updated)
+  return updated
+}
+
 async function watchBuildCard(c, state, job, done, cardStop) {
+  const known = job.task ? {
+    header: cardHeaderFingerprint(job.task),
+    requirements: requirementsFingerprint(job.task)
+  } : null
+  // Build reads the full snapshot immediately before starting the turn.
+  let nextDetailsAt = Date.now() + buildDetailsRefreshMs
   while (!done.aborted) {
     const ownershipVersion = state.ownership(job.key)?.updatedAt ?? null
     const signal = AbortSignal.any([done, AbortSignal.timeout(buildBoardTimeoutMs)])
     let observation
     try {
-      observation = await withPollReader(c, signal, read => read("buildCard", { id: job.id, key: job.key }))
+      observation = await withPollReader(c, signal, read => read("buildCard",
+        { id: job.id, key: job.key }, known && { ...known, refreshDetails: Date.now() >= nextDetailsAt }))
     } catch (error) {
       if (!done.aborted)
         console.error(`Build board check for ${job.key}: ${error.message}`)
     }
     if (done.aborted || state.mode(job.key, job.id) !== "auto") return
-    if (observation && !signal.aborted && !observation.eligible) {
+    if (observation && !signal.aborted) {
       const current = state.get(job.id)
-      if (current?.phase !== "building" || current.cycle !== job.cycle || current.workerAttempt !== job.workerAttempt) return
-      if (state.saveAutomatic(current, {
-        phase: "blocked", blockedFrom: "building", reason: observation.reason,
-        cardError: observation.reason, proof: null, retryAt: 0
-      }, ownershipVersion)) {
-        cardStop.abort(new Error(observation.reason))
-        return
+      if (current?.phase !== "building" || current.cycle !== job.cycle || current.workerAttempt !== job.workerAttempt ||
+          (current.taskRevision ?? 0) !== (job.taskRevision ?? 0)) return
+      if (!observation.eligible) {
+        if (state.saveAutomatic(current, {
+          phase: "blocked", blockedFrom: "building", reason: observation.reason,
+          cardError: observation.reason, proof: null, retryAt: 0
+        }, ownershipVersion)) {
+          cardStop.abort(new Error(observation.reason))
+          return
+        }
+      } else if (current.task) {
+        const task = observation.task ?? { ...current.task, priority: observation.priority }
+        const patch = buildTaskPatch(current, task)
+        if (!patch || state.saveAutomatic(current, patch, ownershipVersion)) {
+          if (observation.detailsChecked) nextDetailsAt = Date.now() + buildDetailsRefreshMs
+          if (patch?.taskRevision) {
+            cardStop.abort(Object.assign(new Error("Task requirements changed"), { requirementsChanged: true }))
+            return
+          }
+        }
       }
     }
     await sleep(buildBoardPollMs, undefined, { signal: done }).catch(error => {
@@ -797,7 +851,8 @@ function runAgent(c, state, job, prompt, phase, cardStop) {
         failure,
         held,
         timedOut,
-        cardError: cardStop.reason?.message,
+        cardError: cardStop.reason?.requirementsChanged ? undefined : cardStop.reason?.message,
+        requirementsChanged: cardStop.reason?.requirementsChanged === true,
         stopUnconfirmed: !stopped
       }
       const nativeOutcome = turnOutcome(result)
@@ -816,7 +871,8 @@ function runAgent(c, state, job, prompt, phase, cardStop) {
           failure,
           held,
           timedOut,
-          cardError: result.cardError
+          cardError: result.cardError,
+          requirementsChanged: result.requirementsChanged
         })
       } catch (error) {
         reject(error)
@@ -899,6 +955,7 @@ export function receipt(c, job) {
     session.cycle !== job.cycle ||
     session.root !== dir ||
     proof.cycle !== job.cycle ||
+    (proof.taskRevision ?? 0) !== (job.taskRevision ?? 0) ||
     proof.id !== job.id ||
     proof.sessionID !== session.sessionID ||
     proof.root !== dir ||
@@ -907,10 +964,11 @@ export function receipt(c, job) {
     workspace("status", "--porcelain", "--untracked-files=normal") !== ""
   )
     return null
-  if (isolated || proof.evidence) {
+  if (isolated || proof.evidence || job.taskRevision) {
     const snapshot = readJSON(snapshotFileFor(f.ready), { privateRecord: true })
     if (!verifyReadyBinding({ ready: proof, snapshot, readyFile: f.ready }).ok ||
-        proof.key !== job.key || snapshot.startHead !== job.startHead)
+        proof.key !== job.key || snapshot.startHead !== job.startHead ||
+        (job.taskRevision && snapshot.plan?.autopilotRevision !== job.taskRevision))
       return null
     if (isolated) {
       const turn = readJSON(path.join(f.base, "turn.json"))
@@ -942,6 +1000,9 @@ const buildPrompt = (c, job, continuation) =>
     continuation
       ? "Resume the existing session and unfinished step; do not repeat already valid checks."
       : "Start task or feedback cycle.",
+    ...(job.taskRevision ? [
+      "Current task requirements revision: " + job.taskRevision + ". Follow the current task snapshot below. If the plan is reopened for planning, extend its frozen acceptance criteria and remaining steps; preserve work and revalidate only affected evidence. Do not start a duplicate session."
+    ] : []),
     JSON.stringify({ task: job.task, feedback: job.feedback ?? [] })
   ].join("\n\n")
 function progress(c, job) {
@@ -986,10 +1047,10 @@ function progress(c, job) {
 }
 export async function build(c, state, job) {
   if (state.mode(job.key, job.id) !== "auto") return job
-  const card = workCard(boardSnapshot(c), job)
-  if (!sameRequirements(taskSnapshot(c, card), job.task))
-    fail("Task requirements changed; reconcile before continuing")
-  job = prepare(c, state, job)
+  const ownershipVersion = state.ownership(job.key)?.updatedAt ?? null
+  const refreshed = refreshBuildTask(c, state, job, ownershipVersion)
+  if (!refreshed) return state.get(job.id)
+  job = prepare(c, state, refreshed)
   if (state.mode(job.key, job.id) !== "auto") return job
   const f = buildFiles(c, job)
   const priorBlock = readJSON(f.blocked)
@@ -997,13 +1058,13 @@ export async function build(c, state, job) {
   const existing = receipt(c, job)
   const previousTurn = readJSON(path.join(f.base, "turn.json"))
   if (completedBuildTurn(existing, previousTurn))
-    return state.save(job, {
+    return state.saveAutomatic(job, {
       phase: "ready",
       proof: existing,
       reason: null,
       retryAt: 0,
       readRetries: 0
-    })
+    }, ownershipVersion) ?? state.get(job.id)
   // A stale receipt is not a substitute for the successful end of its turn.
   // Resume the same session and ask the existing native gate for fresh evidence.
   invalidateReady(c, job)
@@ -1013,12 +1074,15 @@ export async function build(c, state, job) {
     fail(
       "Previous session launch did not record its identity; do not create a duplicate"
     )
+  const launchedRevision = job.taskRevision ?? 0
   const result = await agent(c, state, job, buildPrompt(c, job, continuing), "build")
   job = state.get(job.id)
-  if (job.phase !== "building" || result.cardError) return job
-  if (result.held || state.mode(job.key, job.id) !== "auto")
-    return job
   if (result.stopUnconfirmed) fail("OpenCode writer stop is unconfirmed")
+  if (job.phase !== "building" || result.cardError || result.requirementsChanged ||
+      (job.taskRevision ?? 0) !== launchedRevision) return job
+  if (result.held || state.mode(job.key, job.id) !== "auto" ||
+      (state.ownership(job.key)?.updatedAt ?? null) !== ownershipVersion)
+    return job
   const blocked = readJSON(f.blocked)
   if (blocked) fail(blocked.reason)
   const decision = recovery(job, result, c)
@@ -1038,8 +1102,12 @@ export async function build(c, state, job) {
     return state.save(job, patch)
   }
   const proof = receipt(c, job)
-  if (completedBuildTurn(proof, readJSON(path.join(f.base, "turn.json"))))
-    return state.save(job, {
+  if (completedBuildTurn(proof, readJSON(path.join(f.base, "turn.json")))) {
+    // The writer can finish between polling ticks. Never publish a receipt
+    // for an older task snapshot just because the last poll was unchanged.
+    const latest = refreshBuildTask(c, state, job, ownershipVersion)
+    if (!latest || (latest.taskRevision ?? 0) !== launchedRevision) return state.get(job.id)
+    return state.saveAutomatic(latest, {
       phase: "ready",
       proof,
       reason: null,
@@ -1048,7 +1116,8 @@ export async function build(c, state, job) {
       providerRetries: 0,
       readRetries: 0,
       retryAt: 0
-    })
+    }, ownershipVersion) ?? state.get(job.id)
+  }
   const after = progress(c, job)
   const history = (job.progressHistory ?? []).slice(-12)
   const noProgress =
@@ -1142,11 +1211,14 @@ export async function publish(c, state, job) {
     const mr = publicationMR(c, job)
     return published(c, state, job, mr, s, card)
   }
-  if (
-    card.columnId !== s.work.id ||
-    !sameRequirements(taskSnapshot(c, card), job.task)
-  )
-    fail("Card changed before publication")
+  if (card.columnId !== s.work.id) fail("Card changed before publication")
+  const patch = buildTaskPatch(job, taskSnapshot(c, card))
+  if (patch?.taskRevision) {
+    const updated = state.saveAutomatic(job, { ...patch, phase: "building" },
+      state.ownership(job.key)?.updatedAt ?? null)
+    if (updated) invalidateReady(c, updated)
+    return updated ?? state.get(job.id)
+  }
   const previous = job.previousPublication
   if (!previous || !job.feedback?.length)
     fail("No-change is allowed only for a feedback cycle")

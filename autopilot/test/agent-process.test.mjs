@@ -9,7 +9,7 @@ import { once } from "node:events"
 import {setTimeout as sleep} from "node:timers/promises"
 import {openState} from "../state.mjs"
 import {checkout, folder} from "../project.mjs"
-import {agent,executionBusy,recoverDockerWriter} from "../runtime.mjs"
+import {agent,buildTaskPatch,executionBusy,recoverDockerWriter} from "../runtime.mjs"
 import { loadConfig } from "../../skills/gantus/scripts/config.mjs"
 
 function live(pid) {
@@ -88,8 +88,11 @@ async function serveBuildBoard(t, c, respond) {
       "/api/auth/me": { id: 42, employeeId: "employee" },
       "/api/data/bootstrap": {
         departments: [{ id: "dept", tag: "STR" }],
-        tasks: [{ id: "one", taskKey: "STR-1", dept: "dept", team: "Team", assignee: card.assignee }]
+        tasks: [{ id: "one", taskKey: "STR-1", dept: "dept", team: "Team", assignee: card.assignee,
+          name: card.name, desc: card.desc, priority: card.priority }]
       },
+      "/api/data/tasks/one/checklist": card.checklist ?? [],
+      "/api/attachments/one": card.attachments ?? [],
       "/api/kanban/boards/team": {
         board: { id: "board", deptId: "dept", teamId: "team", teamName: "Team" },
         columns: [["todo", "todo"], ["work", "inprogress"], ["review", "review"]]
@@ -424,4 +427,68 @@ test("a log preparation failure leaves the job eligible for a first launch", asy
   c.env.FIXTURE_EXIT = "1"
   assert.equal((await agent(c, state, state.get(job.id), "fixture", "build")).code, 0)
   assert.equal(state.get(job.id).turnStarted, true)
+})
+
+test("priority-only change keeps the active writer and does not request details", async t => {
+  const { c, state, job, marker } = fixture(t)
+  const task = { name: "Pay", desc: "old", priority: "P3", checklist: [], attachments: [] }
+  const current = state.save(job, { task })
+  const requests = []
+  await serveBuildBoard(t, c, async route => {
+    requests.push(route)
+    await waitFor(() => fs.existsSync(marker))
+    return { ...task, priority: "P0", assignee: "employee", columnId: "work" }
+  })
+  const turn = agent(c, state, current, "fixture", "build")
+  try {
+    await waitFor(() => state.get(job.id).task.priority === "P0")
+    assert.equal(state.get(job.id).taskRevision ?? 0, 0)
+    assert.equal(executionBusy(c, job), true)
+    assert.equal(state.mode(job.key, job.id), "auto")
+    assert.ok(!requests.some(route => /checklist|attachments/.test(route)))
+  } finally {
+    state.setMode(job.key, "manual", job.id)
+    await turn
+  }
+})
+
+test("expanded requirements stop only the old turn and preserve session and local edits", async t => {
+  const { c, state, job, marker } = fixture(t)
+  const task = { name: "Pay", desc: "old", priority: "P3", checklist: [], attachments: [] }
+  const current = state.save(job, { task, proof: { head: "old" } })
+  const dir = checkout(c, job)
+  const cycle = path.join(folder(c, job), "cycle-1")
+  fs.mkdirSync(cycle, { recursive: true })
+  fs.writeFileSync(path.join(cycle, "session.json"), JSON.stringify({ sessionID: "ses_fixture", root: dir, cycle: 1 }))
+  fs.writeFileSync(path.join(dir, "partial.ts"), "preserve this")
+  await serveBuildBoard(t, c, async () => {
+    await waitFor(() => fs.existsSync(marker))
+    return { ...task, desc: "new", priority: "P0", assignee: "employee", columnId: "work" }
+  })
+  const result = await agent(c, state, current, "fixture", "build")
+  assert.equal(result.requirementsChanged, true)
+  assert.equal(result.stopUnconfirmed, false)
+  const next = state.get(job.id)
+  assert.equal(next.phase, "building")
+  assert.equal(next.taskRevision, 1)
+  assert.equal(next.task.desc, "new")
+  assert.equal(next.task.priority, "P0")
+  assert.equal(next.proof, null)
+  assert.equal(next.cycle, job.cycle)
+  assert.equal(next.branch, job.branch)
+  assert.equal(state.mode(job.key, job.id), "auto")
+  assert.equal(executionBusy(c, job), false)
+  assert.equal(fs.readFileSync(path.join(dir, "partial.ts"), "utf8"), "preserve this")
+  assert.equal(JSON.parse(fs.readFileSync(path.join(cycle, "session.json"))).sessionID, "ses_fixture")
+  assert.equal(JSON.parse(fs.readFileSync(path.join(cycle, "turn.json"))).outcome, "requirements_changed")
+})
+
+test("unchanged scope is a no-op; priority does not reset acceptance", () => {
+  const task = { name: "Pay", desc: "old", priority: "P3", checklist: [], attachments: [] }
+  const job = { task, taskRevision: 2, proof: { head: "old" } }
+  assert.equal(buildTaskPatch(job, { ...task }), null)
+  assert.deepEqual(buildTaskPatch(job, { ...task, priority: "P0" }), { task: { ...task, priority: "P0" } })
+  const patch = buildTaskPatch(job, { ...task, desc: "new" })
+  assert.equal(patch.taskRevision, 3)
+  assert.equal(patch.proof, null)
 })

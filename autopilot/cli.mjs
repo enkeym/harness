@@ -199,7 +199,7 @@ function status(names, json, showHistory = false) {
     nextPoll: data?.nextPollAt ? new Date(data.nextPollAt).toISOString() : "-", problem: data?.pollError?.reason ?? error ?? ""
   })))
   const jobs=rows.flatMap(row=>(row.data?.jobs??[]).map(job=>({project:row.name,...job})))
-  if(jobs.length) console.table(jobs.map(({project,key,phase,mode,sessionStatus,sessionID,cycle,retryAt,reason})=>({project,key,phase,mode,status:sessionStatus??"unknown",sessionID,cycle,retryAt:retryAt?new Date(retryAt).toISOString():null,reason})))
+  if(jobs.length) console.table(jobs.map(({project,key,priority,phase,mode,sessionStatus,sessionID,cycle,taskRevision,retryAt,reason})=>({project,key,priority,phase,mode,status:sessionStatus??"unknown",sessionID,cycle,taskRevision,retryAt:retryAt?new Date(retryAt).toISOString():null,reason})))
   if(showHistory) console.table(jobs.flatMap(job=>(job.sessions??[]).map(s=>({project:job.project,key:job.key,cycle:s.cycle,status:s.status,sessionID:s.sessionID,branch:s.branch}))))
   for(const job of jobs.filter(job=>job.mode==="manual"&&job.checkout)) console.log(job.project+"/"+job.key+" checkout: "+job.checkout)
   const ownership=rows.flatMap(row=>(row.data?.ownership??[]).map(item=>({project:row.name,...item})))
