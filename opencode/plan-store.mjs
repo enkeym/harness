@@ -120,6 +120,7 @@ const indexPlan = (context, plan) =>
     ...(plan.trackAcceptance ? { trackAcceptance: true, stage: plan.stage, ...(plan.acceptance ? { acceptance: plan.acceptance } : {}) } : {}),
     ...(plan.completedAt ? { completedAt: plan.completedAt } : {}),
     ...(plan.cancelledAt ? { cancelledAt: plan.cancelledAt } : {}),
+    ...(plan.autopilotRevision ? { autopilotRevision: plan.autopilotRevision } : {}),
     updatedAt: plan.updatedAt
   })
 
@@ -603,6 +604,41 @@ export async function adoptPlan(
   return plan
 }
 
+// Only the trusted Autopilot prompt hook calls this after a new controller
+// requirements revision. Ordinary plan edits cannot reopen a frozen baseline.
+export async function reopenAutopilotPlan(context, sessionID, { revision, directory }) {
+  if (!Number.isSafeInteger(revision) || revision < 1) throw new Error("Invalid Autopilot requirements revision")
+  return serializeWrite(verificationWrites, sessionID, async () => {
+    let plan = await readPlan(context, sessionID)
+    if (plan?.autopilotRevision === revision) return plan
+    if ((plan?.autopilotRevision ?? 0) > revision) throw new Error("Stale Autopilot requirements revision")
+    const root = await fs.realpath(directory)
+    if (!plan) {
+      plan = await createPlan(context, {
+        sessionID, directory: root, stage: "planning", trackAcceptance: true,
+        objective: "Reconcile the latest authorized task requirements with existing implementation and verification."
+      })
+    }
+    if (plan.root !== root || plan.ownership !== "managed" || plan.cancelledAt)
+      throw new Error("Autopilot cannot reopen this plan; reconcile its ownership or cancellation")
+    if ((await fs.realpath(path.dirname(plan.file))) !== path.dirname(plan.file) ||
+        !(await fs.lstat(plan.file)).isFile())
+      throw new Error("Existing Autopilot plan must be a regular file")
+    const original = await fs.readFile(plan.file, "utf8")
+    if (plan.acceptance?.criteria?.length) acceptanceEntries(plan, original)
+    const { completedAt, cancelledAt, ...previous } = plan
+    const updated = {
+      ...previous, stage: "planning", trackAcceptance: true, autopilotRevision: revision,
+      updatedAt: Date.now()
+    }
+    const document = replaceSection(original, stageHeading, "planning")
+    if (document !== original) await writePrivateText(plan.file, document)
+    await context.storage.set(planKey(sessionID), updated)
+    await indexPlan(context, updated)
+    return updated
+  })
+}
+
 export async function updatePlan(
   context,
   { sessionID, remaining, checkpoint, stage = "implementation" }
@@ -613,8 +649,18 @@ export async function updatePlan(
   const hasProgress = Boolean(remaining?.trim() || checkpoint?.trim())
   if (hasProgress || plan.ownership === "managed") {
     const original = await fs.readFile(plan.file, "utf8")
-    if (plan.trackAcceptance && plan.stage === "planning" && stage === "implementation")
-      acceptance = { criteria: baselineFor(acceptanceCriteria(original)) }
+    if (plan.trackAcceptance && plan.stage === "planning" && stage === "implementation") {
+      const entries = acceptanceCriteria(original)
+      const prior = plan.autopilotRevision ? plan.acceptance?.criteria ?? [] : []
+      if (prior.some(item => !entries.some(entry => entry.key === item.key)))
+        throw new Error("Autopilot scope expansion cannot remove or change frozen acceptance criteria; reconcile conflicting requirements explicitly.")
+      const additions = entries.filter(entry => !prior.some(item => item.key === entry.key))
+      if (prior.length && !additions.length)
+        throw new Error("Record new acceptance criteria for the changed Autopilot requirements before implementation.")
+      acceptance = { criteria: [...prior, ...additions.map(({ text, key }, index) => ({
+        id: "AC-" + String(prior.length + index + 1).padStart(2, "0"), text, key
+      }))] }
+    }
     const current = sectionContent(original, checkpointHeading)
     const fillsRemaining = remaining?.trim() && !sectionContent(original, remainingHeading)
     let text = original

@@ -35,6 +35,7 @@ export const planBinding = plan => plan ? {
   completedAt: plan.completedAt ?? null,
   trackAcceptance: Boolean(plan.trackAcceptance),
   stage: plan.stage ?? null,
+  ...(plan.autopilotRevision ? { autopilotRevision: plan.autopilotRevision } : {}),
   criteria: (plan.acceptance?.criteria ?? []).map(item => ({
     id: item.id,
     text: item.text,
@@ -100,6 +101,7 @@ export const createEvidenceSnapshot = input => {
     startHead: input.startHead,
     noChange: Boolean(input.noChange),
     verifiedAt: input.verifiedAt,
+    ...(input.taskRevision !== undefined ? { taskRevision: input.taskRevision } : {}),
     turn: input.turn ?? null,
     plan: planBinding(input.plan),
     criteria,
@@ -114,7 +116,7 @@ export function verifyEvidenceSnapshot({ snapshot, expected = {} }) {
     return { ok: false, reason: "Evidence snapshot version is unsupported" }
   if (snapshotDigest(snapshot) !== snapshot.digest)
     return { ok: false, reason: "Evidence snapshot digest does not match its content" }
-  for (const field of ["id", "key", "cycle", "sessionID", "root", "branch", "head", "startHead", "noChange", "verifiedAt"]) {
+  for (const field of ["id", "key", "cycle", "sessionID", "root", "branch", "head", "startHead", "noChange", "verifiedAt", "taskRevision"]) {
     if (Object.hasOwn(expected, field) && snapshot[field] !== expected[field])
       return { ok: false, reason: "Evidence snapshot " + field + " does not match the current task" }
   }
@@ -145,6 +147,8 @@ export function verifyReadyBinding({ ready, snapshot, readyFile }) {
     return { ok: false, reason: "Readiness evidence file binding is invalid" }
   if (ready.evidence.digest !== snapshot.digest)
     return { ok: false, reason: "Readiness evidence digest is stale or replaced" }
+  if ((ready.taskRevision ?? 0) !== (snapshot.taskRevision ?? 0))
+    return { ok: false, reason: "Readiness requirements revision does not match its evidence snapshot" }
   for (const field of ["id", "key", "cycle", "sessionID", "root", "branch", "head", "noChange", "verifiedAt"]) {
     if (Object.hasOwn(ready, field) && ready[field] !== snapshot[field])
       return { ok: false, reason: "Readiness " + field + " does not match its evidence snapshot" }
