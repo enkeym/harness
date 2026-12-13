@@ -583,7 +583,8 @@ function refreshBuildTask(c, state, job, ownershipVersion) {
   const card = workCard(boardSnapshot(c), job)
   const patch = buildTaskPatch(job, taskSnapshot(c, card))
   if (!patch) return state.mode(job.key, job.id) === "auto" &&
-    (state.ownership(job.key)?.updatedAt ?? null) === ownershipVersion ? job : null
+    (state.ownership(job.key)?.updatedAt ?? null) === ownershipVersion &&
+    state.get(job.id)?.revision === job.revision ? job : null
   const updated = state.saveAutomatic(job, patch, ownershipVersion)
   if (updated && patch.taskRevision) invalidateReady(c, updated)
   return updated
@@ -1051,7 +1052,8 @@ export async function build(c, state, job) {
   const refreshed = refreshBuildTask(c, state, job, ownershipVersion)
   if (!refreshed) return state.get(job.id)
   job = prepare(c, state, refreshed)
-  if (state.mode(job.key, job.id) !== "auto") return job
+  if (state.mode(job.key, job.id) !== "auto" ||
+      (state.ownership(job.key)?.updatedAt ?? null) !== ownershipVersion) return job
   const f = buildFiles(c, job)
   const priorBlock = readJSON(f.blocked)
   if (priorBlock) fail(priorBlock.reason)
@@ -1179,6 +1181,7 @@ function published(c, state, job, mr, s, card) {
 export async function publish(c, state, job) {
   if (state.mode(job.key, job.id) !== "auto" || executionBusy(c, job))
     return job
+  const ownershipVersion = state.ownership(job.key)?.updatedAt ?? null
   const proof = receipt(c, job)
   if (!proof || proof.head !== job.proof?.head || proof.evidence?.digest !== job.proof.evidence?.digest)
     fail("Readiness receipt is missing or stale")
@@ -1214,8 +1217,7 @@ export async function publish(c, state, job) {
   if (card.columnId !== s.work.id) fail("Card changed before publication")
   const patch = buildTaskPatch(job, taskSnapshot(c, card))
   if (patch?.taskRevision) {
-    const updated = state.saveAutomatic(job, { ...patch, phase: "building" },
-      state.ownership(job.key)?.updatedAt ?? null)
+    const updated = state.saveAutomatic(job, { ...patch, phase: "building" }, ownershipVersion)
     if (updated) invalidateReady(c, updated)
     return updated ?? state.get(job.id)
   }
@@ -1228,8 +1230,11 @@ export async function publish(c, state, job) {
   const destination = s.board.columns.find((col) => col.id === job.returnColumn)
   if (!destination || !s.feedback.has(destination.id))
     fail("Cannot restore prior feedback column")
-  if (state.mode(job.key, job.id) !== "auto") return job
-  job = state.save(job, { phase: "publishing", publicationKind: "restore" })
+  const publishing = state.saveAutomatic(job, {
+    ...(patch ?? {}), phase: "publishing", publicationKind: "restore"
+  }, ownershipVersion)
+  if (!publishing) return state.get(job.id)
+  job = publishing
   move(c, s, card, destination)
   return state.save(job, {
     ...previous,
