@@ -166,7 +166,8 @@ export function publicationIntent(job, c) {
   if (!job.task || typeof job.task.desc !== "string" || typeof job.task.name !== "string")
     throw publicationError("Publication intent requires the exact task name and description")
   if (intent.base !== c.base) throw publicationError("Publication intent base does not match the configured base branch")
-  return intent
+  const { version, id, key, cycle, branch, base, head, project, remote, mr } = intent
+  return { version, id, key, cycle, branch, base, head, project, remote, mr }
 }
 
 function publisherEnvironment(c) {
@@ -460,34 +461,19 @@ function gitlabMutation(c, { method, endpoint, json }) {
   }
 }
 
-function assertGuards(c, state, job) {
-  const intent = publicationIntent(job, c)
-  if (state.mode(job.key, job.id) !== "auto") throw publicationError("Task ownership is not auto; publication cancelled")
-  const current = state.get(job.id)
-  if (
-    !current ||
-    current.id !== job.id ||
-    current.cycle !== job.cycle ||
-    current.phase !== "publishing" ||
-    current.publicationKind !== "create" ||
-    current.publicationIntent?.head !== intent.head
-  )
-    throw publicationError("Publication intent changed or is no longer current")
-  return { intent }
-}
-
-function guardNow(state, job, intent, beforeWrite) {
-  if (state.mode(job.key, job.id) !== "auto") throw publicationError("Task ownership changed before " + beforeWrite)
-  const current = state.get(job.id)
-  if (
-    !current ||
-    current.id !== job.id ||
-    current.cycle !== job.cycle ||
-    current.phase !== "publishing" ||
-    current.publicationKind !== "create" ||
-    current.publicationIntent?.head !== intent.head
-  )
-    throw publicationError("Publication intent changed before " + beforeWrite)
+function guardNow(c, state, intent, beforeWrite) {
+  if (state.mode(intent.key, intent.id) !== "auto")
+    throw publicationError(beforeWrite ? "Task ownership changed before " + beforeWrite : "Task ownership is not auto; publication cancelled")
+  const current = state.get(intent.id)
+  const changed = beforeWrite ? "Publication intent changed before " + beforeWrite : "Publication intent changed or is no longer current"
+  let actual
+  try {
+    actual = publicationIntent(current, c)
+  } catch {
+    throw publicationError(changed)
+  }
+  if (Object.keys(intent).some(key => intent[key] !== actual[key]))
+    throw publicationError(changed)
 }
 
 function assertCard(c, job, s, ops) {
@@ -540,7 +526,7 @@ function findPublicationMr(c, intent, ops) {
 
 function updateDescription(c, state, job, intent, card, mr, author, ops) {
   if ((mr.description ?? "") === card.desc) return mr
-  guardNow(state, job, intent, "MR description update")
+  guardNow(c, state, intent, "MR description update")
   try {
     ops.gitlabWrite(c, {
       method: "PUT",
@@ -573,7 +559,7 @@ function ensureMr(c, state, job, intent, card, author, ops) {
     assertMr(c, existing, job, intent, author, "opened")
     return updateDescription(c, state, job, intent, card, existing, author, ops)
   }
-  guardNow(state, job, intent, "MR creation")
+  guardNow(c, state, intent, "MR creation")
   let created
   try {
     created = ops.gitlabWrite(c, {
@@ -581,7 +567,7 @@ function ensureMr(c, state, job, intent, card, author, ops) {
       endpoint: "merge_requests",
       json: {
         source_branch: intent.branch,
-        target_branch: c.base,
+        target_branch: intent.base,
         title: job.key + ": " + card.name,
         description: card.desc
       }
@@ -614,10 +600,10 @@ function ensureQa(c, state, job, intent, mr, author, ops) {
       comment.body.replace(/\r\n/g, "\n").split("\n").includes(marker)
   )
   if (foreign) throw publicationError("QA marker is already present with another author")
-  guardNow(state, job, intent, "QA comment")
+  guardNow(c, state, intent, "QA comment")
   const fresh = ops.snapshot(c)
   card = assertCard(c, job, fresh, ops)
-  guardNow(state, job, intent, "QA comment")
+  guardNow(c, state, intent, "QA comment")
   const body = header + "\nAutopilot publication confirmed.\n" + marker
   try {
     ops.comment(c, card, body)
@@ -630,10 +616,10 @@ function ensureQa(c, state, job, intent, mr, author, ops) {
 }
 
 function ensureMove(c, state, job, intent, ops) {
-  guardNow(state, job, intent, "card move")
+  guardNow(c, state, intent, "card move")
   const fresh = ops.snapshot(c)
   const card = assertCard(c, job, fresh, ops)
-  guardNow(state, job, intent, "card move")
+  guardNow(c, state, intent, "card move")
   try {
     ops.move(c, fresh, card, fresh.review)
   } catch (error) {
@@ -671,9 +657,11 @@ function ensureMove(c, state, job, intent, ops) {
  */
 export function publishWrites(c, state, job, ops = productionOps(c)) {
   publisherEnvironment(c)
-  const { intent } = assertGuards(c, state, job)
+  const intent = Object.freeze(publicationIntent(job, c))
+  const subject = Object.freeze({ ...job, proof: Object.freeze({ ...job.proof }), publicationIntent: intent })
+  guardNow(c, state, intent)
   const author = verifyGitlabUser(c, state, ops)
-  const trust = ops.stage(job, intent)
+  const trust = ops.stage(subject, intent)
   try {
     if (!trust || typeof trust.gitDir !== "string" || typeof trust.cleanup !== "function")
       throw publicationError("Trusted staging repository is unavailable")
@@ -686,7 +674,7 @@ export function publishWrites(c, state, job, ops = productionOps(c)) {
     if (observed !== intent.head) {
       if (observed !== null && !ops.ancestor(trust.gitDir, observed, intent.head))
         throw publicationError("Remote branch has a foreign or divergent head; refusing to rewrite it")
-      guardNow(state, job, intent, "push")
+      guardNow(c, state, intent, "push")
       let report
       try {
         report = ops.push(trust.gitDir, { head: intent.head, branch: intent.branch, expected: observed })
@@ -704,11 +692,11 @@ export function publishWrites(c, state, job, ops = productionOps(c)) {
       push = report.flag === "*" ? "created" : report.flag === " " ? "fast-forwarded" : "unchanged"
     }
 
-    const card = assertCard(c, job, ops.snapshot(c), ops)
-    const mr = ensureMr(c, state, job, intent, card, author, ops)
-    const qa = ensureQa(c, state, job, intent, mr, author, ops)
-    const columnId = ensureMove(c, state, job, intent, ops)
-    return { head: intent.head, branch: intent.branch, base: c.base, push, mr: mr.iid, qa, moved: true, columnId, stagedBytes: trust.bytes ?? null }
+    const card = assertCard(c, subject, ops.snapshot(c), ops)
+    const mr = ensureMr(c, state, subject, intent, card, author, ops)
+    const qa = ensureQa(c, state, subject, intent, mr, author, ops)
+    const columnId = ensureMove(c, state, subject, intent, ops)
+    return { head: intent.head, branch: intent.branch, base: intent.base, push, mr: mr.iid, qa, moved: true, columnId, stagedBytes: trust.bytes ?? null }
   } finally {
     trust.cleanup()
   }

@@ -166,6 +166,104 @@ test("intent requires a durable create record matching the verified proof", () =
   )
 })
 
+test("a different durable intent with the same head prevents publication from starting", () => {
+  const original = job()
+  for (const changes of [{ mr: 12 }, { base: "other" }, { project: "other/project" }, { remote: "other" }, { key: "STR-2" }, { version: 99 }]) {
+    const current = job({ publicationIntent: { ...original.publicationIntent, ...changes } })
+    const { calls, ops } = harness()
+    assert.throws(() => publishWrites(config(), state("auto", current), original, ops), /intent/i)
+    assert.deepEqual(calls, [])
+  }
+
+  const otherBranch = "feature/other"
+  const current = job({ branch: otherBranch, proof: { ...original.proof, branch: otherBranch },
+    publicationIntent: { ...original.publicationIntent, branch: otherBranch } })
+  const { calls, ops } = harness()
+  assert.throws(() => publishWrites(config(), state("auto", current), original, ops), /intent/i)
+  assert.deepEqual(calls, [])
+})
+
+test("an in-place intent replacement after the remote read prevents push", () => {
+  const original = job()
+  const { calls, ops } = harness({
+    remoteHead: () => {
+      original.publicationIntent.mr = 12
+      return null
+    },
+    push: () => calls.push(["push"])
+  })
+
+  assert.throws(() => publishWrites(config(), state("auto", original), original, ops), /intent changed before push/i)
+  assert.deepEqual(calls, [["stage"], ["cleanup"]])
+})
+
+test("same-head intent changes stop each remaining publication write", () => {
+  const mr = {
+    iid: 12, state: "opened", draft: false, work_in_progress: false, source_branch: branch,
+    target_branch: "main", source_project_id: 1, target_project_id: 1, project_id: 1,
+    sha: HEAD, description: "Description", author: { id: 7 }
+  }
+  for (const write of ["MR creation", "MR description update", "QA comment", "card move"]) {
+    const original = job()
+    if (write !== "MR creation") original.publicationIntent.mr = mr.iid
+    const replaceIntent = () => { original.publicationIntent = { ...original.publicationIntent, mr: 13 } }
+    const { calls, ops } = harness({
+      remoteHead: () => HEAD,
+      pages: () => {
+        replaceIntent()
+        return []
+      },
+      gitlab: () => {
+        if (write !== "MR description update") return mr
+        replaceIntent()
+        return { ...mr, description: "Old description" }
+      },
+      gitlabWrite: () => calls.push(["gitlabWrite"]),
+      comments: () => {
+        if (write === "QA comment") replaceIntent()
+        return []
+      },
+      qa: () => {
+        replaceIntent()
+        return true
+      }
+    })
+    assert.throws(() => publishWrites(config(), state("auto", original), original, ops), new RegExp("intent changed before " + write, "i"))
+    assert.deepEqual(calls, write === "card move" ? [["stage"], ["comment"], ["cleanup"]] : [["stage"], ["cleanup"]])
+  }
+})
+
+test("publication writes use the verified intent even if the caller's job object changes", () => {
+  const original = job()
+  const writes = []
+  const mr = {
+    iid: 12, state: "opened", draft: false, work_in_progress: false, source_branch: branch,
+    target_branch: "main", source_project_id: 1, target_project_id: 1, project_id: 1,
+    sha: HEAD, description: "Description", author: { id: 7 }
+  }
+  const { ops } = harness({
+    remoteHead: () => HEAD,
+    pages: () => {
+      original.key = "STR-2"
+      original.branch = "feature/other"
+      original.proof.head = OLD
+      return []
+    },
+    gitlabWrite: (_c, request) => {
+      writes.push(request.json)
+      return mr
+    },
+    gitlab: () => mr,
+    comment: (_c, _card, body) => writes.push(body)
+  })
+
+  assert.equal(publishWrites(config(), state(), original, ops).moved, true)
+  assert.equal(writes[0].title, "STR-1: Task")
+  assert.equal(writes[0].source_branch, branch)
+  assert.ok(writes[1].startsWith(`Проверка MR !12 (${branch})\n`))
+  assert.ok(writes[1].endsWith("Autopilot-Commit: " + HEAD))
+})
+
 test("ls-remote and push reports accept exactly one expected ref update", () => {
   assert.equal(parseLsRemote("", `refs/heads/${branch}`), null)
   assert.equal(parseLsRemote(`${HEAD}\trefs/heads/${branch}\n`, `refs/heads/${branch}`), HEAD)
