@@ -34,8 +34,9 @@ Use read-only research subagents per [client delegation rules](../../../opencode
 
 ### Brief
 
-Give the original request, pinned scope, assigned hunks/contracts, domain,
-applicable rules and observed checks. Provide the exact patch once, including
+Give original request, pinned scope, assigned hunks/contracts, domain and rules.
+Request independent counterexamples and falsifying checks; give observations,
+not the implementer's conclusion as fact. Provide the exact patch once, including
 untracked source when in scope. For a pinned Git review without a verified
 index of that revision, prepare a readable temporary snapshot outside the
 worktree before dispatch; tell the reviewer to search and read only within

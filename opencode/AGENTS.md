@@ -14,6 +14,6 @@ Build defaults to `#low`; use high only for explicitly requested deep analysis. 
 
 - Start with `low` for bounded, checkable work, such as finding a definition or direct caller.
 - Use `high` when tracing several paths, testing competing explanations, or checking interacting components could change a decision or result.
-- Use `max` directly for consequential, difficult uncertainty; escalate unresolved high-effort work when justified. Report downgrades.
+- Use `max` for consequential uncertainty (conflicting evidence, unresolved cause, complex concurrency); escalate high only for a named gap. Report downgrades.
 
 Provide request, symptom, scope and [shared evidence contract](../skills/shared/review-pass.md#verification-policy). Children read authorized snapshots/rules; parent supplies only missing redacted evidence. Independent review follows task-brief. Reuse matching completed/in-flight work; follow up only for a named gap, fresh child on changed revision/assignment. Empty/failed result is a gap; retry missing question once. Runtime selects model; never override it.

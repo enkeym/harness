@@ -30,6 +30,8 @@ in conversation. Update the existing plan on authorized scope changes.
 - Inventory affected contracts, entry points, state and side effects before
   editing. Map each requirement to a checkable implementation step and
   acceptance check; include cross-step regression and final comparison.
+  Before freezing, reconcile original requirements and use Impact counterexamples:
+  could every check pass despite a Critical/Important contract failure?
 - Use a flat `## Acceptance` checklist (`- [ ] …`); keep criteria stable,
   results separate. Resume pending IDs; follow handoff for checkpoint.
 - For changed behavior follow [test-conventions](../test-conventions/SKILL.md);
@@ -54,5 +56,4 @@ Close an open brief with `context_cache(action=complete)` after all checks
 (or from planning after completed analysis); explicit cancellation sets
 cancelled=true. Leave blocked plans open. Cleanup only the task's temporary
 plan after successful completion; preserve user-owned files.
-Loading this skill alone changes no model, context or agent. Use supported
-client transitions only.
+Use supported client transitions only.
