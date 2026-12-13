@@ -35,7 +35,7 @@ export const planBinding = plan => plan ? {
   completedAt: plan.completedAt ?? null,
   trackAcceptance: Boolean(plan.trackAcceptance),
   stage: plan.stage ?? null,
-  ...(plan.autopilotRevision ? { autopilotRevision: plan.autopilotRevision } : {}),
+  ...(plan.autopilotRevision ? { autopilotRevision: plan.autopilotRevision, autopilotReopenedAt: plan.autopilotReopenedAt } : {}),
   criteria: (plan.acceptance?.criteria ?? []).map(item => ({
     id: item.id,
     text: item.text,

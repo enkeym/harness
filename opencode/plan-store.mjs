@@ -120,7 +120,7 @@ const indexPlan = (context, plan) =>
     ...(plan.trackAcceptance ? { trackAcceptance: true, stage: plan.stage, ...(plan.acceptance ? { acceptance: plan.acceptance } : {}) } : {}),
     ...(plan.completedAt ? { completedAt: plan.completedAt } : {}),
     ...(plan.cancelledAt ? { cancelledAt: plan.cancelledAt } : {}),
-    ...(plan.autopilotRevision ? { autopilotRevision: plan.autopilotRevision } : {}),
+    ...(plan.autopilotRevision ? { autopilotRevision: plan.autopilotRevision, autopilotReopenedAt: plan.autopilotReopenedAt } : {}),
     updatedAt: plan.updatedAt
   })
 
@@ -629,7 +629,7 @@ export async function reopenAutopilotPlan(context, sessionID, { revision, direct
     const { completedAt, cancelledAt, ...previous } = plan
     const updated = {
       ...previous, stage: "planning", trackAcceptance: true, autopilotRevision: revision,
-      updatedAt: Date.now()
+      autopilotReopenedAt: Date.now(), updatedAt: Date.now()
     }
     const document = replaceSection(original, stageHeading, "planning")
     if (document !== original) await writePrivateText(plan.file, document)

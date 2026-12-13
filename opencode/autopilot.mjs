@@ -185,7 +185,8 @@ export async function registerAutopilot(context) {
       const head = git(root, "rev-parse", "HEAD")
       if (sha !== head) throw new Error("Review SHA is not the final checkout HEAD")
       if (git(root, "status", "--porcelain", "--untracked-files=normal") !== "") throw new Error("Review requires a clean checkout")
-      const commitTime = Number(git(root, "show", "-s", "--format=%ct", head)) * 1000
+      const plan = await readPlan(context, coordinator.sessionID)
+      const commitTime = Math.max(Number(git(root, "show", "-s", "--format=%ct", head)) * 1000, plan?.autopilotReopenedAt ?? 0)
       const changedFiles = git(root, "diff", "--name-only", scope.startHead, head).split("\n").filter(Boolean)
       const messages = await context.session.context({ sessionID })
       const support = reviewSupport({ messages, root, changedFiles, commitTime })
@@ -228,7 +229,7 @@ export async function registerAutopilot(context) {
       git(root, "merge-base", "--is-ancestor", scope.startHead, head)
       if (noChange ? (!scope.allowNoChange || head !== scope.startHead) : head === scope.startHead)
         throw new Error("No-change is only authorized for feedback; otherwise commit the verified implementation")
-      const commitTime = Number(git(root, "show", "-s", "--format=%ct", head)) * 1000
+      const commitTime = Math.max(Number(git(root, "show", "-s", "--format=%ct", head)) * 1000, plan?.autopilotReopenedAt ?? 0)
       const changedFiles = git(root, "diff", "--name-only", scope.startHead, head).split("\n").filter(Boolean)
       const reviewed = await proveIndependentReview({ context, coordinatorID: sessionID, root, head, changedFiles, commitTime })
       if (!reviewed.ok) throw new Error("Independent review is not proven on the final commit: " + reviewed.reason)
@@ -313,7 +314,7 @@ export async function revalidateReadyEvidence({
       return { ok: false, reason: "Readiness snapshot has no start commit" }
     changedFiles = git(actualRoot, "diff", "--name-only", snapshot.startHead, ready.head)
       .split("\n").filter(Boolean)
-    commitTime = Number(git(actualRoot, "show", "-s", "--format=%ct", ready.head)) * 1000
+    commitTime = Math.max(Number(git(actualRoot, "show", "-s", "--format=%ct", ready.head)) * 1000, plan?.autopilotReopenedAt ?? 0)
     reviewed = await proveIndependentReview({
       context,
       coordinatorID: ready.sessionID,

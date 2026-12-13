@@ -1583,6 +1583,8 @@ test("Autopilot revision reopens the same managed plan and extends its frozen cr
   assert.equal(expanded.id, plan.id)
   assert.equal(expanded.file, plan.file)
   assert.equal(expanded.stage, "planning")
+  assert.ok(Number.isFinite(expanded.autopilotReopenedAt))
+  assert.equal((await reopenAutopilotPlan(context, sessionID, { revision: 1, directory })).autopilotReopenedAt, expanded.autopilotReopenedAt)
   assert.equal((await reopenAutopilotPlan(context, sessionID, { revision: 1, directory })).updatedAt, expanded.updatedAt)
   await assert.rejects(updatePlan(context, { sessionID }), /new acceptance criteria/)
   const text = fs.readFileSync(plan.file, "utf8")
