@@ -11,7 +11,7 @@
 - [x] Проверить связанные изменения model routing, compaction/handoff, setup offers, Impact Map, правила ревью и навыки.
 - [x] Подготовить точечные исправления и регрессионные сценарии без изменения политики прав и без force-push.
 - [x] Сохранить отчёт с ограничениями и командами проверки.
-- [ ] Получить успешный CI для нового HEAD (запускается после публикации).
+- [x] Успешный CI исходного прохода (`58315b8`): [branch](https://github.com/enkeym/harness/actions/runs/49142071337), [full](https://github.com/enkeym/harness/actions/runs/49142071306).
 - [ ] Отдельная live-проверка на Docker-хосте и реальном GitLab после восстановления сервисов; рабочая доска исключена по указанию пользователя.
 
 ## История исходных изменений
@@ -68,3 +68,41 @@ git diff --check 554f641..HEAD
 ```
 
 Проверить итог двух workflow для нового HEAD; при ошибке анализировать причину, а не ослаблять assertions. Не выполнять live-операции с доской до восстановления связи.
+
+## Повторный аудит после `0163e27`
+
+Проверен новый opt-in `autoMerge`, затем повторно пройдены границы публикации, worker state, миграция env, Impact Map и запуск Docker. Исправления разделены по дефектам; рабочая доска не использовалась.
+
+| SHA | Исправление и регрессионный сценарий |
+| --- | --- |
+| `4c12331` | Перед merge повторная сверка IID, SHA, веток, автора, draft, колонки Review, требований, описания и QA. Потеря подтверждения merge — ambiguous. Тесты изменений карточки/MR и потери подтверждения. |
+| `1906139` | Дедупликация QA по Gantus user ID, а не GitLab ID. Два теста на несовпадающие идентификаторы. |
+| `c3cd71c` | Защита publication от ABA ownership, смены revision, task, proof и intent перед каждой записью. Четыре регрессии. |
+| `fb5eeef` | Ошибки старого worker не изменяют состояние нового attempt/cycle или manual ownership; исчерпание retry сохраняет счётчик. Два state-теста. |
+| `cf5d4ad` | Атомарная замена env, проверка источника перед backup/unlink, отклонение FIFO и symlink канонического файла. Четыре теста сбоя записи, смены источника и типов файлов. |
+| `40b91dd` | `.autopilot` исключён из Impact Map даже при устаревшем индексе; проверены native и indexed результаты. |
+| `329fc0e` | Обрезанный поиск и ошибки RAG не маскируются пустым успешным результатом; диагностируются неполные contract searches. Три регрессии. |
+| `265d693` | Недопустимый worker.log не останавливает scheduler, освобождается резерв конкретной задачи. Безопасное открытие логов, два теста directory/FIFO. |
+| `23a1806` | Временный env-файл при аварии соответствует существующему gitignore `*.bak-*`. |
+| `2e44d57` | Конфликт SQLite revision до запуска Docker снимает незапущенный execution fence; тест без обращения к broker. |
+
+### CI по кодовым снимкам
+
+| SHA | Branch tests | Full regression |
+| --- | --- | --- |
+| `4c12331` | [success](https://github.com/enkeym/harness/actions/runs/49142654699) | [success](https://github.com/enkeym/harness/actions/runs/49142654720) |
+| `1906139` | [success](https://github.com/enkeym/harness/actions/runs/49142710738) | [success](https://github.com/enkeym/harness/actions/runs/49142710633) |
+| `c3cd71c` | [success](https://github.com/enkeym/harness/actions/runs/49142791056) | [success](https://github.com/enkeym/harness/actions/runs/49142791076) |
+| `fb5eeef` | [success](https://github.com/enkeym/harness/actions/runs/49142930867) | [success](https://github.com/enkeym/harness/actions/runs/49142930872) |
+| `cf5d4ad` | [success](https://github.com/enkeym/harness/actions/runs/49143113904) | [success](https://github.com/enkeym/harness/actions/runs/49143113902) |
+| `40b91dd` | [success](https://github.com/enkeym/harness/actions/runs/49143231916) | [success](https://github.com/enkeym/harness/actions/runs/49143231976) |
+| `329fc0e` | [success](https://github.com/enkeym/harness/actions/runs/49143304664) | [success](https://github.com/enkeym/harness/actions/runs/49143304706) |
+| `265d693` | [success](https://github.com/enkeym/harness/actions/runs/49143485543) | [success](https://github.com/enkeym/harness/actions/runs/49143485577) |
+| `23a1806` | [success](https://github.com/enkeym/harness/actions/runs/49143550178) | [success](https://github.com/enkeym/harness/actions/runs/49143550073) |
+| `2e44d57` | [success](https://github.com/enkeym/harness/actions/runs/49143710330) | [in_progress](https://github.com/enkeym/harness/actions/runs/49143710320) |
+
+- [ ] Подтверждение обоих CI для последнего кодового HEAD `2e44d57`.
+- [x] Повторная сверка изменений, регрессионные сценарии и раздельные коммиты.
+- [ ] D04/D05/E01 остаются открытыми: независимый evidence, штатный trusted publisher, подтверждённый полный live-цикл. Не включать publisher в runtime ради формального зелёного CI.
+
+Границы проверки прежние: GitHub API и CI, без локального полного checkout, реального Docker daemon, внешних записей и live-доски. Зелёный CI подтверждает покрытые сценарии, не математическое отсутствие всех дефектов. Изменения документации после кодового HEAD не изменяют проверенный runtime.
