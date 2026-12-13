@@ -305,16 +305,31 @@ export default {
         })
         if (!models.length) return
         const value = await context.ui.dialog.select({
-          title: "Выбрать модель для субагентов",
+          title: "Модель по умолчанию для субагентов и compaction/handoff",
           options: [
-            { title: "Использовать модель текущей сессии", value: "" },
-            ...models.map((model) => ({ ...model, description: model.value }))
+            {
+              title: "Модель текущей сессии",
+              value: "",
+              description: "Фолбек: compaction и /handoff используют модель сессии"
+            },
+            ...models.map((model) => ({
+              ...model,
+              description: `${model.value} — субагенты и compaction/handoff`
+            }))
           ]
         })
-        if (!value) return
+        if (value === undefined || value === null) return
+        if (value === "") {
+          context.ui.toast.show({
+            title: "Модель по умолчанию",
+            message: "Оставлена модель текущей сессии: субагенты и compaction/handoff будут использовать её.",
+            variant: "info"
+          })
+          return
+        }
         const { saved } = await rpc.saveModel({ value }, request)
         context.ui.toast.show({
-          title: "Модель субагентов",
+          title: "Модель по умолчанию",
           message: saved
             ? "Модель сохранена в ~/.config/harness/repo/.env.local. Для применения выполните opencode reload в терминале."
             : "Выбранная модель не сохранена: настройка или список моделей изменились.",

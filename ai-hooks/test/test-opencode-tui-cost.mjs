@@ -101,6 +101,65 @@ test("offers setup after a turn in the open parent session and saves the selecte
   assert.equal(onSucceeded, undefined)
 })
 
+test("cancelling the default model offer falls back to the session model without a warning", async () => {
+  const notifications = []
+  const f = context([], notifications, [{ id: "ses_test" }])
+  let onSucceeded
+  const saved = []
+  f.value.data.on = (type, handler) => {
+    assert.equal(type, "session.execution.succeeded")
+    onSucceeded = handler
+    return () => { onSucceeded = undefined }
+  }
+  f.value.client.rpc = () => ({
+    events: { on: () => () => {} },
+    claim: async () => ({
+      impactMap: false,
+      models: [{ title: "Test model", value: "test/model" }]
+    }),
+    saveModel: async ({ value }) => {
+      saved.push(value)
+      return { saved: true }
+    }
+  })
+  await plugin.setup(f.value)
+
+  await onSucceeded?.({ data: { sessionID: "ses_test" } })
+  assert.equal(f.dialogs.length, 1)
+  assert.match(f.dialogs[0].title, /compaction\/handoff/)
+  assert.deepEqual(saved, [])
+  assert.equal(notifications.some(({ variant }) => variant === "warning"), false)
+})
+
+test("choosing the session model in the default model offer keeps the fallback without saving", async () => {
+  const notifications = []
+  const f = context([], notifications, [{ id: "ses_test" }])
+  let onSucceeded
+  const saved = []
+  f.value.data.on = (type, handler) => {
+    assert.equal(type, "session.execution.succeeded")
+    onSucceeded = handler
+    return () => { onSucceeded = undefined }
+  }
+  f.value.client.rpc = () => ({
+    events: { on: () => () => {} },
+    claim: async () => ({
+      impactMap: false,
+      models: [{ title: "Test model", value: "test/model" }]
+    }),
+    saveModel: async ({ value }) => {
+      saved.push(value)
+      return { saved: true }
+    }
+  })
+  f.setSelection("")
+  await plugin.setup(f.value)
+
+  await onSucceeded?.({ data: { sessionID: "ses_test" } })
+  assert.deepEqual(saved, [])
+  assert.match(notifications.at(-1)?.message ?? "", /модель текущей сессии/)
+})
+
 test("/cost recomputes the open session from message time and tariffs", async () => {
   const notifications = []
   const messages = [

@@ -339,6 +339,21 @@ export function configureSubagentAgents(editor, { reference, models = [] }) {
   }
 }
 
+export function configureCompactionAgent(editor, { reference, models = [] } = {}) {
+  const resolved = resolveSubagentModel({ reference, models, effort: "low" })
+  if (resolved) {
+    editor.update("compaction", (draft) => {
+      draft.model = resolved.model
+    })
+    return true
+  }
+  if (!editor.get("compaction")) return false
+  editor.update("compaction", (draft) => {
+    delete draft.model
+  })
+  return false
+}
+
 export function removeLegacySubagentTools(config) {
   const tools = config.tools
   if (!tools || typeof tools !== "object" || Array.isArray(tools)) return false
