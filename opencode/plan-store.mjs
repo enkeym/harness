@@ -185,7 +185,7 @@ export const verificationKey = sessionID => `verification:${sessionID}`
 const verificationWrites = new Map()
 const evidenceID = key => "EV-" + digest(key).slice(0, 20).toUpperCase()
 const scopedEvidenceID = (key, plan) => evidenceID(plan ? JSON.stringify([plan.id, key]) : key)
-export const verificationReceiptFor = (receipts, key, plan) => receipts[scopedEvidenceID(key, plan)] ?? receipts[evidenceID(key)]
+export const verificationReceiptFor = (receipts, key, plan) => receipts[scopedEvidenceID(key, plan)]
 
 async function verificationOwner(context, sessionID) {
   let id = sessionID, root
@@ -208,7 +208,7 @@ async function verificationScope(context, sessionID) {
   const owner = await verificationOwner(context, sessionID)
   const bound = await readPlan(context, owner.id)
   const plan = bound && !bound.completedAt ? bound : null
-  if (plan && plan.root !== owner.root) throw new Error("Plan belongs to another project location.")
+  if (bound && bound.root !== owner.root) throw new Error("Plan belongs to another project location.")
   const key = verificationKey(owner.id)
   const saved = await context.storage.get(key)
   const record = saved?.version === 1 && saved.root === owner.root
@@ -277,16 +277,17 @@ const evidencePermission = (context, invocation) => context.permission?.assert
     })
   : undefined
 
-async function currentAcceptance(context, state, invocation, selection, revisions) {
-  const { plan, bound, receipts, owner } = state
+async function currentAcceptance(context, state, invocation, selection, revisions, completedPlan = false) {
+  const { bound, receipts, owner } = state
+  const plan = completedPlan ? bound : state.plan
   const child = invocation.sessionID !== owner.id
   const required = plan?.trackAcceptance && plan.stage === "implementation"
   const criteria = required
-    ? child ? plan.acceptance?.criteria ?? [] : acceptanceEntries(plan, await fs.readFile(plan.file, "utf8"))
+    ? child || plan.completedAt ? plan.acceptance?.criteria ?? [] : acceptanceEntries(plan, await fs.readFile(plan.file, "utf8"))
     : Object.values(receipts).filter(proof => {
       if (selection) return proof.id.toUpperCase() === selection.toUpperCase()
       if (proof.planID) return proof.planID === bound?.id
-      return !bound?.trackAcceptance || !receipts[scopedEvidenceID(proof.key, bound)]
+      return true
     })
   const selected = selection ? criteria.filter(item => item.id.toUpperCase() === selection.toUpperCase()) : criteria
   const fingerprints = new Map()
@@ -308,11 +309,17 @@ async function currentAcceptance(context, state, invocation, selection, revision
           }
           if (JSON.stringify(values) === JSON.stringify(proof.inputs))
             status = proof.outcome === "failed" ? "FAILED" :
-              required && proof.kind === "inspection" ? "OBSERVED" : "VERIFIED"
+              (required && proof.kind === "inspection") || (!proof.planID && proof.origin !== "ordinary") ? "OBSERVED" : "VERIFIED"
         } catch { /* Missing, inaccessible or changed source is not proof. */ }
       }
     }
-    statuses.push({ id: criterion.id, text: criterion.text, status,
+    const reusable = required && status === "PENDING" && !proof && !plan.completedAt && !child
+      ? receipts[evidenceID(criterion.key)] : undefined
+    statuses.push({ id: completedPlan && plan?.completedAt && proof ? proof.id : criterion.id, text: criterion.text, status,
+      ...(reusable?.origin === "ordinary" && reusable.outcome === "passed" ? {
+        reuseReceipt: reusable.id,
+        ...(selection ? { reuseClaim: reusable.claim, reuseFiles: reusable.inputs.map(([file]) => file), reuseCommand: reusable.command } : {})
+      } : {}),
       ...(proof && status !== "PENDING" ? { evidence: {
         sessionID: proof.sessionID, toolID: proof.toolID, kind: proof.kind,
         outcome: proof.outcome, claim: proof.claim, receiptID: proof.id,
@@ -323,8 +330,8 @@ async function currentAcceptance(context, state, invocation, selection, revision
   return statuses
 }
 
-export async function acceptanceStatus(context, sessionID, invocation = { sessionID }, selection) {
-  return currentAcceptance(context, await verificationScope(context, sessionID), invocation, selection)
+export async function acceptanceStatus(context, sessionID, invocation = { sessionID }, selection, { completedPlan = false } = {}) {
+  return currentAcceptance(context, await verificationScope(context, sessionID), invocation, selection, undefined, completedPlan)
 }
 
 export async function verificationReference(context, sessionID) {
@@ -393,12 +400,12 @@ export async function verifyAcceptance(context, sessionID, input, invocation = {
     const state = await verificationScope(context, sessionID)
     const { owner, plan, receipts, key } = state
     if (owner.id !== sessionID) throw new Error("Return evidence references to the coordinator; it owns verification.")
-    const { criterion, toolID, evidenceSession, files, claim } = input
+    const { criterion, toolID, evidenceSession, files, claim, reuseReceipt } = input
     if (typeof criterion !== "string" || !criterion.trim() || criterion.length > 2000 ||
         typeof claim !== "string" || !claim.trim() || claim.length > 1000)
       throw new Error("Provide the criterion and what the observed result establishes.")
-    if (!Array.isArray(files) || !files.length || files.length > 100 ||
-        files.some(file => typeof file !== "string" || !file.trim()))
+    if (reuseReceipt === undefined && (!Array.isArray(files) || !files.length || files.length > 100 ||
+        files.some(file => typeof file !== "string" || !file.trim())))
       throw new Error("Provide relevant source/test/config inputs.")
     const tracked = plan?.trackAcceptance
     const frozen = tracked && plan.stage === "implementation"
@@ -406,60 +413,87 @@ export async function verifyAcceptance(context, sessionID, input, invocation = {
     const criteria = frozen ? acceptanceEntries(plan, text) : null
     const normalized = criterionKey(criterion)
     const existing = receipts[criterion.toUpperCase()]
+    if (!frozen && existing?.planID) throw new Error("A tracked receipt cannot be registered as ordinary evidence.")
     const item = frozen ? criteria.find(item => item.id === criterion.toUpperCase()) :
       existing ? { id: existing.id, text: existing.text, key: existing.key } :
       { id: evidenceID(normalized), text: criterion.trim(), key: normalized }
     if (!item) throw new Error("Unknown acceptance criterion.")
-    const sourceID = evidenceSession || sessionID
-    const sourceOwner = await verificationOwner(context, sourceID)
-    if (sourceOwner.id !== owner.id || sourceOwner.root !== owner.root)
-      throw new Error("Evidence must belong to this coordinator's session family and location.")
-    const sourceSession = await context.session.get({ sessionID: sourceID })
-    const messages = await context.session.context({ sessionID: sourceID })
-    const part = messages.flatMap(message => message.content ?? [])
-      .find(part => part.type === "tool" && part.id === toolID)
-    if (!completedNativeTool(part))
-      throw new Error("No completed native observation for that tool ID; retain the gap.")
-    const native = part.state
-    const interval = nativeInterval(part)
-    if (!reliableInterval(interval))
-      throw new Error("Native observation has no reliable execution interval; retain the gap.")
-    const { startedAt: started, finishedAt: finished } = interval
-    const cwd = await fs.realpath(path.resolve(sourceSession?.location?.directory ?? owner.root,
-      native.input?.workdir ?? native.input?.cwd ?? "."))
-    if (cwd !== owner.root && !inside(owner.root, cwd))
-      throw new Error("Observation is from another working directory.")
-    let kind, outcome, range, command
-    if (shellTool(part)) {
-      const result = commandResult(native)
-      if (!result)
-        throw new Error("Expected an observed native check command with explicit exit status.")
-      command = result.command
-      kind = "command"; outcome = result.exitCode === 0 ? "passed" : "failed"
-    } else if (browserTool(part)) {
-      outcome = browserResult(native)
-      if (!outcome)
-        throw new Error("No measured native browser observation: provide URL, viewport, measured values and passed boolean.")
-      kind = "browser"
-    } else if (part.name === "read" || part.name === "tokensave_tokensave_read") {
-      const result = { type: typeof native.content === "string" ? "text" : "content", value: native.content }
-      range = part.name === "read" ? nativeReadContinuation(result, true) : tokenSaveReadRange(result)
-      if (!range?.observed?.length)
-        throw new Error("No actual source range observed; tool mentions are not evidence.")
-      kind = "inspection"; outcome = "observed"
-    } else throw new Error("Unsupported native evidence shape; retain the gap, not wrapper/self-report proof.")
-    const selected = [...new Set(files.map(file => path.relative(owner.root, path.resolve(owner.root, file))))].sort()
-    if (range && (selected.length !== 1 || path.resolve(owner.root, selected[0]) !== path.resolve(cwd, range.file)))
-      throw new Error("Inspection must reference exactly the observed file.")
+    let proof
     const authorize = evidencePermission(context, invocation)
-    const inputs = await Promise.all(selected.map(file => inputFingerprint(owner.root, file, started, range, authorize)))
-    const proof = { ...item, id: scopedEvidenceID(item.key, frozen ? plan : null),
-      ...(frozen ? { planID: plan.id } : {}), sessionID: sourceID, toolID, kind, outcome,
-      ...(command ? { command } : {}), cwd: path.relative(owner.root, cwd) || ".",
-      observedAt: finished, inputs, claim: claim.trim(), resultHash: digest(JSON.stringify(native.content ?? null)) }
+    if (reuseReceipt !== undefined) {
+      const candidate = typeof reuseReceipt === "string" && receipts[reuseReceipt.toUpperCase()]
+      if (!frozen || toolID !== undefined || evidenceSession !== undefined || files !== undefined ||
+          candidate?.origin !== "ordinary" || candidate.planID || candidate.key !== item.key ||
+          candidate.outcome !== "passed" || !["command", "browser"].includes(candidate.kind) ||
+          !Number.isFinite(candidate.observedAt) || !candidate.inputs?.length)
+        throw new Error("Reuse requires an explicit current ordinary receipt for this criterion; legacy or foreign tracked receipts must be reverified.")
+      const inputs = await Promise.all(candidate.inputs.map(([file]) => inputFingerprint(owner.root, file, undefined, undefined, authorize)))
+      if (JSON.stringify(inputs) !== JSON.stringify(candidate.inputs))
+        throw new Error("Reusable receipt inputs changed; run the affected check.")
+      proof = { ...candidate, ...item, id: scopedEvidenceID(item.key, plan), planID: plan.id, origin: "tracked", claim: claim.trim() }
+    } else {
+      const sourceID = evidenceSession || sessionID
+      if (Object.values(receipts).some(receipt => receipt.sessionID === sourceID && receipt.toolID === toolID &&
+          ((receipt.planID && (!frozen || receipt.planID !== plan.id)) || (!receipt.planID && receipt.origin !== "ordinary"))))
+        throw new Error("Observation belongs to another tracked plan or has ambiguous legacy provenance; run a check for the current task.")
+      const sourceOwner = await verificationOwner(context, sourceID)
+      if (sourceOwner.id !== owner.id || sourceOwner.root !== owner.root)
+        throw new Error("Evidence must belong to this coordinator's session family and location.")
+      const sourceSession = await context.session.get({ sessionID: sourceID })
+      const messages = await context.session.context({ sessionID: sourceID })
+      const part = messages.flatMap(message => message.content ?? [])
+        .find(part => part.type === "tool" && part.id === toolID)
+      if (!completedNativeTool(part))
+        throw new Error("No completed native observation for that tool ID; retain the gap.")
+      const native = part.state
+      const interval = nativeInterval(part)
+      if (!reliableInterval(interval))
+        throw new Error("Native observation has no reliable execution interval; retain the gap.")
+      const { startedAt: started, finishedAt: finished } = interval
+      const cwd = await fs.realpath(path.resolve(sourceSession?.location?.directory ?? owner.root,
+        native.input?.workdir ?? native.input?.cwd ?? "."))
+      if (cwd !== owner.root && !inside(owner.root, cwd))
+        throw new Error("Observation is from another working directory.")
+      let kind, outcome, range, command
+      if (shellTool(part)) {
+        const result = commandResult(native)
+        if (!result)
+          throw new Error("Expected an observed native check command with explicit exit status.")
+        command = result.command
+        kind = "command"; outcome = result.exitCode === 0 ? "passed" : "failed"
+      } else if (browserTool(part)) {
+        outcome = browserResult(native)
+        if (!outcome)
+          throw new Error("No measured native browser observation: provide URL, viewport, measured values and passed boolean.")
+        kind = "browser"
+      } else if (part.name === "read" || part.name === "tokensave_tokensave_read") {
+        const result = { type: typeof native.content === "string" ? "text" : "content", value: native.content }
+        range = part.name === "read" ? nativeReadContinuation(result, true) : tokenSaveReadRange(result)
+        if (!range?.observed?.length)
+          throw new Error("No actual source range observed; tool mentions are not evidence.")
+        kind = "inspection"; outcome = "observed"
+      } else throw new Error("Unsupported native evidence shape; retain the gap, not wrapper/self-report proof.")
+      const selected = [...new Set(files.map(file => path.relative(owner.root, path.resolve(owner.root, file))))].sort()
+      if (range && (selected.length !== 1 || path.resolve(owner.root, selected[0]) !== path.resolve(cwd, range.file)))
+        throw new Error("Inspection must reference exactly the observed file.")
+      const inputs = await Promise.all(selected.map(file => inputFingerprint(owner.root, file, started, range, authorize)))
+      proof = { ...item, id: scopedEvidenceID(item.key, frozen ? plan : null),
+        ...(frozen ? { planID: plan.id, origin: "tracked" } : { origin: "ordinary" }), sessionID: sourceID, toolID, kind, outcome,
+        ...(command ? { command } : {}), cwd: path.relative(owner.root, cwd) || ".",
+        observedAt: finished, inputs, claim: claim.trim(), resultHash: digest(JSON.stringify(native.content ?? null)) }
+    }
+    const previous = receipts[proof.id]
+    if (previous?.observedAt > proof.observedAt) {
+      const current = await Promise.all(previous.inputs.map(([file]) => inputFingerprint(owner.root, file, undefined, undefined, authorize).catch(error => {
+        if (error.code === "ENOENT") return null
+        throw error
+      })))
+      if (JSON.stringify(current) === JSON.stringify(previous.inputs))
+        throw new Error("A newer current observation exists for this criterion; do not overwrite it with an older result.")
+    }
     const latest = await verificationScope(context, sessionID)
     if (latest.owner.root !== owner.root || latest.plan?.id !== plan?.id ||
-        latest.plan?.stage !== plan?.stage ||
+        latest.plan?.stage !== plan?.stage || latest.bound?.id !== state.bound?.id ||
         (frozen && await fs.readFile(plan.file, "utf8") !== text))
       throw new Error("Verification scope changed; refresh the current criteria.")
     // Old receipts lack an observation time. Do not copy or certify them.

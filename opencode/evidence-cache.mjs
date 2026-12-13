@@ -375,6 +375,7 @@ export async function registerContextCache(context, projectCompaction) {
           criterion: { type: "string", description: "Acceptance ID, or specific claim for ordinary work/review." },
           claim: { type: "string", description: "Which assertion establishes this criterion, why it is relevant, and its limits (exit zero alone is insufficient)." },
           toolID: { type: "string", description: "Observed native check tool ID." },
+          reuseReceipt: { type: "string", description: "EV ID of a relevant ordinary check to bind explicitly to an AC; omit toolID, evidenceSession and files. Inputs must still match." },
           evidenceSession: { type: "string", description: "Optional evidence source in this session family." },
           files: { type: "array", items: { type: "string" }, maxItems: 100, description: "Relevant project source/test/config inputs, including affected dependencies." },
           cancelled: { type: "boolean", description: "Close an explicitly cancelled plan without claiming acceptance." },
@@ -399,11 +400,11 @@ export async function registerContextCache(context, projectCompaction) {
         required: ["action"],
         additionalProperties: false
       },
-      execute: async ({ action, sources, cancelled, criterion, toolID, evidenceSession, files, claim }, invocation) => {
+      execute: async ({ action, sources, cancelled, criterion, toolID, evidenceSession, files, claim, reuseReceipt }, invocation) => {
         const { sessionID } = invocation
         if (action === "status") return { content: JSON.stringify(await acceptanceStatus(context, sessionID, invocation, criterion)) }
         if (action === "observations") return { content: JSON.stringify(await recentVerificationObservations(context, sessionID)) }
-        if (action === "verify") return { content: JSON.stringify(await verifyAcceptance(context, sessionID, { criterion, toolID, evidenceSession, files, claim }, invocation)) }
+        if (action === "verify") return { content: JSON.stringify(await verifyAcceptance(context, sessionID, { criterion, toolID, evidenceSession, files, claim, reuseReceipt }, invocation)) }
         if (
           sources !== undefined &&
           (!Array.isArray(sources) ||
