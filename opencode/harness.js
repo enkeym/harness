@@ -44,6 +44,7 @@ import { deepseekModels } from "./model-routing.mjs"
 import {
   applyResearchPermissions,
   canonicalProfile,
+  configureCompactionAgent,
   configureSubagentAgents,
   inheritedPermissionKey,
   researchProfiles,
@@ -169,9 +170,10 @@ export default {
         process.stderr.write("Harness could not read the subagent model setting; launches will report the configuration error.\n")
       }
       let models = reference ? await listModels().catch(() => []) : []
-      await context.agent.transform((editor) =>
+      await context.agent.transform((editor) => {
         configureSubagentAgents(editor, { reference, models })
-      )
+        configureCompactionAgent(editor, { reference, models })
+      })
       if (reference && context.agent.reload) {
         refreshSubagentModels = async () => {
           models = await listModels()

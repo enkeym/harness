@@ -10,6 +10,7 @@ import { registerSetupOffers } from "../../opencode/setup-offers.mjs"
 import {
   applyResearchPermissions,
   mergeResearchPermissions,
+  configureCompactionAgent,
   configureSubagentAgents,
   profileAliases,
   requestedEffortFor,
@@ -223,6 +224,69 @@ test("routes subagent efforts on the default model", () => {
     "deny"
   )
   assert.equal(requestedEffortFor("harness-explore-max"), "max")
+})
+
+test("pins compaction and handoff to the default model at low effort and falls back to the session model", () => {
+  const state = {
+    compaction: {
+      id: "compaction",
+      mode: "primary",
+      model: { providerID: "openai", id: "gpt-6.2-sol", variant: "high" }
+    }
+  }
+  assert.equal(
+    configureCompactionAgent(editor(state), {
+      reference: "custom/default",
+      models: [model(["low", "high", "max"])]
+    }),
+    true
+  )
+  assert.deepEqual(state.compaction.model, {
+    providerID: "custom",
+    id: "default",
+    variant: "low"
+  })
+
+  const fallback = { compaction: { id: "compaction" } }
+  configureCompactionAgent(editor(fallback), {
+    reference: "custom/default",
+    models: [model(["high"])]
+  })
+  assert.deepEqual(fallback.compaction.model, {
+    providerID: "custom",
+    id: "default"
+  })
+
+  const missing = {
+    compaction: {
+      id: "compaction",
+      model: { providerID: "fixture", id: "session" }
+    }
+  }
+  assert.equal(
+    configureCompactionAgent(editor(missing), {
+      reference: "custom/missing",
+      models: [model(["low"])]
+    }),
+    false
+  )
+  assert.equal("model" in missing.compaction, false)
+
+  const unset = {
+    compaction: {
+      id: "compaction",
+      model: { providerID: "fixture", id: "session" }
+    }
+  }
+  assert.equal(
+    configureCompactionAgent(editor(unset), { models: [model(["low"])] }),
+    false
+  )
+  assert.equal("model" in unset.compaction, false)
+
+  const empty = {}
+  assert.equal(configureCompactionAgent(editor(empty), {}), false)
+  assert.equal("compaction" in empty, false)
 })
 
 test("falls back to supported subagent efforts", () => {
