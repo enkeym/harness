@@ -92,7 +92,9 @@ function backupAndRemove(file, original) {
 function writeEnv(file, text, original) {
   const directory = path.dirname(file);
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const temporary = path.join(directory, '.env-migrate-' + randomUUID());
+  // Reuse the repository's existing *.bak-* ignore rule even if killed
+  // before the temporary file can be removed.
+  const temporary = `${file}.bak-migrate-${randomUUID()}`;
   try {
     fs.writeFileSync(temporary, text, { flag: 'wx', mode: 0o600, flush: true });
     sameFile(file, original);
