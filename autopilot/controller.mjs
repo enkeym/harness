@@ -20,20 +20,24 @@ import { contactWriter } from "./writer-client.mjs"
 
 const errorText = error => String(error?.message ?? error).slice(0, 1000)
 const inTaskScope = (c, key) => c.taskKeys === null || c.taskKeys.has(key)
-function block(state, job, error) {
-  return state.save(job, { phase: "blocked", blockedFrom: job.phase, reason: errorText(error) })
-}
 const transientRead = error => !error.ambiguous && (error.code === "network" || (error.code === "http" && /HTTP (429|5\d\d)/.test(error.message)))
-function handleError(c, state, job, error) {
+const ownershipVersionOf = (state, job) => state.ownership(job.key)?.updatedAt ?? null
+const stillAutomatic = (state, job, version) =>
+  state.mode(job.key, job.id) === "auto" && ownershipVersionOf(state, job) === version
+
+export function recordWorkerError(c, state, attempt, error, ownershipVersion) {
+  const job = state.get(attempt.id)
+  if (!job || !runnable.has(job.phase) || job.cycle !== attempt.cycle ||
+      job.workerAttempt !== attempt.workerAttempt) return null
   const reconcileWrite = error.ambiguous && ["claiming", "publishing"].includes(job.phase)
-  // Claiming/publishing may already contain an external write. Re-entering those
-  // phases is read-only reconciliation, never a repeated mutation.
-  if (transientRead(error) || reconcileWrite) {
-    const retry = readRetry(job, c, errorText(error))
-    if (retry.blocked) return block(state, job, new Error(retry.reason))
-    return state.save(job, { reason: retry.reason, retryAt: retry.retryAt, readRetries: retry.readRetries })
-  }
-  return block(state, job, error)
+  // Re-entering claiming/publishing is read-only reconciliation. Reject late
+  // errors from another attempt or a manual/pause handoff, even after ABA.
+  const { blocked, ...patch } = transientRead(error) || reconcileWrite
+    ? readRetry(job, c, errorText(error))
+    : { blocked: true, reason: errorText(error) }
+  return state.saveAutomatic(job, blocked
+    ? { ...patch, phase: "blocked", blockedFrom: job.phase, retryAt: 0 }
+    : patch, ownershipVersion)
 }
 function localDoctor(c) {
   command("flock", ["--version"])
@@ -163,18 +167,18 @@ async function internal(c, state, operation, id) {
   const job = state.get(id)
   if (!job || !["claim", "publish"].includes(operation)) fail("Unknown job or operation")
   if (!inTaskScope(c, job.key)) return
+  const ownershipVersion = ownershipVersionOf(state, job)
   try {
-    if (state.mode(job.key, job.id) !== "auto" || executionBusy(c, job) ||
+    if (!stillAutomatic(state, job, ownershipVersion) || executionBusy(c, job) ||
         (operation === "claim" && !claimWindowElapsed(job))) return
     if (operation === "claim" && job.phase === "queued" && c.writerSocket)
       await contactWriter(c.writerSocket, { operation: "ping" })
     verifiedGitlabUser(c, state)
-    if (state.mode(job.key, job.id) !== "auto") return
+    if (!stillAutomatic(state, job, ownershipVersion)) return
     if (operation === "claim") return claim(c, state, job)
     return await publish(c, state, job)
   } catch (error) {
-    const current = state.get(id)
-    if (current && runnable.has(current.phase)) handleError(c, state, current, error)
+    recordWorkerError(c, state, job, error, ownershipVersion)
     // The parent worker reads the persisted result rather than overwriting the reason.
     return
   }
@@ -182,23 +186,24 @@ async function internal(c, state, operation, id) {
 async function worker(c, state, id, attempt) {
   let job = state.get(id)
   if (!attempt || job?.workerAttempt !== attempt || !inTaskScope(c, job.key) || !runnable.has(job.phase) || executionBusy(c, job) || state.mode(job.key, job.id) !== "auto" || (job.retryAt ?? 0) > Date.now() || !claimWindowElapsed(job)) return
+  const started = job, ownershipVersion = ownershipVersionOf(state, job)
   try {
     verifiedGitlabUser(c, state)
+    if (!stillAutomatic(state, job, ownershipVersion)) return
     if (["queued", "claiming"].includes(job.phase)) {
       runLocked(boardLock(c), ["internal", c.file, "claim", id])
       job = state.get(id)
     }
-    if (state.mode(job.key, job.id) !== "auto") return
+    if (!stillAutomatic(state, job, ownershipVersion)) return
     if (job.phase === "building" && (job.retryAt ?? 0) <= Date.now()) {
       job = await build(c, state, job)
     }
-    if (state.mode(job.key, job.id) !== "auto") return
+    if (!stillAutomatic(state, job, ownershipVersion)) return
     if (["ready", "publishing"].includes(job.phase) && (job.retryAt ?? 0) <= Date.now()) {
       runLocked(boardLock(c), ["internal", c.file, "publish", id])
     }
   } catch (error) {
-    job = state.get(id)
-    if (job && runnable.has(job.phase)) handleError(c, state, job, error)
+    recordWorkerError(c, state, started, error, ownershipVersion)
     throw error
   }
 }

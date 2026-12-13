@@ -11,6 +11,7 @@ import {atomicJSON,jobLock,executionLock,lockBusy,classifyTurnFailure} from "../
 import {turnOutcome,recovery,readRetry,sessionStatus,completedBuildTurn,doneObservation,mergeObservation,workerCrashPatch} from "../session-policy.mjs"
 import {cycleDir,sessionHistory,resolveSession,describeSession,manualLock,controlLock} from "../sessions.mjs"
 import {changeOwnership} from "../ownership.mjs"
+import {recordWorkerError} from "../controller.mjs"
 
 const result=(patch={})=>({code:0,signal:null,failure:null,held:false,timedOut:false,...patch})
 test("operator intent is independent of native interruption and completion",()=>{
@@ -84,6 +85,41 @@ test("an unexpected worker exit counts after a state update for the same attempt
   const blocked = workerCrashPatch(next, next, c, "SIGKILL", 17000)
   assert.equal(blocked.phase, "blocked")
   assert.equal(blocked.blockedFrom, "publishing")
+})
+
+test("worker errors cannot overwrite manual ownership or a later automatic attempt", t => {
+  const { state, job } = fixture(t)
+  const c = { interval: 600000, attempts: 2 }
+  const attempt = state.save(job, { workerAttempt: "first" })
+  const error = Error("late worker failure")
+  state.setMode(job.key, "manual", job.id)
+  assert.equal(recordWorkerError(c, state, attempt, error, null), null)
+  state.setMode(job.key, "auto", job.id)
+  assert.equal(recordWorkerError(c, state, attempt, error, null), null)
+  const version = state.ownership(job.key).updatedAt
+  const next = state.save(attempt, { workerAttempt: "second" })
+  assert.equal(recordWorkerError(c, state, attempt, error, version), null)
+  assert.equal(recordWorkerError(c, state, { ...next, cycle: next.cycle - 1 }, error, version), null)
+  assert.equal(state.get(job.id).phase, "building")
+  const blocked = recordWorkerError(c, state, next, error, version)
+  assert.equal(blocked.phase, "blocked")
+  assert.equal(blocked.blockedFrom, "building")
+})
+
+test("worker read retries persist the final count and clear the delay on exhaustion", t => {
+  const { state, job } = fixture(t)
+  const c = { interval: 600000, attempts: 2 }
+  const attempt = state.save(job, { workerAttempt: "first", phase: "publishing" })
+  const error = Object.assign(Error("lost write confirmation"), { ambiguous: true })
+  const waiting = recordWorkerError(c, state, attempt, error, null)
+  assert.equal(waiting.phase, "publishing")
+  assert.equal(waiting.readRetries, 1)
+  assert.ok(waiting.retryAt > 0)
+  const blocked = recordWorkerError(c, state, attempt, error, null)
+  assert.equal(blocked.phase, "blocked")
+  assert.equal(blocked.blockedFrom, "publishing")
+  assert.equal(blocked.readRetries, 2)
+  assert.equal(blocked.retryAt, 0)
 })
 
 test("status distinguishes locks, phases, intent, interruption and service failure",()=>{
