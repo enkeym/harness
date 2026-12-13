@@ -40,12 +40,13 @@ if (
 }
 const compact = options.includes("--compact")
 const playwrightCompat = options.includes("--playwright-compat")
+const playwrightHeadless = playwrightCompat && options.includes("--playwright-headless")
 let legacyFallback = !catalog && options.includes("--restart-on-legacy-fallback")
 let discoveryId
 let playwrightContentTab = false
 const backendArgs = args.slice(split + 2)
 const extensionTokenRequired =
-  playwrightCompat && backendArgs.includes("--extension")
+  playwrightCompat && !playwrightHeadless && backendArgs.includes("--extension")
 const symbolAliases = new Map([
   ["tokensave_body", ["symbol", "node_id"]],
   ["tokensave_callers", ["symbol", "node_id"]],
@@ -712,7 +713,12 @@ function launch() {
       console.error("mcp-proxy: Windows Chrome was not detected; using Playwright defaults")
     }
   }
-  const launched = spawn(command, args.slice(split + 2), {
+  const browserRoot = path.resolve(import.meta.dirname, "../../autopilot/browser")
+  const launched = spawn(playwrightHeadless ? path.join(browserRoot, "node_modules/.bin/playwright-mcp") : command,
+    playwrightHeadless ? [
+      "--headless", "--isolated", "--no-sandbox", "--executable-path", path.join(browserRoot, "chromium"),
+      ...backendArgs.slice(backendArgs.indexOf("--timeout-action"))
+    ] : backendArgs, {
     detached: process.platform !== "win32",
     env,
     stdio: ["pipe", "pipe", "inherit"]

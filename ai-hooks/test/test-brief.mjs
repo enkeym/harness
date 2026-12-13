@@ -4,6 +4,7 @@ import { test } from "node:test"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { spawnSync } from "node:child_process"
 import { registerBrief } from "../../opencode/brief.mjs"
 import { registerHandoff } from "../../opencode/handoff.mjs"
 import { registerContextCache } from "../../opencode/evidence-cache.mjs"
@@ -1049,7 +1050,9 @@ test("ordinary evidence survives escalation into a managed brief without rerun",
   const proof = { action: "verify", criterion: "Contract remains active", claim: "Focused check establishes the contract.", toolID: "contract-check", files: ["contract.mjs"] }
   assert.equal(JSON.parse((await run({ action: "status" })).content).length, 0)
   assert.equal(await readPlan(f.context, "source"), null)
-  await run(proof)
+  const [ordinary] = JSON.parse((await run(proof)).content)
+  const lookup = await run({ action: "status", criterion: ordinary.id.toLowerCase() })
+  assert.equal(JSON.parse(lookup.content)[0].id, ordinary.id)
   f.context.session.context = async () => []
   const plan = await createPlan(f.context, { sessionID: "source", directory: f.directory,
     objective: "Expanded request", stage: "planning", trackAcceptance: true })
@@ -1061,6 +1064,90 @@ test("ordinary evidence survives escalation into a managed brief without rerun",
   await assert.rejects(run({ action: "complete" }), /AC-02/)
   fs.writeFileSync(path.join(f.directory, "contract.mjs"), "export const active = false\n")
   assert.deepEqual(JSON.parse((await run({ action: "status" })).content).map(item => item.status), ["PENDING", "PENDING"])
+})
+
+test("metres and visual criteria require their own successful native results", async t => {
+  const f = fixture(t)
+  await registerContextCache(f.context)
+  const verify = input => f.tools.get("context_cache").execute(input, { sessionID: "source" })
+  const plan = await createPlan(f.context, {
+    sessionID: "source", directory: f.directory, objective: "Synthetic checkout: distance and visual overflow",
+    stage: "planning", trackAcceptance: true
+  })
+  const criteria = "\n## Acceptance\n\n- [ ] Distance reports `12 m`\n- [ ] Distance label fits at `375×600`\n"
+  fs.appendFileSync(plan.file, criteria)
+  await updatePlan(f.context, { sessionID: "source", stage: "implementation" })
+  const output = "distance.mjs"
+  const page = "fixture.html"
+  fs.writeFileSync(path.join(f.directory, output), "export const display = '12 m'")
+  fs.writeFileSync(path.join(f.directory, page), "<output>12 m</output>")
+  const distanceScript = "import assert from 'node:assert/strict'; assert.equal(process.argv[1], '12 m')"
+  const command = value => {
+    const args = ["--input-type=module", "-e", distanceScript, value]
+    return {
+      input: { command: `node ${args.map(value => JSON.stringify(value)).join(" ")}` },
+      metadata: { exitCode: spawnSync(process.execPath, args).status }
+    }
+  }
+  const native = (id, name, state) => ({
+    type: "tool", id, name, time: { created: Date.now() + 10, completed: Date.now() + 20 },
+    state: { status: "completed", ...state }
+  })
+  const metric = passed => ({ url: "http://127.0.0.1:8080/", viewport: { width: 375, height: 600 }, scrollWidth: passed ? 375 : 420, passed })
+  const browser = (id, observation, state = {}) => native(id, "playwright_browser_evaluate", {
+    input: { function: "() => measure()" },
+    content: [{ type: "text", text: `### Result\n${JSON.stringify(observation)}\n### Ran Playwright code\n` }],
+    ...state
+  })
+  const calls = [
+    native("wrong-number", "shell", command("13 m")),
+    native("wrong-unit", "shell", command("12 cm")),
+    native("correct", "shell", command("12 m")),
+    native("wrapper", "execute", browser("ignored", metric(true)).state),
+    native("navigation", "playwright_browser_navigate", { content: [{ type: "text", text: "### Page\nLoaded" }] }),
+    browser("error", metric(true), { isError: true }),
+    browser("empty", {}),
+    browser("overflow", metric(false)),
+    browser("fixed", metric(true))
+  ]
+  f.context.session.context = async () => [{ content: calls }]
+  const record = (criterion, toolID, file) => verify({ action: "verify", criterion, toolID, files: [file], claim: "Runs the result check for this criterion." })
+  const status = async () => JSON.parse((await verify({ action: "status" })).content)
+  for (const id of ["wrong-number", "wrong-unit"]) {
+    await record("ac-01", id, output)
+    assert.equal((await status())[0].status, "FAILED")
+  }
+  await record("aC-01", "correct", output)
+  for (const id of ["wrapper", "navigation", "error", "empty"])
+    await assert.rejects(record("ac-02", id, page), /native|observation/i)
+  await record("ac-02", "overflow", page)
+  assert.deepEqual((await status()).map(item => item.status), ["VERIFIED", "FAILED"])
+  await assert.rejects(verify({ action: "complete" }), /AC-02/)
+  await record("aC-02", "fixed", page)
+
+  f.context.session.context = async () => []
+  assert.deepEqual((await status()).map(item => item.status), ["VERIFIED", "VERIFIED"])
+  fs.writeFileSync(path.join(f.directory, page), "<output>changed</output>")
+  assert.deepEqual((await status()).map(item => item.status), ["VERIFIED", "PENDING"])
+})
+
+test("freeze rejects prose case duplicates and preserves case-sensitive literals", async t => {
+  const f = fixture(t)
+  const plan = await createPlan(f.context, {
+    sessionID: "source", directory: f.directory, objective: "Case-sensitive output",
+    stage: "planning", trackAcceptance: true
+  })
+  const original = fs.readFileSync(plan.file, "utf8")
+  const writeCriteria = items => fs.writeFileSync(plan.file, original + "\n## Acceptance\n\n" + items.join("\n") + "\n")
+  const freeze = () => updatePlan(f.context, { sessionID: "source", stage: "implementation" })
+
+  writeCriteria(["- [ ] Displays `12 m`", "- [ ] DISPLAYS `12 m`"])
+  await assert.rejects(freeze(), /unique flat criteria/)
+  writeCriteria(["- [ ] Displays `12 m`", "- [ ] DISPLAYS `12 M`"])
+  const frozen = await freeze()
+  assert.deepEqual(frozen.acceptance.criteria.map(item => [item.id, item.key]), [
+    ["AC-01", "displays `12 m`"], ["AC-02", "displays `12 M`"]
+  ])
 })
 
 test("an explicitly cancelled tracked brief closes without claiming acceptance", async (t) => {

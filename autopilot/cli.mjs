@@ -208,8 +208,6 @@ function status(names, json, showHistory = false) {
 function init(name) {
   const example = JSON.parse(fs.readFileSync(template, "utf8"))
   example.envFile = name + ".env"
-  Object.assign(example, { backend: "docker", dockerImage: "harness-autopilot:local", dockerMemoryMiB: 4096, dockerCpus: 2 })
-  example.sharedEnv = []
   const { file, env } = profileLifecycle(name, () => initProfile(name, example,
     "# Fill in your project-specific credentials; never commit this file.\nGANTUS_BASE_URL=\nGANTUS_TEAM_ID=\nGANTUS_USER_ID=\nGANTUS_SESSION_COOKIE=\nGANTUS_REVIEW_COLUMN_ID=\nGANTUS_REVIEW_FROM_COLUMN_IDS=\nGITLAB_TOKEN=\nAUTOPILOT_MANUAL_PRIORITIES=\n"))
   console.log(file + "\n" + env + "\nSet the project fields and credentials, then set enabled=true.")

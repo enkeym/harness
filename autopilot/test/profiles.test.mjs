@@ -104,6 +104,10 @@ test("profile identity and docker HOME cannot overlap through profile names", t 
   assert.notEqual(a.env.AUTOPILOT_REPOSITORY_LOCK,b.env.AUTOPILOT_REPOSITORY_LOCK)
   assert.equal(a.container, dockerName("company-a"))
   assert.equal(a.env.AUTOPILOT_ENV, path.join(root, "company-a.env"))
+  assert.equal(a.writerMemory, 6144 * 1048576)
+  assert.equal(a.env.AUTOPILOT_MEMORY, "8192")
+  const limited = dockerSettings("company-a", { ...raw, dockerMemoryMiB: 4096 }, root)
+  assert.equal(limited.writerMemory, 4096 * 1048576)
   assert.throws(() => dockerSettings("company-a", { ...raw, envFile: "../other.env" }, root), /relative/)
   const config = (origin, teamId, project, isolated = true) => ({ gantus: { origin, teamId }, host: "gitlab.test", project, isolated })
   const first = { name: "a", config: config("https://a.test", "1", "team/a") }

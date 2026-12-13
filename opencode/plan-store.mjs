@@ -145,7 +145,7 @@ const sectionContent = (text, heading, unique = false) => {
     : ""
 }
 
-const criterionKey = text => text.split(/(`[^`]*`)/).map((part, i) => i % 2 ? part :
+export const criterionKey = text => text.split(/(`[^`]*`)/).map((part, i) => i % 2 ? part :
   part.replace(/\*\*|__|\*/g, "").replace(/\s+/g, " ").toLowerCase()).join("").trim()
 
 function acceptanceCriteria(text) {
@@ -244,6 +244,20 @@ async function inputFingerprint(root, file, started, range, authorize, revisions
   return [relative, digest(content)]
 }
 
+export async function verificationInputsCurrent(root, fingerprints) {
+  const observed = new Map()
+  try {
+    for (const [file, hash] of fingerprints) {
+      if (!observed.has(file)) observed.set(file, await inputFingerprint(root, file))
+      const [relative, current] = observed.get(file)
+      if (file !== relative || hash !== current) return false
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
 function stillAtRevision({ target, real, stat }) {
   try {
     return realpathSync(target) === real && sameFileRevision(stat, statSync(real, statOptions))
@@ -332,16 +346,35 @@ const commandResult = ({ input, metadata }) => {
     ? { command, exitCode }
     : null
 }
+const browserTool = part => part.name === "playwright_browser_evaluate"
+const browserResult = ({ content, input }) => {
+  if (typeof input?.function !== "string" && typeof input?.expression !== "string") return null
+  const text = typeof content === "string" ? content :
+    Array.isArray(content) ? content.filter(block => block.type === "text").map(block => block.text).join("\n") : ""
+  const match = /^### Result\s*\n([\s\S]+?)(?:\n### |$)/.exec(text.trim())
+  if (!match) return null
+  let result
+  try { result = JSON.parse(match[1]) } catch { return null }
+  if (typeof result?.url !== "string" || !/^https?:\/\//.test(result.url) ||
+      typeof result.passed !== "boolean" ||
+      ![result.viewport?.width, result.viewport?.height].every(value => Number.isInteger(value) && value > 0) ||
+      !Object.keys(result).some(key => !["url", "viewport", "passed"].includes(key))) return null
+  return result.passed ? "passed" : "failed"
+}
 
-export async function recentCommandObservations(context, sessionID) {
+export async function recentVerificationObservations(context, sessionID) {
   const messages = await context.session.context({ sessionID })
   const observations = []
   for (const part of messages.flatMap(message => message.content ?? []).reverse()) {
-    if (!completedNativeTool(part) || !shellTool(part) || !part.id) continue
+    if (!completedNativeTool(part) || !part.id) continue
     const interval = nativeInterval(part)
-    const result = commandResult(part.state)
-    if (!result || !reliableInterval(interval)) continue
-    observations.push({ toolID: part.id, ...interval, exitCode: result.exitCode, command: result.command.slice(0, 240) })
+    if (!reliableInterval(interval)) continue
+    const command = shellTool(part) && commandResult(part.state)
+    const browser = browserTool(part) && browserResult(part.state)
+    if (command)
+      observations.push({ toolID: part.id, ...interval, exitCode: command.exitCode, command: command.command.slice(0, 240) })
+    else if (browser)
+      observations.push({ toolID: part.id, ...interval, tool: part.name, outcome: browser })
     if (observations.length === 12) break
   }
   return observations
@@ -396,6 +429,11 @@ export async function verifyAcceptance(context, sessionID, input, invocation = {
         throw new Error("Expected an observed native check command with explicit exit status.")
       command = result.command
       kind = "command"; outcome = result.exitCode === 0 ? "passed" : "failed"
+    } else if (browserTool(part)) {
+      outcome = browserResult(native)
+      if (!outcome)
+        throw new Error("No measured native browser observation: provide URL, viewport, measured values and passed boolean.")
+      kind = "browser"
     } else if (part.name === "read" || part.name === "tokensave_tokensave_read") {
       const result = { type: typeof native.content === "string" ? "text" : "content", value: native.content }
       range = part.name === "read" ? nativeReadContinuation(result, true) : tokenSaveReadRange(result)

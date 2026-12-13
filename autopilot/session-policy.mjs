@@ -1,6 +1,7 @@
 import { isCommitHash } from "./project.mjs"
 
 const initialClaimDelayMs = 600_000
+const buildTurnBudgetFactor = 3
 export function initialTodoJob(job, todoId) {
   return job.phase === "queued" && job.cycle === 1 && job.sourceColumn === todoId
 }
@@ -27,6 +28,24 @@ export function completedBuildTurn(proof, turn) {
     turn.stopConfirmed === true && turn.outcome === "returned" && turn.code === 0 && !turn.signal && !turn.failure &&
     Number.isFinite(turn.startedAt) && Number.isFinite(turn.endedAt) &&
     turn.startedAt <= proof.verifiedAt && proof.verifiedAt <= turn.endedAt)
+}
+export function buildTurnAttempt(job, c) {
+  const buildTurns = (job.buildTurns ?? 0) + 1
+  const limit = c.attempts * buildTurnBudgetFactor
+  return buildTurns > limit
+    ? { blocked: true, reason: "Build reached its automatic limit of " + limit + " turns for this revision" }
+    : { buildTurns }
+}
+export function buildProgress(job, before, after, c, now = Date.now()) {
+  const history = (job.progressHistory ?? []).slice(-12)
+  const noProgress =
+    before === after || history.includes(after) ? (job.noProgress ?? 0) + 1 : 0
+  if (noProgress >= c.attempts) return { blocked: true, reason: "No verified progress; inspect session and logs" }
+  return {
+    noProgress,
+    progressHistory: [...history, after],
+    retryAt: now + (noProgress ? c.interval : 5000)
+  }
 }
 export function recovery(job, result, c, now = Date.now()) {
   const outcome = turnOutcome(result)

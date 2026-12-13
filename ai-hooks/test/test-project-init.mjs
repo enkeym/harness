@@ -194,5 +194,21 @@ const RAG_INIT = (root) => ['ragsave', 'init', root, '--quiet'];
     [0, true]);
 }
 
+{
+  const sb = sandbox();
+  const args = ['--required', sb.root];
+  const failure = sb.run({ FAKE_INIT_FAIL: 'ragsave' }, args);
+  check('writer reports a failed index before starting OpenCode',
+    [failure.status, failure.stdout, sb.readCalls()], [1, '', [TS_INIT(sb.root), RAG_INIT(sb.root)]]);
+
+  const resumed = sb.run({}, args);
+  check('writer resumes with existing TokenSave and rebuilds missing RAGSave',
+    [resumed.status, sb.readCalls().slice(2)], [0, [['tokensave', 'sync', sb.root], RAG_INIT(sb.root)]]);
+
+  sb.touch('.ragsave-disable');
+  sb.run({}, args);
+  check('writer respects project opt-out of RAGSave', sb.readCalls().slice(4), [['tokensave', 'sync', sb.root]]);
+}
+
 process.stdout.write(failed ? `\n=== ${failed} проверок упало ===\n` : '\n=== все проверки прошли ===\n');
 process.exit(failed ? 1 : 0);
