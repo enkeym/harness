@@ -25,13 +25,12 @@ const root = path.resolve(import.meta.dirname, "..")
 const home = os.homedir()
 const directory = configDirectory()
 const args = process.argv.slice(2)
-const allowed = new Set(["--check", "--restore", "--uninstall", "--purge"])
+const allowed = new Set(["--check", "--uninstall", "--purge"])
 if (args.some((arg) => !allowed.has(arg)) || args.includes("--purge") && !args.includes("--uninstall")) {
-  console.error("Использование: ./install.sh [--check | --restore | --uninstall [--purge]]")
+  console.error("Использование: ./install.sh [--check | --uninstall [--purge]]")
   process.exit(2)
 }
 const check = args.includes("--check")
-const restore = args.includes("--restore")
 const uninstall = args.includes("--uninstall")
 const purge = args.includes("--purge")
 const migration = migrateEnvironment({ root, home, check })
@@ -89,7 +88,6 @@ desired.plugins = [
 ]
 for (const agent of Object.values(desired.agents ?? {}))
   if (agent && typeof agent === "object") delete agent.disable
-if (restore && !check) console.log("✓ Harness восстановлен, старые пути объединены")
 const legacyPlugin = path.join(directory, "plugins/harness.js")
 try {
   const stat = fs.lstatSync(legacyPlugin)

@@ -84,7 +84,6 @@ cd ~/harness
 ./install.sh             # инструкции, skills, hooks, MCP, shell-окружение
 ./install.sh --venv      # Python-окружение RAG в ~/.rag-mcp
 ./install.sh --check     # проверить установку
-./install.sh --restore   # перенести старые env-файлы и переустановить
 ./install.sh --uninstall # убрать интеграции harness, сохранив .env.local
 ./install.sh --uninstall --purge # убрать интеграции, .env.local и его бэкапы
 ```
