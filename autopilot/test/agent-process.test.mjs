@@ -260,6 +260,20 @@ test("a Docker build is fenced until the broker confirms the exact writer has st
   assert.equal(turn.turn, calls[0].turn)
 })
 
+test("a stale job revision before Docker launch releases the unstarted execution fence", async t => {
+  const { c, state, job } = fixture(t)
+  c.writerSocket = path.join(path.dirname(c.root), "never-launched.sock")
+  state.save(job, { reason: "concurrent revision" })
+
+  await assert.rejects(agent(c, state, job, "fixture", "build"),
+    error => error.notStarted === true && /Concurrent job update/.test(error.message))
+
+  assert.equal(executionBusy(c, job), false)
+  assert.ok(!state.get(job.id).turnStarted)
+  assert.equal(state.get(job.id).reason, "concurrent revision")
+  assert.equal(fs.existsSync(path.join(folder(c, job), "execution.json")), false)
+})
+
 test("a lost Docker observation stays fenced until recovery confirms the original ID", async t => {
   const { c, state, job } = fixture(t)
   c.writerSocket = path.join(path.dirname(c.root), "writer.sock")

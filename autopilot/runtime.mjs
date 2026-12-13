@@ -524,12 +524,12 @@ async function dockerBuild(c, state, job, f, identity, args, startedAt, cardStop
     atomicJSON(turnFile, { ...binding, startedAt, outcome: "running" })
     rotateLog(logFile)
     fs.closeSync(openAppendLog(logFile))
+    state.save(job, { turnStarted: true, lastTurnAt: startedAt })
   } catch (error) {
     removeFile(turnFile)
     execution.release()
     throw Object.assign(error, { notStarted: true })
   }
-  state.save(job, { turnStarted: true, lastTurnAt: startedAt })
   let observation = await dockerObservation(c, "launch", binding)
   const containerId = observation.containerId
   atomicJSON(turnFile, { ...binding, containerId, startedAt, outcome: "running" })
