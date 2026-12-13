@@ -50,28 +50,58 @@ function merge(text, incoming) {
   return { text: lines.length ? `${lines.join('\n')}\n` : '', added, conflicts };
 }
 
-function ensureEnvFile(file) {
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+function readRegular(file, followLink = false) {
+  let fd;
   try {
-    if (fs.lstatSync(file).isSymbolicLink()) throw new Error(`Env file must not be a symlink: ${file}`);
+    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK |
+      (followLink ? 0 : fs.constants.O_NOFOLLOW));
   } catch (error) {
-    if (error.code !== 'ENOENT') throw error;
+    if (error.code === 'ENOENT' && !fs.lstatSync(file, { throwIfNoEntry: false })) return null;
+    throw error;
   }
-  if (!fs.existsSync(file)) fs.writeFileSync(file, '', { mode: 0o600 });
-  fs.chmodSync(file, 0o600);
+  try {
+    if (!fs.fstatSync(fd).isFile()) throw new Error(`Env path must be a regular file: ${file}`);
+    return fs.readFileSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
-function backupAndRemove(file) {
+function sameFile(file, expected, followLink = false) {
+  const current = readRegular(file, followLink);
+  if (expected === null ? current !== null : !current?.equals(expected))
+    throw new Error(`Env changed during migration; retry without removing sources: ${file}`);
+}
+
+function syncDirectory(directory) {
+  const fd = fs.openSync(directory, 'r');
+  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+}
+
+function backupAndRemove(file, original) {
+  sameFile(file, original, true);
   const backup = `${file}.bak-${Date.now()}-${randomUUID()}`;
-  fs.writeFileSync(backup, fs.readFileSync(file), { flag: 'wx', mode: 0o600 });
+  fs.writeFileSync(backup, original, { flag: 'wx', mode: 0o600, flush: true });
+  syncDirectory(path.dirname(file));
+  sameFile(file, original, true);
   fs.unlinkSync(file);
+  syncDirectory(path.dirname(file));
   return backup;
 }
 
-function writeEnv(file, text) {
-  if (fs.existsSync(file)) fs.chmodSync(file, 0o600);
-  fs.writeFileSync(file, text, { mode: 0o600 });
-  fs.chmodSync(file, 0o600);
+function writeEnv(file, text, original) {
+  const directory = path.dirname(file);
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const temporary = path.join(directory, '.env-migrate-' + randomUUID());
+  try {
+    fs.writeFileSync(temporary, text, { flag: 'wx', mode: 0o600, flush: true });
+    sameFile(file, original);
+    if (original === null) fs.linkSync(temporary, file);
+    else fs.renameSync(temporary, file);
+    syncDirectory(directory);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
 }
 
 function legacyFile(file) {
@@ -94,7 +124,7 @@ function legacyFile(file) {
 
 function collect(files, skip) {
   const incoming = new Map();
-  const existing = [];
+  const existing = new Map();
   const invalid = [];
   for (const file of files) {
     if (path.resolve(file) === path.resolve(skip)) continue;
@@ -105,8 +135,10 @@ function collect(files, skip) {
       invalid.push(file);
       continue;
     }
-    existing.push(file);
-    for (const item of entriesOf(fs.readFileSync(file, 'utf8'), file)) {
+    const contents = readRegular(file, true);
+    if (contents === null) throw new Error(`Legacy env disappeared during migration: ${file}`);
+    existing.set(file, contents);
+    for (const item of entriesOf(contents.toString('utf8'), file)) {
       if (!incoming.has(item.name)) incoming.set(item.name, item);
     }
   }
@@ -114,26 +146,27 @@ function collect(files, skip) {
 }
 
 function apply({ envFile, incoming, check, existing, invalid = [] }) {
-  const text = fs.existsSync(envFile) ? fs.readFileSync(envFile, 'utf8') : '';
-  const merged = merge(text, incoming);
-  const changed = merged.added.length > 0 || existing.length > 0 || invalid.length > 0;
+  if (!existing.size && !incoming.length)
+    return { drift: invalid.length ? 1 : 0, added: [], conflicts: [], removed: [], backups: [] };
+  const original = readRegular(envFile);
+  const merged = merge(original?.toString('utf8') ?? '', incoming);
+  const changed = merged.added.length > 0 || existing.size > 0 || invalid.length > 0;
   if (check) {
     if (changed) {
-      for (const file of existing) console.error(`✗ ${file} — переменные должны находиться в ${envFile}`);
+      for (const file of existing.keys()) console.error(`✗ ${file} — переменные должны находиться в ${envFile}`);
       if (merged.added.length) console.error(`✗ ${envFile} — требуется объединение переменных: ${merged.added.join(', ')}`);
       if (merged.conflicts.length) console.error(`⚠ ${envFile} — сохранены текущие значения: ${merged.conflicts.join(', ')}`);
     }
     return { drift: changed ? 1 : 0, added: merged.added, conflicts: merged.conflicts, removed: [], backups: [] };
   }
-  if (merged.added.length) {
-    ensureEnvFile(envFile);
-    writeEnv(envFile, merged.text);
-  }
-  const backups = existing.map(backupAndRemove);
+  if (merged.added.length) writeEnv(envFile, merged.text, original);
+  else sameFile(envFile, original);
+  const backups = [];
+  for (const [file, contents] of existing) backups.push(backupAndRemove(file, contents));
   if (merged.added.length) console.log(`✓ ${envFile} — перенесены переменные: ${merged.added.join(', ')}`);
-  for (const file of existing) console.log(`✓ ${file} — удалён после переноса в ${envFile}`);
+  for (const file of existing.keys()) console.log(`✓ ${file} — удалён после переноса в ${envFile}`);
   if (merged.conflicts.length) console.error(`⚠ ${envFile} — сохранены текущие значения: ${merged.conflicts.join(', ')}`);
-  return { drift: invalid.length ? 1 : 0, added: merged.added, conflicts: merged.conflicts, removed: existing, backups };
+  return { drift: invalid.length ? 1 : 0, added: merged.added, conflicts: merged.conflicts, removed: [...existing.keys()], backups };
 }
 
 export function migrateEnvironment({
@@ -178,8 +211,9 @@ export function migrateOpencodeEnv({
       changed = true;
     }
   }
-  const text = fs.existsSync(envFile) ? fs.readFileSync(envFile, 'utf8') : '';
-  const merged = merge(text, [...incoming.values()]);
+  if (!changed) return { drift: 0, added: [], conflicts: [], removed: [], backups: [] };
+  const original = readRegular(envFile);
+  const merged = merge(original?.toString('utf8') ?? '', [...incoming.values()]);
   if (check) {
     if (changed || merged.added.length) {
       console.error(`✗ ${settings} — переменные MCP должны находиться в ${envFile}`);
@@ -190,8 +224,7 @@ export function migrateOpencodeEnv({
   }
   let backups = [];
   if (merged.added.length) {
-    ensureEnvFile(envFile);
-    writeEnv(envFile, merged.text);
+    writeEnv(envFile, merged.text, original);
     console.log(`✓ ${envFile} — перенесены MCP-переменные: ${merged.added.join(', ')}`);
   }
   if (changed) {
