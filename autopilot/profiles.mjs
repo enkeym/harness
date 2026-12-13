@@ -1,25 +1,71 @@
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { loadEnv, readEnvFile } from "../bin/env.mjs"
+import { harnessRoot, loadEnv, readEnvFile } from "../bin/env.mjs"
 
-export const profileRoot = (home = os.homedir()) => path.join(home, ".config", "harness", "autopilot")
+export const runtimeRoot = (home = os.homedir()) => path.join(home, ".config", "harness", "autopilot")
+export const profileRoot = () => path.join(harnessRoot(), ".autopilot")
+export const ownedProfileEntry = stat => !process.getuid || stat.uid === process.getuid()
+export function checkProfileDirectory(directory, stat, privateMode = true) {
+  if (!stat.isDirectory() || !ownedProfileEntry(stat) || fs.realpathSync(directory) !== directory ||
+      (stat.mode & (privateMode ? 0o077 : 0o022)))
+    throw new Error("Invalid profile directory: " + directory)
+}
 export const validProfile = name => typeof name === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$/.test(name) && name !== "all"
 export function profileFile(name, root = profileRoot()) {
   if (!validProfile(name)) throw new Error("Invalid profile name")
   return path.join(root, name + ".json")
 }
-export function profileNames(root = profileRoot()) {
-  if (!fs.existsSync(root)) return []
-  return fs.readdirSync(root).filter(name => name.endsWith(".json") && validProfile(name.slice(0, -5))).map(name => name.slice(0, -5)).sort()
+export function profileNames(root) {
+  const roots = root === undefined ? [profileRoot(), runtimeRoot()] : [root]
+  return [...new Set(roots.flatMap(directory => {
+    if (!fs.existsSync(directory)) return []
+    return fs.readdirSync(directory).filter(name => name.endsWith(".json") && validProfile(name.slice(0, -5))).map(name => name.slice(0, -5))
+  }))].sort()
+}
+
+export function profileLocation(name) {
+  const file = profileFile(name)
+  const legacy = profileFile(name, runtimeRoot())
+  const localExists = fs.lstatSync(file, { throwIfNoEntry: false }) !== undefined
+  const legacyExists = file !== legacy && fs.lstatSync(legacy, { throwIfNoEntry: false }) !== undefined
+  return { file: !localExists && legacyExists ? legacy : file, conflict: localExists && legacyExists }
+}
+
+export function parseProfile(contents) {
+  try {
+    const raw = JSON.parse(contents)
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) return raw
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error
+  }
+  throw new Error("Invalid profile JSON")
+}
+
+export function readProfile(file) {
+  const directory = path.dirname(file)
+  if (directory === profileRoot()) {
+    checkProfileDirectory(directory, fs.lstatSync(directory))
+    const stat = fs.lstatSync(file)
+    if (!stat.isFile() || !ownedProfileEntry(stat) || (stat.mode & 0o077))
+      throw new Error("Checkout profile JSON must be an owner-only regular file")
+  }
+  return parseProfile(fs.readFileSync(file, "utf8"))
+}
+
+export function dockerEnvName(name, raw) {
+  const envName = raw.envFile ?? name + ".env"
+  if (typeof envName !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*\.env$/.test(envName))
+    throw new Error("Docker envFile must be a relative filename in the profile directory")
+  return envName
 }
 
 const platformEnv = /^(PATH|HOME|USER|LOGNAME|SHELL|TERM|COLORTERM|LANG|LANGUAGE|LC_[A-Z_]+|TMPDIR|TMP|TEMP|TZ|DISPLAY|WAYLAND_DISPLAY|DBUS_SESSION_BUS_ADDRESS|XDG_RUNTIME_DIR|SSH_AUTH_SOCK|BASH_ENV|OPENCODE_DEFAULT_MODEL|HARNESS_AUTOPILOT_DOCKER_BOARD|HARNESS_AUTOPILOT_DOCKER_REPOSITORY)$/
 const scopedEnv = /^(GANTUS_|GITLAB_|GLAB_|GIT_|SSH_|OPENCODE_CONFIG|XDG_CONFIG_HOME|XDG_DATA_HOME|XDG_STATE_HOME|XDG_CACHE_HOME|MCP_)/
 const reservedEnv = /^(HARNESS_AUTOPILOT_|HOME$|USER$|LOGNAME$|XDG_RUNTIME_DIR$|BASH_ENV$|GIT_TERMINAL_PROMPT$|GIT_ASKPASS$|SSH_ASKPASS$|GANTUS_TASK_KEY_PREFIX$)/
-function privateFile(file) {
+export function privateProfileEnv(file) {
   const stat = fs.lstatSync(file)
-  if (!stat.isFile() || (stat.mode & 0o077) || (typeof process.getuid === "function" && stat.uid !== process.getuid()))
+  if (!stat.isFile() || (stat.mode & 0o077) || !ownedProfileEntry(stat))
     throw new Error("Profile env file must be a regular owner-only file (chmod 600): " + path.basename(file))
 }
 export function profileEnvironment(raw, file, harnessRoot, inherited = process.env) {
@@ -34,7 +80,7 @@ export function profileEnvironment(raw, file, harnessRoot, inherited = process.e
   const common = loadEnv({ harnessRoot, env: inherited })
   const runtime = { HARNESS_AUTOPILOT_ISOLATED_ENV: "1", GANTUS_TASK_KEY_PREFIX: prefix, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "/bin/false", SSH_ASKPASS: "/bin/false" }
   const ssh = "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=2"
-  privateFile(envFile)
+  privateProfileEnv(envFile)
   const local = readEnvFile(envFile)
   if (Object.keys(local).some(key => reservedEnv.test(key))) throw new Error("Autopilot runtime flags cannot be supplied by a profile")
   const base = Object.fromEntries(Object.entries(common).filter(([key]) => platformEnv.test(key) || shared.includes(key)))

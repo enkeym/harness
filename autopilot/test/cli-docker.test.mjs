@@ -5,11 +5,11 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import test from "node:test"
-import { profileRoot } from "../profiles.mjs"
-import { dockerName } from "../docker.mjs"
+import { runtimeRoot } from "../profiles.mjs"
+import { dockerName, profileStopMarker } from "../docker.mjs"
 import { hash } from "../state.mjs"
+import { contactWriter } from "../writer-client.mjs"
 
-const cli = new URL("../cli.mjs", import.meta.url).pathname
 const containerId = "1".repeat(64)
 
 function statePayload(Status) {
@@ -22,11 +22,14 @@ function inspectState(Status, Id = containerId) {
 }
 
 function fixture(t, inspect, list = { status: 1 }, afterStop = inspect, writer = null) {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "autopilot-cli-docker-"))
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ap-"))
   t.after(() => fs.rmSync(home, { recursive: true, force: true }))
   const name = "acceptance"
   const bin = path.join(home, "bin")
-  const profiles = profileRoot(home)
+  const checkout = path.join(home, "harness")
+  const cwd = path.join(home, "project")
+  const local = path.join(checkout, ".autopilot")
+  const profiles = runtimeRoot(home)
   const stopped = path.join(home, "stopped")
   const controllerRename = path.join(home, "controller-rename")
   const writerStopped = path.join(home, "writer-stopped")
@@ -35,7 +38,14 @@ function fixture(t, inspect, list = { status: 1 }, afterStop = inspect, writer =
   const writerHidden = path.join(home, "writer-hidden")
   const composed = path.join(home, "composed")
   fs.mkdirSync(bin)
+  fs.mkdirSync(cwd)
+  for (const directory of ["autopilot", "bin", "skills/gantus/scripts"])
+    fs.cpSync(new URL("../../" + directory, import.meta.url), path.join(checkout, directory), {
+      recursive: true, filter: source => !source.endsWith("/test")
+    })
   fs.mkdirSync(profiles, { recursive: true })
+  fs.symlinkSync(checkout, path.join(path.dirname(profiles), "repo"))
+  fs.symlinkSync(path.join(checkout, "bin", "autopilot"), path.join(bin, "autopilot"))
   fs.writeFileSync(path.join(profiles, name + ".json"), '{"backend":"docker"}', { mode: 0o600 })
   fs.writeFileSync(path.join(bin, "docker"), "#!/usr/bin/env node\n" + `
 const [operation, ...args] = process.argv.slice(2)
@@ -76,25 +86,33 @@ if (operation === "inspect") {
   fs.writeFileSync(${JSON.stringify(writerRemoved)}, args[0])
 } else if (operation === "compose") {
   fs.writeFileSync(${JSON.stringify(composed)}, JSON.stringify(args))
+  fs.writeFileSync(${JSON.stringify(composed)} + ".env", JSON.stringify(
+    Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith("AUTOPILOT_")))))
+  if (args.includes("status"))
+    process.stdout.write(fs.readFileSync(require("node:path").join(process.env.AUTOPILOT_HOME, "fixture-status.json")))
 } else {
   process.exitCode = 99
 }
 `, { mode: 0o700 })
+  const env = { ...process.env, HOME: home, PATH: bin + ":" + process.env.PATH }
+  const cli = path.join(checkout, "autopilot", "cli.mjs")
   const runNode = (nodeArgs, args) => spawnSync(process.execPath, [...nodeArgs, cli, ...args], {
-    env: { ...process.env, HOME: home, PATH: bin + ":" + process.env.PATH },
+    cwd, env,
     encoding: "utf8",
     timeout: 5000
   })
   const run = (...args) => runNode([], args)
-  return { name, profiles, run, runNode, stopped, controllerRename, writerStopped, writerRemoved, writerRecovery, writerHidden, composed }
+  const installed = (...args) => spawnSync(path.join(bin, "autopilot"), args, { cwd, env, encoding: "utf8", timeout: 5000 })
+  const broker = () => spawn(process.execPath, [cli, "writer-broker", name], { cwd, env, stdio: ["ignore", "pipe", "pipe"] })
+  return { name, profiles, local, cwd, run, runNode, installed, broker, stopped, controllerRename, writerStopped, writerRemoved, writerRecovery, writerHidden, composed }
 }
 
-function enableProfile({ name, profiles }, dockerImage) {
+function enableProfile({ name, profiles }, dockerImage, envFile = name + ".env") {
   const remote = "git@gitlab.test:team/acceptance.git"
   fs.writeFileSync(path.join(profiles, name + ".json"), JSON.stringify({
-    enabled: true, remote, baseBranch: "main", branchPrefix: "feature", dockerImage
-  }))
-  fs.writeFileSync(path.join(profiles, name + ".env"), [
+    enabled: true, remote, baseBranch: "main", branchPrefix: "feature", dockerImage, envFile
+  }), { mode: 0o600 })
+  fs.writeFileSync(path.join(profiles, envFile), [
     "GITLAB_TOKEN=fixture",
     "GANTUS_GIT_REMOTE=" + remote,
     "GANTUS_BASE_URL=https://gantus.test",
@@ -105,6 +123,256 @@ function enableProfile({ name, profiles }, dockerImage) {
     "GANTUS_REVIEW_FROM_COLUMN_IDS=work"
   ].join("\n"), { mode: 0o600 })
 }
+
+test("init creates two private checkout profiles from an unrelated working directory", t => {
+  const { name, local, cwd, installed } = fixture(t, inspectState("exited"))
+  assert.equal(installed("init", name).status, 1)
+
+  for (const project of ["first", "second"]) {
+    const result = installed("init", project)
+    assert.equal(result.status, 0, result.stderr)
+    for (const extension of [".json", ".env"])
+      assert.equal(fs.statSync(path.join(local, project + extension)).mode & 0o777, 0o600)
+  }
+  assert.equal(fs.statSync(local).mode & 0o777, 0o700)
+  assert.deepEqual(fs.readdirSync(cwd), [])
+  const projects = installed("projects").stdout
+  for (const project of [name, "first", "second"]) assert.match(projects, new RegExp(project))
+  const env = path.join(local, "first.env")
+  fs.writeFileSync(env, "GITLAB_TOKEN=kept")
+  assert.equal(installed("init", "first").status, 1)
+  assert.equal(fs.readFileSync(env, "utf8"), "GITLAB_TOKEN=kept")
+  fs.copyFileSync(path.join(local, "second.env"), path.join(local, "interrupted.env"))
+  assert.equal(installed("init", "interrupted").status, 0)
+  assert.equal(fs.existsSync(path.join(local, "interrupted.json")), true)
+})
+
+test("start mounts the selected checkout files while stop tolerates conflicting profiles", t => {
+  const { name, local, profiles, run, composed } = fixture(t, inspectState("exited"), { status: 0 })
+  fs.renameSync(path.join(profiles, name + ".json"), path.join(profiles, "legacy.json"))
+  fs.mkdirSync(local, { mode: 0o700 })
+  enableProfile({ name, profiles: local }, "harness:test", "custom.env")
+
+  const started = run("start", name)
+  assert.equal(started.status, 0, started.stderr)
+  const mounts = JSON.parse(fs.readFileSync(composed + ".env", "utf8"))
+  assert.equal(mounts.AUTOPILOT_PROFILE, path.join(local, name + ".json"))
+  assert.equal(mounts.AUTOPILOT_ENV, path.join(local, "custom.env"))
+  assert.equal(mounts.AUTOPILOT_HOME, path.join(profiles, "containers", name, "home"))
+  assert.equal(mounts.AUTOPILOT_WRITER_DIRECTORY, path.join(profiles, "writers", dockerName(name)))
+  assert.equal(path.dirname(mounts.AUTOPILOT_BOARD_LOCK), path.join(profiles, "locks"))
+  assert.equal(path.dirname(mounts.AUTOPILOT_REPOSITORY_LOCK), path.join(profiles, "locks"))
+
+  fs.writeFileSync(path.join(profiles, name + ".json"), "{broken")
+  fs.unlinkSync(composed)
+  assert.match(run("start", name).stderr, /conflict/i)
+  assert.match(run("start", "--all").stderr, /conflict/i)
+  assert.equal(fs.existsSync(composed), false)
+  const sessions = JSON.parse(run("sessions", "--json").stdout)
+  assert.deepEqual(sessions.map(row => row.name), [name, "legacy"])
+  assert.match(sessions[0].error, /conflict/i)
+  assert.equal(run("stop", name).status, 0)
+  assert.equal(run("stop", "--all").status, 0)
+})
+
+test("projects only displays known backend names and strips credentials from HTTPS remotes", t => {
+  const { name, profiles, run } = fixture(t, inspectState("exited"))
+  fs.writeFileSync(path.join(profiles, name + ".json"), JSON.stringify({
+    backend: "fixture-backend-secret",
+    remote: "https://fixture-auth@gitlab.test/team/project?token=fixture-query#fixture-hash"
+  }))
+
+  const result = run("projects")
+  assert.equal(result.status, 0, result.stderr)
+  assert.match(result.stdout, /gitlab\.test\/team\/project/)
+  assert.match(result.stdout, /unsupported/)
+  assert.doesNotMatch(result.stdout + result.stderr, /fixture-(auth|query|hash|backend-secret)/)
+})
+
+test("migration resumes matching partial copies and preserves the existing runtime and shared env", t => {
+  const { name, profiles, local, run, composed } = fixture(t, inspectState("exited"), { status: 0 })
+  enableProfile({ name, profiles }, "harness:test", "shared.env")
+  const writer = name + ".writer.env"
+  fs.writeFileSync(path.join(profiles, writer), "OPENCODE_SECRET=fixture-writer", { mode: 0o600 })
+  fs.copyFileSync(path.join(profiles, name + ".json"), path.join(profiles, "another.json"))
+  const initialStart = run("start", name)
+  assert.equal(initialStart.status, 1)
+  assert.match(initialStart.stderr, /Board is shared/)
+  fs.writeFileSync(path.join(profiles, "another.json"), JSON.stringify({ enabled: false, envFile: "shared.env" }))
+  assert.equal(run("start", name).status, 0)
+  const before = JSON.parse(fs.readFileSync(composed + ".env", "utf8"))
+  const jobs = [{ checkout: "/home/autopilot/repo", sessions: [{ sessionID: "ses_fixture" }] }]
+  fs.writeFileSync(path.join(before.AUTOPILOT_HOME, "fixture-status.json"), JSON.stringify({ jobs }))
+  const history = run("sessions", name, "--json")
+  assert.equal(history.status, 0, history.stderr)
+  assert.deepEqual(JSON.parse(history.stdout)[0].data.jobs, [
+    { ...jobs[0], checkout: path.join(before.AUTOPILOT_HOME, "repo") }
+  ])
+  fs.unlinkSync(composed)
+  fs.mkdirSync(local, { mode: 0o700 })
+  fs.writeFileSync(path.join(local, "shared.env"), "different", { mode: 0o600 })
+
+  const conflict = run("migrate", name)
+  assert.equal(conflict.status, 1)
+  assert.match(conflict.stderr, /conflict/i)
+  assert.deepEqual(fs.readdirSync(local), ["shared.env"])
+  fs.copyFileSync(path.join(profiles, "shared.env"), path.join(local, "shared.env"))
+  fs.copyFileSync(path.join(profiles, name + ".json"), path.join(local, name + ".json"))
+  const migrated = run("migrate", name)
+  assert.equal(migrated.status, 0, migrated.stderr)
+  assert.doesNotMatch(migrated.stdout + migrated.stderr, /fixture-writer|GITLAB_TOKEN/)
+  assert.equal(run("migrate", name).status, 0)
+  assert.equal(fs.existsSync(composed), false)
+  assert.equal(fs.existsSync(path.join(profiles, name + ".json")), false)
+  const backup = fs.readdirSync(profiles).find(file => file.startsWith(name + ".json.bak-"))
+  const backupDir = path.join(profiles, backup)
+  const [archived] = fs.readdirSync(backupDir).filter(file => file.endsWith(".json"))
+  assert.equal(fs.statSync(backupDir).mode & 0o777, 0o700)
+  assert.deepEqual(fs.readFileSync(path.join(backupDir, archived)), fs.readFileSync(path.join(local, name + ".json")))
+  fs.unlinkSync(path.join(backupDir, "complete"))
+  assert.equal(run("migrate", name).status, 0)
+  const editedProfile = path.join(local, name + ".json")
+  fs.appendFileSync(editedProfile, "\n")
+  assert.equal(run("migrate", name).status, 0)
+  for (const file of ["shared.env", writer]) {
+    assert.deepEqual(fs.readFileSync(path.join(local, file)), fs.readFileSync(path.join(profiles, file)))
+    assert.equal(fs.statSync(path.join(local, file)).mode & 0o777, 0o600)
+  }
+  assert.equal(fs.existsSync(path.join(profiles, "another.json")), true)
+  assert.equal(run("start", name).status, 0)
+  const after = JSON.parse(fs.readFileSync(composed + ".env", "utf8"))
+  for (const key of ["CONTAINER", "HOME", "WRITER_DIRECTORY", "BOARD_LOCK", "REPOSITORY_LOCK"])
+    assert.equal(after["AUTOPILOT_" + key], before["AUTOPILOT_" + key])
+  assert.equal(run("sessions", name, "--json").stdout, history.stdout)
+})
+
+test("migration refuses running or inconclusive Docker state", t => {
+  for (const inspect of [inspectState("running"), { status: 1 }]) {
+    const { name, profiles, local, run } = fixture(t, inspect)
+    enableProfile({ name, profiles }, "harness:test")
+
+    const result = run("migrate", name)
+    assert.equal(result.status, 1)
+    assert.match(result.stderr, /Autopilot: (Stop |Docker inspect failed)/)
+    assert.equal(fs.existsSync(local), false)
+    assert.equal(fs.existsSync(path.join(profiles, name + ".json")), true)
+  }
+})
+
+test("a live broker blocks migration, and the restarted broker reads only checkout credentials", { timeout: 10000 }, async t => {
+  const { name, profiles, local, run, broker } = fixture(t, inspectState("exited"))
+  enableProfile({ name, profiles }, "harness:test")
+  const writerName = name + ".writer.env"
+  fs.writeFileSync(path.join(profiles, writerName), "OPENAI_API_KEY=fixture", { mode: 0o600 })
+  const start = async () => {
+    const child = broker()
+    const closed = once(child, "close")
+    t.after(() => child.kill())
+    let stderr = ""
+    child.stderr.on("data", data => { stderr += data })
+    const ready = await Promise.race([once(child.stdout, "data"), closed.then(() => [stderr])])
+    assert.match(String(ready[0]), /broker listening/)
+    return async () => { child.kill(); await closed }
+  }
+  const socket = path.join(profiles, "writers", dockerName(name), "socket")
+  const stopLegacy = await start()
+  assert.deepEqual((await contactWriter(socket, { operation: "ping" })).envKeys, ["OPENAI_API_KEY"])
+  assert.match(run("migrate", name).stderr, /Stop the writer broker/)
+  assert.equal(fs.existsSync(local), false)
+  await stopLegacy()
+
+  assert.equal(run("migrate", name).status, 0)
+  fs.writeFileSync(path.join(local, writerName), "ANTHROPIC_API_KEY=fixture")
+  const stopLocal = await start()
+  assert.deepEqual((await contactWriter(socket, { operation: "ping" })).envKeys, ["ANTHROPIC_API_KEY"])
+  fs.unlinkSync(path.join(local, writerName))
+  await assert.rejects(contactWriter(socket, { operation: "ping" }), /missing/)
+  await stopLocal()
+})
+
+test("migration rejects linked files and pending lifecycle records; writer env is optional", t => {
+  const { name, profiles, local, run } = fixture(t, inspectState("exited"))
+  enableProfile({ name, profiles }, "harness:test")
+  const env = path.join(profiles, name + ".env")
+  fs.renameSync(env, env + ".actual")
+  fs.symlinkSync(env + ".actual", env)
+  assert.equal(run("migrate", name).status, 1)
+  assert.equal(fs.existsSync(local), false)
+  fs.unlinkSync(env)
+  fs.renameSync(env + ".actual", env)
+
+  const stop = profileStopMarker(name, profiles)
+  stop.begin()
+  assert.match(run("migrate", name).stderr, /settle its writers/)
+  assert.equal(fs.existsSync(local), false)
+  stop.complete()
+
+  const result = run("migrate", name)
+  assert.equal(result.status, 0, result.stderr)
+  assert.deepEqual(fs.readdirSync(local).sort(), [name + ".env", name + ".json"])
+})
+
+test("migration preserves a legacy JSON edited while checking Docker", t => {
+  const { name, profiles, local, runNode } = fixture(t, inspectState("exited"))
+  enableProfile({ name, profiles }, "harness:test")
+  const source = path.join(profiles, name + ".json")
+  const preload = path.join(profiles, "edit-during-inspect.mjs")
+  fs.writeFileSync(preload, `
+import fs from "node:fs"
+import childProcess from "node:child_process"
+import { syncBuiltinESMExports } from "node:module"
+const spawn = childProcess.spawnSync
+childProcess.spawnSync = (command, args, options) => {
+  const result = spawn(command, args, options)
+  if (command === "docker" && args[0] === "inspect")
+    fs.writeFileSync(${JSON.stringify(source)}, '{"enabled":false}')
+  return result
+}
+syncBuiltinESMExports()
+`)
+
+  const result = runNode(["--import", preload], ["migrate", name])
+
+  assert.equal(result.status, 1)
+  assert.match(result.stderr, /Legacy profile changed/)
+  assert.equal(fs.existsSync(local), false)
+  assert.equal(fs.readFileSync(source, "utf8"), '{"enabled":false}')
+})
+
+test("migration preserves a legacy JSON replaced at the moment of archiving", t => {
+  const { name, profiles, local, run, runNode } = fixture(t, inspectState("exited"))
+  enableProfile({ name, profiles }, "harness:test")
+  const source = path.join(profiles, name + ".json")
+  const backup = source + ".bak-autopilot-migrate"
+  const preload = path.join(profiles, "edit-during-archive.mjs")
+  fs.writeFileSync(preload, `
+import fs from "node:fs"
+const source = ${JSON.stringify(source)}
+const unlink = fs.unlinkSync
+const rename = fs.renameSync
+function edit(file) {
+  if (file !== source) return
+  fs.writeFileSync(source + ".edited", '{"enabled":false}', { mode: 0o600 })
+  rename(source + ".edited", source)
+}
+fs.unlinkSync = file => { edit(file); return unlink(file) }
+fs.renameSync = (file, target) => { edit(file); return rename(file, target) }
+`)
+
+  const result = runNode(["--import", preload], ["migrate", name])
+
+  assert.equal(result.status, 1)
+  assert.match(result.stderr, /Legacy profile changed/)
+  assert.equal(fs.readFileSync(source, "utf8"), '{"enabled":false}')
+  const [file] = fs.readdirSync(backup)
+  assert.equal(fs.readFileSync(path.join(backup, file), "utf8"), '{"enabled":false}')
+  assert.notEqual(fs.readFileSync(path.join(local, name + ".json"), "utf8"), '{"enabled":false}')
+  assert.equal(run("migrate", name).status, 1)
+  fs.writeFileSync(source, "{}")
+  assert.equal(fs.readFileSync(path.join(backup, file), "utf8"), '{"enabled":false}')
+  fs.unlinkSync(source)
+  assert.match(run("migrate", name).stderr, /Profile archive conflict/)
+})
 
 test("Docker inspect failures cannot be reported as successful stop, status or sessions", t => {
   const { name, run, stopped } = fixture(t, { status: 1, error: "Error: connection lost" })

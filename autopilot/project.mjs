@@ -3,7 +3,7 @@ import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { spawnSync } from "node:child_process"
-import { profileEnvironment } from "./profiles.mjs"
+import { profileEnvironment, readProfile } from "./profiles.mjs"
 import { loadConfig } from "../skills/gantus/scripts/config.mjs"
 import { verifyIdentity, fetchBoard, fetchComments, assertAssignedTo, assertEditAllowed, statusColumn, resolveCard } from "../skills/gantus/scripts/api.mjs"
 import { moveCardToColumn } from "../skills/gantus/scripts/board.mjs"
@@ -15,6 +15,7 @@ import { runtimeWriterSocket } from "./writer-client.mjs"
 
 export const harnessRoot = fileURLToPath(new URL("../", import.meta.url))
 export const fail = message => { throw new Error(message) }
+export const sshRemote = /^git@([A-Za-z0-9.-]+):([A-Za-z0-9_.\/-]+)$/
 export function command(binary, args, options = {}) {
   const result = spawnSync(binary, args, { encoding: "utf8", timeout: 120000, maxBuffer: 16 * 1024 * 1024, ...options })
   if (result.error || result.status !== 0) {
@@ -32,8 +33,7 @@ export function command(binary, args, options = {}) {
   return result.stdout.trim()
 }
 export const git = (cwd, ...args) => command("git", args, { cwd, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } })
-export function config(file, { allowDisabled = false, host: hostValidation = false } = {}) {
-  const raw = JSON.parse(fs.readFileSync(file, "utf8"))
+export function config(file, { allowDisabled = false, host: hostValidation = false, raw = readProfile(file) } = {}) {
   if ((raw.backend ?? "docker") !== "docker") fail("Legacy native profile; Docker migration required")
   if (!allowDisabled && raw.enabled !== true) fail("Autopilot is not explicitly enabled")
   const { env, isolated } = profileEnvironment(raw, path.resolve(file), harnessRoot)
@@ -41,7 +41,7 @@ export function config(file, { allowDisabled = false, host: hostValidation = fal
   const remote = raw.remote
   if (typeof remote !== "string" || remote !== gantus.gitRemote) fail("remote must match GANTUS_GIT_REMOTE exactly")
   let host, project
-  const ssh = /^git@([A-Za-z0-9.-]+):([A-Za-z0-9_.\/-]+)$/.exec(remote)
+  const ssh = sshRemote.exec(remote)
   if (ssh) [, host, project] = ssh
   else {
     let url

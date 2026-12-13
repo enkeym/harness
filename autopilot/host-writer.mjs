@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process"
 import { hash } from "./state.mjs"
 import { dockerName, writerLaunchJournal, writerTurnPattern } from "./docker.mjs"
 import { dockerCall, dockerState, launchWriter, stoppedContainer, writerState } from "./docker-control.mjs"
-import { profileRoot, validProfile } from "./profiles.mjs"
+import { runtimeRoot, validProfile } from "./profiles.mjs"
 import { tryExclusiveLock, withLifecycleLock } from "./locks.mjs"
 
 const dockerUnsetStartTime = Date.parse("0001-01-01T00:00:00Z")
@@ -108,7 +108,7 @@ function bindingFrom(request) {
   return { id: request.id, cycle: request.cycle, turn: request.turn }
 }
 
-export function writerRequest(name, settings, request, { root = profileRoot(), env = process.env } = {}) {
+export function writerRequest(name, settings, request, { root = runtimeRoot(), env = process.env } = {}) {
   if (!validProfile(name)) fail("Invalid writer profile name")
   if (!settings || typeof settings !== "object") fail("Missing writer settings")
   const binding = bindingFrom(request)
@@ -255,11 +255,15 @@ function writerImage(settings) {
   return image
 }
 
+function writerEnvironmentFile(name, settings, root) {
+  return settings.writerEnvFile ?? path.join(root, name + ".writer.env")
+}
+
 function preflight(name, settings, { root, env }) {
   controllerIdentity(settings)
   privateDirectory(settings.home, "Controller HOME")
   const image = writerImage(settings)
-  const keys = validateWriterEnvironment(path.join(root, name + ".writer.env"))
+  const keys = validateWriterEnvironment(writerEnvironmentFile(name, settings, root))
   const directory = writerSocketDirectory(name, root, settings)
   privateChild(directory, "Writer socket directory")
   const socketPath = writerSocketPath(name, root, settings)
@@ -313,7 +317,7 @@ function launch(name, settings, binding, { root, env }) {
   canonicalDirectory(checkout, "Checkout")
   const output = privateChild(path.join(cycle, "writer-output"), "Writer output")
   const writerHome = privateChild(path.join(job, "writer-home"), "Writer HOME")
-  const envFile = path.join(root, name + ".writer.env")
+  const envFile = writerEnvironmentFile(name, settings, root)
   validateWriterEnvironment(envFile)
   const jobContainer = path.posix.join(record.root, "jobs", hash(binding.id))
   const cycleContainer = path.posix.join(jobContainer, "cycle-" + binding.cycle)
@@ -479,7 +483,7 @@ export function writerSocketName(name) {
   return "socket"
 }
 
-export function writerSocketDirectory(name, root = profileRoot(), settings = null) {
+export function writerSocketDirectory(name, root = runtimeRoot(), settings = null) {
   if (!validProfile(name)) fail("Invalid writer profile name")
   if (settings?.writerDirectory !== undefined) {
     if (typeof settings.writerDirectory !== "string" || !path.isAbsolute(settings.writerDirectory))
@@ -490,10 +494,39 @@ export function writerSocketDirectory(name, root = profileRoot(), settings = nul
   return path.join(root, "writers", dockerName(name))
 }
 
-export function writerSocketPath(name, root = profileRoot(), settings = null) {
+export function writerSocketPath(name, root = runtimeRoot(), settings = null) {
   const file = path.join(writerSocketDirectory(name, root, settings), writerSocketName(name))
   if (Buffer.byteLength(file) > 100) fail("Writer socket path is too long")
   return file
+}
+
+function openWriterGuard(directory, flags = 0) {
+  const file = path.join(directory, "guard.lock")
+  const fd = fs.openSync(file, flags | fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK, 0o600)
+  try {
+    const stat = fs.fstatSync(fd)
+    if (!stat.isFile() || !owned(stat) || (stat.mode & 0o077)) fail("Invalid writer broker lock")
+    return fd
+  } catch (error) {
+    fs.closeSync(fd)
+    throw error
+  }
+}
+
+export function assertWriterBrokerStopped(name) {
+  const directory = writerSocketDirectory(name)
+  if (!fs.lstatSync(directory, { throwIfNoEntry: false })) return
+  privateDirectory(directory, "Writer socket directory")
+  let guard
+  try { guard = openWriterGuard(directory) } catch (error) {
+    if (error.code === "ENOENT") return
+    throw error
+  }
+  try {
+    if (!tryExclusiveLock(guard)) fail("Stop the writer broker before migration")
+  } finally {
+    fs.closeSync(guard)
+  }
 }
 
 function handleConnection(socket, name, settings, options) {
@@ -522,17 +555,14 @@ function handleConnection(socket, name, settings, options) {
   })
 }
 
-export function serveWriter(name, settings, { root = profileRoot(), env = process.env } = {}) {
+export function serveWriter(name, settings, { root = runtimeRoot(), env = process.env } = {}) {
   if (process.platform === "win32") fail("Writer broker requires POSIX UNIX sockets")
   if (!settings || typeof settings !== "object") fail("Missing writer settings")
   const directory = writerSocketDirectory(name, root, settings)
   privateChild(directory, "Writer socket directory")
   const socketPath = writerSocketPath(name, root, settings)
-  const guardFile = path.join(directory, "guard.lock")
-  const guard = fs.openSync(guardFile, fs.constants.O_CREAT | fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK, 0o600)
+  const guard = openWriterGuard(directory, fs.constants.O_CREAT)
   try {
-    const stat = fs.fstatSync(guard)
-    if (!stat.isFile() || !owned(stat) || (stat.mode & 0o077)) fail("Invalid writer broker lock")
     if (!tryExclusiveLock(guard)) fail("Another writer broker owns this profile")
     const socket = fs.lstatSync(socketPath, { throwIfNoEntry: false })
     if (socket) {
@@ -574,7 +604,7 @@ export function serveWriter(name, settings, { root = profileRoot(), env = proces
   return { socketPath, server, listening, close }
 }
 
-export function writerLogs(name, settings, request, { root = profileRoot(), env = process.env, tail = 2000, limit = 131072 } = {}) {
+export function writerLogs(name, settings, request, { root = runtimeRoot(), env = process.env, tail = 2000, limit = 131072 } = {}) {
   if (!validProfile(name)) fail("Invalid writer profile name")
   if (!settings || typeof settings !== "object") fail("Missing writer settings")
   if (!Number.isSafeInteger(tail) || tail <= 0 || tail > 10000) fail("Invalid Docker log tail")

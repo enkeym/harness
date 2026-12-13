@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+export const harnessRoot = () => path.resolve(import.meta.dirname, '..');
+
 export const harnessEnvFile = () => path.join(os.homedir(), '.config/harness/env');
 
 export function readEnvFile(file) {
