@@ -67,8 +67,9 @@ expected/actual effects and evidence. Revisit only affected paths after fixes.
 ## Checklist
 
 - Architecture: preserve layer boundaries and single owners; look for copied
-  logic, redundant abstractions, hardcoded values, config bypass, incompatible
-  types, swallowed errors, changed async order and missing boundary handling.
+  logic, redundant abstractions, hardcoded machine-specific paths, ids,
+  policy values, config bypass, incompatible types, swallowed errors, changed
+  async order and missing boundary handling.
 - Efficiency: scaled/hot-path repeated work, N+1, serial independent awaits,
   unbounded loading; not speculative micro-optimizations.
 - Verify deprecated APIs against installed version and project conventions.
