@@ -217,6 +217,28 @@ test("an in-place intent replacement after the remote read prevents push", () =>
   assert.deepEqual(calls, [["stage"], ["cleanup"]])
 })
 
+for (const change of ["ownership ABA", "task", "proof", "revision"]) {
+  test("publication refuses stale " + change + " after staging", () => {
+    const original = job({ revision: 1 })
+    let version = 1, writes = 0
+    const s = state("auto", original)
+    s.ownership = () => ({ updatedAt: version })
+    const { ops } = harness({
+      remoteHead: () => {
+        if (change === "ownership ABA") version += 2
+        if (change === "task") original.task.checklist.push({ id: "new", text: "New requirement" })
+        if (change === "proof") original.proof.verifiedAt = 123
+        if (change === "revision") original.revision++
+        return null
+      },
+      push: () => { writes++; throw Error("unexpected push") }
+    })
+    assert.throws(() => publishWrites(config(), s, original, ops),
+      change === "ownership ABA" ? /ownership changed/i : /intent changed/i)
+    assert.equal(writes, 0)
+  })
+}
+
 test("same-head intent changes stop each remaining publication write", () => {
   const mr = {
     iid: 12, state: "opened", draft: false, work_in_progress: false, source_branch: branch,

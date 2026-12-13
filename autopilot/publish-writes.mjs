@@ -2,6 +2,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { spawnSync } from "node:child_process"
+import { isDeepStrictEqual } from "node:util"
 import {
   boardSnapshot,
   exactCard,
@@ -470,19 +471,24 @@ function gitlabMutation(c, { method, endpoint, json, write = "mr" }) {
   }
 }
 
-function guardNow(c, state, intent, beforeWrite) {
-  if (state.mode(intent.key, intent.id) !== "auto")
-    throw publicationError(beforeWrite ? "Task ownership changed before " + beforeWrite : "Task ownership is not auto; publication cancelled")
-  const current = state.get(intent.id)
-  const changed = beforeWrite ? "Publication intent changed before " + beforeWrite : "Publication intent changed or is no longer current"
-  let actual
-  try {
-    actual = publicationIntent(current, c)
-  } catch {
-    throw publicationError(changed)
+function publicationGuard(c, state, intent, subject) {
+  const ownershipVersion = state.ownership(intent.key)?.updatedAt ?? null
+  return (beforeWrite) => {
+    if (state.mode(intent.key, intent.id) !== "auto" ||
+        (state.ownership(intent.key)?.updatedAt ?? null) !== ownershipVersion)
+      throw publicationError(beforeWrite ? "Task ownership changed before " + beforeWrite : "Task ownership is not auto; publication cancelled")
+    const current = state.get(intent.id)
+    const changed = beforeWrite ? "Publication intent changed before " + beforeWrite : "Publication intent changed or is no longer current"
+    let actual
+    try {
+      actual = publicationIntent(current, c)
+    } catch {
+      throw publicationError(changed)
+    }
+    if (!isDeepStrictEqual(intent, actual) || current.revision !== subject.revision ||
+        !isDeepStrictEqual(current.task, subject.task) || !isDeepStrictEqual(current.proof, subject.proof))
+      throw publicationError(changed)
   }
-  if (Object.keys(intent).some(key => intent[key] !== actual[key]))
-    throw publicationError(changed)
 }
 
 function assertWorkCard(job, s, ops) {
@@ -536,10 +542,10 @@ function findPublicationMr(c, intent, ops) {
   return null
 }
 
-function updateDescription(c, state, job, intent, card, mr, author, ops) {
+function updateDescription(c, guard, job, intent, card, mr, author, ops) {
   if ((mr.description ?? "") === card.desc) return mr
   assertCard(c, job, ops.snapshot(c), ops)
-  guardNow(c, state, intent, "MR description update")
+  guard("MR description update")
   try {
     ops.gitlabWrite(c, {
       method: "PUT",
@@ -560,23 +566,23 @@ function updateDescription(c, state, job, intent, card, mr, author, ops) {
   }
 }
 
-function ensureMr(c, state, job, intent, card, author, ops) {
+function ensureMr(c, guard, job, intent, card, author, ops) {
   if (intent.mr !== null) {
     const mr = ops.gitlab(c, "merge_requests/" + intent.mr)
     assertMr(c, mr, job, intent, author, "opened")
-    return updateDescription(c, state, job, intent, card, mr, author, ops)
+    return updateDescription(c, guard, job, intent, card, mr, author, ops)
   }
   const existing = findPublicationMr(c, intent, ops)
   if (existing) {
     if (existing.state !== "opened") throw publicationError("MR is already merged at the verified SHA")
     assertMr(c, existing, job, intent, author, "opened")
-    return updateDescription(c, state, job, intent, card, existing, author, ops)
+    return updateDescription(c, guard, job, intent, card, existing, author, ops)
   }
   const task = ops.task(c, card)
   const latest = assertWorkCard(job, ops.snapshot(c), ops)
   if (!ops.sameRequirements({ ...task, name: latest.name, desc: latest.desc, priority: latest.priority }, job.task))
     throw publicationError("Task requirements changed before publication")
-  guardNow(c, state, intent, "MR creation")
+  guard("MR creation")
   let created
   try {
     created = ops.gitlabWrite(c, {
@@ -597,13 +603,13 @@ function ensureMr(c, state, job, intent, card, author, ops) {
   try {
     const mr = ops.gitlab(c, "merge_requests/" + created.iid)
     assertMr(c, mr, job, { ...intent, mr: created.iid }, author, "opened")
-    return updateDescription(c, state, job, intent, latest, mr, author, ops)
+    return updateDescription(c, guard, job, intent, latest, mr, author, ops)
   } catch (error) {
     throw uncertainWrite("mr", "MR creation could not be verified", error)
   }
 }
 
-function ensureQa(c, state, job, intent, mr, ops) {
+function ensureQa(c, guard, job, intent, mr, ops) {
   const marker = qaPublicationMarker(job)
   const header = "Проверка MR !" + mr.iid + " (" + job.branch + ")\n"
   const initial = ops.snapshot(c)
@@ -617,10 +623,10 @@ function ensureQa(c, state, job, intent, mr, ops) {
       comment.body.replace(/\r\n/g, "\n").split("\n").includes(marker)
   )
   if (foreign) throw publicationError("QA marker is already present with another author")
-  guardNow(c, state, intent, "QA comment")
+  guard("QA comment")
   const fresh = ops.snapshot(c)
   card = assertCard(c, job, fresh, ops)
-  guardNow(c, state, intent, "QA comment")
+  guard("QA comment")
   const body = header + "\nAutopilot publication confirmed.\n" + marker
   try {
     ops.comment(c, card, body)
@@ -636,11 +642,11 @@ function ensureQa(c, state, job, intent, mr, ops) {
   return "posted"
 }
 
-function ensureMove(c, state, job, intent, ops) {
-  guardNow(c, state, intent, "card move")
+function ensureMove(c, guard, job, intent, ops) {
+  guard("card move")
   const fresh = ops.snapshot(c)
   const card = assertCard(c, job, fresh, ops)
-  guardNow(c, state, intent, "card move")
+  guard("card move")
   try {
     ops.move(c, fresh, card, fresh.review)
   } catch (error) {
@@ -659,7 +665,7 @@ function assertMergeAccess(c, ops) {
     )
 }
 
-function ensureMerge(c, state, job, intent, mr, author, ops) {
+function ensureMerge(c, guard, job, intent, mr, author, ops) {
   if (c.autoMerge !== true) return "disabled"
   const bound = { ...intent, mr: mr.iid }
   const current = ops.gitlab(c, "merge_requests/" + mr.iid)
@@ -677,7 +683,7 @@ function ensureMerge(c, state, job, intent, mr, author, ops) {
     throw publicationError("Task or MR requirements changed before merge")
   if (!ops.qa(c, fresh, card, current, job))
     throw publicationError("Gantus QA comment is no longer confirmed; autoMerge cancelled")
-  guardNow(c, state, intent, "MR merge")
+  guard("MR merge")
   try {
     ops.gitlabWrite(c, {
       method: "PUT",
@@ -733,8 +739,9 @@ function ensureMerge(c, state, job, intent, mr, author, ops) {
 export function publishWrites(c, state, job, ops = productionOps(c)) {
   publisherEnvironment(c)
   const intent = Object.freeze(publicationIntent(job, c))
-  const subject = Object.freeze({ ...job, proof: Object.freeze({ ...job.proof }), publicationIntent: intent })
-  guardNow(c, state, intent)
+  const subject = Object.freeze({ ...structuredClone(job), publicationIntent: intent })
+  const guard = publicationGuard(c, state, intent, subject)
+  guard()
   const author = verifyGitlabUser(c, state, ops)
   assertMergeAccess(c, ops)
   const trust = ops.stage(subject, intent)
@@ -752,7 +759,7 @@ export function publishWrites(c, state, job, ops = productionOps(c)) {
         throw publicationError("Remote branch has a foreign or divergent head; refusing to rewrite it")
       // Remote/staging reads can outlive a card reassignment or requirement edit.
       assertCard(c, subject, ops.snapshot(c), ops)
-      guardNow(c, state, intent, "push")
+      guard("push")
       let report
       try {
         report = ops.push(trust.gitDir, { head: intent.head, branch: intent.branch, expected: observed })
@@ -775,10 +782,10 @@ export function publishWrites(c, state, job, ops = productionOps(c)) {
     }
 
     const card = assertCard(c, subject, ops.snapshot(c), ops)
-    const mr = ensureMr(c, state, subject, intent, card, author, ops)
-    const qa = ensureQa(c, state, subject, intent, mr, ops)
-    const columnId = ensureMove(c, state, subject, intent, ops)
-    const merged = ensureMerge(c, state, subject, intent, mr, author, ops)
+    const mr = ensureMr(c, guard, subject, intent, card, author, ops)
+    const qa = ensureQa(c, guard, subject, intent, mr, ops)
+    const columnId = ensureMove(c, guard, subject, intent, ops)
+    const merged = ensureMerge(c, guard, subject, intent, mr, author, ops)
     return { head: intent.head, branch: intent.branch, base: intent.base, push, mr: mr.iid, qa, moved: true, columnId, merged, stagedBytes: trust.bytes ?? null }
   } finally {
     trust.cleanup()
