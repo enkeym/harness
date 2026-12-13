@@ -116,7 +116,8 @@ export function runLocked(file, args) {
 }
 export function rotateLog(file, limit = 10 * 1024 * 1024) {
   try {
-    if (fs.statSync(file).size < limit) return
+    const stat = fs.lstatSync(file)
+    if (!stat.isFile() || stat.size < limit) return
     try {
       fs.unlinkSync(file + ".1")
     } catch (error) {
@@ -125,6 +126,19 @@ export function rotateLog(file, limit = 10 * 1024 * 1024) {
     fs.renameSync(file, file + ".1")
   } catch (error) {
     if (error.code !== "ENOENT") throw error
+  }
+}
+// Open only regular logs; O_NONBLOCK prevents a FIFO from freezing the
+// controller or writer before it can verify the file type.
+export function openAppendLog(file) {
+  const { O_WRONLY, O_APPEND, O_CREAT, O_NONBLOCK, O_NOFOLLOW } = fs.constants
+  const fd = fs.openSync(file, O_WRONLY | O_APPEND | O_CREAT | O_NONBLOCK | O_NOFOLLOW, 0o600)
+  try {
+    if (!fs.fstatSync(fd).isFile()) throw new Error("Log path is not a regular file: " + file)
+    return fd
+  } catch (error) {
+    fs.closeSync(fd)
+    throw error
   }
 }
 function processGroupAlive(pid) {
@@ -509,6 +523,7 @@ async function dockerBuild(c, state, job, f, identity, args, startedAt, cardStop
     })
     atomicJSON(turnFile, { ...binding, startedAt, outcome: "running" })
     rotateLog(logFile)
+    fs.closeSync(openAppendLog(logFile))
   } catch (error) {
     removeFile(turnFile)
     execution.release()
@@ -532,7 +547,10 @@ async function dockerBuild(c, state, job, f, identity, args, startedAt, cardStop
     cardError: cardStop.reason?.message,
     failure: observation.log ? classifyTurnFailure(observation.log, readJSON(f.session)?.sessionID) : null
   }
-  if (observation.log) fs.appendFileSync(logFile, observation.log, { mode: 0o600 })
+  if (observation.log) {
+    const fd = openAppendLog(logFile)
+    try { fs.appendFileSync(fd, observation.log) } finally { fs.closeSync(fd) }
+  }
   settleDockerTurn(turnFile, binding, observation, startedAt, result)
   if (observation.started !== false) execution.release()
   return result
@@ -642,7 +660,7 @@ function runAgent(c, state, job, prompt, phase, cardStop) {
   // Build may need GitLab CI job logs during repair; use the profile-scoped credentials.
   rotateLog(logFile)
   return new Promise((resolve, reject) => {
-    const log = fs.openSync(logFile, "a", 0o600)
+    const log = openAppendLog(logFile)
     let logOffset, execution, child, recordedLaunch
     const releaseUnstarted = () => {
       removeFile(turnFile)
