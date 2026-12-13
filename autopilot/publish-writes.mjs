@@ -659,15 +659,24 @@ function assertMergeAccess(c, ops) {
     )
 }
 
-function ensureMerge(c, state, intent, mr, ops) {
+function ensureMerge(c, state, job, intent, mr, author, ops) {
   if (c.autoMerge !== true) return "disabled"
+  const bound = { ...intent, mr: mr.iid }
   const current = ops.gitlab(c, "merge_requests/" + mr.iid)
-  if (current.state === "merged") {
-    if (mrHead(current) !== intent.head)
-      throw publicationError("MR was merged at a different head; autoMerge cannot be confirmed", { write: "merge" })
+  if (current?.state === "merged") {
+    assertMr(c, current, job, bound, author, "merged")
     return "existing"
   }
-  if (current.state !== "opened") throw publicationError("MR is not opened; autoMerge cancelled")
+  assertMr(c, current, job, bound, author, "opened")
+  const fresh = ops.snapshot(c)
+  const card = ops.exactCard(fresh, job)
+  if (card.id !== job.id || card.taskKey !== job.key || card.columnId !== fresh.review.id)
+    throw publicationError("Card is no longer in review; autoMerge cancelled")
+  if (!card.commentsEnabled) throw publicationError("Gantus comments are required for publication")
+  if (!ops.sameRequirements(ops.task(c, card), job.task) || current.description !== card.desc)
+    throw publicationError("Task or MR requirements changed before merge")
+  if (!ops.qa(c, fresh, card, current, job))
+    throw publicationError("Gantus QA comment is no longer confirmed; autoMerge cancelled")
   guardNow(c, state, intent, "MR merge")
   try {
     ops.gitlabWrite(c, {
@@ -684,13 +693,13 @@ function ensureMerge(c, state, intent, mr, ops) {
         "merge it manually or disable autoMerge in the profile"
     throw wrapped
   }
-  const after = ops.gitlab(c, "merge_requests/" + mr.iid)
-  if (after.state !== "merged" || mrHead(after) !== intent.head)
-    throw publicationError("MR merge was not confirmed at the verified SHA; reconcile before retrying", {
-      write: "merge",
-      ambiguous: true
-    })
-  return "merged"
+  try {
+    const after = ops.gitlab(c, "merge_requests/" + mr.iid)
+    assertMr(c, after, job, bound, author, "merged")
+    return "merged"
+  } catch (error) {
+    throw uncertainWrite("merge", "MR merge could not be verified; reconcile before retrying", error)
+  }
 }
 
 /**
@@ -769,7 +778,7 @@ export function publishWrites(c, state, job, ops = productionOps(c)) {
     const mr = ensureMr(c, state, subject, intent, card, author, ops)
     const qa = ensureQa(c, state, subject, intent, mr, author, ops)
     const columnId = ensureMove(c, state, subject, intent, ops)
-    const merged = ensureMerge(c, state, intent, mr, ops)
+    const merged = ensureMerge(c, state, subject, intent, mr, author, ops)
     return { head: intent.head, branch: intent.branch, base: intent.base, push, mr: mr.iid, qa, moved: true, columnId, merged, stagedBytes: trust.bytes ?? null }
   } finally {
     trust.cleanup()

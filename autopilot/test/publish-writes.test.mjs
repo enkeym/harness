@@ -347,11 +347,29 @@ test("new branch pushes the exact SHA, creates one MR, confirms QA and moves the
   }])
 })
 
+// Unlike independent work-column snapshots, the merge fixture observes the
+// actual transition to review and permits changes after that transition.
+function mergeHarness(overrides = {}, afterMove = {}) {
+  let moved = false
+  return harness({
+    ...overrides,
+    snapshot: () => board(moved ? { columnId: "review", ...afterMove } : {}),
+    move: (...args) => {
+      overrides.move?.(...args)
+      moved = true
+    }
+  })
+}
+function runMerge(overrides = {}, afterMove = {}) {
+  const { ops } = mergeHarness(overrides, afterMove)
+  return { result: publishWrites(config({ autoMerge: true }), state(), job(), ops) }
+}
+
 test("autoMerge merges the published MR after the card reaches review", () => {
   const created = openMr()
   const events = []
   let merged = false
-  const { result } = run({
+  const { result } = runMerge({
     mergeAccess: () => 40,
     move: () => events.push("move"),
     gitlabWrite: (_c, request) => {
@@ -368,7 +386,7 @@ test("autoMerge merges the published MR after the card reaches review", () => {
       assert.equal(endpoint, "merge_requests/12")
       return merged ? { ...created, state: "merged" } : created
     }
-  }, { c: config({ autoMerge: true }) })
+  })
   assert.equal(result.merged, "merged")
   assert.deepEqual(events, ["move", "merge"])
 })
@@ -384,7 +402,7 @@ test("autoMerge refuses publication without merge access before any write", () =
 
 test("autoMerge keeps a definite merge rejection distinct from an ambiguous write", () => {
   const denied = Object.assign(new Error("GitLab rejected the mutation"), { code: "http", ambiguous: false })
-  const { ops } = harness({
+  const { ops } = mergeHarness({
     mergeAccess: () => 40,
     gitlab: () => openMr(),
     gitlabWrite: (_c, request) => {
@@ -405,7 +423,7 @@ test("autoMerge keeps a definite merge rejection distinct from an ambiguous writ
 test("autoMerge does not block publication when GitLab withholds the access level", () => {
   const created = openMr()
   let merged = false
-  const { result } = run({
+  const { result } = runMerge({
     mergeAccess: () => null,
     move: () => {},
     gitlabWrite: (_c, request) => {
@@ -414,14 +432,14 @@ test("autoMerge does not block publication when GitLab withholds the access leve
       return { ...created, state: "merged" }
     },
     gitlab: () => merged ? { ...created, state: "merged" } : created
-  }, { c: config({ autoMerge: true }) })
+  })
   assert.equal(result.merged, "merged")
 })
 
 test("autoMerge accepts a merge only at the verified published SHA", () => {
   const created = openMr()
   let merged = false
-  const { ops } = harness({
+  const { ops } = mergeHarness({
     mergeAccess: () => 40,
     gitlabWrite: (_c, request) => {
       if (request.method === "POST") return created
@@ -434,6 +452,72 @@ test("autoMerge accepts a merge only at the verified published SHA", () => {
     () => publishWrites(config({ autoMerge: true }), state(), job(), ops),
     error => error.write === "merge" && error.ambiguous === true
   )
+})
+
+for (const [label, change, reason] of [
+  ["changed assignee", { assignee: "emp-2" }, /assigned/],
+  ["changed column", { columnId: "work" }, /review/],
+  ["changed requirements", { desc: "New requirements" }, /requirements/],
+  ["comments disabled", { commentsEnabled: false }, /comments/]
+]) {
+  test("autoMerge refuses " + label + " after card move", () => {
+    let writes = 0
+    const { ops } = mergeHarness({
+      mergeAccess: () => 40,
+      gitlab: () => openMr(),
+      gitlabWrite: (_c, request) => {
+        if (request.method === "POST") return openMr()
+        writes++
+        throw Error("unexpected merge")
+      }
+    }, change)
+    assert.throws(() => publishWrites(config({ autoMerge: true }), state(), job(), ops), reason)
+    assert.equal(writes, 0)
+  })
+}
+
+for (const [label, change] of [
+  ["IID", { iid: 13 }],
+  ["source branch", { source_branch: "feature/other" }],
+  ["target branch", { target_branch: "develop" }],
+  ["author", { author: { id: 8 } }],
+  ["SHA", { sha: OLD }],
+  ["draft", { draft: true }]
+]) {
+  test("autoMerge rejects changed MR " + label + " before mutation", () => {
+    let moved = false, writes = 0
+    const { ops } = mergeHarness({
+      mergeAccess: () => 40,
+      move: () => { moved = true },
+      gitlab: () => openMr(moved ? change : {}),
+      gitlabWrite: (_c, request) => {
+        if (request.method === "POST") return openMr()
+        writes++
+        throw Error("unexpected merge")
+      }
+    })
+    assert.throws(() => publishWrites(config({ autoMerge: true }), state(), job(), ops))
+    assert.equal(writes, 0)
+  })
+}
+
+test("autoMerge classifies a lost confirmation as ambiguous", () => {
+  let merged = false
+  const { ops } = mergeHarness({
+    mergeAccess: () => 40,
+    gitlabWrite: (_c, request) => {
+      if (request.method === "POST") return openMr()
+      merged = true
+      return openMr({ state: "merged" })
+    },
+    gitlab: () => {
+      if (merged) throw Object.assign(Error("confirmation lost"), { code: "network" })
+      return openMr()
+    }
+  })
+  assert.throws(() => publishWrites(config({ autoMerge: true }), state(), job(), ops),
+    error => error.write === "merge" && error.ambiguous === true && error.code === "network")
+  assert.equal(merged, true)
 })
 
 test("an ancestor remote head is fast-forwarded with a lease on the observed SHA", () => {
