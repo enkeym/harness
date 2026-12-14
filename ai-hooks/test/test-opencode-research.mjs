@@ -20,6 +20,7 @@ test("installed OpenCode discovers native check IDs and completes a tracked brie
   const call = (name, args) => ({ name, args })
   let step = 0
   const { directory, api, session } = await installedOpenCodeFixture(t, {
+    gitProject: true,
     compaction: { auto: false },
     pluginSource: `
 import fs from "node:fs/promises"
@@ -66,6 +67,8 @@ export default { id: "harness", async setup(context) {
     .filter(part => part.type === "tool" && part.name === "context_cache")
   assert.deepEqual(actions.map(part => part.state.input.action), ["complete", "observations", "verify", "complete"])
   assert.match(JSON.stringify(actions[0].state), /Unchecked acceptance criteria remain: AC-01/)
+  assert.equal(actions[2].state.status, "completed", JSON.stringify(actions[2].state))
+  assert.equal(actions[3].state.status, "completed", JSON.stringify(actions[3].state))
   assert.match(JSON.stringify(actions[2].state.content), /VERIFIED/)
   assert.match(JSON.stringify(actions[3].state.content), /Plan marked complete/)
   assert.equal(step, 6)

@@ -30,8 +30,7 @@ import { registerFirstResponse } from "./first-response.mjs"
 import { collectObservations, observationAPI } from "./observations.mjs"
 import {
   refreshCostReport,
-  localDate,
-  defaultCostConfig
+  localDate
 } from "./cost-report.mjs"
 import { registerRetrievalRouting } from "./retrieval-routing.mjs"
 import { pruneHarnessState } from "./state-retention.mjs"
@@ -40,7 +39,7 @@ import {
   sanitizeDsmlStream,
   sanitizeMessageTexts
 } from "./dsml.mjs"
-import { deepseekModels } from "./model-routing.mjs"
+import { applyDeepSeekBudget, deepseekBudgetFallback, deepseekModels } from "./model-routing.mjs"
 import {
   applyResearchPermissions,
   canonicalProfile,
@@ -147,12 +146,7 @@ export default {
             draft.limit.output > 0 ? draft.limit.output : draft.limit.context,
             contextPolicy.maxOutputTokens
           )
-          if (
-            budgetReached() &&
-            draft.providerID === deepseekModels.pro.providerID &&
-            draft.id === deepseekModels.pro.id
-          )
-            draft.enabled = false
+          if (budgetReached()) applyDeepSeekBudget(draft)
         })
       }
     })
@@ -199,7 +193,7 @@ export default {
       budgetDate = date
       notify(
         "Дневной бюджет DeepSeek",
-        `Достигнут дневной лимит ${defaultCostConfig.dailyNativeUSD} USD; Pro отключён до конца суток, сессия переведена на Flash.`
+        `Достигнут дневной бюджет DeepSeek; Pro отключён до конца суток. Активная сессия DeepSeek Pro будет переведена на Flash.`
       )
       try {
         await context.model.reload()
@@ -210,10 +204,9 @@ export default {
       }
       if (sessionID)
         try {
-          await context.session.switchModel({
-            sessionID,
-            model: deepseekModels.flash
-          })
+          const session = await context.session.get({ sessionID })
+          const model = deepseekBudgetFallback(session?.model)
+          if (model) await context.session.switchModel({ sessionID, model })
         } catch (error) {
           process.stderr.write(
             `Harness model downgrade failed: ${error.message}\n`
@@ -647,13 +640,6 @@ export default {
     })
     await context.session.hook("context", (event) => {
       event.system = projectHarnessInstructions(event.system)
-      if (budgetReached()) {
-        event.options ??= {}
-        event.options.maxTokens = Math.min(
-          event.options.maxTokens ?? contextPolicy.maxOutputTokens,
-          2048
-        )
-      }
     })
     return async () => {
       abort.abort()

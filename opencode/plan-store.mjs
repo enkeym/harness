@@ -3,7 +3,7 @@ import { constants, lstatSync, realpathSync, statSync } from "node:fs"
 import path from "node:path"
 import { execFile } from "node:child_process"
 import { randomUUID, createHash } from "node:crypto"
-import { homedir } from "node:os"
+import { availableParallelism, homedir } from "node:os"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
 import remarkParse from "remark-parse"
@@ -434,7 +434,6 @@ export const sameFileRevision = (before, after) =>
 const git = promisify(execFile)
 const projectManifest = "\0project-source"
 const workspaceLimit = 2000
-const workspaceReadConcurrency = 4
 const skippedProjectEntries = new Set([".git", ".opencode", ".tokensave", ".ragsave", "node_modules"])
 const fileInputNames = inputs => inputs.map(([file]) => file).filter(file => file !== projectManifest)
 const missingInput = error => ["ENOENT", "ENOTDIR"].includes(error.code)
@@ -474,7 +473,7 @@ async function workspaceFingerprint(root, started, authorize, revisions) {
   if (files.length > workspaceLimit) throw new Error("Project input limit exceeded.")
   if (files.length) await authorize?.(files.map(file => path.join(root, file)))
   const observed = new Map()
-  const values = []
+  const values = new Array(files.length)
   const authorizationQueue = new Map()
   const authorizeOne = authorize && (resources => serializeWrite(authorizationQueue, root, () => authorize(resources)))
   const read = async file => {
@@ -508,14 +507,22 @@ async function workspaceFingerprint(root, started, authorize, revisions) {
       return [file, null]
     }
   }
-  for (let offset = 0; offset < files.length; offset += workspaceReadConcurrency) {
-    const batch = await Promise.allSettled(files.slice(offset, offset + workspaceReadConcurrency).map(read))
-    for (const result of batch) {
-      if (result.status === "rejected") throw result.reason
-      values.push(result.value)
+  let next = 0
+  let failure
+  const workers = Array.from({ length: Math.min(files.length, availableParallelism()) }, async () => {
+    while (!failure && next < files.length) {
+      const index = next++
+      try {
+        values[index] = await read(files[index])
+      } catch (error) {
+        failure ??= error
+      }
     }
-  }
-  const sameFiles = async () => JSON.stringify(files) === JSON.stringify(await projectFiles(root, authorize))
+  })
+  await Promise.all(workers)
+  if (failure) throw failure
+  const sameFiles = async (checkPermission = authorize) =>
+    JSON.stringify(files) === JSON.stringify(await projectFiles(root, checkPermission))
   if (!await sameFiles()) throw changedInput("project file list")
   for (const [file, revision] of observed)
     if (!stillAtRevision(revision)) throw changedInput(file)
@@ -586,6 +593,24 @@ function stillAtRevision({ target, real, stat, entry }) {
   }
 }
 
+async function snapshotInputsCurrent(root, inputs, revisions, authorize) {
+  if (!inputs.every(([file]) => revisions.has(file))) return false
+  const workspace = revisions.get(projectManifest)
+  const observed = [...revisions].filter(([file]) => file !== projectManifest)
+  if (workspace) observed.push(...workspace.observed)
+  if (authorize && observed.length) {
+    const resources = new Set()
+    for (const [file, revision] of observed) {
+      resources.add(path.resolve(root, file))
+      resources.add(revision.target)
+      resources.add(revision.real)
+    }
+    await authorize([...resources])
+  }
+  if (workspace && !await workspace.sameFiles(authorize)) return false
+  return observed.every(([, revision]) => stillAtRevision(revision))
+}
+
 const evidencePermission = (context, invocation) => context.permission?.assert
   ? resources => context.permission.assert({
       sessionID: invocation.sessionID, agent: invocation.agent,
@@ -608,7 +633,7 @@ const verificationReason = (code, file) => ({
   code, message: verificationReasons[code], ...(file ? { file } : {})
 })
 
-async function currentAcceptance(context, state, invocation, selection, revisions, completedPlan = false, checkedCriteria) {
+async function currentAcceptance(context, state, invocation, selection, revisions, completedPlan = false, checkedCriteria, fresh) {
   const { bound, receipts, owner } = state
   const plan = completedPlan ? bound : state.plan
   const child = invocation.sessionID !== owner.id
@@ -634,6 +659,13 @@ async function currentAcceptance(context, state, invocation, selection, revision
     return verificationReason(code, error.file ?? file)
   }
   const inputProblem = async proof => {
+    if (fresh?.inputs === proof.inputs && !lacksProjectFingerprint(proof)) {
+      try {
+        if (await snapshotInputsCurrent(owner.root, fresh.inputs, fresh.revisions, authorize)) return
+      } catch (error) {
+        return inputError(error)
+      }
+    }
     for (const [file, hash] of proof.inputs) {
       if (!fingerprints.has(file))
         fingerprints.set(file, inputFingerprint(owner.root, file, undefined, undefined, authorize, revisions))
@@ -870,16 +902,17 @@ export async function verifyAcceptance(context, sessionID, input, invocation = {
     if (frozen && plan.acceptance?.blockers?.[item.id])
       throw new Error(`Acceptance ${item.id} is blocked: ${plan.acceptance.blockers[item.id]}`)
     let proof
+    const revisions = new Map()
     const authorize = evidencePermission(context, invocation)
     if (reuseReceipt !== undefined) {
       const candidate = typeof reuseReceipt === "string" && receipts[reuseReceipt.toUpperCase()]
       if (!frozen || toolID !== undefined || evidenceSession !== undefined || files !== undefined ||
           !reusableOrdinary(candidate, item, state.record))
         throw new Error("Reuse requires an explicit current ordinary receipt for this criterion; legacy or foreign tracked receipts must be reverified.")
-      const inputs = await Promise.all(candidate.inputs.map(([file]) => inputFingerprint(owner.root, file, undefined, undefined, authorize)))
+      const inputs = await Promise.all(candidate.inputs.map(([file]) => inputFingerprint(owner.root, file, undefined, undefined, authorize, revisions)))
       if (JSON.stringify(inputs) !== JSON.stringify(candidate.inputs))
         throw new Error("Reusable receipt inputs changed; run the affected check.")
-      if (lacksProjectFingerprint(candidate)) inputs.push(await workspaceFingerprint(owner.root, candidate.observedAt, authorize))
+      if (lacksProjectFingerprint(candidate)) inputs.push(await workspaceFingerprint(owner.root, candidate.observedAt, authorize, revisions))
       proof = { ...candidate, ...item, id: scopedEvidenceID(item.key, plan), planID: plan.id, origin: "tracked",
         inputs, reusedFrom: candidate.id, claim: claim.trim() }
     } else {
@@ -940,7 +973,7 @@ export async function verifyAcceptance(context, sessionID, input, invocation = {
       if (range && (selected.length !== 1 || path.resolve(owner.root, selected[0]) !== path.resolve(cwd, range.file)))
         throw new Error("Inspection must reference exactly the observed file.")
       const inputFiles = kind === "command" ? [...selected, projectManifest] : selected
-      const inputs = await Promise.all(inputFiles.map(file => inputFingerprint(owner.root, file, started, range, authorize)))
+      const inputs = await Promise.all(inputFiles.map(file => inputFingerprint(owner.root, file, started, range, authorize, revisions)))
       proof = { ...item, id: scopedEvidenceID(item.key, frozen ? plan : null),
         ...(frozen ? { planID: plan.id, origin: "tracked" } : { origin: "ordinary" }), sessionID: sourceID, toolID, kind, outcome,
         ...(command ? { command } : {}), cwd: path.relative(owner.root, cwd) || ".",
@@ -977,7 +1010,8 @@ export async function verifyAcceptance(context, sessionID, input, invocation = {
     const next = { ...latest.receipts, [proof.id]: proof }
     const record = retainSupersededObservation(latest.record, previous, proof)
     await context.storage.set(key, { ...record, receipts: next })
-    return currentAcceptance(context, { ...latest, receipts: next }, invocation, frozen ? item.id : proof.id)
+    return currentAcceptance(context, { ...latest, receipts: next }, invocation,
+      frozen ? item.id : proof.id, undefined, false, undefined, { inputs: proof.inputs, revisions })
   })
 }
 

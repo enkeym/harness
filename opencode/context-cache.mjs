@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import { isFileEdit } from "./brief-edits.mjs"
 import { cachePolicy } from "./cache-policy.mjs"
 import { instructionPath, managedSkillVersion, skillBodyDigest } from "./instructions.mjs"
-import { cacheCompletion, isIndexedResearchTool, researchEvidence, readResultBlocks, readTexts, tokenSaveMetrics, tokenSaveReadRange } from "./read-results.mjs"
+import { cacheCompletion, isIndexedReadTool, isIndexedResearchTool, researchEvidence, readResultBlocks, readTexts, tokenSaveMetrics, tokenSaveReadRange } from "./read-results.mjs"
 
 const incompleteRead = /full_result=|unchanged: true|\[Output truncated\./
 
@@ -75,7 +75,9 @@ function skillProjection(messages, versions, completionCall) {
   for (const [index, message] of messages.entries()) {
     if (!Array.isArray(message.content)) continue
     for (const part of message.content) {
-      if (message.role === "assistant" && part.type === "tool-call" && part.id)
+      if (message.role === "assistant" && part.type === "tool-call" && part.id &&
+          (part.name === "skill" || part.name === "context_cache" ||
+            (part.name === "execute" && part.id === completionCall)))
         calls.set(part.id, part)
       if (message.role !== "tool" || part.type !== "tool-result" ||
           part.providerExecuted || !part.id) continue
@@ -141,10 +143,13 @@ export function deduplicateContext(messages, retainedCalls, versions = new Map()
           readEpoch++
           return part
         }
+        if (part.name !== "read" && part.name !== "skill" && part.name !== "execute" &&
+            !isIndexedReadTool(part.name)) return part
         const blocks = readResultBlocks(part.result)
         if (!blocks.length) return part
         const text = blocks.join("\n")
-        if (incompleteRead.test(text)) return part
+        if (incompleteRead.test(text) ||
+            (part.name !== "skill" && Buffer.byteLength(text) < cachePolicy.readResultMinBytes)) return part
 
         const earlierCall = (value) => {
           const epoch = part.name === "skill" ? 0 : readEpoch
@@ -162,11 +167,7 @@ export function deduplicateContext(messages, retainedCalls, versions = new Map()
         const call = calls.get(part.id)
         const indexedResearch = isIndexedResearchTool(part.name) && call?.name === part.name && call.namespace === part.namespace
         const nativeRead = part.name === "read" && /^Read file .+, lines \d+-\d+\r?\n/.test(text)
-        if (
-          (!indexedRead && !indexedResearch && !nativeRead && part.name !== "skill") ||
-          (part.name !== "skill" && Buffer.byteLength(text) < cachePolicy.readResultMinBytes)
-        )
-          return part
+        if (!indexedRead && !indexedResearch && !nativeRead && part.name !== "skill") return part
         if (indexedRead) blocks[blocks.length - 1] = blocks.at(-1).replace(tokenSaveMetrics, "")
         const evidence = indexedResearch ? researchEvidence(part.result) : blocks
         if (!evidence) return part

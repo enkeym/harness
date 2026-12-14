@@ -6,6 +6,7 @@ import { promisify } from "node:util"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { applyDeepSeekBudget, deepseekBudgetFallback, deepseekModels } from "../../opencode/model-routing.mjs"
 import {
   billingCalendarAge,
   nextOffPeakAt,
@@ -13,6 +14,22 @@ import {
   deepseekCostAt,
   deepseekCostBreakdownAt
 } from "../../opencode/cost-policy.mjs"
+
+test("the native DeepSeek budget does not change models from other providers", () => {
+  const pro = { ...deepseekModels.pro, enabled: true, limit: { output: 8192 } }
+  const flash = { ...deepseekModels.flash, enabled: true, limit: { output: 8192 } }
+  const smaller = { ...flash, limit: { output: 1000 } }
+  const other = { ...pro, providerID: "opencode-go", limit: { output: 8192 } }
+  for (const model of [pro, flash, smaller, other]) applyDeepSeekBudget(model)
+  assert.equal(pro.enabled, false)
+  assert.equal(flash.limit.output, 2048)
+  assert.equal(smaller.limit.output, 1000)
+  assert.equal(other.enabled, true)
+  assert.equal(other.limit.output, 8192)
+  assert.deepEqual(deepseekBudgetFallback(pro), deepseekModels.flash)
+  assert.equal(deepseekBudgetFallback(other), null)
+  assert.equal(deepseekBudgetFallback(flash), null)
+})
 
 test("DeepSeek batch scheduling waits through weekday peak windows and keeps off-peak starts", () => {
   for (const [input, expected] of [

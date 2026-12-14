@@ -1,14 +1,14 @@
 # OpenCode harness
 
-Load a skill by its exact, case-sensitive `id` from the catalog; the display `name` is not an ID (OpenCode: `{"id":"opencode"}`). Do not lowercase IDs, repeat an unchanged invalid ID, or infer one from a name. If the exact ID fails, report it and continue only with work that does not need that skill.
+Load a skill by its exact, case-sensitive `id` from the available-skills catalog (OpenCode: `{"id":"opencode"}`). Do not infer IDs from names, lowercase them or repeat an unchanged invalid ID. If it fails, report the gap; continue unaffected work.
 Resolve skill links against the returned `Base directory`, including after compaction. Follow `tokensave-routing` for retrieval and MCP contracts. Explore Code Mode allows only read-only catalog calls and in-memory aggregation, never raw fetch, shell, mutation or permission bypass. Without execute use exposed direct tools; denial ends that route, not the task.
 Browser work follows `rules/core.md`; context restoration follows `handoff`.
 
 ## Subagent delegation
 
-Delegate independent questions that could change the diagnosis, affected callers or tests. Give each child a distinct question and pass verified findings as `path:line` references and the fact each establishes. Ask the child to read only what can resolve its question. Run independent investigations in parallel. In the parent, verify disputed or decision-critical anchors before editing. Keep routine local work local.
+Delegate distinct independent questions that could change the diagnosis, affected callers or tests. Pass relevant `path:line` evidence and ask for the missing fact. Run independent work in parallel; verify disputed or decision-critical anchors before editing. Keep routine local work local.
 
-For large reports, have the child write the full report to a pre-agreed `/tmp/opencode` file and return only a concise answer with its path; remove temporary files afterwards. That keeps a `finish=length` truncation readable and temp files out of the project.
+For large reports, write the full report to an agreed `/tmp/opencode` file and return a concise answer with its path. This preserves results on `finish=length`; remove temporary files afterwards.
 
 Include results the answer depends on before the final response. If a late result triggers a new turn, address its impact or confirm the conclusion in a visible reply.
 

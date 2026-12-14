@@ -617,7 +617,7 @@ test("large repeated tool results keep a bounded prefix, an artifact and the rep
   assert.match(f.notice(json), /full_result=.*harness_read_artifact/)
 })
 
-test("native reads within the full artifact ceiling are delivered without a second tool call", async t => {
+test("native read keeps a 6 KiB preview and exposes the full bounded result on demand", async t => {
   const outputDir = fs.mkdtempSync(path.join(os.tmpdir(), "harness-native-read-"))
   t.after(() => fs.rmSync(outputDir, { recursive: true, force: true }))
   const f = await fixture(t, undefined, { outputDir })
@@ -625,13 +625,34 @@ test("native reads within the full artifact ceiling are delivered without a seco
   const text = "a".repeat(toolOutputBytes + 1)
   const result = { content: [{ type: "text", text }] }
   await f.after("read", { path: "bounded.mjs" }, result)
-  assert.equal(f.notice(result), text)
-  assert.deepEqual(fs.readdirSync(outputDir), [])
-
+  const preview = f.notice(result)
+  assert.ok(Buffer.byteLength(preview) <= toolOutputBytes)
+  const file = /full_result=([^;]+);/.exec(preview)[1]
+  assert.match(preview, /full=true/)
+  const reader = f.nativeTools.get("harness_read_artifact")
+  assert.equal((await reader.execute({ path: file, full: true })).content, text)
   const large = { content: [{ type: "text", text: "a".repeat(artifactFullOutputBytes + 1) }] }
   await f.after("read", { path: "large.mjs" }, large)
   assert.match(f.notice(large), /full_result=.*harness_read_artifact/)
   assert.doesNotMatch(f.notice(large), /full=true/)
+})
+
+test("complete native reads still detect a proven source change", async t => {
+  const f = await fixture(t)
+  const file = path.join(f.directory, "changed.mjs")
+  fs.writeFileSync(file, "new source\n")
+  const setup = Array.from({ length: contextPolicy.opencode.researchActionAfter - 1 }, (_, index) => ({
+    type: "tool-result", name: "grep", id: "grep-" + index, result: { type: "text", value: "Hit " + index }
+  }))
+  const event = await f.contextHook({ messages: [
+    { role: "user", content: "Research the source." },
+    { role: "tool", content: setup },
+    { role: "assistant", content: [{ type: "tool-call", name: "read", id: "read", input: { path: file } }] },
+    { role: "tool", content: [{ type: "tool-result", name: "read", id: "read",
+      result: { type: "text", value: `Read file ${file}, lines 1-1\n1: old source` } }] }
+  ] })
+  assert.match(event.system[0].text, /read the changed source again/)
+  assert.doesNotMatch(event.system[0].text, /continue at line/)
 })
 
 test("a webfetch artifact can be read through the registered native tool without an index", async (t) => {
