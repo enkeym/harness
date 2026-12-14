@@ -67,7 +67,7 @@ function skillIdentity(part, call) {
     digest: body.startsWith(header) && boundary >= header.length ? skillBodyDigest(body.slice(header.length, boundary)) : null }
 }
 
-function skillProjection(messages, versions) {
+function skillProjection(messages, versions, completionCall) {
   const calls = new Map()
   const results = []
   const lastUser = messages.findLastIndex(message => message.role === "user")
@@ -80,8 +80,9 @@ function skillProjection(messages, versions) {
       if (message.role !== "tool" || part.type !== "tool-result" ||
           part.providerExecuted || !part.id) continue
       const call = calls.get(part.id)
-      if (index < lastUser && call?.name === "context_cache" &&
-          part.name === "context_cache" && cacheCompletion(call.input, part.result))
+      if (index < lastUser && ((call?.name === "context_cache" &&
+          part.name === "context_cache" && cacheCompletion(call.input, part.result)) ||
+          (part.id === completionCall && call?.name === "execute" && part.name === "execute")))
         closed = index
       const skill = skillIdentity(part, call)
       if (skill) results.push({ index, part, ...skill })
@@ -111,8 +112,8 @@ function skillProjection(messages, versions) {
   return projected
 }
 
-export function deduplicateContext(messages, retainedCalls, versions = new Map()) {
-  const skills = skillProjection(messages, versions)
+export function deduplicateContext(messages, retainedCalls, versions = new Map(), completionCall) {
+  const skills = skillProjection(messages, versions, completionCall)
   const held = new Map()
   const edits = new Set()
   const calls = new Map()

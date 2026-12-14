@@ -1,6 +1,6 @@
 import path from "node:path"
 import { hash } from "./state.mjs"
-import { criterionKey } from "../opencode/plan-store.mjs"
+import { legacyCriterionKey } from "../opencode/plan-store.mjs"
 import { nativeReadContinuation, researchEvidence, tokenSaveReadRange } from "../opencode/read-results.mjs"
 
 const lineLimitBytes = 1024 * 1024
@@ -38,10 +38,10 @@ function observeLine(line, sessionID, root, research, criteria) {
     let statuses
     try { statuses = JSON.parse(state.output) } catch { return }
     if (!Array.isArray(statuses) || statuses.length !== 1) return
-    const { id, text, status, evidence } = statuses[0] ?? {}
+    const { id, text, criterionKey, status, evidence } = statuses[0] ?? {}
     if (typeof id !== "string" || !/^AC-[0-9]{2,}$/.test(id) || typeof text !== "string" ||
         typeof state.input.criterion !== "string" || state.input.criterion.toUpperCase() !== id) return
-    const key = hash(criterionKey(text))
+    const key = hash(typeof criterionKey === "string" ? criterionKey : legacyCriterionKey(text))
     if (status !== "VERIFIED" || evidence?.sessionID !== sessionID || evidence.outcome !== "passed" ||
         !["command", "browser"].includes(evidence.kind))
       criteria.delete(key)

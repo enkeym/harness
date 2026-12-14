@@ -600,7 +600,8 @@ export default {
                   const plan = await readPlan(context, sessionID).catch(() => null)
                   if (!plan?.completedAt || plan.cancelledAt) return
                   const minimum = contextPolicy.opencode.keepTokens
-                  const boundary = completedTaskBoundary(plan, await readContext(), minimum)
+                  const completion = (await contextCache.lifecycle(sessionID))?.completion
+                  const boundary = completedTaskBoundary(plan, await readContext(), minimum, completion)
                   if (!boundary) return
                   await handoff({
                     sessionID,
@@ -610,7 +611,7 @@ export default {
                       const current = await readPlan(context, sessionID).catch(() => null)
                       if (current?.id !== plan.id || current.completedAt !== plan.completedAt) return false
                       if (afterCompaction) return true
-                      return completedTaskBoundary(current, await context.session.context({ sessionID }), minimum) === boundary
+                      return completedTaskBoundary(current, await context.session.context({ sessionID }), minimum, completion) === boundary
                     }
                   })
                 }

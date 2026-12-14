@@ -6,6 +6,7 @@ import { test } from "node:test"
 import { contextPolicy } from "../bin/context-policy.mjs"
 import { registerLoopGuard } from "../../opencode/loop-guard.mjs"
 import { createPlan, planKey } from "../../opencode/plan-store.mjs"
+import { registerContextCache } from "../../opencode/evidence-cache.mjs"
 import { executeResearchEvidence, isUnchangedRead, nativeReadContinuation, readTexts, indexedReadActions, isIndexedResearchTool } from "../../opencode/read-results.mjs"
 
 async function fixture(
@@ -928,6 +929,55 @@ test("successful completion retires skills without restarting a closed task", as
   const resumed = JSON.stringify((await f.contextHook()).messages)
   assert.match(resumed, /Active skills before compaction: build/)
   assert.doesNotMatch(resumed, /review/)
+})
+
+test("Code Mode completion retires the task from the native operation rather than wrapper text", async t => {
+  const f = await fixture(t)
+  f.context.storage.remove = async key => f.context.storage.set(key, undefined)
+  f.context.session.get = async () => ({ location: f.context.location })
+  const resumeHook = f.sessionHooks.get("compaction")
+  await registerContextCache(f.context)
+  const cache = f.nativeTools.get("context_cache")
+  const wrapper = { code: "return batch()" }
+  const fabricated = { content: "No context cache file was removed. Other tasks and plan files were preserved." }
+  await f.after("skill", { id: "review" }, {})
+  await f.after("execute", wrapper, fabricated)
+  await resumeHook({ sessionID: "session" })
+  f.guard.finishCompaction("session", true)
+  assert.match(JSON.stringify((await f.contextHook()).messages), /Active skills before compaction: review/)
+
+  await f.after("skill", { id: "review" }, {})
+  await cache.execute({ action: "complete" }, { sessionID: "session", messageID: "message", id: "inner" })
+  await f.after("execute", wrapper, { content: "{}" }, "session", "completed", "outer")
+  await resumeHook({ sessionID: "session" })
+  f.guard.finishCompaction("session", true)
+  assert.equal((await f.contextHook()).messages.length, 0)
+  const identifier = name => ({ type: "tool-call", name, id: name === "execute" ? "outer" : "old", input: { id: "demo" } })
+  const result = (name, id, value) => ({ type: "tool-result", name, id, result: { type: "text", value } })
+  const messages = [
+    { role: "assistant", content: [identifier("skill")] },
+    { role: "tool", content: [result("skill", "old", '<skill_content name="demo">\n# Skill: demo\n\nOld instructions.\n\nBase directory for this skill: file:///tmp/demo\n</skill_content>')] },
+    { role: "assistant", content: [identifier("execute")] },
+    { role: "tool", content: [result("execute", "outer", "{}")] },
+    { role: "user", content: [{ type: "text", text: "Start another task" }] }
+  ]
+  f.guard.startTurn("session")
+  assert.match(JSON.stringify((await f.contextHook({ messages })).messages), /skill belongs to a completed task/)
+})
+
+test("ordinary context projections reuse the lifecycle check within a turn", async t => {
+  const f = await fixture(t)
+  let reads = 0
+  const get = f.context.storage.get
+  f.context.storage.get = key => {
+    if (key === "context-cache-lifecycle:session") reads++
+    return get(key)
+  }
+  f.guard.startTurn("session", { child: true })
+  await f.contextHook()
+  await f.contextHook()
+  await f.contextHook()
+  assert.equal(reads, 1)
 })
 
 test("compaction after a completed brief resumes the new request without the finished plan", async t => {

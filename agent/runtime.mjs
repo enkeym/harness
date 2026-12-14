@@ -36,7 +36,7 @@ import { isDockerContainerId, writerTurnPattern } from "./docker.mjs"
 import { contactWriter } from "./writer-client.mjs"
 import { withPollReader } from "./poll-reader.mjs"
 import { snapshotFileFor, verifyReadyBinding } from "../opencode/autopilot-evidence.mjs"
-import { verificationInputsCurrent } from "../opencode/plan-store.mjs"
+import { lacksProjectFingerprint, verificationInputsCurrent } from "../opencode/plan-store.mjs"
 import { observeBuildProgress, progressForSession } from "./build-observations.mjs"
 import { checkoutFingerprint } from "./checkout-progress.mjs"
 import { PUBLICATION_INTENT_VERSION, publicationIntent, publisherMove, publishWrites } from "./publish-writes.mjs"
@@ -1110,7 +1110,12 @@ async function currentReadiness(c, job) {
   const ready = readiness(c, job)
   if (!ready?.snapshot?.acceptanceTask) return ready
   const { proof, snapshot } = ready
-  if (!await verificationInputsCurrent(proof.root, snapshot.criteria.flatMap(item => item.inputs)))
+  const legacyCommand = snapshot.criteria.some(({ evidence, inputs }) =>
+    lacksProjectFingerprint({ kind: evidence?.kind, inputs }))
+  const inputs = snapshot.criteria.flatMap(item => item.inputs)
+  if (!await verificationInputsCurrent(proof.root, inputs, {
+    legacyCommandAfter: legacyCommand ? snapshot.verifiedAt : undefined
+  }))
     return null
   const latest = readiness(c, job)
   return latest && hash(latest) === hash(ready) ? latest : null

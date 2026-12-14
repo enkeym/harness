@@ -24,6 +24,7 @@ import {
   replaceSection,
   steeringKey,
   updatePlan,
+  verificationInputsCurrent,
   verificationKey
 } from "../../opencode/plan-store.mjs"
 import {
@@ -44,6 +45,7 @@ function fixture(t) {
     hooks = {},
     toolHooks = {},
     tools = new Map(),
+    commands = new Map(),
     compacted = [],
     prompts = []
   const original = { providerID: "fixture", id: "daily", variant: "high" }
@@ -62,7 +64,7 @@ function fixture(t) {
       remove: async (key) => stored.delete(key)
     },
     rpc: { register: async () => ({ events: { emit: async () => {} } }) },
-    command: { transform: async (edit) => edit({ add() {} }) },
+    command: { transform: async (edit) => edit({ add: value => commands.set(value.name, value) }) },
     tool: {
       transform: async (edit) =>
         edit({ add: (value) => tools.set(value.name, value) }),
@@ -128,6 +130,7 @@ function fixture(t) {
     hooks,
     toolHooks,
     tools,
+    commands,
     compacted,
     prompts,
     setCompact: (value) => {
@@ -859,6 +862,75 @@ test("a brief with tracked acceptance needs explicit criteria before implementat
   assert.equal((await readPlan(f.context, "source")).stage, "implementation")
 })
 
+test("freezing acceptance uses Markdown headings and rejects a second equivalent section", async t => {
+  const f = fixture(t)
+  const plan = await createPlan(f.context, {
+    sessionID: "source", directory: f.directory, objective: "Verify both entry points",
+    stage: "planning", trackAcceptance: true
+  })
+  const initial = fs.readFileSync(plan.file, "utf8")
+  const first = "\n## Acceptance\n\n- [ ] HTTP still publishes\n"
+  const second = "\n## **acceptance** ##\n\n- [ ] CLI still publishes\n"
+  fs.writeFileSync(plan.file, initial + first + second)
+
+  await assert.rejects(updatePlan(f.context, { sessionID: "source" }), /Duplicate.*Acceptance/i)
+  assert.equal((await readPlan(f.context, "source")).stage, "planning")
+
+  fs.writeFileSync(plan.file, initial + "\n  **acceptance**\n  ----------\n\n- [ ] CLI still publishes\n- [ ] HTTP still publishes\n")
+  const updated = await updatePlan(f.context, { sessionID: "source" })
+
+  assert.deepEqual(updated.acceptance.criteria.map(({ id, text }) => [id, text]), [
+    ["AC-01", "CLI still publishes"], ["AC-02", "HTTP still publishes"]
+  ])
+})
+
+test("Markdown edits preserve the legacy receipt but changes to literals do not", async t => {
+  const f = fixture(t)
+  await registerContextCache(f.context)
+  const plan = await createPlan(f.context, {
+    sessionID: "source", directory: f.directory, objective: "Check scopes",
+    stage: "implementation", trackAcceptance: true
+  })
+  const initial = fs.readFileSync(plan.file, "utf8") + "\n## Acceptance\n\n"
+  const criterion = { id: "AC-01", text: "Match shared/** on `Path/A`.", key: "match shared/ on `Path/A`." }
+  const acceptance = { criteria: [criterion] }
+  f.stored.set(planKey("source"), { ...plan, acceptance })
+  fs.writeFileSync(plan.file, initial + "- [ ] " + criterion.text + "\n")
+  fs.writeFileSync(path.join(f.directory, "contract.mjs"), "contract")
+  const time = { created: Date.now() + 10, completed: Date.now() + 20 }
+  f.context.session.context = async () => [{ content: [{
+    type: "tool", id: "scope-check", name: "shell", time,
+    state: { status: "completed", input: { command: "node --test contract.test.mjs" }, metadata: { exitCode: 0 } }
+  }] }]
+  const run = input => f.tools.get("context_cache").execute(input, { sessionID: "source" })
+  const [registered] = JSON.parse((await run({
+    action: "verify", criterion: "AC-01", toolID: "scope-check", files: ["contract.mjs"],
+    claim: "The scope assertion checks the recursive glob and case-sensitive path."
+  })).content)
+  const receipt = f.stored.get(verificationKey("source")).receipts[registered.evidence.receiptID]
+  assert.equal(receipt.key, criterion.key)
+  const revised = "Match **shared/\\*\\*** on `` Path/A ``."
+
+  fs.writeFileSync(plan.file, initial + "- [x] " + revised + "\n")
+  const [preserved] = JSON.parse((await run({ action: "status" })).content)
+  assert.equal(preserved.id, "AC-01")
+  assert.equal(preserved.status, "VERIFIED")
+  assert.equal(preserved.evidence.receiptID, receipt.id)
+
+  for (const changed of [revised.replace("\\*\\*", "\\*"), revised.replace("Path/A", "Path/a")]) {
+    fs.writeFileSync(plan.file, initial + "- [x] " + changed + "\n")
+    const [conflict] = JSON.parse((await run({ action: "status" })).content)
+    assert.equal(conflict.id, "AC-01")
+    assert.equal(conflict.status, "PENDING")
+    assert.equal(conflict.reason.code, "ACCEPTANCE_CONFLICT")
+    await assert.rejects(run({ action: "complete" }), /requirements changed.*AC-01/i)
+  }
+
+  fs.writeFileSync(plan.file, initial + "- [x] " + revised + "\n")
+  await run({ action: "complete" })
+  assert.equal((await readPlan(f.context, "source")).acceptance.criteria[0].key, criterion.key)
+})
+
 test("resuming a tracked brief after another plan preserves its acceptance gate", async (t) => {
   const f = fixture(t)
   await registerContextCache(f.context)
@@ -885,6 +957,326 @@ test("resuming a tracked brief after another plan preserves its acceptance gate"
   )
   assert.equal(resumed.stage, "implementation")
   assert.equal(resumed.ownership, "managed")
+})
+
+test("manual handoff restores a legacy untracked managed plan to its planning stage", async t => {
+  const f = fixture(t)
+  const handoff = await registerHandoff(f.context)
+  await registerBrief(f.context, handoff, f.policy)
+  const binding = { sessionID: "source", directory: f.directory }
+  const managed = await createPlan(f.context, { ...binding, objective: "Review delivery", stage: "planning" })
+  const key = planIndexKey(managed.file)
+  const { stage, ...legacy } = f.stored.get(key)
+  const userPlan = path.join(path.dirname(managed.file), "user.md")
+  fs.writeFileSync(userPlan, "## Стадия\n\nplanning\n")
+  await adoptPlan(f.context, { ...binding, file: userPlan })
+  f.stored.set(key, legacy)
+
+  await handoff({ sessionID: "source", prompt: { text: planPath(managed) } })
+
+  const active = await readPlan(f.context, "source")
+  assert.equal(active.ownership, "managed")
+  assert.equal(active.stage, "planning")
+  await assert.rejects(f.toolHooks["execute.before"]({
+    sessionID: "source", tool: "patch", input: { patchText: "*** Begin Patch\n*** Add File: repo.mjs\n+check\n*** End Patch" }
+  }), /only edits to the managed plan/)
+  assert.equal((await adoptPlan(f.context, { ...binding, file: userPlan })).ownership, "user")
+})
+
+test("a tracked planning edit error offers actions usable in planning", async t => {
+  const f = fixture(t)
+  await registerBrief(f.context, await registerHandoff(f.context), f.policy)
+  await createPlan(f.context, {
+    sessionID: "source", directory: f.directory, objective: "Review delivery",
+    stage: "planning", trackAcceptance: true
+  })
+
+  await assert.rejects(f.toolHooks["execute.before"]({
+    sessionID: "source", tool: "patch", input: { patchText: "*** Begin Patch\n*** Add File: repo.mjs\n+check\n*** End Patch" }
+  }), { message: /^(?!.*action=complete\)).*stage=implement.*cancelled=true/ })
+})
+
+test("blocked criteria remain blocked after handoff and a user revision keeps unchanged evidence", async t => {
+  const f = fixture(t)
+  await registerContextCache(f.context)
+  const handoff = await registerHandoff(f.context)
+  await registerBrief(f.context, handoff, f.policy)
+  const plan = await createPlan(f.context, {
+    sessionID: "source", directory: f.directory, objective: "Check two contracts", stage: "planning", trackAcceptance: true
+  })
+  const base = fs.readFileSync(plan.file, "utf8") + "\n## Acceptance\n\n"
+  const checklist = "- [ ] Contract stays active\n- [ ] Request reaches the dependency\n"
+  fs.writeFileSync(plan.file, base + checklist)
+  await updatePlan(f.context, { sessionID: "source" })
+  const frozen = fs.readFileSync(plan.file, "utf8")
+  const { criteria } = (await readPlan(f.context, "source")).acceptance
+  fs.writeFileSync(path.join(f.directory, "contract.mjs"), "contract")
+  const time = { created: Date.now() + 10, completed: Date.now() + 20 }
+  f.context.session.context = async () => [{ content: [{
+    type: "tool", id: "contract-check", name: "shell", time,
+    state: { status: "completed", input: { command: "node --test contract.test.mjs" }, metadata: { exitCode: 0 } }
+  }] }]
+  const run = input => f.tools.get("context_cache").execute(input, { sessionID: "source" })
+  const control = input => f.tools.get("acceptance_control").execute(input, { sessionID: "source" })
+  const [registered] = JSON.parse((await run({
+    action: "verify", criterion: "AC-01", toolID: "contract-check", files: ["contract.mjs"],
+    claim: "The active contract check passed."
+  })).content)
+
+  assert.ok(f.tools.has("acceptance_control"), "The coordinator needs an explicit blocker action")
+  await control({ action: "block", criterion: "AC-02", reason: "Dependency environment is unavailable" })
+  await handoff({ sessionID: "source" })
+  const event = { sessionID: "source", agent: "build", messages: [], system: [], tools: {} }
+  await f.hooks.context(event)
+  assert.match(event.system.map(part => part.text).join("\n"), /AC-02.*dependency environment is unavailable/i)
+  assert.doesNotMatch(event.system.map(part => part.text).join("\n"), /verify missing or invalidated evidence/)
+  await assert.rejects(run({ action: "complete" }), /AC-02.*Dependency environment is unavailable/)
+
+  const propose = () => control({ action: "proposal" }).then(result => JSON.parse(result.content))
+  const approve = token => f.commands.get("revise-acceptance").execute({
+    sessionID: "source", prompt: { text: token }
+  })
+  const change = replacement => fs.writeFileSync(plan.file, frozen.replace("Request reaches the dependency", replacement))
+  change("Returns an error when the dependency is unavailable")
+  const { token } = await propose()
+  await assert.rejects(run({ action: "complete" }), /requirements changed.*AC-02/i)
+  assert.deepEqual((await readPlan(f.context, "source")).acceptance.criteria, criteria)
+  change("Returns a retryable error when the dependency is unavailable")
+  await assert.rejects(approve(token), /proposal.*changed/i)
+
+  const fresh = await propose()
+  const store = f.context.storage.set
+  f.context.storage.set = async (key, value) => {
+    if (key === planIndexKey(plan.file)) throw new Error("Index unavailable")
+    return store(key, value)
+  }
+  await assert.rejects(approve(fresh.token), /Index unavailable/)
+  f.context.storage.set = store
+  await approve(fresh.token)
+  f.stored.delete(planKey("source"))
+  await adoptPlan(f.context, { file: plan.file, sessionID: "source", directory: f.directory })
+  const accepted = (await readPlan(f.context, "source")).acceptance
+  assert.deepEqual(accepted.history[0].criteria, criteria)
+  assert.deepEqual(accepted.criteria.map(item => item.id), ["AC-01", "AC-03"])
+  const [intact, newItem] = JSON.parse((await run({ action: "status" })).content)
+  assert.equal(intact.evidence.receiptID, registered.evidence.receiptID)
+  assert.equal(intact.status, "VERIFIED")
+  assert.equal(newItem.status, "PENDING")
+  assert.equal(newItem.reason.code, "CHECK_MISSING")
+})
+
+test("repeat completion repairs a failed index write without clearing newer steering", async t => {
+  const f = fixture(t)
+  const plan = await createPlan(f.context, {
+    sessionID: "source", directory: f.directory, objective: "Finish delivery", stage: "implementation"
+  })
+  await recordSteering(f.context, "source", "Old instruction", plan.id)
+  const write = f.context.storage.set
+  f.context.storage.set = async (key, value) => {
+    if (key === planIndexKey(plan.file) && value.completedAt) throw new Error("Index unavailable")
+    await write(key, value)
+  }
+
+  await assert.rejects(completePlan(f.context, "source"), /Index unavailable/)
+  const committed = await readPlan(f.context, "source")
+  assert.ok(committed.completedAt)
+  assert.equal(f.stored.get(steeringKey("source")).pending, true)
+  f.context.storage.set = write
+  await recordSteering(f.context, "source", "New instruction", plan.id)
+
+  const finished = await completePlan(f.context, "source")
+
+  assert.equal(finished.completedAt, committed.completedAt)
+  assert.equal(f.stored.get(planIndexKey(plan.file)).completedAt, committed.completedAt)
+  assert.equal(f.stored.get(steeringKey("source")).pending, true)
+  assert.equal(f.stored.get(steeringKey("source")).text, "New instruction")
+})
+
+test("a new plan binding waits for completion of the previous plan", async t => {
+  const f = fixture(t)
+  const binding = { sessionID: "source", directory: f.directory }
+  const plan = await createPlan(f.context, { ...binding, objective: "First task", stage: "implementation" })
+  const userFile = path.join(path.dirname(plan.file), "user.md")
+  fs.writeFileSync(userFile, "# Next task\n")
+  const committing = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  const write = f.context.storage.set
+  f.context.storage.set = async (key, value) => {
+    if (key === planKey("source") && value.id === plan.id && value.completedAt) {
+      committing.resolve()
+      await resume.promise
+    }
+    await write(key, value)
+  }
+  t.after(() => resume.resolve())
+
+  const completing = completePlan(f.context, "source")
+  await committing.promise
+  const adopting = adoptPlan(f.context, { ...binding, file: userFile })
+  const read = f.context.storage.get
+  const adoptionRead = Promise.withResolvers()
+  f.context.storage.get = key => {
+    if (key === planIndexKey(path.basename(userFile, ".md"))) adoptionRead.resolve()
+    return read(key)
+  }
+  const barrier = await Promise.race([
+    adoptionRead.promise.then(() => "read"),
+    new Promise(resolve => setTimeout(resolve, 30, "waiting"))
+  ])
+  if (barrier === "read") await adopting
+  resume.resolve()
+  await Promise.all([completing, adopting])
+
+  assert.equal((await readPlan(f.context, "source")).file, userFile)
+  assert.ok(f.stored.get(planIndexKey(plan.file)).completedAt)
+})
+
+test("native check lookup by ID outlives compaction and the recent command window", async t => {
+  const f = fixture(t)
+  await registerContextCache(f.context)
+  const plan = await createPlan(f.context, {
+    sessionID: "source", directory: f.directory, objective: "Check compacted evidence", stage: "planning", trackAcceptance: true
+  })
+  fs.appendFileSync(plan.file, "\n## Acceptance\n\n- [ ] The focused check passes\n")
+  await updatePlan(f.context, { sessionID: "source" })
+  fs.writeFileSync(path.join(f.directory, "contract.mjs"), "contract")
+  const native = (id, index) => {
+    const started = Date.now() + 10 + index
+    return { type: "tool", id, name: "shell", time: { created: started, completed: started + 1 },
+      state: { status: "completed", input: { command: "node --test contract.test.mjs" }, metadata: { exitCode: 0 } } }
+  }
+  let history = [{ type: "assistant", content: [native("older-check", 0)] }]
+  f.context.session.context = async () => history
+  await f.hooks.compaction({ sessionID: "source", messages: [], system: [] })
+  history = [{ type: "assistant", content: Array.from({ length: 14 }, (_, i) => native("later-" + i, i + 1)) }]
+  f.sessions.set("foreign", { location: { directory: f.directory } })
+  const run = input => f.tools.get("context_cache").execute(input, { sessionID: "source" })
+  const find = JSON.parse((await run({ action: "observations", toolID: "older-check" })).content)
+  assert.deepEqual(find.map(item => [item.toolID, item.exitCode]), [["older-check", 0]])
+  const input = {
+    action: "verify", criterion: "AC-01", toolID: "older-check", files: ["contract.mjs"],
+    claim: "The focused contract test establishes acceptance."
+  }
+
+  await assert.rejects(run({ ...input, evidenceSession: "foreign" }), /session family/)
+  const [verified] = JSON.parse((await run(input)).content)
+  assert.equal(verified.status, "VERIFIED")
+  assert.equal(verified.evidence.toolID, "older-check")
+})
+
+test("an unregistered compacted result cannot be rebound to a different tracked plan", async t => {
+  const f = fixture(t)
+  await registerContextCache(f.context)
+  const create = async objective => {
+    const plan = await createPlan(f.context, {
+      sessionID: "source", directory: f.directory, objective, stage: "planning", trackAcceptance: true
+    })
+    fs.appendFileSync(plan.file, "\n## Acceptance\n\n- [ ] The focused check passes\n")
+    await updatePlan(f.context, { sessionID: "source" })
+  }
+  await create("First task")
+  fs.writeFileSync(path.join(f.directory, "contract.mjs"), "contract")
+  const time = { created: Date.now() + 10, completed: Date.now() + 20 }
+  f.context.session.context = async () => [{ type: "assistant", content: [{
+    type: "tool", id: "original-check", name: "shell", time,
+    state: { status: "completed", input: { command: "node --test contract.test.mjs" }, metadata: { exitCode: 0 } }
+  }] }]
+  await f.hooks.compaction({ sessionID: "source", messages: [], system: [] })
+  await create("Next task")
+  const run = input => f.tools.get("context_cache").execute(input, { sessionID: "source" })
+
+  assert.deepEqual(JSON.parse((await run({ action: "observations", toolID: "original-check" })).content), [])
+  await assert.rejects(run({
+    action: "verify", criterion: "AC-01", toolID: "original-check", files: ["contract.mjs"],
+    claim: "The focused contract assertion passed."
+  }), /another.*plan|current task/i)
+})
+
+test("a successful pipeline exit cannot certify a failed check", async t => {
+  const f = fixture(t)
+  await registerContextCache(f.context)
+  fs.writeFileSync(path.join(f.directory, "failed.test.mjs"), "throw new Error('test failed')\n")
+  fs.writeFileSync(path.join(f.directory, "passed.test.mjs"), "import './contract.mjs'\n")
+  fs.writeFileSync(path.join(f.directory, "contract.mjs"), "export const active = true\n")
+  const wrapper = path.resolve(import.meta.dirname, "../bin/brief-output.sh")
+  const commands = ["node --test failed.test.mjs | cat", `bash "${wrapper}" node --test passed.test.mjs`]
+  const checks = commands.map((command, i) => {
+    const created = Date.now()
+    const { status: exitCode } = spawnSync("bash", ["-c", command], { cwd: f.directory })
+    assert.equal(exitCode, 0)
+    return { type: "tool", id: "check-" + i, name: "shell", time: { created, completed: Date.now() },
+      state: { status: "completed", input: { command }, metadata: { exitCode } } }
+  })
+  f.context.session.context = async () => [{ content: checks }]
+  const run = toolID => f.tools.get("context_cache").execute({
+    action: "verify", criterion: "Contract test succeeds", toolID, files: ["contract.mjs"],
+    claim: "The test checks the contract."
+  }, { sessionID: "source" })
+
+  await assert.rejects(run("check-0"), /pipeline.*directly/i)
+  assert.equal(JSON.parse((await run("check-1")).content)[0].status, "VERIFIED")
+})
+
+test("a changed project dependency invalidates a command receipt even when omitted from files", async t => {
+  const f = fixture(t)
+  await registerContextCache(f.context)
+  const command = (...args) => spawnSync("git", args, { cwd: f.directory, encoding: "utf8" })
+  assert.equal(command("init", "-q").status, 0)
+  const plan = await createPlan(f.context, {
+    sessionID: "source", directory: f.directory, objective: "Verify project inputs",
+    stage: "planning", trackAcceptance: true
+  })
+  fs.appendFileSync(plan.file, "\n## Acceptance\n\n- [ ] The importing test passes\n")
+  await updatePlan(f.context, { sessionID: "source" })
+  const test = "contract.test.mjs"
+  const dependency = path.join(f.directory, "dependency.mjs")
+  const imported = path.join(f.directory, "imported.mjs")
+  fs.writeFileSync(path.join(f.directory, test), "import './imported.mjs'\n")
+  fs.writeFileSync(dependency, "export const active = true\n")
+  fs.copyFileSync(dependency, path.join(f.directory, "replacement.mjs"))
+  fs.symlinkSync("dependency.mjs", imported)
+  assert.equal(command("add", test, "dependency.mjs", "replacement.mjs", "imported.mjs").status, 0)
+  const started = Date.now() + 10
+  f.context.session.context = async () => [{ content: [{
+    type: "tool", id: "dependency-check", name: "shell", time: { created: started, completed: started + 1 },
+    state: { status: "completed", input: { command: `node --test ${test}` }, metadata: { exitCode: 0 } }
+  }] }]
+  const run = input => f.tools.get("context_cache").execute(input, { sessionID: "source" })
+  const registered = await run({
+    action: "verify", criterion: "AC-01", toolID: "dependency-check",
+    files: [test], claim: "The test imports the active implementation."
+  })
+  const [verified] = JSON.parse(registered.content)
+  assert.equal(verified.status, "VERIFIED")
+  const { receipts } = f.stored.get(verificationKey("source"))
+  const { inputs } = receipts[verified.evidence.receiptID]
+  assert.equal(await verificationInputsCurrent(f.directory, inputs), true)
+  fs.unlinkSync(imported)
+  fs.symlinkSync("replacement.mjs", imported)
+  assert.equal(await verificationInputsCurrent(f.directory, inputs), false)
+  fs.unlinkSync(imported)
+  fs.symlinkSync("dependency.mjs", imported)
+  assert.equal(await verificationInputsCurrent(f.directory, inputs), true)
+  fs.writeFileSync(dependency, "export const active = false\n")
+  const later = (started + 2_000) / 1000
+  fs.utimesSync(dependency, later, later)
+
+  const [status] = JSON.parse((await run({ action: "status" })).content)
+  assert.equal(status.status, "PENDING")
+  assert.equal(status.reason.code, "INPUT_CHANGED")
+  assert.equal(await verificationInputsCurrent(f.directory, inputs), false)
+  await assert.rejects(run({ action: "complete" }), /AC-01.*changed/)
+  const receipt = receipts[verified.evidence.receiptID]
+  receipt.inputs = receipt.inputs.filter(([file]) => file === test)
+  const [legacy] = JSON.parse((await run({ action: "status" })).content)
+  assert.equal(legacy.reason?.code, "INPUT_CHANGED")
+  await assert.rejects(run({ action: "complete" }), /AC-01.*changed/)
+  f.context.permission = { assert: async ({ resources }) => {
+    if (resources.includes(dependency)) throw new Error("Permission denied")
+  } }
+  const [denied] = JSON.parse((await run({ action: "status" })).content)
+  assert.equal(denied.reason.code, "INPUT_DENIED")
+  await assert.rejects(run({ action: "complete" }), /AC-01.*access/)
 })
 
 test("completion preserves a tracked brief until every criterion is checked", async (t) => {
@@ -931,33 +1323,44 @@ test("completion preserves a tracked brief until every criterion is checked", as
     { type: "tool", id: "old-check", name: "shell", time: { created: 1, completed: 2 }, state: { status: "completed", input: { command: "node --test http.test.mjs" }, metadata: { exitCode: 0 } } }
   ] }]
   const verify = (criterion, toolID, files) => run({ action: "verify", criterion, toolID, files, claim: "Observed result checks the named contract." })
-  assert.equal(JSON.parse((await verify("AC-01", "failed-check", ["http.mjs"])).content)[0].status, "FAILED")
-  await assert.rejects(complete(), /AC-01/)
-  await assert.rejects(verify("AC-01", "old-check", ["http.mjs"]), /changed after the check started/)
+  const [failed] = JSON.parse((await verify("AC-01", "failed-check", ["http.mjs"])).content)
+  assert.equal(failed.status, "FAILED")
+  assert.equal(failed.reason.code, "CHECK_FAILED")
+  await assert.rejects(complete(), /AC-01.*failed.*rerun/i)
+  await assert.rejects(verify("AC-01", "old-check", ["http.mjs"]), /predates the current task/)
   const commands = JSON.parse((await run({ action: "observations" })).content)
   assert.deepEqual(commands.map(({ toolID, exitCode }) => [toolID, exitCode]), [
-    ["old-check", 0], ["failed-check", 1], ["replay-check", 0], ["http-check", 0]
+    ["failed-check", 1], ["replay-check", 0], ["http-check", 0]
   ])
   assert.doesNotMatch(JSON.stringify(commands), /private stdout|private source/)
   const httpCheck = commands.find(command => command.command === "node --test http.test.mjs" && command.finishedAt === time.completed)
   await verify("ac-01", httpCheck.toolID, ["http.mjs"])
   await verify("AC-02", "replay-check", ["replay.mjs"])
   f.context.session.context = async () => []
-  fs.writeFileSync(plan.file, initial + checked.replace("HTTP publishes", "http PUBLISHES").replace("## Acceptance", "## acceptance"))
-  const statuses = async () => JSON.parse((await run({ action: "status" })).content).map(item => item.status)
-  assert.deepEqual(await statuses(), ["VERIFIED", "VERIFIED"])
-  fs.writeFileSync(path.join(f.directory, "unrelated.mjs"), "unrelated")
+  fs.writeFileSync(plan.file, initial + checked.replace("HTTP publishes", "**HTTP** publishes").replace("## Acceptance", "## acceptance"))
+  const details = async () => JSON.parse((await run({ action: "status" })).content)
+  const statuses = async () => (await details()).map(item => item.status)
   assert.deepEqual(await statuses(), ["VERIFIED", "VERIFIED"])
   fs.writeFileSync(plan.file, initial + "\n## Acceptance\n\n- [x] HTTP publishes\n")
-  await assert.rejects(complete(), /requirements changed/)
+  assert.deepEqual((await details()).map(({ id, status, reason }) => [id, status, reason?.code]), [
+    ["AC-01", "VERIFIED", undefined], ["AC-02", "PENDING", "ACCEPTANCE_CONFLICT"]
+  ])
+  await assert.rejects(complete(), /requirements changed.*AC-02/i)
   fs.writeFileSync(plan.file, initial + checked)
   fs.writeFileSync(path.join(f.directory, "replay.mjs"), "changed")
-  assert.deepEqual(await statuses(), ["VERIFIED", "PENDING"])
-  await assert.rejects(complete(), /AC-02/)
+  assert.deepEqual(await statuses(), ["PENDING", "PENDING"])
+  assert.equal((await details())[1].reason.code, "INPUT_CHANGED")
+  await assert.rejects(complete(), /AC-02.*changed.*rerun/i)
   fs.writeFileSync(path.join(f.directory, "replay.mjs"), "replay")
 
   const http = path.join(f.directory, "http.mjs")
   const replay = path.join(f.directory, "replay.mjs")
+  f.context.permission = { assert: async ({ resources }) => {
+    if (resources.includes(replay)) throw new Error("Permission denied")
+  } }
+  assert.equal((await details())[1].reason.code, "INPUT_DENIED")
+  await assert.rejects(complete(), /AC-02.*access.*read/i)
+
   let checkedReplay = false
   let edited = false
   f.context.permission = { assert: async ({ resources, sessionID, agent, source, action }) => {
@@ -1080,11 +1483,12 @@ test("ordinary evidence survives escalation into a managed brief without rerun",
   const [ordinary] = JSON.parse((await run(proof)).content)
   const lookup = await run({ action: "status", criterion: ordinary.id.toLowerCase() })
   assert.equal(JSON.parse(lookup.content)[0].id, ordinary.id)
-  f.context.session.context = async () => []
   const plan = await createPlan(f.context, { sessionID: "source", directory: f.directory,
     objective: "Expanded request", stage: "planning", trackAcceptance: true })
   fs.appendFileSync(plan.file, "\n## Acceptance\n\n- [ ] **CONTRACT** remains active\n- [ ] Additional contract\n")
   await updatePlan(f.context, { sessionID: "source", stage: "implementation" })
+  await assert.rejects(run({ ...proof, criterion: "AC-01" }), /use reuseReceipt/i)
+  f.context.session.context = async () => []
   const statuses = JSON.parse((await run({ action: "status" })).content)
   assert.deepEqual(statuses.map(item => item.status), ["PENDING", "PENDING"])
   assert.equal(statuses[0].reuseReceipt, ordinary.id)
@@ -1101,6 +1505,40 @@ test("ordinary evidence survives escalation into a managed brief without rerun",
   await assert.rejects(run({ action: "complete" }), /AC-02/)
   fs.writeFileSync(path.join(f.directory, "contract.mjs"), "export const active = false\n")
   assert.deepEqual(JSON.parse((await run({ action: "status" })).content).map(item => item.status), ["PENDING", "PENDING"])
+})
+
+test("a later ordinary failure supersedes a passing receipt reused by a plan", async t => {
+  const f = fixture(t)
+  await registerContextCache(f.context)
+  fs.writeFileSync(path.join(f.directory, "contract.mjs"), "contract")
+  const binding = { sessionID: "source", directory: f.directory }
+  const criterion = "The contract passes"
+  const started = Date.now() + 100
+  const check = (toolID, exitCode) => {
+    const time = Math.max(started + exitCode * 10, Date.now() + 10)
+    f.context.session.context = async () => [{ content: [{
+      type: "tool", id: toolID, name: "shell",
+      time: { created: time, completed: time + 1 },
+      state: { status: "completed", input: { command: "node --test contract.test.mjs" }, metadata: { exitCode } }
+    }] }]
+    return run({ action: "verify", criterion, toolID, files: ["contract.mjs"], claim: "Observed the contract check." })
+  }
+  const run = input => f.tools.get("context_cache").execute(input, binding)
+  const [ordinary] = JSON.parse((await check("pass", 0)).content)
+  const plan = await createPlan(f.context, { ...binding, objective: "Track the contract", stage: "planning", trackAcceptance: true })
+  fs.appendFileSync(plan.file, `\n## Acceptance\n\n- [ ] ${criterion}\n`)
+  await updatePlan(f.context, binding)
+  await run({ action: "verify", criterion: "AC-01", reuseReceipt: ordinary.id, claim: "Reuses the focused contract check." })
+  await createPlan(f.context, { ...binding, objective: "Ordinary follow-up", stage: "handoff" })
+  const receipts = f.stored.get(verificationKey("source")).receipts
+  const scoped = Object.values(receipts).find(receipt => receipt.planID === plan.id)
+  assert.deepEqual(JSON.parse((await run({ action: "status", criterion: scoped.id })).content), [])
+  await check("failure", 1)
+  await adoptPlan(f.context, { ...binding, file: plan.file })
+
+  const [status] = JSON.parse((await run({ action: "status" })).content)
+  assert.equal(status.reason?.code, "CHECK_FAILED")
+  await assert.rejects(run({ action: "complete" }), /AC-01.*failed/)
 })
 
 test("metres and visual criteria require their own successful native results", async t => {
@@ -1169,7 +1607,7 @@ test("metres and visual criteria require their own successful native results", a
   f.context.session.context = async () => []
   assert.deepEqual((await status()).map(item => item.status), ["VERIFIED", "VERIFIED"])
   fs.writeFileSync(path.join(f.directory, page), "<output>changed</output>")
-  assert.deepEqual((await status()).map(item => item.status), ["VERIFIED", "PENDING"])
+  assert.deepEqual((await status()).map(item => item.status), ["PENDING", "PENDING"])
 })
 
 test("freeze rejects prose case duplicates and preserves case-sensitive literals", async t => {
@@ -1186,9 +1624,10 @@ test("freeze rejects prose case duplicates and preserves case-sensitive literals
   await assert.rejects(freeze(), /unique flat criteria/)
   writeCriteria(["- [ ] Displays `12 m`", "- [ ] DISPLAYS `12 M`"])
   const frozen = await freeze()
-  assert.deepEqual(frozen.acceptance.criteria.map(item => [item.id, item.key]), [
-    ["AC-01", "displays `12 m`"], ["AC-02", "displays `12 M`"]
+  assert.deepEqual(frozen.acceptance.criteria.map(item => [item.id, item.text]), [
+    ["AC-01", "Displays `12 m`"], ["AC-02", "DISPLAYS `12 M`"]
   ])
+  assert.notEqual(frozen.acceptance.criteria[0].key, frozen.acceptance.criteria[1].key)
 })
 
 test("tracked receipts do not accept another plan and survive switching without reruns", async t => {
@@ -1202,8 +1641,7 @@ test("tracked receipts do not accept another plan and survive switching without 
     return plan
   }
   fs.writeFileSync(path.join(f.directory, "contract.mjs"), "contract")
-  const time = { created: Date.now() + 10, completed: Date.now() + 20 }
-  const check = id => ({ type: "tool", id, name: "shell", time,
+  const check = id => ({ type: "tool", id, name: "shell", time: { created: Date.now() + 10, completed: Date.now() + 20 },
     state: { status: "completed", input: { command: "node --test contract.test.mjs" }, metadata: { exitCode: 0 } } })
   const run = input => f.tools.get("context_cache").execute(input, { sessionID: "source" })
   const status = async () => JSON.parse((await run({ action: "status" })).content)[0]

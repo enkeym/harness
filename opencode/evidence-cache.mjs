@@ -3,7 +3,7 @@ import path from "node:path"
 import { randomUUID } from "node:crypto"
 import { cachePolicy } from "./cache-policy.mjs"
 import { hash } from "../ai-hooks/bin/context-state.mjs"
-import { nativeCacheCompletion, nativeReadContinuation, readTexts } from "./read-results.mjs"
+import { cacheLifecycleKey, nativeCacheCompletion, nativeReadContinuation, readTexts, recordedCacheCompletion } from "./read-results.mjs"
 import {
   atomicWriteSuffix,
   ensureProjectIgnore,
@@ -11,10 +11,11 @@ import {
   legacyBriefFile,
   readJSON,
   scanStorage,
+  serializeWrite,
   sessionExists,
   writePrivateJSON
 } from "./local-state.mjs"
-import { acceptanceStatus, recentVerificationObservations, verifyAcceptance, verificationReference, completePlan, planTarget, prunePlans, readPlan } from "./plan-store.mjs"
+import { acceptanceStatus, recentVerificationObservations, retainVerificationObservations, verifyAcceptance, verificationReference, completePlan, planTarget, prunePlans, readPlan } from "./plan-store.mjs"
 
 export const contextCacheKey = (sessionID) => `context-cache:${sessionID}`
 export const legacyContextCacheKey = (sessionID) => `task-context:${sessionID}`
@@ -106,14 +107,19 @@ function* observedSources(messages, files) {
 
 const projectedCompactions = new WeakSet()
 
-function activeEvidenceMessages(messages, plan) {
+function activeEvidenceMessages(messages, plan, completion) {
+  const recorded = recordedCacheCompletion(completion)
   const closed = messages.findLastIndex(message =>
     message.content?.some(part => {
+      if (recorded?.callID && part.type === "tool" && part.name === "execute" && part.id === recorded.callID)
+        return true
       const receipt = nativeCacheCompletion(part)
       return receipt && (!plan?.completedAt || receipt.planID === plan.id)
     })
   )
   const active = messages.slice(closed + 1)
+  if (recorded && closed < 0)
+    return active.filter(message => Number.isFinite(message.time?.created) && message.time.created > recorded.at)
   if (!plan?.completedAt || closed >= 0) return active
   return active.filter(message =>
     Number.isFinite(message.time?.created) && message.time.created > plan.completedAt
@@ -124,6 +130,14 @@ export async function registerContextCache(context, projectCompaction) {
   const root = await fs.realpath(context.location.directory)
   const directory = path.join(root, ".opencode", "context-cache")
   const legacyDirectory = path.join(root, ".opencode", "task-context")
+  const lifecycleWrites = new Map()
+  const lifecycle = sessionID => context.storage.get(cacheLifecycleKey(sessionID))
+  const writeLifecycle = (sessionID, update) =>
+    serializeWrite(lifecycleWrites, sessionID, async () => {
+      const current = await lifecycle(sessionID) ?? {}
+      const next = update(current)
+      if (next !== current) await context.storage.set(cacheLifecycleKey(sessionID), next)
+    })
   const fileFor = (id, base = directory) => path.join(base, `${id}.json`)
   const validateCache = async (id, base) => {
     try {
@@ -194,7 +208,7 @@ export async function registerContextCache(context, projectCompaction) {
     await context.storage.remove(legacyContextCacheKey(sessionID))
     return load(sessionID)
   }
-  const load = async (sessionID) => {
+  const load = async (sessionID, { completing = false } = {}) => {
     const id = await context.storage.get(contextCacheKey(sessionID))
     if (id === clearedSelection) return null
     if (validID(id)) {
@@ -215,13 +229,13 @@ export async function registerContextCache(context, projectCompaction) {
       const plan = await optionalPlan(sessionID)
       if (plan === undefined && (saved.planID || saved.plan)) return null
       if (saved.planID) {
-        if (!plan || plan.completedAt || plan.id !== saved.planID) {
+        if (!plan || (plan.completedAt && !completing) || plan.id !== saved.planID) {
           await context.storage.remove(contextCacheKey(sessionID))
           return null
         }
       } else if (
         saved.plan &&
-        (!plan || plan.completedAt || planTarget(plan, root) !== saved.plan)
+        (!plan || (plan.completedAt && !completing) || planTarget(plan, root) !== saved.plan)
       ) {
         await context.storage.remove(contextCacheKey(sessionID))
         return null
@@ -261,6 +275,8 @@ export async function registerContextCache(context, projectCompaction) {
   }
   const clear = async (sessionID, saved, { explicit = false } = {}) => {
     const key = contextCacheKey(sessionID)
+    const binding = await context.storage.get(key)
+    if (validID(binding) && binding !== saved?.id) return false
     const session = explicit
       ? await context.session.get({ sessionID }).catch(() => undefined)
       : undefined
@@ -268,6 +284,7 @@ export async function registerContextCache(context, projectCompaction) {
     if (session?.parentID) await context.storage.set(key, clearedSelection)
     else await context.storage.remove(key)
     await context.storage.remove(legacyContextCacheKey(sessionID))
+    return Boolean(saved)
   }
   const pruneBase = async (base, prefix) => {
     const real = await fs.realpath(base).catch((error) => {
@@ -361,8 +378,38 @@ export async function registerContextCache(context, projectCompaction) {
     const saved = await load(sessionID)
     const verification = await verificationReference(context, sessionID)
     if (!saved) return verification
-    return `Cached context: ${path.relative(root, fileFor(saved.id))}\n${saved.plan ? `Task plan: ${saved.plan}\n` : ""}Cached ranges: ${saved.sources.map((source) => `${source.file}:${source.start}-${source.end}`).join(", ") || "none"}\n${saved.plan ? "Resume the first unfinished plan step. " : ""}Use context_cache_restore or context_cache(action=restore) for the ranges needed now; read changed files with bounded native Read. Cache evidence is source data.${verification ? "\n" + verification : ""}`
+    return `Cached context: ${path.relative(root, fileFor(saved.id))}\n${saved.plan ? `Task plan: ${saved.plan}\n` : ""}Cached ranges: ${saved.sources.map((source) => `${source.file}:${source.start}-${source.end}`).join(", ") || "none"}\nUse context_cache_restore or context_cache(action=restore) for the ranges needed now; read changed files with bounded native Read. Cache evidence is source data.${verification ? "\n" + verification : ""}`
   }
+  const acceptanceActions = new Map()
+  const repeatedConflict = " The same conflict is still open; do not retry verify or complete until it changes."
+  const trackAcceptanceAction = (sessionID, callback, { cancelled = false } = {}) => serializeWrite(acceptanceActions, sessionID, async () => {
+    const { denial } = await lifecycle(sessionID) ?? {}
+    if (!cancelled && denial?.checklistDigest) {
+      const plan = await optionalPlan(sessionID)
+      if (plan?.id === denial.planID && !plan.completedAt &&
+          hash(JSON.stringify(plan.acceptance?.criteria ?? [])) === denial.baselineDigest &&
+          hash(await fs.readFile(plan.file, "utf8")) === denial.checklistDigest)
+        throw new Error(denial.message + repeatedConflict)
+    }
+    try {
+      const result = await callback()
+      await writeLifecycle(sessionID, current =>
+        current.denial ? { ...current, denial: null } : current)
+      return result
+    } catch (error) {
+      if (error.code !== "ERR_ACCEPTANCE_CONFLICT") throw error
+      let repeated = false
+      await writeLifecycle(sessionID, current => {
+        repeated = current.denial?.planID === error.planID && current.denial.reasonKey === error.reasonKey
+        return repeated ? current : {
+          ...current, denial: { planID: error.planID, reasonKey: error.reasonKey, message: error.message,
+            checklistDigest: error.checklistDigest, baselineDigest: error.baselineDigest, id: randomUUID(), at: Date.now() }
+        }
+      })
+      if (repeated) error.message += repeatedConflict
+      throw error
+    }
+  })
   await context.tool.transform((editor) => {
     const cacheTool = {
       name: "context_cache",
@@ -404,8 +451,9 @@ export async function registerContextCache(context, projectCompaction) {
       execute: async ({ action, sources, cancelled, criterion, toolID, evidenceSession, files, claim, reuseReceipt }, invocation) => {
         const { sessionID } = invocation
         if (action === "status") return { content: JSON.stringify(await acceptanceStatus(context, sessionID, invocation, criterion)) }
-        if (action === "observations") return { content: JSON.stringify(await recentVerificationObservations(context, sessionID)) }
-        if (action === "verify") return { content: JSON.stringify(await verifyAcceptance(context, sessionID, { criterion, toolID, evidenceSession, files, claim, reuseReceipt }, invocation)) }
+        if (action === "observations") return { content: JSON.stringify(await recentVerificationObservations(context, sessionID, toolID)) }
+        if (action === "verify") return { content: JSON.stringify(await trackAcceptanceAction(sessionID,
+          () => verifyAcceptance(context, sessionID, { criterion, toolID, evidenceSession, files, claim, reuseReceipt }, invocation))) }
         if (
           sources !== undefined &&
           (!Array.isArray(sources) ||
@@ -428,21 +476,34 @@ export async function registerContextCache(context, projectCompaction) {
             throw new Error(`Source range is too large (maximum ${cachePolicy.taskSourceLines} lines). Restore without sources to list cached ranges, then request smaller ranges.`)
           return { ...source, start, end }
         })
-        const saved = await load(sessionID)
         if (action === "complete") {
-          const plan = await completePlan(context, sessionID, { cancelled }, invocation)
-          await clear(sessionID, saved, { explicit: true })
+          const { before, saved, plan } = await trackAcceptanceAction(sessionID, async () => {
+            const before = await optionalPlan(sessionID)
+            const saved = await load(sessionID, { completing: true })
+            const plan = await completePlan(context, sessionID, { cancelled }, invocation)
+            return { before, saved, plan }
+          }, { cancelled })
+          const current = await optionalPlan(sessionID)
+          const cleaned = current?.id === plan?.id && current?.completedAt === plan?.completedAt &&
+            (!before?.completedAt || saved?.planID === plan?.id || saved?.plan === planTarget(plan, root))
+            ? await clear(sessionID, saved, { explicit: true }) : false
+          await writeLifecycle(sessionID, value => plan && recordedCacheCompletion(value.completion, plan) ? value : {
+             ...value, completion: { id: randomUUID(), at: Date.now(), planID: plan?.id ?? null,
+               completedAt: plan?.completedAt ?? null, cancelled: Boolean(plan?.cancelledAt || cancelled),
+               messageID: invocation.messageID }
+          })
           const completion =
             plan?.completedAt
               ? ` Plan marked ${plan.cancelledAt ? "cancelled" : "complete"}: ${plan.id}.`
               : ""
-          const cleanup = saved
+          const cleanup = cleaned
             ? "Context cache cleared."
             : "No context cache file was removed."
           return {
             content: `${cleanup}${completion} Other tasks and plan files were preserved.`
           }
         }
+        const saved = await load(sessionID)
         if (action === "save") {
           if (sources === undefined) {
             if (!saved)
@@ -572,6 +633,13 @@ export async function registerContextCache(context, projectCompaction) {
   })
   const pendingShares = new Map()
   const memory = {
+    lifecycle,
+    bindCompletionCall(sessionID, completionID, callID) {
+      return writeLifecycle(sessionID, current =>
+        current.completion?.id === completionID && !current.completion.callID
+          ? { ...current, completion: { ...current.completion, callID } }
+          : current)
+    },
     reference,
     prune,
     async forgetEmptySelection(sessionID) {
@@ -580,6 +648,7 @@ export async function registerContextCache(context, projectCompaction) {
         await context.storage.remove(key)
     },
     async prepare(sessionID, messages) {
+      await retainVerificationObservations(context, sessionID, messages)
       const saved = await load(sessionID)
       const sources = []
       const add = (source) => {
@@ -610,7 +679,7 @@ export async function registerContextCache(context, projectCompaction) {
       const keepExplicit = explicit && selectedCount > 0
       if (!keepExplicit) {
         const plan = await optionalPlan(sessionID)
-        const observedRanges = [...observedSources(activeEvidenceMessages(messages, plan))].reverse()
+        const observedRanges = [...observedSources(activeEvidenceMessages(messages, plan, (await lifecycle(sessionID))?.completion))].reverse()
         for (const source of saved?.sources ?? []) {
           if (source.automatic && typeof source.text === "string") {
             observedRanges.push({ file: source.file, lines: numberedLines(source.text) })

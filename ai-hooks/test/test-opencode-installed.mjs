@@ -90,6 +90,85 @@ test("installed OpenCode records headless Playwright measurements under writer i
   await browser("close", {})
 })
 
+test("installed Code Mode reports a shared acceptance conflict across batched operations", async t => {
+  const fileURL = name => JSON.stringify(pathToFileURL(path.join(root, "opencode", name)).href)
+  let pending
+  const { directory, api, session, requests } = await installedOpenCodeFixture(t, {
+    compaction: { auto: false },
+    pluginSource: `
+import fs from "node:fs/promises"
+import path from "node:path"
+import harness from ${fileURL("harness.js")}
+import { createPlan, updatePlan } from ${fileURL("plan-store.mjs")}
+export default { id: "harness", async setup(context) {
+  const teardown = await harness.setup(context)
+  await context.session.hook("prompt", async ({ sessionID, prompt }) => {
+    if (prompt.text === "Inspect the completed task") {
+      const state = await context.storage.get("context-cache-lifecycle:" + sessionID)
+      await fs.writeFile(path.join(context.location.directory, "completion.json"), JSON.stringify(state?.completion ?? null))
+    }
+    if (prompt.text !== "Open tracked acceptance") return
+    const plan = await createPlan(context, {
+      sessionID, directory: context.location.directory, objective: "Check Code Mode", stage: "planning", trackAcceptance: true
+    })
+    await fs.appendFile(plan.file, "\\n## Acceptance\\n\\n- [ ] Keep the implementation contract\\n")
+    await updatePlan(context, { sessionID })
+  })
+  return teardown
+} }`,
+    answer({ tools }) {
+      if (!pending) return "Fixture step complete."
+      assert.ok(tools.some(({ name }) => name === "execute"))
+      const code = pending
+      pending = undefined
+      return { name: "execute", args: { code } }
+    }
+  })
+  const id = await session("Batched acceptance", [
+    { action: "read", resource: "*", effect: "allow" },
+    { action: "execute", resource: "*", effect: "allow" }
+  ])
+  const prompt = async text => {
+    await api(`/session/${id}/prompt`, { text })
+    await api(`/experimental/session/${id}/wait`, {})
+  }
+  await prompt("Open tracked acceptance")
+  const plans = path.join(directory, ".opencode/plans")
+  const plan = path.join(plans, fs.readdirSync(plans).find(file => file.endsWith(".md")))
+  const original = fs.readFileSync(plan, "utf8")
+  fs.writeFileSync(plan, original.replace("Keep the implementation contract", "Replace the implementation contract"))
+  pending = `
+const verify = { action: "verify", criterion: "AC-01", toolID: "absent", files: ["contract.mjs"], claim: "Contract holds" }
+return await Promise.allSettled([tools.context_cache(verify), tools.context_cache({ action: "complete" })])
+`
+  const start = requests.length
+  await prompt("Try both acceptance operations.")
+  const { data } = await api(`/session/${id}/message?order=asc&limit=100`)
+  const batch = data.flatMap(message => message.content ?? []).findLast(part => part.name === "execute")
+  const result = JSON.stringify(batch.state.content)
+  assert.match(result, /Acceptance requirements changed: AC-01/)
+  assert.match(result, /same conflict is still open/)
+  assert.doesNotMatch(result, /No completed native observation/)
+  assert.ok(requests.slice(start + 1).some(({ input }) =>
+    JSON.stringify(input).includes("Do not retry verify or complete until the conflict changes")))
+
+  fs.writeFileSync(plan, original)
+  pending = `return tools.context_cache({ action: "complete" })`
+  await prompt("Try completion after restoring the requirement.")
+  const { data: restored } = await api(`/session/${id}/message?order=asc&limit=100`)
+  const retried = restored.flatMap(message => message.content ?? []).findLast(part => part.name === "execute")
+  assert.match(JSON.stringify(retried.state.content), /AC-01.*No check evidence/)
+
+  pending = `return tools.context_cache({ action: "complete", cancelled: true })`
+  await prompt("Explicitly cancel the tracked task.")
+  await prompt("Inspect the completed task")
+  const { data: cancelled } = await api(`/session/${id}/message?order=asc&limit=100`)
+  const wrapper = cancelled.flatMap(message => message.content ?? []).findLast(part => part.name === "execute")
+  assert.match(JSON.stringify(wrapper.state.content), /Plan marked cancelled/)
+  const closure = JSON.parse(fs.readFileSync(path.join(directory, "completion.json"), "utf8"))
+  assert.equal(closure.callID, wrapper.id)
+})
+
 const directResearchPermissions = [
   ...researchSessionPermissions,
   { action: "execute", resource: "*", effect: "deny" }
@@ -551,7 +630,7 @@ test("installed OpenCode shared progress survives repeated native compaction", a
   }
 })
 
-test("native compaction and manual handoff omit completed steering", async (t) => {
+test("native compaction and manual handoff resume the current bound plan", async (t) => {
   const moduleUrl = (file) =>
     JSON.stringify(
       pathToFileURL(path.resolve(import.meta.dirname, `../../opencode/${file}`))
@@ -565,7 +644,7 @@ export default { id: "harness", setup: async context => {
   await context.session.hook("prompt", async ({ sessionID, prompt }) => {
     if (prompt.text !== "Create the compaction fixture plan") return
     await createPlan(context, {
-      sessionID, directory: context.location.directory, objective: "Verify compaction", stage: "implementation"
+      sessionID, directory: context.location.directory, objective: "Verify BOUND_PLAN_FIRST", stage: "implementation"
     })
   })
   return teardown
@@ -574,7 +653,6 @@ export default { id: "harness", setup: async context => {
   const { directory, api, session, wait, requests } =
     await installedOpenCodeFixture(t, {
       pluginSource,
-      compaction: { auto: false },
       answer(input) {
         const last = input.input.findLast((item) => item.role === "user")
         if (
@@ -593,8 +671,8 @@ export default { id: "harness", setup: async context => {
     await api(`/session/${id}/prompt`, { text })
     await untilIdle(id)
   }
-  const prepare = async (name, instruction) => {
-    const id = await session(name)
+  const prepare = async (name, instruction, permissions) => {
+    const id = await session(name, permissions)
     await prompt(id, "Create the compaction fixture plan")
     await prompt(id, instruction)
     return id
@@ -616,6 +694,7 @@ export default { id: "harness", setup: async context => {
   assert.match(nativeSummary, /Cached context:/)
   const nativeResume = requests.length
   await prompt(native, "Resume from the checkpoint.")
+  const mandatoryRead = /Read the (?:relevant section of the )?plan (?:and continue|to establish)|Read it and continue/
   const resumedInput = requests
     .slice(nativeResume)
     .find((request) => request.primary)?.input
@@ -625,6 +704,63 @@ export default { id: "harness", setup: async context => {
   assert.match(projection, /Cached ranges: checkpoint-source\.txt:1-1/)
   assert.equal((projection.match(/Task plan:/g) ?? []).length, 1)
   assert.equal((projection.match(/Cached context:/g) ?? []).length, 1)
+  assert.match(JSON.stringify(resumedInput), /BOUND_PLAN_FIRST/)
+  assert.doesNotMatch(JSON.stringify(resumedInput), mandatoryRead)
+
+  const planPath = path.join(directory, nativeSummary.match(/^Task plan: (.+)$/m)[1])
+  fs.writeFileSync(planPath, fs.readFileSync(planPath, "utf8").replaceAll("BOUND_PLAN_FIRST", "BOUND_PLAN_EDITED"))
+  const editedStart = requests.length
+  await prompt(native, "Use only the corrected source.")
+  const editedInput = JSON.stringify(requests.slice(editedStart).find(request => request.primary)?.input)
+  assert.match(editedInput, /BOUND_PLAN_EDITED/)
+  assert.match(editedInput, /Use only the corrected source/)
+  assert.doesNotMatch(editedInput, /BOUND_PLAN_FIRST/)
+  assert.doesNotMatch(editedInput, mandatoryRead)
+
+  fs.appendFileSync(planPath, `\n## Background\n\n${"OVERSIZED_PLAN_DETAIL\n".repeat(200)}`)
+  const fallbackStart = requests.length
+  await prompt(native, "Continue with the larger plan.")
+  const fallbackInput = JSON.stringify(requests.slice(fallbackStart).find(request => request.primary)?.input)
+  assert.match(fallbackInput, /Read the relevant section of the plan/)
+  assert.doesNotMatch(fallbackInput, /BOUND_PLAN_EDITED|OVERSIZED_PLAN_DETAIL/)
+
+  fs.appendFileSync(planPath, "\n## Continuation\n\nScope: Verify projected plan.\nConstraints: Keep FIXTURE_LIMIT.\nCheckpoint: Bind plan.\nNext step: Run EXCERPT_NEXT.\n\n## Acceptance\n\n- [ ] EXCERPT_ACCEPTANCE\n")
+  const excerptStart = requests.length
+  await prompt(native, "Continue from the explicit excerpt.")
+  const excerptInput = JSON.stringify(requests.slice(excerptStart).find(request => request.primary)?.input)
+  assert.match(excerptInput, /FIXTURE_LIMIT.*EXCERPT_NEXT.*EXCERPT_ACCEPTANCE/)
+  assert.doesNotMatch(excerptInput, /OVERSIZED_PLAN_DETAIL|Read the relevant section of the plan/)
+
+  const denied = await prepare("Restricted plan", "Do not disclose the plan.", [
+    { action: "read", resource: ".opencode/plans/*", effect: "deny" }
+  ])
+  await api(`/session/${denied}/compact`, {})
+  await wait(async () => Boolean(await summary(denied)))
+  const deniedStart = requests.length
+  await prompt(denied, "Continue under the same restriction.")
+  const deniedInput = JSON.stringify(requests.slice(deniedStart).find(request => request.primary)?.input)
+  assert.match(deniedInput, /Read the relevant section of the plan/)
+  assert.doesNotMatch(deniedInput, /BOUND_PLAN_FIRST|Current bound plan \(verified/)
+
+  const approval = await prepare("Plan requires confirmation", "Preserve the read permission.", [
+    { action: "read", resource: ".opencode/plans/*", effect: "ask" }
+  ])
+  await api(`/session/${approval}/compact`, {})
+  await wait(async () => Boolean(await summary(approval)))
+  const approvalStart = requests.length
+  await api(`/session/${approval}/prompt`, { text: "Resume after requesting approval." })
+  const pending = async () => (await api(`/session/${approval}/permission`)).data[0]
+  await wait(async () => Boolean(await pending()))
+  const request = await pending()
+  assert.equal(request.action, "read")
+  assert.deepEqual(request.resources, [(await summary(approval)).match(/^Task plan: (.+)$/m)[1]])
+  assert.equal(requests.slice(approvalStart).some(value => value.primary), false)
+  await api(`/session/${approval}/permission/${request.id}/reply`, { decision: "once" })
+  await untilIdle(approval)
+  assert.equal(await pending(), undefined)
+  const approvedInput = JSON.stringify(requests.slice(approvalStart).find(value => value.primary)?.input)
+  assert.match(approvedInput, /BOUND_PLAN_FIRST/)
+  assert.doesNotMatch(approvedInput, mandatoryRead)
 
   const manualInstruction = "MANUAL_STEERING: run only the corrected check."
   const manual = await prepare("Manual steering", manualInstruction)
@@ -648,6 +784,23 @@ export default { id: "harness", setup: async context => {
     resumed().input.input.filter((item) => item.role === "user")
   )
   assert.equal((manualProjection.match(/Task plan:/g) ?? []).length, 1)
+  assert.match(manualProjection, /BOUND_PLAN_FIRST/)
+  assert.doesNotMatch(JSON.stringify(resumed().input), mandatoryRead)
+
+  const automatic = await prepare("Successive automatic compactions", "A16_AUTO_START")
+  for (const step of ["A16_AUTO_NEXT_ONE", "A16_AUTO_NEXT_TWO"]) {
+    const start = requests.length
+    const count = async () => (await api(`/session/${automatic}/message`)).data.filter(
+      message => message.type === "compaction" && message.status === "completed"
+    ).length
+    const before = await count()
+    await prompt(automatic, step)
+    assert.ok(await count() > before, step)
+    const input = JSON.stringify(requests.slice(start).find(request => request.primary)?.input)
+    assert.match(input, /BOUND_PLAN_FIRST/, step)
+    assert.doesNotMatch(input, mandatoryRead, step)
+    assert.ok(input.includes(step))
+  }
 })
 
 test("A16 A17 installed OpenCode retains usage metadata and resumes planless work on the next prompt", async (t) => {
