@@ -148,7 +148,8 @@ async function observe(c, state, read, signal) {
         previousPublication, previousHead: merged ? null : job.publishedHead, startHead: null,
         sourceColumn: card.columnId, returnColumn: card.columnId === work.id ? job.lastColumn : card.columnId,
         task: currentTask, taskRevision: 0, requirementsChangedAt: null, feedback: fresh, seen: [...new Set([...(job.seen ?? []), ...fresh.map(item => item.event)])],
-        proof: null, turnStarted: false, buildTurns: 0, noProgress: 0, progressHistory: [], workerCrashes: 0, turnCrashes: 0, providerRetries: 0, readRetries: 0, retryAt: 0, reason: null
+        proof: null, turnStarted: false, buildTurns: 0, noProgress: 0, progressHistory: [], researchHistory: [], buildMilestones: [],
+        workerCrashes: 0, turnCrashes: 0, providerRetries: 0, readRetries: 0, retryAt: 0, reason: null
       })
     } catch (error) {
       signal.throwIfAborted()

@@ -31,7 +31,7 @@ export function command(binary, args, options = {}) {
     }
     throw error
   }
-  return result.stdout.trim()
+  return Buffer.isBuffer(result.stdout) ? result.stdout : result.stdout.trim()
 }
 export const git = (cwd, ...args) => command("git", args, { cwd, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } })
 export function config(file, { allowDisabled = false, host: hostValidation = false, raw = readProfile(file) } = {}) {
@@ -185,12 +185,12 @@ export function mrForBranch(c, branch) {
 }
 export function mrHead(mr) { return mr?.sha ?? mr?.diff_refs?.head_sha }
 export function isCommitHash(sha) { return typeof sha === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(sha) }
-export function publicationMR(c, job) {
-  const candidates = pages(c, "merge_requests?scope=all&source_branch=" + encodeURIComponent(job.branch))
+export function publicationMR(c, job, reads = { pages, gitlab }) {
+  const candidates = reads.pages(c, "merge_requests?scope=all&source_branch=" + encodeURIComponent(job.branch))
     .filter(mr => ["opened", "merged"].includes(mr.state) && mr.target_branch === c.base && (job.mr == null || mr.iid === job.mr))
   const matches = []
   for (const candidate of candidates) {
-    const mr = gitlab(c, "merge_requests/" + candidate.iid)
+    const mr = reads.gitlab(c, "merge_requests/" + candidate.iid)
     if (mrHead(mr) === job.proof.head) matches.push(mr)
   }
   if (matches.length !== 1) fail("Cannot uniquely reconcile published MR at verified SHA")

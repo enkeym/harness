@@ -1,8 +1,10 @@
 import fs from "node:fs"
 import net from "node:net"
 import path from "node:path"
-import { spawnSync } from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
+import { once } from "node:events"
 import { hash } from "./state.mjs"
+import { observeBuildProgress } from "./build-observations.mjs"
 import { dockerName, writerLaunchJournal, writerTurnPattern } from "./docker.mjs"
 import { dockerCall, dockerState, launchWriter, stoppedContainer, writerState } from "./docker-control.mjs"
 import { runtimeRoot, validProfile } from "./profiles.mjs"
@@ -115,8 +117,10 @@ export function writerRequest(name, settings, request, { root = runtimeRoot(), e
   const binding = bindingFrom(request)
   if (request.operation === "ping") return preflight(name, settings, { root, env })
   if (request.operation === "launch") return launch(name, settings, binding, { root, env })
-  if (request.operation === "observe") return observe(name, settings, binding, { root, env })
-  return stop(name, settings, binding, { root, env })
+  const { row, result } = request.operation === "observe"
+    ? observe(name, settings, binding, { root, env })
+    : stop(name, settings, binding, { root, env })
+  return snapshot(row, result, env)
 }
 
 function locateExecution(settings, id) {
@@ -394,7 +398,7 @@ function outcome(state, row) {
   return { started, stopped, code: exited && started && Number.isSafeInteger(state.ExitCode) ? state.ExitCode : null }
 }
 
-function containerLog(name, id, env, tail = 200, limit = 131072) {
+function containerLog(id, env, tail = 200, limit = 131072) {
   const result = spawnSync("docker", ["logs", "--tail", String(tail), id], {
     encoding: "utf8", timeout: 30000, maxBuffer: 8 * 1024 * 1024, env
   })
@@ -403,10 +407,51 @@ function containerLog(name, id, env, tail = 200, limit = 131072) {
   return logs.length > limit ? logs.slice(logs.length - limit) : logs
 }
 
-function snapshot(name, row, result, env) {
+function snapshot(row, result, env) {
   const value = { containerId: row.containerId, stopped: result.stopped, code: result.code, started: result.started }
-  if (result.stopped && !row.retirement) value.log = containerLog(name, row.containerId, env)
+  if (result.stopped && !row.retirement) value.log = containerLog(row.containerId, env)
   return value
+}
+
+const sessionFileLimitBytes = 16 * 1024
+
+function writerSession(settings, binding) {
+  const { job, record } = authoritative(settings, binding)
+  const output = path.join(job, "cycle-" + binding.cycle, "writer-output")
+  privateDirectory(output, "Writer output")
+  const fd = fs.openSync(path.join(output, "session.json"),
+    fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+  try {
+    const stat = fs.fstatSync(fd)
+    if (!stat.isFile() || !owned(stat) || stat.size > sessionFileLimitBytes) return null
+    const data = Buffer.alloc(sessionFileLimitBytes + 1)
+    const bytes = fs.readSync(fd, data)
+    if (bytes > sessionFileLimitBytes) return null
+    const session = JSON.parse(data.toString("utf8", 0, bytes))
+    const checkout = path.posix.join(record.root, "jobs", hash(binding.id), "repo")
+    if (session?.cycle !== binding.cycle || session.root !== checkout ||
+        typeof session.sessionID !== "string" || !sessionId.test(session.sessionID)) return null
+    return session
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
+async function writerProgress(settings, request, value, env) {
+  try {
+    const session = writerSession(settings, request)
+    if (!session) return null
+    const child = spawn("docker", ["logs", value.containerId], {
+      env, stdio: ["ignore", "pipe", "ignore"], timeout: 30000, killSignal: "SIGKILL"
+    })
+    const [[code], progress] = await Promise.all([
+      once(child, "close"),
+      observeBuildProgress(child.stdout, session.sessionID, session.root)
+    ])
+    return code === 0 ? progress : null
+  } catch {
+    return null
+  }
 }
 
 function retired(row) {
@@ -463,7 +508,7 @@ function observe(name, settings, binding, { root, env }) {
     authoritative(settings, binding)
     const { journal, row } = recordedLaunch(name, binding, root)
     const settled = settleManagedWriter(name, journal, row, { env })
-    return snapshot(name, settled.row, settled.result, env)
+    return settled
   })
 }
 
@@ -473,7 +518,7 @@ function stop(name, settings, binding, { root, env }) {
     const { journal, row } = recordedLaunch(name, binding, root, true)
     const settled = row ? settleManagedWriter(name, journal, row, { env, lifecycleLock: fd,
       executionLock: current => writerExecutionLock(settings, current) }) : retired(journal.cancel(binding))
-    return snapshot(name, settled.row, settled.result, env)
+    return settled
   })
 }
 
@@ -530,30 +575,38 @@ export function assertWriterBrokerStopped(name) {
   }
 }
 
-function handleConnection(socket, name, settings, options) {
+async function handleConnection(socket, name, settings, options) {
   socket.setEncoding("utf8")
   let buffer = ""
-  socket.on("error", () => {})
-  socket.on("data", chunk => {
-    buffer += chunk
-    if (buffer.length > 2 * 1024 * 1024) {
-      socket.destroy()
-      return
-    }
-    let index
-    while ((index = buffer.indexOf("\n")) >= 0) {
-      const line = buffer.slice(0, index)
-      buffer = buffer.slice(index + 1)
-      if (!line.trim()) continue
-      let response
-      try {
-        response = { ok: true, value: writerRequest(name, settings, JSON.parse(line), options) }
-      } catch (error) {
-        response = { ok: false, error: { message: error.message, code: error.code ?? null } }
+  try {
+    for await (const chunk of socket) {
+      buffer += chunk
+      if (buffer.length > 2 * 1024 * 1024) {
+        socket.destroy()
+        return
       }
-      if (socket.writable) socket.write(JSON.stringify(response) + "\n")
+      let index
+      while ((index = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, index)
+        buffer = buffer.slice(index + 1)
+        if (!line.trim()) continue
+        if (!socket.writable) return
+        let response
+        try {
+          const request = JSON.parse(line)
+          const value = writerRequest(name, settings, request, options)
+          if (request.operation === "observe" && value.stopped && value.started && value.code === 0)
+            value.progress = await writerProgress(settings, request, value, options.env)
+          response = { ok: true, value }
+        } catch (error) {
+          response = { ok: false, error: { message: error.message, code: error.code ?? null } }
+        }
+        if (socket.writable) socket.write(JSON.stringify(response) + "\n")
+      }
     }
-  })
+  } catch {
+    socket.destroy()
+  }
 }
 
 export function serveWriter(name, settings, { root = runtimeRoot(), env = process.env } = {}) {

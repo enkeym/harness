@@ -183,15 +183,42 @@ const acceptanceEntries = (plan, text) => {
 // The same receipt registry serves plans, ordinary work and review.
 export const verificationKey = sessionID => `verification:${sessionID}`
 const verificationWrites = new Map()
+const supersededObservationLimit = 128
 const evidenceID = key => "EV-" + digest(key).slice(0, 20).toUpperCase()
 const scopedEvidenceID = (key, plan) => evidenceID(plan ? JSON.stringify([plan.id, key]) : key)
 export const verificationReceiptFor = (receipts, key, plan) => {
   const proof = receipts[scopedEvidenceID(key, plan)]
   return proof?.key === key && (plan ? proof.planID === plan.id : !proof.planID) ? proof : undefined
 }
-const reusableOrdinary = (proof, key) => proof?.origin === "ordinary" && !proof.planID &&
+const observationKey = (sessionID, toolID) => digest(JSON.stringify([sessionID, toolID]))
+const reusableOrdinary = (proof, key, record) => proof?.origin === "ordinary" && !proof.planID &&
   proof.key === key && proof.outcome === "passed" && ["command", "browser"].includes(proof.kind) &&
-  Number.isFinite(proof.observedAt) && Array.isArray(proof.inputs) && proof.inputs.length > 0
+  Number.isFinite(proof.observedAt) && Array.isArray(proof.inputs) && proof.inputs.length > 0 &&
+  !record.superseded?.[observationKey(proof.sessionID, proof.toolID)] &&
+  proof.observedAt > (record.observationCutoff ?? -Infinity)
+
+const foreignObservation = (receipt, plan) => receipt.planID
+  ? receipt.planID !== plan?.id : receipt.origin !== "ordinary"
+
+function retainSupersededObservation(record, previous, proof) {
+  if (!previous?.sessionID || !previous.toolID || previous.origin === "ordinary" && !previous.planID) return record
+  const key = observationKey(previous.sessionID, previous.toolID)
+  if (key === observationKey(proof.sessionID, proof.toolID) && previous.planID === proof.planID) return record
+  const saved = record.superseded?.[key]
+  const planID = previous.planID ?? null
+  const observedAt = previous.observedAt ?? Math.max(Date.now(), proof.observedAt)
+  const superseded = { ...record.superseded, [key]: {
+    planID: saved && saved.planID !== planID ? null : planID,
+    observedAt: Math.max(saved?.observedAt ?? 0, observedAt)
+  } }
+  let observationCutoff = record.observationCutoff ?? 0
+  const ordered = Object.entries(superseded).sort(([, left], [, right]) => left.observedAt - right.observedAt)
+  for (const [id, observation] of ordered.slice(0, Math.max(0, ordered.length - supersededObservationLimit))) {
+    observationCutoff = Math.max(observationCutoff, observation.observedAt)
+    delete superseded[id]
+  }
+  return { ...record, superseded, observationCutoff }
+}
 
 async function verificationOwner(context, sessionID) {
   let id = sessionID, root
@@ -322,7 +349,7 @@ async function currentAcceptance(context, state, invocation, selection, revision
     }
     const reusable = required && status === "PENDING" && !proof && !plan.completedAt && !child && !revisions
       ? receipts[evidenceID(criterion.key)] : undefined
-    const canReuse = reusableOrdinary(reusable, criterion.key) && await inputsMatch(reusable)
+    const canReuse = reusableOrdinary(reusable, criterion.key, state.record) && await inputsMatch(reusable)
     statuses.push({ id: completedPlan && plan?.completedAt && proof ? proof.id : criterion.id, text: criterion.text, status,
       ...(canReuse ? {
         reuseReceipt: reusable.id,
@@ -431,7 +458,7 @@ export async function verifyAcceptance(context, sessionID, input, invocation = {
     if (reuseReceipt !== undefined) {
       const candidate = typeof reuseReceipt === "string" && receipts[reuseReceipt.toUpperCase()]
       if (!frozen || toolID !== undefined || evidenceSession !== undefined || files !== undefined ||
-          !reusableOrdinary(candidate, item.key))
+          !reusableOrdinary(candidate, item.key, state.record))
         throw new Error("Reuse requires an explicit current ordinary receipt for this criterion; legacy or foreign tracked receipts must be reverified.")
       const inputs = await Promise.all(candidate.inputs.map(([file]) => inputFingerprint(owner.root, file, undefined, undefined, authorize)))
       if (JSON.stringify(inputs) !== JSON.stringify(candidate.inputs))
@@ -439,8 +466,11 @@ export async function verifyAcceptance(context, sessionID, input, invocation = {
       proof = { ...candidate, ...item, id: scopedEvidenceID(item.key, plan), planID: plan.id, origin: "tracked", claim: claim.trim() }
     } else {
       const sourceID = evidenceSession || sessionID
-      if (Object.values(receipts).some(receipt => receipt.sessionID === sourceID && receipt.toolID === toolID &&
-          ((receipt.planID && (!frozen || receipt.planID !== plan.id)) || (!receipt.planID && receipt.origin !== "ordinary"))))
+      const currentObservations = Object.values(receipts).filter(receipt => receipt.sessionID === sourceID && receipt.toolID === toolID)
+      const superseded = state.record.superseded?.[observationKey(sourceID, toolID)]
+      const scope = frozen ? plan : null
+      if (currentObservations.some(receipt => foreignObservation(receipt, scope)) ||
+          (superseded && foreignObservation(superseded, scope)))
         throw new Error("Observation belongs to another tracked plan or has ambiguous legacy provenance; run a check for the current task.")
       const sourceOwner = await verificationOwner(context, sourceID)
       if (sourceOwner.id !== owner.id || sourceOwner.root !== owner.root)
@@ -456,6 +486,8 @@ export async function verifyAcceptance(context, sessionID, input, invocation = {
       if (!reliableInterval(interval))
         throw new Error("Native observation has no reliable execution interval; retain the gap.")
       const { startedAt: started, finishedAt: finished } = interval
+      if (!superseded && finished <= (state.record.observationCutoff ?? -Infinity))
+        throw new Error("Observation predates retained verification history; run a check for the current task.")
       const cwd = await fs.realpath(path.resolve(sourceSession?.location?.directory ?? owner.root,
         native.input?.workdir ?? native.input?.cwd ?? "."))
       if (cwd !== owner.root && !inside(owner.root, cwd))
@@ -489,13 +521,20 @@ export async function verifyAcceptance(context, sessionID, input, invocation = {
         observedAt: finished, inputs, claim: claim.trim(), resultHash: digest(JSON.stringify(native.content ?? null)) }
     }
     const previous = receipts[proof.id]
-    if (previous?.observedAt > proof.observedAt) {
+    const sameTimeFailure = previous?.observedAt === proof.observedAt &&
+      previous.outcome === "failed" && proof.outcome !== "failed"
+    if (previous?.observedAt > proof.observedAt || sameTimeFailure) {
       const current = await Promise.all(previous.inputs.map(([file]) => inputFingerprint(owner.root, file, undefined, undefined, authorize).catch(error => {
         if (error.code === "ENOENT") return null
         throw error
       })))
-      if (JSON.stringify(current) === JSON.stringify(previous.inputs))
-        throw new Error("A newer current observation exists for this criterion; do not overwrite it with an older result.")
+      const changed = previous.inputs.filter((input, i) => JSON.stringify(input) !== JSON.stringify(current[i]))
+      const skipsChangedFailureInput = previous.outcome === "failed" && proof.outcome === "passed" &&
+        changed.some(([file]) => !proof.inputs.some(([checkedFile]) => checkedFile === file))
+      if (!changed.length || skipsChangedFailureInput)
+        throw new Error(sameTimeFailure
+          ? "A current failure finished at the same time; run a newer check for this criterion."
+          : "A newer current observation exists for this criterion; do not overwrite it with an older result.")
     }
     const latest = await verificationScope(context, sessionID)
     if (latest.owner.root !== owner.root || latest.plan?.id !== plan?.id ||
@@ -509,7 +548,8 @@ export async function verifyAcceptance(context, sessionID, input, invocation = {
       await indexPlan(context, updated)
     }
     const next = { ...latest.receipts, [proof.id]: proof }
-    await context.storage.set(key, { ...latest.record, receipts: next })
+    const record = retainSupersededObservation(latest.record, previous, proof)
+    await context.storage.set(key, { ...record, receipts: next })
     return currentAcceptance(context, { ...latest, receipts: next }, invocation, frozen ? item.id : proof.id)
   })
 }

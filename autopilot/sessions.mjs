@@ -8,12 +8,13 @@ import { sessionStatus } from "./session-policy.mjs"
 export const cycleDir = (c, job, cycle=job.cycle) => path.join(folder(c,job),"cycle-"+cycle)
 export const manualLock = (c, job) => path.join(folder(c,job),"manual.lock")
 export const controlLock = (c, key) => path.join(c.root,"ownership-locks",key+".lock")
-function sessionRecord(c, job, cycle, dir) {
+function sessionRecord(c, job, cycle, dir, selector) {
   const current = cycle === job.cycle
   try {
     const data = writerDataDirectory(dir)
     const session = readJSON(path.join(data, "session.json"))
     if (!session) return null
+    if (selector !== undefined && session.sessionID !== selector) return null
     if (session.cycle !== cycle || session.root !== checkout(c, job) || !/^ses_[A-Za-z0-9_-]+$/.test(session.sessionID ?? ""))
       throw new Error("Session identity mismatch")
     let scope = null, metadataError = null
@@ -33,7 +34,7 @@ function currentSession(c, job) {
   return sessionRecord(c, job, job.cycle, dir)
 }
 
-export function sessionHistory(c,job) {
+export function sessionHistory(c,job,selector) {
   const root=folder(c,job)
   if (!fs.existsSync(root)) return []
   const rows=[]
@@ -41,7 +42,7 @@ export function sessionHistory(c,job) {
     if (!entry.isDirectory() || !/^cycle-[1-9]\d*$/.test(entry.name)) continue
     const cycle=Number(entry.name.slice(6)), dir=path.join(root,entry.name)
     if (!Number.isSafeInteger(cycle) || cycle>job.cycle) continue
-    const session = sessionRecord(c, job, cycle, dir)
+    const session = sessionRecord(c, job, cycle, dir, selector)
     if (session) rows.push(session)
   }
   return rows.sort((a,b)=>b.cycle-a.cycle)
@@ -57,7 +58,7 @@ export function resolveSession(c,state,selector,{currentOnly=false,allowKeyWitho
   }
   if (!/^ses_[A-Za-z0-9_-]+$/.test(selector??"")) fail("Unknown task or OpenCode session ID")
   const matches=[]
-  for (const item of state.all()) for (const session of sessionHistory(c,item))
+  for (const item of state.all()) for (const session of sessionHistory(c,item,selector))
     if (session.sessionID===selector) matches.push({job:item,session})
   if (matches.length!==1) fail("Unknown or ambiguous OpenCode session ID in this profile")
   if (currentOnly&&!matches[0].session.current) fail("Historical session is read-only; select the current task/session")

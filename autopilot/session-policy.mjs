@@ -2,6 +2,8 @@ import { isCommitHash } from "./project.mjs"
 
 const initialClaimDelayMs = 600_000
 const buildTurnBudgetFactor = 3
+const milestoneLimit = 12
+const researchHistoryLimit = 128
 export function initialTodoJob(job, todoId) {
   return job.phase === "queued" && job.cycle === 1 && job.sourceColumn === todoId
 }
@@ -29,21 +31,32 @@ export function completedBuildTurn(proof, turn) {
     Number.isFinite(turn.startedAt) && Number.isFinite(turn.endedAt) &&
     turn.startedAt <= proof.verifiedAt && proof.verifiedAt <= turn.endedAt)
 }
+const buildTurnLimit = c => c.attempts * buildTurnBudgetFactor
+
 export function buildTurnAttempt(job, c) {
   const buildTurns = (job.buildTurns ?? 0) + 1
-  const limit = c.attempts * buildTurnBudgetFactor
+  const limit = buildTurnLimit(c)
   return buildTurns > limit
-    ? { blocked: true, reason: "Build reached its automatic limit of " + limit + " turns for this revision" }
+    ? { blocked: true, reason: "Build reached its automatic limit of " + limit + " turns without a new verified criterion" }
     : { buildTurns }
 }
-export function buildProgress(job, before, after, c, now = Date.now()) {
-  const history = (job.progressHistory ?? []).slice(-12)
-  const noProgress =
-    before === after || history.includes(after) ? (job.noProgress ?? 0) + 1 : 0
+export function buildProgress(job, before, after, c, now = Date.now(), { research = [], criteria = [] } = {}) {
+  const history = job.progressHistory ?? []
+  const researchHistory = job.researchHistory ?? []
+  const buildMilestones = job.buildMilestones ?? []
+  const newResearch = research.filter(value => !researchHistory.includes(value))
+    .slice(0, Math.max(0, researchHistoryLimit - researchHistory.length))
+  const milestones = criteria.filter(value => !buildMilestones.includes(value))
+    .slice(0, Math.max(0, milestoneLimit - buildMilestones.length))
+  const changedCheckout = before !== after && !history.includes(after)
+  const noProgress = changedCheckout || newResearch.length || milestones.length ? 0 : (job.noProgress ?? 0) + 1
   if (noProgress >= c.attempts) return { blocked: true, reason: "No verified progress; inspect session and logs" }
+  const historyLimit = 2 * buildTurnLimit(c) * (milestoneLimit + 1)
   return {
     noProgress,
-    progressHistory: [...history, after],
+    progressHistory: [...new Set([...history, before, after])].slice(-historyLimit),
+    ...(newResearch.length && { researchHistory: [...researchHistory, ...newResearch] }),
+    ...(milestones.length && { buildTurns: 0, buildMilestones: [...buildMilestones, ...milestones] }),
     retryAt: now + (noProgress ? c.interval : 5000)
   }
 }
