@@ -192,16 +192,18 @@ Attachments section; images embedded in comments use a separate web operation.
 
 ## Checklist
 
-For acceptance criteria, use the confirmed card key and read the current
-checklist. Preserve existing items and their completion state. Add each
-missing criterion in order with MCP `checklist_add` or CLI `checklist-add`.
-Verify the items with `checklist` before reporting completion. If only some
-items were added, report which are still missing.
+Use the [shared scenario format](../../shared/task-qa-text.md).
+Read the current checklist by confirmed card key. Reuse equivalent scenarios
+regardless of wording or status. Add each missing scenario once as an unchecked
+item with MCP `checklist_add` or CLI `checklist-add`. Preserve existing items
+and their completion state; only the tester marks outcomes. The agent never
+sends `done` when preparing QA, even after its own successful checks.
+Read back the checklist before reporting it ready; report any missing items.
 
 `checklist --key STR-12` returns item IDs, text, completion and position.
 `checklist-add --key STR-12 --text TEXT` adds a new item. Use its confirmed
-ID or an ID from the same card with `checklist-update` to change the text or
-set completion explicitly (`--done true` or `--done false`). Updates that
+ID or an ID from the same card with `checklist-update` for an explicit text
+edit. The tool's `--done` option is for manual QA. Updates that
 already match the requested state send no write. Adding and updating use the
 card edit ACL. If a write cannot be confirmed, check the current state with
 `checklist --key STR-12` and do not repeat the ambiguous write.
@@ -317,8 +319,11 @@ QA is one readable comment:
 <qa>
 ```
 
-`<qa>` states the changed behaviour, steps and expected result; it never claims
-a manual run that did not happen and never copies task or foreign review text.
+Use `<qa>` to point the tester to the card checklist, or state that the change
+adds no manual scenarios. Never claim a manual run or copy scenarios into
+the comment. After confirmed `sync`, re-read the same card and assignee, then
+apply the [checklist workflow](#checklist) to the missing scenarios. If a
+checklist write fails, report it separately from the confirmed sync.
 Before posting, `sync` reads the task comments resource. It reuses a comment
 only when the author is the current account and the body exactly matches the
 same MR, branch and QA apart from terminal line endings; internal blank lines,
@@ -548,11 +553,10 @@ no card by itself.
    change, and move it only after an unambiguous check; otherwise ask one
    targeted question. When the changes are already on the target branch, do not
    create an empty MR, reset or cherry-pick an empty commit.
-4. Create `<prefix>/<key>` from the resolved base, preserve unrelated staged,
-   unstaged and untracked changes, and add a QA comment only when no confirmed
-   identical comment exists. A previous confirmed card/key or QA is retried by
-   reading first; if the state cannot be proven, offer a manual read-only
-   reconciliation instead of a duplicate write.
+4. Create `<prefix>/<key>` from the resolved base and prepare the
+   [checklist](#checklist). On an authorized card edit, use the
+   [shared format](../../shared/task-qa-text.md) for related work.
+   Resume by reading the confirmed card and checklist first.
 
 Ask a targeted question for mixed hunks, unclear base, dates, name collision or
 ownership. Never include the independent fix in the original MR or rewrite base

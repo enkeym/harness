@@ -28,13 +28,14 @@ commit rules: [../SKILL.md](../SKILL.md).
    push yet.
 3. Requirements and internal review: inventory
    `git log --no-merges --format='%h %s' <base>..HEAD` and
-   `git diff <base>...HEAD --stat`; sort behaviour and mechanical hunks, group
-   behaviour into user-visible entities, locate them in the UI, draft in the
-   format below, then run its fact, coverage and word checks. If Gantus applies, reuse the preflight card (read only if `desc` is missing) and prepare the [shared body and sync inputs](../../gantus/reference/workflow.md#sync-description-qa-and-review) before publication. Compare every mandatory requirement with the final diff, including boundary
+   `git diff <base>...HEAD --stat`; group observed changes by user behaviour.
+   If Gantus applies, reuse the preflight card, read its checklist and prepare
+   the [sync inputs](../../gantus/reference/workflow.md#sync-description-qa-and-review).
+   Compare every mandatory requirement with the final diff, including boundary
    cases; a missing mandatory result blocks publication. Confirmed extras are
-   reflected separately, an independent fix stays out, review fixes are
-   rechecked against the final diff. Run the internal review pass; never publish
-   review notes. Do not start a separate reviewer unless the user requests it.
+   reflected as described below; an independent fix stays out. Recheck review
+   fixes against the final diff. Run the internal review pass; review notes
+   are never published. Do not start a separate reviewer unless requested.
 4. Mandatory checks: load `test-conventions`; run focused tests and required
    typecheck/lint/build checks after the last fix per the [verification policy](../../shared/review-pass.md#verification-policy). Fix in-scope failures; failed or blocked required checks block
    publication.
@@ -62,44 +63,17 @@ commit rules: [../SKILL.md](../SKILL.md).
 
 ## Format
 
-Summary `<TICKET> <Type>: <суть всей ветки>`, type from the branch prefix:
+Follow the [shared task and QA format](../../shared/task-qa-text.md).
+For a linked MR point to the card's [checklist](../../gantus/reference/workflow.md#checklist)
+under `Проверить:`; do not copy scenarios into the shared description.
+For an unlinked MR or Jira text list the scenarios there. Omit the section
+when there is no manual scenario to add or reuse.
+
+MR summary `<TICKET> <Type>: <суть всей ветки>`, type from the branch prefix:
 `feature/`→`Feature:`, `fix|bugfix|hotfix/`→`Bugfix:`, `refactor/`→`Refactor:`,
 `chore/`→`Chore:`. No ticket in the branch → omit the ticket and Closes line
 unless project rules require one. One headline for the whole
-branch — raise the level instead of joining two with "и". Placeholders below
-stay placeholders:
-
-```
-<TICKET> Feature: Экспорт и импорт данных в <разделе>
-
-1. <Раздел> → рабочая область — добавлена кнопка «Экспорт» с выбором формата.
-2. <Раздел> → «Импорт» — файл загружается с исходными именами записей.
-3. Внутренние изменения без влияния на интерфейс: общий код экспорта, тесты.
-
-Проверить:
-1. <Раздел> → «Экспорт» → выбрать формат → файл скачан в этом формате.
-2. Загрузить этот файл через «Импорт» в другой <объект> → исходные имена.
-
-Closes <TICKET>
-```
-
-- Plain words, as told to a tester; past tense, no "я". No headings, bold,
-  nested bullets or test-gap lines — check results stay in the delivery report.
-- One item per entity, `<Где> — <что изменилось>` in one or two sentences;
-  the internal item last, dropped when empty. Commits of another ticket →
-  "Также доработки <OTHER-TICKET>: …".
-- Place in the UI's own labels, `<Страница> → <Раздел> → <Элемент>`; role when
-  access is restricted: "для администратора".
-- Effect, not implementation: "имена импортированных записей сохраняются как в
-  файле", not "убрана серверная нумерация". Refactor or tests with a visible
-  effect → the effect; none → the internal item.
-- `Проверить`: `<Где> → <действие> → <результат>`, one item per changed
-  behaviour, on one place that shows it. A changed constant → what it drives,
-  not its module; a changed shared function → one item per new behaviour,
-  none for callers that only follow its signature, even when asked for detail.
-- Toast and error texts only when the change is about them.
-- Banned: "Данное изменение", "В рамках задачи", "Реализована функциональность",
-  "Таким образом", marketing wording.
+branch. Put `Closes <TICKET>` on a separate final line when applicable.
 
 ## Opening the MR in GitLab
 
