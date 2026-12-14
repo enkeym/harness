@@ -333,6 +333,7 @@ function launch(name, settings, binding, { root, env }) {
   if (!controller || typeof controller.Id !== "string") fail("Docker writer controller is not running")
   const writerArgs = [
     "--init", "--restart", "no", "--read-only",
+    "--network", settings.container + "_default",
     "--cpus", String(writerCpus), "--memory", String(writerMemory),
     "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
     "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=256m",
@@ -353,7 +354,7 @@ function launch(name, settings, binding, { root, env }) {
     "--workdir", checkoutContainer,
     "--entrypoint", "/bin/bash",
     image,
-    "/opt/harness/autopilot/docker/writer-entrypoint.sh",
+    "/opt/harness/agent/docker/writer-entrypoint.sh",
     ...args
   ]
   const containerId = launchWriter(name, { ...binding, controllerId: controller.Id }, writerArgs, { root, env })

@@ -44,7 +44,7 @@ async function main() {
   if (stopping) return
   if (install !== 0) { state.state = "install_failed"; save(); process.exitCode=1; return }
   state.state="controller"; save()
-  const code = await run(process.execPath,["/opt/harness/autopilot/controller.mjs",...process.argv.slice(2)])
+  const code = await run(process.execPath,["/opt/harness/agent/controller.mjs",...process.argv.slice(2)])
   if (stopping) { state.state="stopped"; state.startedAt=0; save(); return }
   state.state="controller_exited"; state.exitCode=code; save()
   process.exitCode=1

@@ -39,7 +39,7 @@ function fixture(t, inspect, list = { status: 1 }, afterStop = inspect, writer =
   const composed = path.join(home, "composed")
   fs.mkdirSync(bin)
   fs.mkdirSync(cwd)
-  for (const directory of ["autopilot", "bin", "ai-hooks", "opencode", "skills/gantus/scripts"])
+  for (const directory of ["agent", "bin", "ai-hooks", "opencode", "skills/gantus/scripts"])
     fs.cpSync(new URL("../../" + directory, import.meta.url), path.join(checkout, directory), {
       recursive: true, filter: source => !["test", "node_modules"].includes(path.basename(source))
     })
@@ -97,7 +97,7 @@ if (operation === "inspect") {
 }
 `, { mode: 0o700 })
   const env = { ...process.env, HOME: home, PATH: bin + ":" + process.env.PATH }
-  const cli = path.join(checkout, "autopilot", "cli.mjs")
+  const cli = path.join(checkout, "agent", "cli.mjs")
   const runNode = (nodeArgs, args) => spawnSync(process.execPath, [...nodeArgs, cli, ...args], {
     cwd, env,
     encoding: "utf8",

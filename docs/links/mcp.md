@@ -14,8 +14,8 @@ paths:
   - "mcp/playwright-tools.json"
   - "ai-hooks/test/test-mcp-serve.mjs"
   - "ai-hooks/test/test-mcp-proxy.mjs"
-  - "autopilot/docker/Dockerfile"
-  - "autopilot/docker/writer-entrypoint.sh"
+  - "agent/docker/Dockerfile"
+  - "agent/docker/writer-entrypoint.sh"
   - "ai-hooks/test/test-opencode-installed.mjs"
 ---
 
@@ -60,8 +60,8 @@ writer. Проверка тракта до `context_cache` находится в
   `{env:...}`; `ai-hooks/test/test-opencode-mcp.mjs` проверяет отсутствие
   переменных в opencode.jsonc.
 - Дополнительные `mcp.servers` сохраняются при синхронизации штатного реестра.
-  `autopilot/host-writer.mjs:validateWriterEnvironment` допускает явные ключи
-  `WRITER_MCP_*` из приватного env файла writer; `autopilot/test/host-writer.test.mjs`
+  `agent/host-writer.mjs:validateWriterEnvironment` допускает явные ключи
+  `WRITER_MCP_*` из приватного env файла writer; `agent/test/host-writer.test.mjs`
   проверяет запуск и отсутствие значений в аргументах Docker.
 - `project` у RAG и `graph_root` у TokenSave — `ai-hooks/bin/mcp-proxy.mjs:prepareCall`
   выбирает по ним БД для снятия защиты ошибок; отслеживание cwd вместо явно

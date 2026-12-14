@@ -412,7 +412,7 @@ export function configureDockerRuntime(c) {
 
 async function main() {
   const [operation, file, arg, id] = process.argv.slice(2)
-  if (!operation || !file) fail("Usage: node autopilot/controller.mjs <run|status|doctor|logs|retry|manual|auto|pause|resume|open|takeover|inspect> CONFIG [--json|TASK_KEY|SESSION_ID]")
+  if (!operation || !file) fail("Usage: node agent/controller.mjs <run|status|doctor|logs|retry|manual|auto|pause|resume|open|takeover|inspect> CONFIG [--json|TASK_KEY|SESSION_ID]")
   const c = config(file, { allowDisabled: ["status", "logs", "doctor", "manual", "pause", "auto", "resume", "inspect", "open", "takeover", "manual-session", "ownership", "export-session"].includes(operation) })
   configureDockerRuntime(c)
   activateEnvironment(c.env)

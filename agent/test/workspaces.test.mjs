@@ -8,6 +8,7 @@ import { once } from "node:events"
 import { openState } from "../state.mjs"
 import { git, checkout } from "../project.mjs"
 import { prepare, jobLock, lockBusy, atomicJSON, readJSON, validateWorkspace } from "../runtime.mjs"
+import { createBareRepository, withAuthenticatedRemote } from "./git-remote.mjs"
 
 test("two cards use independent checkouts and restart preserves the existing checkout", t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "autopilot-workspaces-"))
@@ -87,4 +88,38 @@ test("preparing a Docker checkout leaves the setup script for the isolated write
   prepare(c, state, state.get(job.id))
 
   assert.equal(fs.existsSync(marker), false)
+})
+
+test("a Docker checkout fetches the base branch with the profile GitLab token", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "autopilot-docker-auth-"))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const bare = createBareRepository(root)
+  const token = "profile-api-token"
+  const inherited = Object.fromEntries(["GITLAB_TOKEN", "GLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "GITLAB_USERNAME", "GANTUS_GIT_REMOTE", "GITLAB_HOST", "GIT_ASKPASS"].map(key => [key, process.env[key]]))
+  t.after(() => {
+    for (const [key, value] of Object.entries(inherited)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  })
+  for (const key of Object.keys(inherited)) delete process.env[key]
+  process.env.GIT_ASKPASS = "/bin/false"
+  process.env.NO_PROXY = process.env.no_proxy = "127.0.0.1,localhost"
+
+  const c = { root: path.join(root, "state"), writerSocket: "/unused", base: "dev", prefix: "feature" }
+  const state = openState(c.root)
+  t.after(() => state.close())
+  state.add({ id: "one", key: "STR-1", phase: "building", generation: 1, cycle: 1 })
+
+  await withAuthenticatedRemote(t, bare, token, async remote => {
+    c.remote = remote
+    process.env.GANTUS_GIT_REMOTE = remote
+    assert.throws(() => prepare(c, state, state.get("one")), /authentication|failed/)
+
+    process.env.GITLAB_TOKEN = token
+    const job = prepare(c, state, state.get("one"))
+    assert.equal(job.branch, "feature/STR-1")
+    assert.equal(git(checkout(c, job), "branch", "--show-current"), "feature/STR-1")
+    assert.equal(git(checkout(c, job), "rev-parse", "origin/dev"), job.startHead)
+  })
 })

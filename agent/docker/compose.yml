@@ -59,3 +59,7 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+networks:
+  default:
+    driver_opts:
+      com.docker.network.driver.mtu: ${AUTOPILOT_NETWORK_MTU:-1500}

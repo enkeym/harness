@@ -128,11 +128,11 @@ function controllerCall(operation, name, args = [], capture = false, settings = 
   const controllerArgs = [operation, settings.profilePath, ...args]
   const interactive = ["open","takeover"].includes(operation)
   if (dockerState(name)?.Running)
-    return compose(settings, ["exec", ...(interactive?[]:["-T"]), "agent", "node", "/opt/harness/autopilot/controller.mjs", ...controllerArgs], capture)
+    return compose(settings, ["exec", ...(interactive?[]:["-T"]), "agent", "node", "/opt/harness/agent/controller.mjs", ...controllerArgs], capture)
   if(interactive) throw new Error("Start Docker profile before opening an interactive session")
   if (operation === "retry") throw new Error("Start Docker profile before retry")
   if (operation === "doctor") return compose(settings, ["run", "--rm", "--no-deps", "-T", "agent", ...controllerArgs], capture)
-  return compose(settings, ["run", "--rm", "--no-deps", "-T", "--entrypoint", "node", "agent", "/opt/harness/autopilot/controller.mjs", ...controllerArgs], capture)
+  return compose(settings, ["run", "--rm", "--no-deps", "-T", "--entrypoint", "node", "agent", "/opt/harness/agent/controller.mjs", ...controllerArgs], capture)
 }
 function doctor(name) {
   const profile = selectedProfile(name)

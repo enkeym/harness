@@ -12,6 +12,7 @@ import { fetchAttachments } from "../skills/gantus/scripts/attachments.mjs"
 import { isStrictTaskKey } from "../skills/gantus/scripts/keys.mjs"
 import { hash } from "./state.mjs"
 import { runtimeWriterSocket } from "./writer-client.mjs"
+import { gitAuthEnvironment, gitNetworkCommands } from "./git-auth.mjs"
 
 export const harnessRoot = fileURLToPath(new URL("../", import.meta.url))
 const defaultMemoryPerJobMiB = 6144
@@ -33,7 +34,25 @@ export function command(binary, args, options = {}) {
   }
   return Buffer.isBuffer(result.stdout) ? result.stdout : result.stdout.trim()
 }
-export const git = (cwd, ...args) => command("git", args, { cwd, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } })
+export const git = (cwd, ...args) => {
+  const auth = gitNetworkCommands.has(args[0]) ? gitAuthEnvironment() : null
+  try {
+    return command("git", ["-c", "credential.helper=", ...args], {
+      cwd,
+      env: {
+        ...(auth?.env ?? process.env),
+        GIT_TERMINAL_PROMPT: "0",
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_CONFIG_SYSTEM: "/dev/null",
+        GIT_NO_REPLACE_OBJECTS: "1",
+        GIT_OPTIONAL_LOCKS: "0"
+      }
+    })
+  } finally {
+    auth?.cleanup()
+  }
+}
 export function boardConfig(raw, env) {
   const gantus = loadConfig(env)
   if (raw.remote !== gantus.gitRemote) fail("remote must match GANTUS_GIT_REMOTE exactly")

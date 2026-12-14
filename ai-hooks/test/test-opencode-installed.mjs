@@ -11,7 +11,7 @@ import { researchSessionPermissions } from "../../opencode/subagent-routing.mjs"
 import { installedOpenCodeFixture } from "./opencode-support.mjs"
 
 const root = path.resolve(import.meta.dirname, "../..")
-const chromium = path.join(root, "autopilot/browser/chromium")
+const chromium = path.join(root, "agent/browser/chromium")
 test("installed OpenCode records headless Playwright measurements under writer isolation", {
   skip: !fs.existsSync(chromium), timeout: 90_000
 }, async t => {

@@ -36,4 +36,4 @@ jobs:
         run: |
           opencode --version
           node --test --test-concurrency=2 ai-hooks/test/test-*.mjs
-      - run: node --test autopilot/test/*.test.mjs skills/gantus/test/*.test.mjs
+      - run: node --test agent/test/*.test.mjs skills/gantus/test/*.test.mjs

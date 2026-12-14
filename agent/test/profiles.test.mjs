@@ -5,7 +5,7 @@ import os from "node:os"
 import path from "node:path"
 import { spawnSync } from "node:child_process"
 import { profileEnvironment, profileNames, profileFile, assertDistinctProfiles } from "../profiles.mjs"
-import { dockerSettings, dockerName } from "../docker.mjs"
+import { dockerSettings, dockerName, hostNetworkMtu } from "../docker.mjs"
 import { createAdmission } from "../admission.mjs"
 import { classifyTurnFailure } from "../runtime.mjs"
 import { config } from "../project.mjs"
@@ -106,6 +106,7 @@ test("profile identity and docker HOME cannot overlap through profile names", t 
   assert.equal(a.env.AUTOPILOT_ENV, path.join(root, "company-a.env"))
   assert.equal(a.writerMemory, 6144 * 1048576)
   assert.equal(a.env.AUTOPILOT_MEMORY, "8192")
+  assert.equal(a.env.AUTOPILOT_NETWORK_MTU, String(hostNetworkMtu()))
   const limited = dockerSettings("company-a", { ...raw, dockerMemoryMiB: 4096 }, root)
   assert.equal(limited.writerMemory, 4096 * 1048576)
   assert.throws(() => dockerSettings("company-a", { ...raw, envFile: "../other.env" }, root), /relative/)
