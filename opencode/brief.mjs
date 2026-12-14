@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto"
 import { readBriefPolicy, planningInstructions } from "../ai-hooks/bin/brief-policy.mjs"
 import { briefDeliveredKey, briefKey, createPlan, isHarnessPrompt, planTarget, readPlan, recordSteering, updatePlan } from "./plan-store.mjs"
+import { acceptanceBlockerNotice, approveAcceptanceProposal, inspectAcceptanceProposal, setAcceptanceBlocker } from "./plan-store.mjs"
 import { hasRawConfiguration } from "./handoff.mjs"
 import { canonicalProfile, workerProfiles } from "./subagent-profiles.mjs"
 import { projectedTextLines } from "./instructions.mjs"
 import { recordLifecycle } from "./lifecycle-metrics.mjs"
 import { briefEditTargets, isFileEdit, isPlanTarget, verificationOrder } from "./brief-edits.mjs"
+import { projectTaskCheckpoint } from "./task-checkpoint.mjs"
 
 const registry = (name) =>
   (globalThis[Symbol.for(`harness.brief.${name}`)] ??= new Set())
@@ -16,6 +18,42 @@ export async function registerBrief(context, handoff, policy = readBriefPolicy("
   if (!policy.enabled) return { settle: async () => {} }
   const queueing = registry("queueing")
   const settling = registry("settling")
+  await context.command.transform(editor => {
+    editor.add({
+      name: "revise-acceptance",
+      description: "Approve a specific acceptance scope revision with the token from acceptance_control",
+      async execute({ sessionID, prompt }) {
+        await approveAcceptanceProposal(context, sessionID, prompt?.text?.trim())
+      }
+    })
+    editor.add({
+      name: "unblock-acceptance",
+      description: "Resume a blocked criterion: /unblock-acceptance AC-01",
+      async execute({ sessionID, prompt }) {
+        await setAcceptanceBlocker(context, sessionID, prompt?.text?.trim())
+      }
+    })
+  })
+  await context.tool.transform(editor => editor.add({
+    name: "acceptance_control",
+    description: "Record a concrete acceptance blocker, or display the proposed scope revision for explicit user approval.",
+    input: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["block", "proposal"] },
+        criterion: { type: "string" },
+        reason: { type: "string", maxLength: 500 }
+      },
+      required: ["action"],
+      additionalProperties: false
+    },
+    async execute({ action, criterion, reason }, { sessionID }) {
+      if (action === "proposal") return { content: JSON.stringify(await inspectAcceptanceProposal(context, sessionID)) }
+      if (action !== "block" || !reason?.trim()) throw new Error("Provide the acceptance criterion and concrete blocker.")
+      await setAcceptanceBlocker(context, sessionID, criterion, reason)
+      return { content: `Recorded blocker for ${criterion.toUpperCase()}. Do not retry until it is resolved.` }
+    }
+  }))
   await context.tool.transform(editor => editor.add({
     name: "brief_transition",
     description: "Open a managed brief as directed by task-brief with stage=plan, or enter authorized implementation with stage=implement. End the turn after success.",
@@ -105,9 +143,14 @@ export async function registerBrief(context, handoff, policy = readBriefPolicy("
     if (phase === "planning") {
       event.system.push({ type: "text", text: `${planningInstructions}${pointer} Call stage=implement only when implementation is authorized. Pass only the plan path in the Handoff; do not repeat the objective, decisions, checkpoint and remaining steps in the Handoff.` })
     } else {
-      event.system.push({ type: "text", text: `Implementation is authorized.${pointer} ${noImplementationTransfer} Read the plan and continue its next unfinished step. Record scope changes and the next step there; use context_cache for verification evidence. When work is finished, use context_cache(action=complete) to mark the plan complete and release its cached context.` })
+      const restored = await projectTaskCheckpoint(context, event, plan, location)
+      const blocked = acceptanceBlockerNotice(plan)
+      const resume = blocked || (restored
+        ? "Continue the next unfinished step from the current bound plan shown in this request. Read a section of the file if you need more detail."
+        : "Read the relevant section of the plan to establish its next unfinished step.")
+      event.system.push({ type: "text", text: `Implementation is authorized.${pointer} ${noImplementationTransfer} ${resume} Record scope changes and the next step there; use context_cache for verification evidence. When work is finished, use context_cache(action=complete) to mark the plan complete and release its cached context.` })
       event.system.push({ type: "text", text: verificationOrder })
-      if (plan.trackAcceptance)
+      if (plan.trackAcceptance && !blocked)
         event.system.push({ type: "text", text: "Use context_cache(action=status) on resume and before completion. Get native check IDs with context_cache(action=observations). For a suggested reuseReceipt, check relevance to the current AC and explicitly bind it via verify; otherwise verify missing or invalidated evidence. After all criteria are VERIFIED, call complete before reporting completion. If a criterion is blocked, report its ID and the concrete blocker." })
     }
   })
@@ -141,12 +184,17 @@ export async function registerBrief(context, handoff, policy = readBriefPolicy("
         throw error
       }
       if (plan?.ownership !== "managed" || plan.completedAt) return
-      if (plan.stage !== "planning" && !(await context.storage.get(briefKey(event.sessionID)))?.pending) return
+      if ((await context.storage.get(briefKey(event.sessionID)))?.pending)
+        throw new Error("A brief transfer is queued; finish this turn before editing or starting a worker outside the planning phase.")
+      if (plan.stage !== "planning") return
       if (worker) throw new Error("Planning permits research delegates only; implementation requires coordinator authorization.")
       const { location } = await context.session.get({ sessionID: event.sessionID })
       if (targets.length && targets.every(target => isPlanTarget(target, location?.directory ?? plan.root, plan.file))) return
       throw new Error(
-        "Planning phase allows only edits to the managed plan. Use brief_transition(stage=implement) when implementation is authorized, or context_cache(action=complete) to close the brief."
+        "Planning phase allows only edits to the managed plan. Use brief_transition(stage=implement) when implementation is authorized. " +
+        (plan.trackAcceptance
+          ? "If the user explicitly cancels, use context_cache(action=complete, cancelled=true)."
+          : "Use context_cache(action=complete) to close a brief that only required analysis.")
       )
     })
   }

@@ -11,8 +11,8 @@ import { projectedTextLines } from "./instructions.mjs"
 import { boundToolResult, registerArtifactReader } from "./output-bounds.mjs"
 import { sanitizeMessageTexts } from "./dsml.mjs"
 import { inside } from "./local-state.mjs"
-import { readPlan } from "./plan-store.mjs"
-import { cacheCompletion, executeResearchEvidence, isIndexedResearchTool, isUnchangedRead, nativeReadContinuation, repeatNoticePrefix, researchEvidence, tokenSaveReadRange } from "./read-results.mjs"
+import { acceptanceBlockerNotice, readPlan } from "./plan-store.mjs"
+import { cacheCompletion, cacheLifecycleKey, executeResearchEvidence, isIndexedResearchTool, isUnchangedRead, nativeReadContinuation, recordedCacheCompletion, repeatNoticePrefix, researchEvidence, tokenSaveReadRange } from "./read-results.mjs"
 import { canonicalProfile, researchProfiles } from "./subagent-profiles.mjs"
 
 const repeatTools = new Set([
@@ -341,13 +341,44 @@ export async function registerLoopGuard(
       })
     return sessions.get(sessionID)
   }
+  const closeTask = s => {
+    s.skills.clear()
+    s.resume = null
+    s.repeats.clear()
+    s.taskClosed = true
+  }
+  const syncLifecycle = async (sessionID, s, wrapper) => {
+    const lifecycle = await context.storage.get(cacheLifecycleKey(sessionID))
+    const completed = recordedCacheCompletion(lifecycle?.completion)
+    if (completed && completed.id !== s.completionID && completed.at >= (s.startedAt ?? 0)) {
+      s.completionID = completed.id
+      closeTask(s)
+    }
+    if (completed?.callID) s.completionCall = completed.callID
+    else if (completed && wrapper?.id && completed.messageID === wrapper.messageID) {
+      await contextCache?.bindCompletionCall?.(sessionID, completed.id, wrapper.id)
+      s.completionCall = wrapper.id
+    }
+    s.denial = lifecycle?.denial ?? null
+  }
 
   await context.session.hook("compaction", async (event) => {
-    if (event.sessionID) state(event.sessionID).compacting = true
+    if (event.sessionID) {
+      const s = state(event.sessionID)
+      await syncLifecycle(event.sessionID, s)
+      s.compacting = true
+    }
   })
 
   await context.session.hook("context", async (event) => {
     const s = event.sessionID ? state(event.sessionID) : null
+    if (s && s.denial === undefined) await syncLifecycle(event.sessionID, s)
+    const denial = s?.denial
+    if (denial && denial.at >= (s.startedAt ?? 0) && denial.id !== s.denialID &&
+        Array.isArray(event.system) && (await readPlan(context, event.sessionID))?.id === denial.planID) {
+      s.denialID = denial.id
+      event.system.push({ type: "text", text: `${denial.message} Do not retry verify or complete until the conflict changes. Use status for unaffected progress.` })
+    }
     if (Array.isArray(event.messages)) {
       const { changed, repeated } = sanitizeMessageTexts(event.messages)
       if (changed) {
@@ -357,7 +388,7 @@ export async function registerLoopGuard(
       }
       const { messages } = event
       const retainedCalls = new Map()
-      event.messages = deduplicateContext(messages, retainedCalls, s?.skillVersions)
+      event.messages = deduplicateContext(messages, retainedCalls, s?.skillVersions, s?.completionCall)
       await researchActionPrompt(event, messages, retainedCalls, context.location?.directory)
       if (s && repeated.length && !s.dsmlLoopWarned) {
         s.dsmlLoopWarned = true
@@ -377,11 +408,12 @@ export async function registerLoopGuard(
       s.resume = null
       if (event.messages.some(message => message.content?.some?.(part => resumeParts.has(part)))) return
       const projectedLines = projectedTextLines(event.messages)
-      const closed = Boolean((await readPlan(context, event.sessionID))?.completedAt)
+      const plan = await readPlan(context, event.sessionID)
+      const closed = Boolean(plan?.completedAt)
       const reference = closed ? "" : await contextCache.reference(event.sessionID)
       const cacheInstructions = reference
         ? reference.split("\n").filter((line) => !projectedLines.has(line)).join("\n")
-        : closed ? "" : "No cached ranges. Do not rebuild the plan; use the compaction summary and the plan file."
+        : closed ? "" : "No cached ranges. Do not rebuild the plan; follow the current resume instructions."
       const resume = {
         type: "text",
         text: [
@@ -392,7 +424,7 @@ export async function registerLoopGuard(
             : "",
           closed
             ? "Resume protocol: the previous plan is complete. Continue only the current user request."
-            : "Resume protocol: continue the next unfinished step authorized by the plan or user request. Prefer named ranges; read a whole file only when you need the entire contract of a small file."
+            : acceptanceBlockerNotice(plan) || "Resume protocol: continue the next unfinished step authorized by the plan or user request. Prefer named ranges; read a whole file only when you need the entire contract of a small file."
         ]
           .filter(Boolean)
           .join("\n")
@@ -410,16 +442,15 @@ export async function registerLoopGuard(
       )
     if (!event.sessionID) return
     const s = state(event.sessionID)
+    if (event.tool === "execute" || event.tool === "context_cache")
+      await syncLifecycle(event.sessionID, s, event.tool === "execute" ? event : undefined)
     if (event.tool === "context_cache" && event.status === "completed" &&
         !event.error && !event.result?.isError &&
         cacheCompletion(event.input, {
           type: typeof event.result?.content === "string" ? "text" : "content",
           value: event.result?.content
         })) {
-      s.skills.clear()
-      s.resume = null
-      s.repeats.clear()
-      s.taskClosed = true
+      closeTask(s)
     }
     if (
       event.tool === "skill" &&
@@ -461,6 +492,8 @@ export async function registerLoopGuard(
     startTurn(sessionID, { child = false } = {}) {
       const s = state(sessionID)
       s.taskClosed = false
+      s.denial = undefined
+      s.startedAt = Date.now()
       if (child) s.skills.clear()
       s.skillVersions.clear()
     },

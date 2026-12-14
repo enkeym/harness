@@ -285,12 +285,18 @@ const reviewedSnapshot = async () => {
   return createEvidenceSnapshot(snapshotInput(result.review))
 }
 
-test("snapshot keeps an ordinary receipt after freezing the same criterion with different prose case", () => {
+test("snapshot keeps a legacy receipt after equivalent Markdown changes but rejects a different literal", () => {
+  const legacy = { ...receipts["EV-1"], text: "Tests match shared/**", key: "tests match shared/" }
   const [result] = createCriteria(
-    [{ ...statuses[0], text: "TESTS pass" }],
-    { "EV-1": { ...receipts["EV-1"], key: "tests pass" } }
+    [{ ...statuses[0], text: "**Tests** match shared/\\*\\*" }],
+    { "EV-1": legacy }
   )
   assert.deepEqual(result.inputs, [["src/a.mjs", "file-hash"]])
+  const [changed] = createCriteria(
+    [{ ...statuses[0], text: "Tests match shared/*" }],
+    { "EV-1": legacy }
+  )
+  assert.equal(changed.inputs, null)
 })
 
 test("snapshot selects the exact receipt when another plan has the same criterion and tool", () => {

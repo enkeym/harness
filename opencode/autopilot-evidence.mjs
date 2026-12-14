@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import fs from "node:fs/promises"
 import path from "node:path"
-import { criterionKey } from "./plan-store.mjs"
+import { sameCriterion } from "./plan-store.mjs"
 import { canonicalProfile, researchProfiles } from "./subagent-profiles.mjs"
 
 const version = 1
@@ -53,8 +53,7 @@ export const planBinding = plan => plan ? {
 export const createCriteria = (statuses, receipts) => {
   const registered = Object.values(receipts ?? {})
   return (statuses ?? []).map(item => {
-    const matches = candidate => candidate && item.evidence &&
-      (candidate.key ?? criterionKey(candidate.text)) === criterionKey(item.text) &&
+    const matches = candidate => item.evidence && sameCriterion(candidate, item) &&
       candidate.toolID === item.evidence.toolID && candidate.sessionID === item.evidence.sessionID
     const candidate = item.evidence?.receiptID
       ? receipts?.[item.evidence.receiptID]

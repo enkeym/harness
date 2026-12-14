@@ -1,9 +1,86 @@
+import { createHash } from "node:crypto"
+import { constants } from "node:fs"
+import fs from "node:fs/promises"
+import path from "node:path"
 import { cachePolicy } from "./cache-policy.mjs"
-import { nativeCacheCompletion } from "./read-results.mjs"
-import { planReference, readPlan, continuationPrompt } from "./plan-store.mjs"
+import { nativeCacheCompletion, recordedCacheCompletion } from "./read-results.mjs"
+import {
+  acceptanceBlockerNotice, continuationPrompt, planPath, planReference, readPlan, sameFileRevision, sectionContent, statOptions
+} from "./plan-store.mjs"
 
 const limit = (text, max) =>
   text.length > max ? `${text.slice(0, max)}…` : text
+
+const checkpointMarker = (sessionID, plan, location) =>
+  `Harness plan checkpoint: ${createHash("sha256").update(JSON.stringify([
+    sessionID, plan.id, plan.file, location?.directory, location?.workspaceID
+  ])).digest("hex")}`
+
+async function boundedPlanText(file) {
+  if (await fs.realpath(file) !== file) return null
+  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  try {
+    const before = await handle.stat(statOptions)
+    if (!before.isFile() || before.size > BigInt(cachePolicy.taskSourceBytes)) return null
+    const buffer = Buffer.alloc(Number(before.size))
+    for (let offset = 0; offset < buffer.length;) {
+      const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset)
+      if (!bytesRead) return null
+      offset += bytesRead
+    }
+    if (await fs.realpath(file) !== file || !sameFileRevision(before, await fs.stat(file, statOptions))) return null
+    return new TextDecoder("utf-8", { fatal: true }).decode(buffer)
+  } finally {
+    await handle.close()
+  }
+}
+
+function continuationBlock(text) {
+  const header = "Current bound plan (verified for this request; follow newer user instructions):\n\n"
+  const footer = "\n\nEnd current bound plan."
+  const budget = cachePolicy.taskCheckpointChars - header.length - footer.length
+  if (text.trim() && text.length <= budget) return header + text + footer
+  const continuation = sectionContent(text, "## Continuation", true)
+  const acceptance = sectionContent(text, "## Acceptance", true)
+  if (!acceptance || !["Scope", "Constraints", "Checkpoint", "Next step"].every(label =>
+    continuation.split("\n").some(line => line.startsWith(`${label}: `) && line.slice(label.length + 2).trim())
+  )) return null
+  const excerpt = `## Continuation\n${continuation}\n\n## Acceptance\n${acceptance}`
+  return excerpt.length <= budget ? header + excerpt + footer : null
+}
+
+export async function projectTaskCheckpoint(context, event, plan, location) {
+  if (location?.directory !== plan.root || context.location?.directory !== plan.root ||
+      location.workspaceID || context.location.workspaceID || !context.permission?.assert ||
+      typeof context.session.context !== "function" || !event.agent) return false
+  const resource = planPath(plan).split(path.sep).join("/")
+  if (resource.includes("\\") || process.platform !== "win32" && plan.file.includes("\\")) return false
+  const marker = checkpointMarker(event.sessionID, plan, location)
+  const candidate = event.messages?.flatMap(message => message.role === "user" ? message.content ?? [] : [])
+    .find(part => part.type === "text" && part.text?.split("\n").includes(marker))
+  if (!candidate) return false
+  try {
+    const history = await context.session.context({ sessionID: event.sessionID })
+    const latest = history.findLast(message => message.type === "compaction")
+    if (latest?.status !== "completed" || !latest.summary?.split("\n").includes(marker) ||
+        !candidate.text.includes(latest.summary)) return false
+    const source = await context.session.get({ sessionID: event.sessionID })
+    if ((source.subpath && source.subpath !== ".") ||
+        checkpointMarker(event.sessionID, plan, source.location) !== marker) return false
+    await context.permission.assert({ sessionID: event.sessionID, agent: event.agent, action: "read", resources: [resource], save: [resource] })
+    const current = await readPlan(context, event.sessionID)
+    const session = await context.session.get({ sessionID: event.sessionID })
+    if ((session.subpath && session.subpath !== ".") || current?.completedAt || current?.stage !== "implementation" ||
+        checkpointMarker(event.sessionID, current, session.location) !== marker) return false
+    const text = await boundedPlanText(current.file)
+    const block = text === null ? null : continuationBlock(text)
+    if (!block) return false
+    candidate.text = candidate.text.replace(latest.summary, () => `${latest.summary}\n\n${block}`)
+    return true
+  } catch {
+    return false
+  }
+}
 
 export async function currentInstruction(context, sessionID, reference, messages) {
   const history = messages ?? await context.session.context?.({ sessionID }) ?? []
@@ -28,7 +105,7 @@ export async function taskCheckpoint(context, sessionID, cacheReference = "", hi
     if (error.code !== "ERR_MISSING_PLAN") throw error
     return null
   }
-  if (!plan || plan.completedAt || plan.stage === "planning") return null
+  if (!plan || plan.completedAt || plan.stage !== "implementation") return null
   const cached = String(cacheReference)
     .split("\n")
     .find((line) => line.startsWith("Cached context: "))
@@ -39,13 +116,15 @@ export async function taskCheckpoint(context, sessionID, cacheReference = "", hi
     plan,
     instruction,
     summary: limit(
-      [reference, cached].filter(Boolean).join("\n"),
+      [reference.split("\n")[0], checkpointMarker(sessionID, plan, session?.location),
+         acceptanceBlockerNotice(plan) || "Harness continuation: continue the first unfinished step of the current bound plan.",
+        cached].filter(Boolean).join("\n"),
       cachePolicy.taskCheckpointChars
     )
   }
 }
 
-export function completedTaskBoundary(plan, messages, minimumTokens) {
+export function completedTaskBoundary(plan, messages, minimumTokens, completion) {
   if (!plan?.completedAt || plan.cancelledAt || !Array.isArray(messages)) return null
   const idle = messages.at(-1)
   const final = messages.at(-2)
@@ -60,7 +139,9 @@ export function completedTaskBoundary(plan, messages, minimumTokens) {
   if (!Number.isFinite(began) || began > plan.completedAt ||
       !Number.isFinite(final.time?.created) || final.time.created < plan.completedAt)
     return null
-  const receipt = messages.slice(start + 1, -2).some(message =>
+  const recorded = recordedCacheCompletion(completion, plan)
+  const receipt = recorded && !recorded.cancelled && recorded.at >= began && recorded.at <= final.time.created ||
+    messages.slice(start + 1, -2).some(message =>
     message.content?.some(part => {
       const completed = nativeCacheCompletion(part)
       return completed?.planID === plan.id && !completed.cancelled

@@ -1458,6 +1458,13 @@ test("completed evidence cannot be resurrected by later compaction", async t => 
   }] }]
   assert.equal(await f.memory.prepare("source", history), "")
   assert.equal(await f.memory.prepare("source", history), "")
+  await f.run({ action: "complete" })
+  const { completion } = await f.memory.lifecycle("source")
+  await f.memory.bindCompletionCall("source", completion.id, "outer")
+  const wrapped = [...history, ...earlier, { type: "assistant", content: [{
+    type: "tool", name: "execute", id: "outer", state: { status: "completed", content: "{}" }
+  }] }]
+  assert.equal(await f.memory.prepare("source", wrapped), "")
 })
 
 test("one compaction snapshot and no duplicate reference for deterministic summary", async t => {

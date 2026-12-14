@@ -2,7 +2,7 @@ import fs from "node:fs/promises"
 import path from "node:path"
 import { execFileSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
-import { acceptanceStatus, criterionKey, readPlan, reopenAutopilotPlan, verificationKey, verificationReceiptFor } from "./plan-store.mjs"
+import { acceptanceStatus, criterionKey, readPlan, reopenAutopilotPlan, sameCriterion, verificationKey, verificationReceiptFor } from "./plan-store.mjs"
 import { serializeWrite } from "./local-state.mjs"
 import {
   acceptanceReviewDigest,
@@ -83,15 +83,12 @@ export function acceptanceEvidenceError(plan, valid, criterion) {
   const required = plan.acceptance?.criteria
   if (!required?.length) return "Tracked acceptance criteria are missing from the completed plan"
   // Completed plans retain their own frozen acceptance criteria and receipts.
-  const missing = required.filter(item => !valid.some(result => matchesCriterion(item, result) && passed(result)))
+  const missing = required.filter(item => !valid.some(result => sameCriterion(item, result) && passed(result)))
   return missing.length ? "Acceptance evidence is no longer current: " + missing.map(item => item.id).join(", ") : null
 }
 
-const matchesCriterion = (required, item) => (required.key ?? criterionKey(required.text)) ===
-  (item.key ?? criterionKey(item.text))
-
 const scopedStatuses = (plan, statuses, criterion) => plan?.trackAcceptance
-  ? statuses.filter(item => plan.acceptance?.criteria?.some(required => matchesCriterion(required, item)))
+  ? statuses.filter(item => plan.acceptance?.criteria?.some(required => sameCriterion(required, item)))
   : statuses.filter(item => item.id === criterion?.toUpperCase())
 
 const acceptanceReceipts = (plan, receipts, criterion) => plan?.trackAcceptance

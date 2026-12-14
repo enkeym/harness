@@ -156,6 +156,12 @@ export function nativeCacheCompletion(part) {
   })
 }
 
+export const cacheLifecycleKey = sessionID => `context-cache-lifecycle:${sessionID}`
+
+export const recordedCacheCompletion = (receipt, plan) =>
+  receipt && Number.isFinite(receipt.at) &&
+  (!plan || receipt.planID === plan.id && receipt.completedAt === plan.completedAt) ? receipt : null
+
 
 // Compare only complete text evidence. Never treat a preview or a digest stub as a complete result.
 export function researchEvidence(result) {

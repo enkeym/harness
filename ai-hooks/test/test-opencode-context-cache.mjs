@@ -153,6 +153,9 @@ test("OpenCode native instructions deliver the skill policy once without the cli
   assert.match(core, /Never load the same skill twice in a session/)
   assert.equal(core.includes("## Skill reminder"), false)
   assert.match(agents, /## Subagent delegation/)
+  assert.match(agents, /\/tmp\/opencode/)
+  assert.match(agents, /finish=length/)
+  assert.match(agents, /remove temporary files/)
 })
 
 test("the continuation prompt stays policy owned", () => {

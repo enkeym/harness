@@ -3,8 +3,9 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import fs from "node:fs"
 import path from "node:path"
-import { createPlan, recordSteering } from "../../opencode/plan-store.mjs"
+import { completePlan, createPlan, recordSteering } from "../../opencode/plan-store.mjs"
 import { registerContextCache } from "../../opencode/evidence-cache.mjs"
+import { registerBrief } from "../../opencode/brief.mjs"
 import { taskCheckpoint } from "../../opencode/task-checkpoint.mjs"
 import { cachePolicy } from "../../opencode/cache-policy.mjs"
 import { sandbox } from "./opencode-support.mjs"
@@ -24,6 +25,7 @@ function checkpointFixture(t) {
       set: async (key, value) => stored.set(key, structuredClone(value)),
       remove: async (key) => stored.delete(key)
     },
+    command: { transform: async () => {} },
     session: {
       hook: async (name, callback) => {
         hooks.set(name, callback)
@@ -154,4 +156,53 @@ test("auto compaction uses the live session directory and preserves long steerin
   const checkpoint = await taskCheckpoint(f.context, "source")
   assert.ok(checkpoint.summary.startsWith(`Task plan: ${plan.file}\n`))
   assert.equal(checkpoint.instruction, text)
+})
+
+test("brief restores only the active plan from its own completed compaction", async (t) => {
+  const f = checkpointFixture(t)
+  const plan = await f.plan(["- ONLY_THE_BOUND_CHECKPOINT"])
+  const { summary } = await taskCheckpoint(f.context, "source")
+  const completed = { type: "compaction", status: "completed", summary }
+  const history = []
+  let authorizationChecks = 0
+  f.context.permission = { assert: async () => { authorizationChecks++ } }
+  f.context.session.context = async () => history
+  await registerBrief(f.context, {}, { enabled: true })
+  const project = async (sessionID = "source") => {
+    const event = {
+      sessionID, agent: "build", system: [],
+      messages: [{ role: "user", content: [{ type: "text", text: summary }] }]
+    }
+    await f.hooks.get("context")(event)
+    return JSON.stringify(event)
+  }
+
+  assert.doesNotMatch(await project(), /ONLY_THE_BOUND_CHECKPOINT/)
+  history.push(completed)
+  assert.match(await project(), /ONLY_THE_BOUND_CHECKPOINT/)
+  assert.equal(authorizationChecks, 1)
+
+  history.push({ type: "compaction", status: "failed" })
+  assert.doesNotMatch(await project(), /ONLY_THE_BOUND_CHECKPOINT/)
+  history.pop()
+  await createPlan(f.context, {
+    sessionID: "other", directory: f.directory, objective: "Another session", stage: "implementation"
+  })
+  assert.doesNotMatch(await project("other"), /ONLY_THE_BOUND_CHECKPOINT/)
+  f.context.session.get = async () => ({ location: { directory: "/moved" } })
+  assert.doesNotMatch(await project(), /ONLY_THE_BOUND_CHECKPOINT/)
+  f.context.session.get = async () => ({ location: { directory: f.directory, workspaceID: "workspace" } })
+  assert.doesNotMatch(await project(), /ONLY_THE_BOUND_CHECKPOINT/)
+  f.context.session.get = async () => ({ location: { directory: f.directory }, subpath: "other" })
+  assert.doesNotMatch(await project(), /ONLY_THE_BOUND_CHECKPOINT/)
+  f.context.session.get = async () => ({ location: { directory: f.directory } })
+
+  await completePlan(f.context, "source", { cancelled: true })
+  assert.doesNotMatch(await project(), /ONLY_THE_BOUND_CHECKPOINT/)
+  const next = await f.plan(["- A_NEW_CHECKPOINT"], { stage: "planning" })
+  assert.notEqual(next.id, plan.id)
+  assert.doesNotMatch(await project(), /ONLY_THE_BOUND_CHECKPOINT|A_NEW_CHECKPOINT|Implementation is authorized/)
+  fs.unlinkSync(next.file)
+  assert.match(await project(), /Managed plan file is missing/)
+  assert.equal(authorizationChecks, 1)
 })
