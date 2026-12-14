@@ -31,7 +31,7 @@ import {
   confirmedQA,
   gitlabIdentity
 } from "./project.mjs"
-import { beginExecution, pendingExecution } from "./execution.mjs"
+import { beginExecution, pendingExecution, recoverNativeExecution, readExecutionRecord, settleNativeTurn, isSettledTurn } from "./execution.mjs"
 import { isDockerContainerId, writerTurnPattern } from "./docker.mjs"
 import { contactWriter } from "./writer-client.mjs"
 import { withPollReader } from "./poll-reader.mjs"
@@ -490,13 +490,54 @@ const buildBoardPollMs = 60_000
 const buildDetailsRefreshMs = 5 * buildBoardPollMs
 const buildBoardTimeoutMs = 15_000
 const writerTurnId = new RegExp(`^${writerTurnPattern}$`)
-function workspaceTurn(c, job) {
+export function workspaceTurn(c, job) {
   const file = path.join(folder(c, job), "execution.json")
   const row = readJSON(file)
   if (row?.version !== 1 || row.backend !== "docker" || row.phase !== "build" ||
       row.root !== c.root || row.id !== job.id || row.cycle !== job.cycle || !writerTurnId.test(row.turn ?? ""))
     return null
   return row
+}
+function readTurnFile(file) {
+  try {
+    const row = JSON.parse(fs.readFileSync(file, "utf8"))
+    return row && typeof row === "object" ? row : { malformed: true }
+  } catch (error) {
+    return error.code === "ENOENT" ? null : { malformed: true }
+  }
+}
+function nativeTurnAlive(dir, turn) {
+  if (lockBusy(path.join(dir, "execution.lock"))) return true
+  if (Number.isInteger(turn?.pid) && processGroupAlive(turn.pid)) return true
+  if (typeof turn?.writerTag === "string" && writerTurnId.test(turn.writerTag)) {
+    const tagged = taggedWriters(turn.writerTag)
+    if (tagged && tagged.length) return true
+  }
+  return false
+}
+function cycleDirectories(c, job) {
+  let entries
+  try {
+    entries = fs.readdirSync(folder(c, job), { withFileTypes: true })
+  } catch (error) {
+    if (error.code === "ENOENT") return []
+    throw error
+  }
+  return entries
+    .filter(entry => entry.isDirectory() && /^cycle-[1-9]\d*$/.test(entry.name))
+    .map(entry => ({ cycle: Number(entry.name.slice(6)), dir: path.join(folder(c, job), entry.name) }))
+}
+export function nativeWriterAlive(c, job) {
+  const record = readExecutionRecord(jobLock(c, job))
+  if (record) {
+    if (record.root !== c.root || record.id !== job.id || record.backend && record.backend !== "native") return true
+    const dir = path.join(folder(c, job), "cycle-" + record.cycle)
+    return nativeTurnAlive(dir, readTurnFile(path.join(dir, "turn.json")))
+  }
+  return cycleDirectories(c, job).some(({ dir }) => {
+    const turn = readTurnFile(path.join(dir, "turn.json"))
+    return Boolean(turn && !isSettledTurn(turn) && nativeTurnAlive(dir, turn))
+  })
 }
 function canRetryInitialDockerTurn(c, job, base, turn) {
   if (!c.writerSocket || turn?.version !== 2 || turn.started !== false || turn.stopConfirmed !== true ||
@@ -510,7 +551,33 @@ function canRetryInitialDockerTurn(c, job, base, turn) {
     Array.isArray(request.args) && request.args[5] === "--agent" && request.args[6] === "build"
 }
 export function recoverableWriter(c, job) {
-  return Boolean(c.writerSocket && executionPending(c, job) && workspaceTurn(c, job))
+  if (!executionPending(c, job)) return false
+  if (workspaceTurn(c, job)) return Boolean(c.writerSocket)
+  return !nativeWriterAlive(c, job)
+}
+export function recoverNativeWriter(c, job, options = {}) {
+  const lockfile = jobLock(c, job)
+  if (!pendingExecution(lockfile) || workspaceTurn(c, job) || nativeWriterAlive(c, job)) return null
+  const record = readExecutionRecord(lockfile)
+  if (record) {
+    if (record.root !== c.root || record.id !== job.id) fail("Pending execution belongs to another job")
+    if (record.backend && record.backend !== "native") fail("Pending execution requires Docker recovery")
+    recoverNativeExecution(lockfile, options)
+  }
+  for (const { cycle, dir } of cycleDirectories(c, job)) {
+    const turn = readTurnFile(path.join(dir, "turn.json"))
+    if (!turn || isSettledTurn(turn) || nativeTurnAlive(dir, turn)) continue
+    const phase = turn.phase === "publish" || turn.phase === "build" ? turn.phase : job.phase
+    settleNativeTurn(lockfile, {
+      root: typeof turn.root === "string" ? turn.root : c.root,
+      id: typeof turn.id === "string" ? turn.id : job.id,
+      cycle,
+      phase,
+      turn: writerTurnId.test(turn.turn ?? "") ? turn.turn : randomUUID()
+    }, options)
+  }
+  if (pendingExecution(lockfile)) fail("Pending native execution requires manual reconciliation")
+  return { recovered: true, execution: record }
 }
 async function dockerObservation(c, operation, binding, expectedId = null) {
   const { id, cycle, turn } = binding
@@ -751,8 +818,8 @@ function runAgent(c, state, job, prompt, phase, cardStop) {
     }
     try {
       initialLog = fs.fstatSync(log)
-      execution = beginExecution(jobLock(c, job), identity)
-      atomicJSON(turnFile, { ...identity, turn: execution.turn, startedAt, outcome: "running" })
+      execution = beginExecution(jobLock(c, job), { ...identity, backend: "native" })
+      atomicJSON(turnFile, { ...identity, turn: execution.turn, startedAt, outcome: "running", writerTag })
       if (phase === "build")
         recordedLaunch = state.save(job, { turnStarted: true, lastTurnAt: startedAt })
       child = spawn(
@@ -765,8 +832,16 @@ function runAgent(c, state, job, prompt, phase, cardStop) {
           detached: true
         }
       )
+      atomicJSON(turnFile, { ...identity, turn: execution.turn, startedAt, outcome: "running", writerTag, pid: child.pid ?? null })
     } catch (error) {
       try {
+        if (child?.pid) {
+          try {
+            process.kill(-child.pid, "SIGKILL")
+          } catch (killError) {
+            if (killError.code !== "ESRCH") throw killError
+          }
+        }
         if (execution) releaseUnstarted()
       } catch (cleanupError) {
         reject(cleanupError)
@@ -899,7 +974,10 @@ function runAgent(c, state, job, prompt, phase, cardStop) {
         atomicJSON(turnFile, {
           version: 2,
           ...identity,
+          backend: "native",
           turn: execution.turn,
+          writerTag,
+          pid: child.pid,
           startedAt,
           endedAt: Date.now(),
           outcome: stopped ? nativeOutcome : "stop_unconfirmed",

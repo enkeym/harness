@@ -7,16 +7,19 @@ import { spawn, spawnSync } from "node:child_process"
 import { once } from "node:events"
 import { createServer } from "node:http"
 import { setTimeout as sleep } from "node:timers/promises"
+import { DatabaseSync } from "node:sqlite"
 import { hash, openState } from "../state.mjs"
-import { claim } from "../runtime.mjs"
+import { claim, jobLock } from "../runtime.mjs"
 import { folder } from "../project.mjs"
+import { createAdmission } from "../admission.mjs"
+import { recoverWriter } from "../controller.mjs"
 
 const controller = new URL("../controller.mjs", import.meta.url).href
 const project = new URL("../project.mjs", import.meta.url).href
 const database = new URL("../state.mjs", import.meta.url).href
 const runtime = new URL("../runtime.mjs", import.meta.url).href
 
-async function startController(t, server, profile = {}, jobs = [], { manualPriorities = "", claimId, allowClaimGit = false, ownership = [], beforeStart } = {}) {
+async function startController(t, server, profile = {}, jobs = [], { manualPriorities = "", claimId, allowClaimGit = false, ownership = [], beforeStart, gitDelayMs = 0, failGitClone = false, hangWorkers = false } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "autopilot-poll-"))
   server.listen(0, "127.0.0.1")
   await once(server, "listening")
@@ -39,10 +42,20 @@ exec ${JSON.stringify(curl)} "$@"
   const git = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim()
   fs.writeFileSync(path.join(bin, "git"), `#!/bin/sh
 for arg do
-  if [ "$arg" = "ls-remote" ]; then exit ${allowClaimGit ? 0 : 1}; fi
+  if [ "$arg" = "ls-remote" ]; then ${gitDelayMs > 0 ? `sleep ${gitDelayMs / 1000}; ` : ""}exit ${allowClaimGit ? 0 : 1}; fi
+  ${failGitClone ? 'if [ "$arg" = "clone" ]; then exit 1; fi' : ""}
 done
 exec ${JSON.stringify(git)} "$@"
 `, { mode: 0o700 })
+  if (hangWorkers) {
+    const flock = spawnSync("sh", ["-c", "command -v flock"], { encoding: "utf8" }).stdout.trim()
+    fs.writeFileSync(path.join(bin, "flock"), `#!/bin/sh
+case " $* " in
+  *"/controller.mjs worker "*) exec sleep 30 ;;
+esac
+exec ${JSON.stringify(flock)} "$@"
+`, { mode: 0o700 })
+  }
   const file = path.join(home, "profile.json")
   fs.writeFileSync(file, JSON.stringify({
     enabled: true, remote, baseBranch: "main", branchPrefix: "feature",
@@ -115,6 +128,107 @@ test("the controller keeps refreshing queue capacity while the poll is pending",
   assert.equal(state.meta("capacity")?.active, 0)
   assert.equal(state.meta("lastPoll"), null)
   assert.ok(state.meta("pollingSince"))
+})
+
+test("graceful shutdown releases its host reservation before exit", async t => {
+  const server = boardServer([{ id: "one", taskKey: "STR-1", columnId: "todo" }], () => [])
+  const job = { id: "one", key: "STR-1", phase: "queued", cycle: 1, createdAt: Date.now() - 600_000,
+    sourceColumn: "todo", task: { priority: "P2" } }
+  const { child, exited, root, state, stderr } = await startController(t, server,
+    { pollSeconds: 1, memoryPerJobMiB: 1, diskPerJobMiB: 1 }, [job], { allowClaimGit: true, gitDelayMs: 30000, hangWorkers: true })
+  await firstPoll(state)
+  const deadline = AbortSignal.timeout(8000)
+  while (!state.get("one").workerAttempt && !deadline.aborted) await sleep(25)
+  assert.ok(state.get("one").workerAttempt, stderr())
+  const db = new DatabaseSync(path.join(path.dirname(root), "admission.sqlite"))
+  t.after(() => db.close?.())
+  const count = () => db.prepare("SELECT COUNT(*) AS n FROM reservations").get().n
+  assert.equal(count(), 1)
+
+  child.kill("SIGTERM")
+  const outcome = await Promise.race([
+    exited,
+    once(AbortSignal.timeout(2500), "abort").then(() => null)
+  ])
+
+  assert.deepEqual(outcome, [0, null], "Controller did not stop after SIGTERM: " + stderr())
+  assert.equal(count(), 0, "Reservation survived graceful shutdown")
+})
+
+test("a per-key conflict skips that job and still admits another ready task", async t => {
+  const server = boardServer([], () => [])
+  const createdAt = Date.now() - 600_000
+  const jobs = [
+    { id: "one", key: "STR-1", phase: "queued", cycle: 1, createdAt, sourceColumn: "todo", task: { priority: "P1" } },
+    { id: "two", key: "STR-2", phase: "queued", cycle: 1, createdAt: createdAt + 1, sourceColumn: "todo", task: { priority: "P2" } }
+  ]
+  const { state, stderr } = await startController(t, server,
+    { pollSeconds: 1, memoryPerJobMiB: 1, diskPerJobMiB: 1 }, jobs, {
+      beforeStart({ root }) {
+        const admission = createAdmission(path.dirname(root))
+        const jobDir = path.join(root, "jobs", hash("one"))
+        const token = admission.reserve({ key: hash([root, "one"]),
+          lockfile: path.join(jobDir, "job.lock"),
+          execution: path.join(jobDir, "cycle-1", "execution.lock"), memory: 1, disk: 1 })
+        assert.ok(token)
+        admission.close()
+      }
+    })
+  await firstPoll(state)
+  const deadline = AbortSignal.timeout(8000)
+  while (!state.get("two").workerAttempt && !deadline.aborted) await sleep(25)
+
+  assert.ok(state.get("two").workerAttempt, "Second ready task was starved by a per-key reservation: " + stderr())
+  assert.equal(state.get("one").workerAttempt, undefined)
+})
+
+test("recoverWriter recovers a dead native turn and releases its retry fence", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "autopilot-native-recover-"))
+  const root = path.join(home, "state")
+  const c = { root, remote: "git@gitlab.test:team/project.git", base: "main", taskKeyPrefix: "STR", prefix: "feature" }
+  const state = openState(root)
+  t.after(() => { state.close(); fs.rmSync(home, { recursive: true, force: true }) })
+  const turn = "00000000-0000-4000-8000-000000000001"
+  const now = Date.now()
+  state.add({ id: "one", key: "STR-1", phase: "building", cycle: 1, branch: "feature/STR-1",
+    startHead: "head", createdAt: now - 600_000, sourceColumn: "todo", task: { priority: "P2" },
+    workerAttempt: "dead-token", turnStarted: true })
+  const job = state.get("one")
+  const jobDir = path.join(root, "jobs", hash("one"))
+  fs.mkdirSync(path.join(jobDir, "cycle-1"), { recursive: true })
+  fs.writeFileSync(path.join(jobDir, "execution.json"), JSON.stringify({
+    version: 1, root, id: "one", cycle: 1, phase: "build", backend: "native", turn
+  }))
+  const victim = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { detached: true, stdio: "ignore" })
+  const victimExit = once(victim, "exit")
+  t.after(() => { try { process.kill(-victim.pid, "SIGKILL") } catch {} })
+  fs.writeFileSync(path.join(jobDir, "cycle-1", "turn.json"), JSON.stringify({
+    version: 2, root, id: "one", cycle: 1, phase: "build", turn,
+    writerTag: "a".repeat(8) + "-" + "a".repeat(4) + "-4" + "a".repeat(3) + "-" + "a".repeat(4) + "-" + "a".repeat(12),
+    pid: victim.pid, startedAt: now - 1000, outcome: "running"
+  }))
+  const holder = spawn("flock", ["-x", jobLock(c, job), "sh", "-c", "echo held; exec sleep 30"], {
+    detached: true, stdio: ["ignore", "pipe", "ignore"]
+  })
+  t.after(() => { try { process.kill(-holder.pid, "SIGKILL") } catch {} })
+  await once(holder.stdout, "data")
+
+  assert.equal(await recoverWriter(c, state, "one"), false, "Live native writer was recovered prematurely")
+  assert.equal(state.get("one").workerAttempt, "dead-token")
+  assert.equal(fs.existsSync(path.join(jobDir, "execution.json")), true)
+
+  process.kill(-victim.pid, "SIGKILL")
+  await victimExit
+  assert.equal(await recoverWriter(c, state, "one"), true, "Dead native writer was never recovered")
+  const recoveredState = state.get("one")
+  assert.equal(recoveredState.workerAttempt, null)
+  assert.match(recoveredState.reason, /Recovered dead native writer/)
+  assert.equal(recoveredState.retryAt, 0)
+  const recovered = JSON.parse(fs.readFileSync(path.join(jobDir, "cycle-1", "turn.json"), "utf8"))
+  assert.equal(recovered.outcome, "crashed")
+  assert.equal(recovered.stopConfirmed, true)
+  assert.equal(fs.existsSync(path.join(jobDir, "execution.json")), false)
+  assert.equal(await recoverWriter(c, state, "one"), false)
 })
 
 function boardServer(cards, readDetails, beforeRead) {

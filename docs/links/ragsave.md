@@ -27,6 +27,6 @@ paths:
 
 Docker-образ готовит CPU venv и кеш своей модели при сборке.
 `agent/docker/writer-entrypoint.sh` использует venv из образа с отдельным
-HOME writer для состояния RAGSave. Под `execution.lock` он вызывает
+HOME writer для состояния RAGSave. Под lock-файлом execution.lock области задачи он вызывает
 `ai-hooks/bin/project-init.sh --required` перед OpenCode; временный отказ
 индексатора виден как ошибка запуска, повторный запуск обновляет оба индекса.
