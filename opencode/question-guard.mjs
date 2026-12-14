@@ -26,8 +26,9 @@ const MIN_OPTIONS = 2
 const HISTORY_LIMIT = 500
 
 export const REASON = "The reply ends with a question to the user or waits for their decision in text. "
-  + "core.md rule: a question goes only through the question tool, choices in options, "
-  + "the recommended one first. Ask it now through the question tool. A rhetorical question "
+  + "core.md rule: a question whose answer is a choice or has natural candidates (priority, dates, findings) "
+  + "goes through the question tool, recommended option first with reason and a typed answer for the rest; "
+  + "pure free-form input stays in chat. If a menu fits, ask it now through the question tool. A rhetorical question "
   + "that expects no answer — rewrite the ending without it. An offer of more work or a wait "
   + "for the user's action — an option in the menu, or drop it."
 

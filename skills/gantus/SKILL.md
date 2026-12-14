@@ -20,7 +20,7 @@ start --key STR-12
 ```
 
 - Set `category` (`--category` on CLI) for every new card, including one created to link a branch. Obey an explicit type. Otherwise use `bug` when the work restores expected behaviour that is wrong, broken or regressed; use `task` for new behaviour, improvements and maintenance. Decide from the request and facts, never from a word or branch prefix alone. If the expected behaviour is unclear and would change the type, ask before creating.
-- Use the confirmed key returned by `create`. Ask for missing dates rather than guessing. A branch-only card stays in todo until the user asks to start work.
+- Use the confirmed key returned by `create`. Ask for a missing date or priority through the question tool with candidates (today, tomorrow, next working day, +1 week) and a typed answer. A branch-only card stays in todo until the user asks to start work.
 - When creating a card or adding acceptance criteria to an existing one, put each acceptance criterion in a separate unchecked [checklist item](reference/workflow.md#checklist). Keep the description for context and implementation details, without duplicating the criteria.
 - Use `attach` to add a requested local file to a card. On MCP, pass the filename in the workspace root; `download_attachment` requires a new output name there, and `remove_attachment` requires `confirm: true` after user confirmation. See [attachments](reference/workflow.md#attachments) for formats and CLI options.
 - Find keys and destination columns with [`list-cards` and `columns`](reference/workflow.md#board-and-card-reads). That section also covers `comments` and `activity`. Use [checklist commands](reference/workflow.md#checklist) to list, add or update items.

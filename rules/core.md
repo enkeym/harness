@@ -21,7 +21,7 @@ Use active-client capabilities, paths and permissions. Skills guide behavior; ho
 - Batch independent reads; poll sensibly. Follow [verification policy](../skills/shared/review-pass.md#verification-policy) for check scope, reuse and output.
 - Coordinator: use [short review pass](../skills/shared/review-pass.md#short-pass) before staging or reporting changed behavior; verify exact staged diff before commit. Follow task-brief for plan acceptance and handoff for continuation.
 - Complete authorized edits, checks and commits autonomously. Ask before push, publication, deployment, data deletion, irreversible Git operations or secret changes; reuse explicit scoped authorization.
-- Closed choices use the client's interactive question tool, recommended option first with reason; if unavailable say so and ask in chat. Free-form values stay in chat.
+- A choice or a value with natural candidates (priority, dates, findings) uses the client's interactive question tool: recommended option first with reason, plus a typed answer when the tool allows one. Pure free-form input (a URL, path or token) stays in chat; without such a tool, say so and ask in chat.
 - Never commit secrets; ignore their files or reference values in ~/harness/.env.local by name.
 - Continue until every requested step is complete or concretely blocked. Completed substeps do not end a task.
 
