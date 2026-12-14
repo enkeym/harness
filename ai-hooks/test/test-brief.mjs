@@ -1279,7 +1279,7 @@ test("a changed project dependency invalidates a command receipt even when omitt
   await assert.rejects(run({ action: "complete" }), /AC-01.*access/)
 })
 
-test("multi-batch workspace fingerprints are stable and still invalidate omitted inputs", async t => {
+test("parallel workspace fingerprints are stable and still invalidate omitted inputs", async t => {
   const f = fixture(t)
   await registerContextCache(f.context)
   const plan = await createPlan(f.context, {
@@ -1297,11 +1297,24 @@ test("multi-batch workspace fingerprints are stable and still invalidate omitted
     state: { status: "completed", input: { command: "node --test source-00.mjs" }, metadata: { exitCode: 0 } }
   }] }]
   const run = input => f.tools.get("context_cache").execute(input, { sessionID: "source" })
-  const [verified] = JSON.parse((await run({
-    action: "verify", criterion: "AC-01", toolID: "batch-check", files: [files[0]],
-    claim: "The focused assertion passed."
-  })).content)
+  const omitted = path.join(f.directory, files[12])
+  const open = fs.promises.open
+  let reads = 0
+  let verified
+  fs.promises.open = (...args) => {
+    if (args[0] === omitted) reads++
+    return open(...args)
+  }
+  try {
+    ;[verified] = JSON.parse((await run({
+      action: "verify", criterion: "AC-01", toolID: "batch-check", files: [files[0]],
+      claim: "The focused assertion passed."
+    })).content)
+  } finally {
+    fs.promises.open = open
+  }
   assert.equal(verified.status, "VERIFIED")
+  assert.equal(reads, 1, "an unchanged omitted input is hashed once per verify")
   const { receipts } = f.stored.get(verificationKey("source"))
   const { inputs } = receipts[verified.evidence.receiptID]
   assert.equal(await verificationInputsCurrent(f.directory, inputs), true)
@@ -1310,6 +1323,43 @@ test("multi-batch workspace fingerprints are stable and still invalidate omitted
   assert.equal(await verificationInputsCurrent(f.directory, inputs), false)
   await assert.rejects(run({ action: "complete" }), /AC-01.*changed/)
   assert.equal((await readPlan(f.context, "source")).completedAt, undefined)
+})
+
+test("a workspace mutation during receipt registration invalidates the fresh snapshot", async t => {
+  const f = fixture(t)
+  await registerContextCache(f.context)
+  const plan = await createPlan(f.context, {
+    sessionID: "source", directory: f.directory, objective: "Verify concurrent source changes",
+    stage: "planning", trackAcceptance: true
+  })
+  fs.appendFileSync(plan.file, "\n## Acceptance\n\n- [ ] The focused check passes\n")
+  await updatePlan(f.context, { sessionID: "source" })
+  fs.writeFileSync(path.join(f.directory, "check.mjs"), "export const active = true\n")
+  const omitted = path.join(f.directory, "dependency.mjs")
+  fs.writeFileSync(omitted, "export const active = true\n")
+  const started = Date.now() + 100
+  f.context.session.context = async () => [{ content: [{
+    type: "tool", id: "race-check", name: "shell", time: { created: started, completed: started + 1 },
+    state: { status: "completed", input: { command: "node --test check.mjs" }, metadata: { exitCode: 0 } }
+  }] }]
+  const set = f.context.storage.set
+  let changed = false
+  f.context.storage.set = async (key, value) => {
+    await set(key, value)
+    if (key === verificationKey("source") && !changed) {
+      changed = true
+      fs.writeFileSync(omitted, "export const active = false\n")
+    }
+  }
+  const run = input => f.tools.get("context_cache").execute(input, { sessionID: "source" })
+  const [status] = JSON.parse((await run({
+    action: "verify", criterion: "AC-01", toolID: "race-check",
+    files: ["check.mjs"], claim: "The focused assertion passed."
+  })).content)
+  assert.equal(changed, true)
+  assert.equal(status.status, "PENDING")
+  assert.equal(status.reason.code, "INPUT_CHANGED")
+  await assert.rejects(run({ action: "complete" }), /AC-01.*changed/)
 })
 
 test("completion preserves a tracked brief until every criterion is checked", async (t) => {

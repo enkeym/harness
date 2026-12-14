@@ -49,33 +49,38 @@ function continuationBlock(text) {
   return excerpt.length <= budget ? header + excerpt + footer : null
 }
 
-export async function projectTaskCheckpoint(context, event, plan, location) {
+export async function projectTaskCheckpoint(context, event, plan, location, source) {
   if (location?.directory !== plan.root || context.location?.directory !== plan.root ||
       location.workspaceID || context.location.workspaceID || !context.permission?.assert ||
       typeof context.session.context !== "function" || !event.agent) return false
   const resource = planPath(plan).split(path.sep).join("/")
   if (resource.includes("\\") || process.platform !== "win32" && plan.file.includes("\\")) return false
   const marker = checkpointMarker(event.sessionID, plan, location)
-  const candidate = event.messages?.flatMap(message => message.role === "user" ? message.content ?? [] : [])
-    .find(part => part.type === "text" && part.text?.split("\n").includes(marker))
-  if (!candidate) return false
+  const candidates = event.messages?.flatMap(message => message.role === "user" && Array.isArray(message.content)
+    ? message.content.filter(part => part.type === "text" && part.text?.includes(marker) && part.text.split("\n").includes(marker)) : [])
+  if (!candidates?.length) return false
   try {
     const history = await context.session.context({ sessionID: event.sessionID })
     const latest = history.findLast(message => message.type === "compaction")
-    if (latest?.status !== "completed" || !latest.summary?.split("\n").includes(marker) ||
-        !candidate.text.includes(latest.summary)) return false
-    const source = await context.session.get({ sessionID: event.sessionID })
-    if ((source.subpath && source.subpath !== ".") ||
-        checkpointMarker(event.sessionID, plan, source.location) !== marker) return false
+    if (latest?.status !== "completed" || !latest.summary?.split("\n").includes(marker)) return false
+    const candidate = candidates.findLast(part => part.text.includes(latest.summary))
+    if (!candidate) return false
+    const initial = source ?? await context.session.get({ sessionID: event.sessionID })
+    if ((initial.subpath && initial.subpath !== ".") ||
+        checkpointMarker(event.sessionID, plan, initial.location) !== marker) return false
     await context.permission.assert({ sessionID: event.sessionID, agent: event.agent, action: "read", resources: [resource], save: [resource] })
-    const current = await readPlan(context, event.sessionID)
-    const session = await context.session.get({ sessionID: event.sessionID })
+    const [current, session] = await Promise.all([
+      readPlan(context, event.sessionID),
+      context.session.get({ sessionID: event.sessionID })
+    ])
     if ((session.subpath && session.subpath !== ".") || current?.completedAt || current?.stage !== "implementation" ||
         checkpointMarker(event.sessionID, current, session.location) !== marker) return false
     const text = await boundedPlanText(current.file)
     const block = text === null ? null : continuationBlock(text)
     if (!block) return false
-    candidate.text = candidate.text.replace(latest.summary, () => `${latest.summary}\n\n${block}`)
+    const projection = `${latest.summary}\n\n${block}`
+    if (!candidate.text.includes(projection))
+      candidate.text = candidate.text.replace(latest.summary, () => projection)
     return true
   } catch {
     return false

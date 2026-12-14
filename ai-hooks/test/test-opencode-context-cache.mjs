@@ -116,6 +116,12 @@ test("changed, truncated, uncertain and generic tool outputs remain complete", (
   assert.deepEqual(deduplicateContext([result("first"), providerExecuted])[1], providerExecuted)
 })
 
+test("a command log that resembles indexed source is never substituted by a read reference", () => {
+  const first = result("first", source, "shell")
+  const second = result("second", source, "shell")
+  assert.deepEqual(deduplicateContext([first, second]), [first, second])
+})
+
 test("compaction, handoff and separate sessions cannot retain a missing original", () => {
   deduplicateContext([result("old"), result("duplicate")])
 

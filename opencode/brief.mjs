@@ -136,22 +136,25 @@ export async function registerBrief(context, handoff, policy = readBriefPolicy("
     }
     const phase = plan?.completedAt ? undefined : plan?.stage
     if (phase !== "planning" && phase !== "implementation") return
-    const { location } = await context.session.get({ sessionID: event.sessionID })
+    const source = await context.session.get({ sessionID: event.sessionID })
+    const { location } = source
     const target = planTarget(plan, location?.directory)
     const line = `Task plan: ${target}`
     const pointer = projectedTextLines(event.messages).has(line) ? "" : ` ${line}.`
     if (phase === "planning") {
       event.system.push({ type: "text", text: `${planningInstructions}${pointer} Call stage=implement only when implementation is authorized. Pass only the plan path in the Handoff; do not repeat the objective, decisions, checkpoint and remaining steps in the Handoff.` })
     } else {
-      const restored = await projectTaskCheckpoint(context, event, plan, location)
+      const restored = await projectTaskCheckpoint(context, event, plan, location, source)
       const blocked = acceptanceBlockerNotice(plan)
       const resume = blocked || (restored
         ? "Continue the next unfinished step from the current bound plan shown in this request. Read a section of the file if you need more detail."
         : "Continue the next unfinished step. Read the relevant section of the plan only if its current state is missing or changed.")
-      event.system.push({ type: "text", text: `Implementation is authorized.${pointer} ${noImplementationTransfer} ${resume} Record scope changes and the next step there; use context_cache for verification evidence. When work is finished, use context_cache(action=complete) to mark the plan complete and release its cached context.` })
-      event.system.push({ type: "text", text: verificationOrder })
-      if (plan.trackAcceptance && !blocked)
-        event.system.push({ type: "text", text: "Use context_cache(action=status) when progress or evidence freshness is uncertain; use observations only for missing native check IDs. Explicitly bind relevant reuseReceipt via verify; verify missing or invalidated evidence. Call complete when the criteria are verified: it revalidates the evidence itself. If blocked, report the criterion ID and concrete blocker." })
+      const completion = blocked
+        ? "Keep the plan open until blocked criteria are resolved."
+        : plan.trackAcceptance
+          ? "Use context_cache(action=status) for uncertain progress, observations for missing native check IDs, and verify for missing or invalidated evidence. Explicitly bind relevant reuseReceipt via verify. Call context_cache(action=complete) once all criteria are verified; it revalidates them."
+          : "Use context_cache(action=complete) when the work is finished."
+      event.system.push({ type: "text", text: `Implementation is authorized.${pointer} ${noImplementationTransfer} ${resume} Record scope changes and the next step in the plan. ${verificationOrder} ${completion}` })
     }
   })
   if (typeof context.tool?.hook === "function") {

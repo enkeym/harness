@@ -274,7 +274,8 @@ export async function installedOpenCodeFixture(
     mcp,
     agents,
     models,
-    defaultSubagentModel
+    defaultSubagentModel,
+    gitProject = false
   } = {}
 ) {
   let child
@@ -288,6 +289,10 @@ export async function installedOpenCodeFixture(
     server?.closeAllConnections()
     if (server?.listening) await new Promise((resolve) => server.close(resolve))
   })
+  if (gitProject) {
+    assert.equal(spawnSync("git", ["init", "-q", directory]).status, 0)
+    fs.writeFileSync(path.join(directory, ".gitignore"), "/config/\n/xdg/\n/data/\n/state/\n")
+  }
   const config = path.join(directory, "config")
   for (const name of ["agents", "plugins"])
     fs.mkdirSync(path.join(config, name), { recursive: true })

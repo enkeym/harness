@@ -216,6 +216,18 @@ async function researchActionPrompt(event, messages, retainedCalls, directory) {
     }
   }
 
+  let researchBatch = false
+  for (let index = messages.length - 1; index >= 0 && messages[index].role === "tool"; index--) {
+    if (messages[index].content?.some?.(part =>
+      part.type === "tool-result" && !part.providerExecuted && part.id &&
+      (researchTools.has(part.name) || isIndexedResearchTool(part.name) || part.name === "execute")
+    )) {
+      researchBatch = true
+      break
+    }
+  }
+  if (!researchBatch) return
+
   const threshold = contextPolicy.opencode.researchActionAfter
   const calls = new Map()
   for (let index = messages.length - 1; index >= 0; index--) {
@@ -227,8 +239,8 @@ async function researchActionPrompt(event, messages, retainedCalls, directory) {
     if (message.content.some(isResearchAction)) break
   }
   let latestBatch = true
-  const latestReads = []
-  const earlierReads = []
+  const latestBatches = []
+  const earlierBatches = []
   const executeEvidence = new Map()
   for (let index = messages.length - 1; index >= 0; index--) {
     const { role, content } = messages[index]
@@ -240,22 +252,27 @@ async function researchActionPrompt(event, messages, retainedCalls, directory) {
     }
     if (role !== "tool") continue
     const reads = content.filter(part => isResearchResult(part, calls.get(part.id), executeEvidence))
-    if (latestBatch) latestReads.unshift(...reads)
-    else earlierReads.unshift(...reads)
+    if (reads.length) (latestBatch ? latestBatches : earlierBatches).push(reads)
   }
+  const latestReads = latestBatches.reverse().flat()
   if (!latestReads.length) return
+  const earlierReads = earlierBatches.reverse().flat()
   const fingerprint = part => {
     if (part.name !== "execute" && !calls.get(part.id)?.input) return null
     const blocks = part.name === "execute" ? executeEvidence.get(part.id) : researchEvidence(part.result)
     return blocks && createHash("sha256").update(JSON.stringify([part.namespace, part.name, part.name === "execute" ? null : calls.get(part.id)?.input, blocks])).digest("hex")
   }
+  const latestKeys = latestReads.map(part => ({ part, key: fingerprint(part) }))
+  const sought = new Set(latestKeys.map(item => item.key).filter(Boolean))
+  const names = new Set(latestKeys.filter(item => item.key).map(item => item.part.name))
   const seen = new Map()
-  for (const part of earlierReads) {
+  if (sought.size) for (const part of earlierReads) {
+    if (!names.has(part.name)) continue
     const key = fingerprint(part)
-    if (key && !seen.has(key)) seen.set(key, part.id)
+    if (sought.has(key) && !seen.has(key)) seen.set(key, part.id)
+    if (seen.size === sought.size) break
   }
-  const repeated = latestReads.flatMap(part => {
-    const key = fingerprint(part)
+  const repeated = latestKeys.flatMap(({ part, key }) => {
     if (!key) return []
     const previous = seen.get(key)
     if (!previous) seen.set(key, part.id)
@@ -270,15 +287,15 @@ async function researchActionPrompt(event, messages, retainedCalls, directory) {
   let range
   for (let index = latestReads.length - 1; index >= 0; index--) {
     const read = latestReads[index]
-    range = researchRange(read)
+    range = researchRange(read, true)
     if (range) {
       evidence = read
       break
     }
   }
   const action = event.agent === "build"
-    ? "If the evidence is sufficient, take the next authorized action for the current Build step."
-    : "If the evidence is sufficient, take the next authorized action or answer the read-only task."
+    ? "With sufficient evidence, take the next authorized action."
+    : "With sufficient evidence, take the next authorized action or answer."
   let instruction = `Use the available ${evidence.name} result (tool call ${retainedCalls.get(evidence.id) ?? evidence.id}) and prior findings.`
   if (range) {
     const root = directory ? await fs.realpath(directory).catch(() => null) : null
@@ -289,7 +306,7 @@ async function researchActionPrompt(event, messages, retainedCalls, directory) {
       instruction += ` Indexed evidence is scoped to the graph used by that call; do not compare it with another worktree. If needed, continue the same graph/range${range.next ? " at line " + range.next : ""}.`
       if (range.hasArtifact) instruction += " The full_result marker names the reader for the saved result."
     } else if (root && !inside(root, path.resolve(root, range.file))) {
-      instruction += ` The authorized external read returned a preview of ${JSON.stringify(range.file)}; freshness was not rechecked by Harness. Reuse the observed lines for the pinned snapshot.`
+      instruction += ` The authorized external read returned ${range.next ? "a preview" : "source evidence"} of ${JSON.stringify(range.file)}; freshness was not rechecked. Reuse the observed lines for the pinned snapshot.`
       if (range.next) instruction += ` If you need its tail, continue at line ${range.next}.`
       if (range.hasArtifact) instruction += " The full_result marker names the reader for the saved result."
     } else if (matches === false) {
@@ -316,7 +333,7 @@ async function researchActionPrompt(event, messages, retainedCalls, directory) {
     const { part, previous } = repeated.at(-1)
     instruction = `Tool call ${part.id} returned the same complete evidence as ${retainedCalls.get(previous) ?? previous}. No additional text evidence was returned; reuse the result if the scope and inputs match. ${instruction}`
   }
-  const text = `Harness research: ${instruction} ${action} If evidence is insufficient, retrieve the specific missing fact that could change the next action; do not guess.`
+  const text = `Harness research: ${instruction} ${action} Otherwise retrieve only the missing decision-critical fact.`
   if (!event.system.some(part => part.text === text)) event.system.push({ type: "text", text })
 }
 
