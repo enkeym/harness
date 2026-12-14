@@ -147,11 +147,11 @@ export async function registerBrief(context, handoff, policy = readBriefPolicy("
       const blocked = acceptanceBlockerNotice(plan)
       const resume = blocked || (restored
         ? "Continue the next unfinished step from the current bound plan shown in this request. Read a section of the file if you need more detail."
-        : "Read the relevant section of the plan to establish its next unfinished step.")
+        : "Continue the next unfinished step. Read the relevant section of the plan only if its current state is missing or changed.")
       event.system.push({ type: "text", text: `Implementation is authorized.${pointer} ${noImplementationTransfer} ${resume} Record scope changes and the next step there; use context_cache for verification evidence. When work is finished, use context_cache(action=complete) to mark the plan complete and release its cached context.` })
       event.system.push({ type: "text", text: verificationOrder })
       if (plan.trackAcceptance && !blocked)
-        event.system.push({ type: "text", text: "Use context_cache(action=status) on resume and before completion. Get native check IDs with context_cache(action=observations). For a suggested reuseReceipt, check relevance to the current AC and explicitly bind it via verify; otherwise verify missing or invalidated evidence. After all criteria are VERIFIED, call complete before reporting completion. If a criterion is blocked, report its ID and the concrete blocker." })
+        event.system.push({ type: "text", text: "Use context_cache(action=status) when progress or evidence freshness is uncertain; use observations only for missing native check IDs. Explicitly bind relevant reuseReceipt via verify; verify missing or invalidated evidence. Call complete when the criteria are verified: it revalidates the evidence itself. If blocked, report the criterion ID and concrete blocker." })
     }
   })
   if (typeof context.tool?.hook === "function") {

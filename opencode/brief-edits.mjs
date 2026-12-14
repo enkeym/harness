@@ -1,6 +1,6 @@
 import path from "node:path"
 
-export const verificationOrder = "Follow the pre-edit Impact procedure in review-standards before behavior changes; reuse verified evidence. For executable behavior with a reproducible test, observe Red before production fixes, then Green and independent review as required by task-brief. For static instruction changes, use targeted structural checks; do not invent Red. Run a full suite only when explicitly required, after all reviews and fixes, once on final inputs. Follow the shared verification policy in review-pass; recover existing evidence before rerunning."
+export const verificationOrder = "Follow task-brief and the shared verification policy in review-pass: pre-edit Impact for behavior changes; observe Red before a reproducible production fix, then Green and required independent review. Static changes use targeted structural checks, not invented Red. Recover matching evidence before reruns; run a full suite only when explicitly required, once on final inputs after review and fixes."
 
 const tokenSaveEditTools = [
   "str_replace", "multi_str_replace", "create_file", "delete_symbol", "insert_at",

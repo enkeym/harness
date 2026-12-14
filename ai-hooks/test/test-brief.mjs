@@ -1279,6 +1279,39 @@ test("a changed project dependency invalidates a command receipt even when omitt
   await assert.rejects(run({ action: "complete" }), /AC-01.*access/)
 })
 
+test("multi-batch workspace fingerprints are stable and still invalidate omitted inputs", async t => {
+  const f = fixture(t)
+  await registerContextCache(f.context)
+  const plan = await createPlan(f.context, {
+    sessionID: "source", directory: f.directory, objective: "Verify complete project inputs",
+    stage: "planning", trackAcceptance: true
+  })
+  fs.appendFileSync(plan.file, "\n## Acceptance\n\n- [ ] The focused check passes\n")
+  await updatePlan(f.context, { sessionID: "source" })
+  const files = Array.from({ length: 17 }, (_, i) => "source-" + String(i).padStart(2, "0") + ".mjs")
+  for (const [i, file] of files.entries())
+    fs.writeFileSync(path.join(f.directory, file), "export const n = " + i + "\n".repeat(17 - i))
+  const started = Date.now() + 100
+  f.context.session.context = async () => [{ content: [{
+    type: "tool", id: "batch-check", name: "shell", time: { created: started, completed: started + 1 },
+    state: { status: "completed", input: { command: "node --test source-00.mjs" }, metadata: { exitCode: 0 } }
+  }] }]
+  const run = input => f.tools.get("context_cache").execute(input, { sessionID: "source" })
+  const [verified] = JSON.parse((await run({
+    action: "verify", criterion: "AC-01", toolID: "batch-check", files: [files[0]],
+    claim: "The focused assertion passed."
+  })).content)
+  assert.equal(verified.status, "VERIFIED")
+  const { receipts } = f.stored.get(verificationKey("source"))
+  const { inputs } = receipts[verified.evidence.receiptID]
+  assert.equal(await verificationInputsCurrent(f.directory, inputs), true)
+  assert.equal(await verificationInputsCurrent(f.directory, inputs), true)
+  fs.writeFileSync(path.join(f.directory, files[12]), "export const n = -1\n")
+  assert.equal(await verificationInputsCurrent(f.directory, inputs), false)
+  await assert.rejects(run({ action: "complete" }), /AC-01.*changed/)
+  assert.equal((await readPlan(f.context, "source")).completedAt, undefined)
+})
+
 test("completion preserves a tracked brief until every criterion is checked", async (t) => {
   const f = fixture(t)
   await registerContextCache(f.context)

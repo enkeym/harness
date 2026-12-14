@@ -253,7 +253,7 @@ test("a question, an agreed pause and an exact blocker start no model work", asy
       "question",
       "Which boundary should be checked?",
       "Проверки прошли.\n\nWhich boundary should be checked?",
-      true
+      false
     ],
     [
       "agreed pause",

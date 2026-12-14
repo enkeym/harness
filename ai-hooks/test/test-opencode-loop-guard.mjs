@@ -617,6 +617,23 @@ test("large repeated tool results keep a bounded prefix, an artifact and the rep
   assert.match(f.notice(json), /full_result=.*harness_read_artifact/)
 })
 
+test("native reads within the full artifact ceiling are delivered without a second tool call", async t => {
+  const outputDir = fs.mkdtempSync(path.join(os.tmpdir(), "harness-native-read-"))
+  t.after(() => fs.rmSync(outputDir, { recursive: true, force: true }))
+  const f = await fixture(t, undefined, { outputDir })
+  const { toolOutputBytes, artifactFullOutputBytes } = contextPolicy.opencode
+  const text = "a".repeat(toolOutputBytes + 1)
+  const result = { content: [{ type: "text", text }] }
+  await f.after("read", { path: "bounded.mjs" }, result)
+  assert.equal(f.notice(result), text)
+  assert.deepEqual(fs.readdirSync(outputDir), [])
+
+  const large = { content: [{ type: "text", text: "a".repeat(artifactFullOutputBytes + 1) }] }
+  await f.after("read", { path: "large.mjs" }, large)
+  assert.match(f.notice(large), /full_result=.*harness_read_artifact/)
+  assert.doesNotMatch(f.notice(large), /full=true/)
+})
+
 test("a webfetch artifact can be read through the registered native tool without an index", async (t) => {
   const outputDir = fs.mkdtempSync(path.join(os.tmpdir(), "harness-output-bounds-"))
   t.after(() => fs.rmSync(outputDir, { recursive: true, force: true }))
