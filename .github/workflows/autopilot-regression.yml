@@ -1,7 +1,7 @@
 name: Autopilot full Harness regression
 on:
   push:
-    branches: [autopilot]
+    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read

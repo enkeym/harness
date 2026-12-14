@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { lastTurn, pendingQuestion, registerQuestionGuard, REASON } from "../../opencode/question-guard.mjs"
+import { lastTurn, pendingQuestion, registerQuestionGuard } from "../../opencode/question-guard.mjs"
 
 const user = (id, text) => ({ id, type: "user", text })
 const say = (...texts) => ({ type: "assistant", content: texts.map((text) => ({ type: "text", text })) })
@@ -104,28 +104,24 @@ test("a menu from the previous user turn does not resolve the current question",
   assert.equal(turn.text, "Какую схему сохранить?")
 })
 
-test("a text question after the turn resumes the session once", async () => {
+test("a text question remains pending without restarting the model", async () => {
   const { context, notices } = fixture(turn("Починил.\n\nКоммитить сейчас?"))
   const guard = await registerQuestionGuard(context)
 
-  assert.ok(await guard.check("ses_1", { parentID: undefined }))
-
-  assert.equal(notices.length, 1)
-  assert.equal(notices[0].sessionID, "ses_1")
-  assert.ok(notices[0].text.startsWith(REASON))
-  assert.ok(notices[0].text.includes("«Коммитить сейчас?»"))
+  assert.equal(await guard.check("ses_1", { parentID: undefined }), "Коммитить сейчас?")
+  assert.equal(notices.length, 0)
 })
 
-test("one notice per user turn even when the resume ends with a question again", async () => {
+test("repeated settlement preserves a pending question without model work", async () => {
   const messages = turn("Починил.\n\nКоммитить сейчас?")
   const { context, notices } = fixture(messages)
   const guard = await registerQuestionGuard(context)
 
   assert.ok(await guard.check("ses_1"))
   messages.push(say("Всё ещё жду ответа — коммитить?"))
-  assert.equal(await guard.check("ses_1"), null)
+  assert.equal(await guard.check("ses_1"), "Всё ещё жду ответа — коммитить?")
 
-  assert.equal(notices.length, 1)
+  assert.equal(notices.length, 0)
 })
 
 test("a new user turn is guarded again", async () => {
@@ -137,7 +133,7 @@ test("a new user turn is guarded again", async () => {
   messages.push(user("msg_2", "коммить"), say("Закоммитил.\n\nПушить?"))
   assert.ok(await guard.check("ses_1"))
 
-  assert.equal(notices.length, 2)
+  assert.equal(notices.length, 0)
 })
 
 test("a turn that asked through the menu is not reported", async () => {
@@ -177,5 +173,17 @@ test("a one-line question after a tool in the first turn is reported", async () 
   const guard = await registerQuestionGuard(context)
 
   assert.ok(await guard.check("ses_1"))
-  assert.equal(notices.length, 1)
+  assert.equal(notices.length, 0)
+})
+
+test("a non-interactive first-turn material question is passed to the blocker callback", async () => {
+  const { context, notices } = fixture(turn("Which contract is required?"))
+  const blockers = []
+  const guard = await registerQuestionGuard(context, { onPending: async (id, line) => {
+    blockers.push([id, line])
+    return line
+  } })
+  assert.equal(await guard.check("ses_auto"), "Which contract is required?")
+  assert.deepEqual(blockers, [["ses_auto", "Which contract is required?"]])
+  assert.equal(notices.length, 0)
 })

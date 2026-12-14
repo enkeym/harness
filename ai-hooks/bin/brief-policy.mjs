@@ -7,4 +7,4 @@ export function readBriefPolicy(client, file = new URL("../brief-routing.json", 
   return { enabled: policy.enabled }
 }
 
-export const planningInstructions = "Planning phase. Read task-brief, project instructions and applicable skills. Investigate and edit only the bound plan; follow task-brief for the planning procedure."
+export const planningInstructions = "Planning phase. Follow task-brief and project instructions; load only missing or changed applicable instructions. Investigate and edit only the bound plan."

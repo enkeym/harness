@@ -277,8 +277,8 @@ async function researchActionPrompt(event, messages, retainedCalls, directory) {
     }
   }
   const action = event.agent === "build"
-    ? "Take the next authorized action for the current Build step."
-    : "Take the next authorized action, or answer if the task is read-only and the evidence suffices."
+    ? "If the evidence is sufficient, take the next authorized action for the current Build step."
+    : "If the evidence is sufficient, take the next authorized action or answer the read-only task."
   let instruction = `Use the available ${evidence.name} result (tool call ${retainedCalls.get(evidence.id) ?? evidence.id}) and prior findings.`
   if (range) {
     const root = directory ? await fs.realpath(directory).catch(() => null) : null
@@ -316,7 +316,7 @@ async function researchActionPrompt(event, messages, retainedCalls, directory) {
     const { part, previous } = repeated.at(-1)
     instruction = `Tool call ${part.id} returned the same complete evidence as ${retainedCalls.get(previous) ?? previous}. No additional text evidence was returned; reuse the result if the scope and inputs match. ${instruction}`
   }
-  const text = `Harness research: ${instruction} ${action} Search again only for a specific missing fact that could change the next action.`
+  const text = `Harness research: ${instruction} ${action} If evidence is insufficient, retrieve the specific missing fact that could change the next action; do not guess.`
   if (!event.system.some(part => part.text === text)) event.system.push({ type: "text", text })
 }
 

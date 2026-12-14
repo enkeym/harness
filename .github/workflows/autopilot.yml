@@ -1,7 +1,7 @@
 name: Autopilot branch tests
 on:
   push:
-    branches: [autopilot]
+    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read

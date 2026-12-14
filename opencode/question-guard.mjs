@@ -23,14 +23,6 @@ const OPTIONS_HEAD_RE = /^(?:варианты|на выбор|options)(?![\p{L}\
 const LIST_ITEM_RE = /^\s*(?:\d+[.)]|[-*•]|[a-zа-я]\))\s+\S/i
 const UAC_RE = /(?<![\p{L}\p{N}])uac(?![\p{L}\p{N}])/iu
 const MIN_OPTIONS = 2
-const HISTORY_LIMIT = 500
-
-export const REASON = "The reply ends with a question to the user or waits for their decision in text. "
-  + "core.md rule: a question whose answer is a choice or has natural candidates (priority, dates, findings) "
-  + "goes through the question tool, recommended option first with reason and a typed answer for the rest; "
-  + "pure free-form input stays in chat. If a menu fits, ask it now through the question tool. A rhetorical question "
-  + "that expects no answer — rewrite the ending without it. An offer of more work or a wait "
-  + "for the user's action — an option in the menu, or drop it."
 
 function proseLines(text) {
   const out = []
@@ -89,6 +81,7 @@ export function lastTurn(messages) {
     }
   const human = start < list.length ? list[start].id ?? `index:${start}` : null
   let text = null
+  let replies = 0
   let menu = false
   let tools = false
   for (let i = start + 1; i < list.length; i++) {
@@ -101,35 +94,21 @@ export function lastTurn(messages) {
       if (MENU_TOOLS.has(part.name)) menu = true
     }
     const texts = parts.filter((part) => part?.type === "text" && typeof part.text === "string" && part.text.trim())
+    replies += texts.length
     if (texts.length) text = texts[texts.length - 1].text
   }
-  const first = start >= list.length || !list.slice(0, start).some((message) => message?.type === "assistant")
+  const first = replies === 1 && !list.slice(0, start).some((message) => message?.type === "assistant")
   return { human, text, menu, tools, first }
 }
 
 export async function registerQuestionGuard(context, { onPending } = {}) {
-  const guarded = new Map()
   const check = async (sessionID, source, readContext = () => context.session.context({ sessionID })) => {
-    if (!sessionID) return null
-    if (source?.parentID) return null
-    const messages = await readContext()
-    const { human, text, menu, tools, first } = lastTurn(messages)
-    if (human === null || guarded.get(sessionID) === human) return null
-    if (menu || !text) return null
-    if (first && !tools && proseLines(text).length === 1) return null
+    if (!sessionID || source?.parentID) return null
+    const { human, text, menu, tools, first } = lastTurn(await readContext())
+    if (human === null || menu || !text) return null
+    if (!onPending && first && !tools && proseLines(text).length === 1) return null
     const line = pendingQuestion(text)
-    if (!line) return null
-    if (onPending) return onPending(sessionID, line)
-    guarded.set(sessionID, human)
-    if (guarded.size > HISTORY_LIMIT) guarded.delete(guarded.keys().next().value)
-    const notice = `${REASON} Triggered by the line: «${line.slice(0, 200)}».`
-    try {
-      await context.session.synthetic({ sessionID, text: notice })
-    } catch (error) {
-      guarded.delete(sessionID)
-      throw error
-    }
-    return line
+    return line && onPending ? onPending(sessionID, line) : line
   }
   return { check }
 }

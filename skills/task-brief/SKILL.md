@@ -45,8 +45,8 @@ in conversation. Update the existing plan on authorized scope changes.
 - Use [shared verification](../shared/review-pass.md#verification-policy).
   Bind relevant ordinary receipts to AC IDs via shared verification; checkboxes
   are not proof. Static inspection alone cannot close tracked acceptance.
-- Ask material choices per core; silence, dismissal or generic continuation
-  is not consent. Continue independent work while waiting.
+- Resolve material choices per core; silence, dismissal or generic continuation
+  is not consent. Continue independent work while an interactive answer is pending.
 
 ## State and completion
 

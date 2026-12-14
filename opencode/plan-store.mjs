@@ -434,6 +434,7 @@ export const sameFileRevision = (before, after) =>
 const git = promisify(execFile)
 const projectManifest = "\0project-source"
 const workspaceLimit = 2000
+const workspaceReadConcurrency = 4
 const skippedProjectEntries = new Set([".git", ".opencode", ".tokensave", ".ragsave", "node_modules"])
 const fileInputNames = inputs => inputs.map(([file]) => file).filter(file => file !== projectManifest)
 const missingInput = error => ["ENOENT", "ENOTDIR"].includes(error.code)
@@ -474,11 +475,13 @@ async function workspaceFingerprint(root, started, authorize, revisions) {
   if (files.length) await authorize?.(files.map(file => path.join(root, file)))
   const observed = new Map()
   const values = []
-  for (const file of files) {
+  const authorizationQueue = new Map()
+  const authorizeOne = authorize && (resources => serializeWrite(authorizationQueue, root, () => authorize(resources)))
+  const read = async file => {
     try {
-      const [, hash] = await inputFingerprint(root, file, started, undefined, authorize, observed, true)
+      const [, hash] = await inputFingerprint(root, file, started, undefined, authorizeOne, observed, true)
       const { real, stat } = observed.get(file)
-      values.push([file, path.relative(root, real), hash, Number(stat.mode)])
+      return [file, path.relative(root, real), hash, Number(stat.mode)]
     } catch (error) {
       if (!missingInput(error) || await fs.lstat(path.join(root, file)).then(() => true, cause => {
         if (!missingInput(cause)) throw cause
@@ -489,7 +492,7 @@ async function workspaceFingerprint(root, started, authorize, revisions) {
       }
       let parent = path.resolve(root, path.dirname(file))
       for (;;) {
-        await authorize?.([parent])
+        await authorizeOne?.([parent])
         try {
           if (await fs.realpath(parent) !== parent) throw changedInput(file)
           const stat = await fs.stat(parent, statOptions)
@@ -502,7 +505,14 @@ async function workspaceFingerprint(root, started, authorize, revisions) {
           parent = path.dirname(parent)
         }
       }
-      values.push([file, null])
+      return [file, null]
+    }
+  }
+  for (let offset = 0; offset < files.length; offset += workspaceReadConcurrency) {
+    const batch = await Promise.allSettled(files.slice(offset, offset + workspaceReadConcurrency).map(read))
+    for (const result of batch) {
+      if (result.status === "rejected") throw result.reason
+      values.push(result.value)
     }
   }
   const sameFiles = async () => JSON.stringify(files) === JSON.stringify(await projectFiles(root, authorize))
