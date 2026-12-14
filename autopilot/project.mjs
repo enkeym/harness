@@ -3,7 +3,7 @@ import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { spawnSync } from "node:child_process"
-import { profileEnvironment, readProfile } from "./profiles.mjs"
+import { diagnosticEnvironment, MissingProfileCredentials, profileEnvironment, readProfile } from "./profiles.mjs"
 import { loadConfig } from "../skills/gantus/scripts/config.mjs"
 import { verifyIdentity, fetchBoard, fetchComments, assertAssignedTo, assertEditAllowed, statusColumn, resolveCard } from "../skills/gantus/scripts/api.mjs"
 import { moveCardToColumn, PRIORITIES } from "../skills/gantus/scripts/board.mjs"
@@ -34,17 +34,18 @@ export function command(binary, args, options = {}) {
   return Buffer.isBuffer(result.stdout) ? result.stdout : result.stdout.trim()
 }
 export const git = (cwd, ...args) => command("git", args, { cwd, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } })
-export function config(file, { allowDisabled = false, host: hostValidation = false, raw = readProfile(file) } = {}) {
-  if ((raw.backend ?? "docker") !== "docker") fail("Legacy native profile; Docker migration required")
-  if (!allowDisabled && raw.enabled !== true) fail("Autopilot is not explicitly enabled")
-  const { env, isolated } = profileEnvironment(raw, path.resolve(file), harnessRoot)
-  const manualPriorities = env.AUTOPILOT_MANUAL_PRIORITIES?.trim()
-  const selectedPriorities = new Set(manualPriorities ? manualPriorities.split(",").map(value => value.trim()) : [])
-  if ([...selectedPriorities].some(value => !PRIORITIES.includes(value)))
-    fail("AUTOPILOT_MANUAL_PRIORITIES must be a comma-separated list of " + PRIORITIES.join(", "))
+export function boardConfig(raw, env) {
   const gantus = loadConfig(env)
+  if (raw.remote !== gantus.gitRemote) fail("remote must match GANTUS_GIT_REMOTE exactly")
+  if (!gantus.reviewColumnId) fail("Configure Gantus review and allowed source columns")
+  const feedbackColumns = raw.feedbackColumnIds ?? []
+  if (!Array.isArray(feedbackColumns) || feedbackColumns.some(id => typeof id !== "string")) fail("Invalid feedbackColumnIds")
+  return { gantus, feedbackColumns }
+}
+
+export function repositoryConfig(raw) {
   const remote = raw.remote
-  if (typeof remote !== "string" || remote !== gantus.gitRemote) fail("remote must match GANTUS_GIT_REMOTE exactly")
+  if (typeof remote !== "string") fail("Use a credential-free HTTPS or git@host:path remote")
   let host, project
   const ssh = sshRemote.exec(remote)
   if (ssh) [, host, project] = ssh
@@ -59,27 +60,56 @@ export function config(file, { allowDisabled = false, host: hostValidation = fal
   if (!project || project.split("/").some(part => !part || part === "." || part === "..")) fail("Invalid GitLab project path")
   if (typeof raw.baseBranch !== "string" || typeof raw.branchPrefix !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(raw.branchPrefix)) fail("Set baseBranch and branchPrefix")
   git(harnessRoot, "check-ref-format", "--branch", raw.baseBranch)
-  if (!gantus.reviewColumnId) fail("Configure Gantus review and allowed source columns")
+  return { remote, host, project, base: raw.baseBranch, prefix: raw.branchPrefix }
+}
+
+export function config(file, { allowDisabled = false, host: hostValidation = false, raw = readProfile(file) } = {}) {
+  if ((raw.backend ?? "docker") !== "docker") fail("Legacy native profile; Docker migration required")
+  if (!allowDisabled && raw.enabled !== true) fail("Autopilot is not explicitly enabled")
+  const { env, isolated } = profileEnvironment(raw, path.resolve(file), harnessRoot)
+  const manualPriorities = env.AUTOPILOT_MANUAL_PRIORITIES?.trim()
+  const selectedPriorities = new Set(manualPriorities ? manualPriorities.split(",").map(value => value.trim()) : [])
+  if ([...selectedPriorities].some(value => !PRIORITIES.includes(value)))
+    fail("AUTOPILOT_MANUAL_PRIORITIES must be a comma-separated list of " + PRIORITIES.join(", "))
+  if (hostValidation && !env.GANTUS_SESSION_COOKIE?.trim())
+    throw new MissingProfileCredentials("An isolated profile requires its own Gantus session cookie")
+  const { gantus, feedbackColumns } = boardConfig(raw, env)
+  const repository = repositoryConfig(raw)
   const positive = (value, fallback) => {
     const n = value ?? fallback
     if (!Number.isSafeInteger(n) || n <= 0) fail("Expected a positive integer configuration value")
     return n
   }
-  const stateRoot = path.join(os.homedir(), ".local", "state", "harness", "autopilot", hash([gantus.origin, gantus.teamId, remote]))
+  const stateRoot = path.join(os.homedir(), ".local", "state", "harness", "autopilot", hash([gantus.origin, gantus.teamId, repository.remote]))
   const taskKeyPrefix = env.GANTUS_TASK_KEY_PREFIX
   if (raw.taskKeys !== undefined && (!Array.isArray(raw.taskKeys) || raw.taskKeys.some(key => !isStrictTaskKey(key, taskKeyPrefix))))
     fail("taskKeys must be an array of exact task keys matching taskKeyPrefix")
   if (raw.autoMerge !== undefined && typeof raw.autoMerge !== "boolean") fail("autoMerge must be true or false")
-  const feedbackColumns = raw.feedbackColumnIds ?? []
-  if (!Array.isArray(feedbackColumns) || feedbackColumns.some(id => typeof id !== "string")) fail("Invalid feedbackColumnIds")
   if (raw.setupScript !== undefined && (!path.isAbsolute(raw.setupScript) || (!hostValidation && !fs.statSync(raw.setupScript).isFile()))) fail("setupScript must be an absolute trusted executable")
-  return { file: path.resolve(file), enabled: raw.enabled === true, autoMerge: raw.autoMerge === true, env, isolated, gantus, remote, host, project, taskKeyPrefix, base: raw.baseBranch, prefix: raw.branchPrefix,
+  return { file: path.resolve(file), enabled: raw.enabled === true, autoMerge: raw.autoMerge === true, env, isolated, gantus, ...repository, taskKeyPrefix,
     taskKeys: raw.taskKeys === undefined ? null : new Set(raw.taskKeys), manualPriorities: selectedPriorities,
     root: stateRoot, feedbackColumns, setupScript: raw.setupScript, model: raw.model,
     writerSocket: !hostValidation && env.HARNESS_AUTOPILOT_DOCKER_BOARD ? runtimeWriterSocket : null,
     interval: positive(raw.pollSeconds, 600) * 1000, memory: positive(raw.memoryPerJobMiB, defaultMemoryPerJobMiB) * 1048576,
     disk: positive(raw.diskPerJobMiB, 4096) * 1048576, timeout: positive(raw.turnTimeoutSeconds, 21600) * 1000,
     attempts: positive(raw.maxNoProgressAttempts, 3) }
+}
+
+export function hostDoctor({ file, raw }) {
+  const { gantusEnv, gitlabEnv } = diagnosticEnvironment(raw, file, harnessRoot)
+  return {
+    Gantus: () => boardSnapshot(boardConfig(raw, gantusEnv)),
+    GitLab: () => {
+      const repository = repositoryConfig(raw)
+      verifyGitlabAccess({ ...repository, env: gitlabEnv(repository.host) })
+    }
+  }
+}
+
+export function verifyGitlabAccess(c) {
+  gitlabIdentity(c)
+  const branch = gitlab(c, "repository/branches/" + encodeURIComponent(c.base))
+  if (branch?.name !== c.base || !isCommitHash(branch.commit?.id)) fail("Configured base branch is unavailable")
 }
 export const folder = (c, job) => path.join(c.root, "jobs", hash(job.id))
 export const checkout = (c, job) => path.join(folder(c, job), "repo")
@@ -237,6 +267,10 @@ export function collectFeedback(c, s, card, mr, gitlabUser) {
 export function gitlabIdentity(c) {
   const user = gitlabRead(c, "user")
   if (!Number.isSafeInteger(user?.id)) fail("Cannot verify GitLab identity")
-  if (c.env.GITLAB_USER_ID && String(user.id) !== c.env.GITLAB_USER_ID) fail("GitLab user does not match the configured profile")
+  if (c.env.GITLAB_USER_ID && String(user.id) !== c.env.GITLAB_USER_ID) {
+    const error = new Error("GitLab user does not match the configured profile")
+    error.code = "identity"
+    throw error
+  }
   return user.id
 }

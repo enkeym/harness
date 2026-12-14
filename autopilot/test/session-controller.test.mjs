@@ -11,9 +11,11 @@ import {openState,hash} from "../state.mjs"
 import {checkout, git, requirementsFingerprint} from "../project.mjs"
 import {cycleDir} from "../sessions.mjs"
 import {agent,atomicJSON,jobLock,executionLock,lockBusy,publish,receipt} from "../runtime.mjs"
+import { configureDockerRuntime } from "../controller.mjs"
 import {createEvidenceSnapshot,snapshotFileFor} from "../../opencode/autopilot-evidence.mjs"
 
 const controller=new URL("../controller.mjs",import.meta.url).pathname
+const dockerTestImage = process.env.AUTOPILOT_TEST_CONTROLLER_IMAGE
 function fixture(t, profile = {}) {
   const home=fs.mkdtempSync(path.join(os.tmpdir(),"autopilot-cli-session-"))
   t.after(()=>fs.rmSync(home,{recursive:true,force:true}))
@@ -236,32 +238,46 @@ test("an isolated build receipt rejects a replaced snapshot and a different Dock
   }
   atomicJSON(evidenceFile, snapshot)
   atomicJSON(readyFile, proof)
-  const trustedFile = path.join(c.root, "fixture-observation.json")
-  assert.equal(fs.readFileSync(path.join(dir, input), "utf8"), expected)
-  atomicJSON(trustedFile, { controllerRoot: c.root, remote, turn, snapshot })
+  const approvalDirectory = path.join(c.root, "readiness-confirmations")
+  fs.mkdirSync(approvalDirectory, { mode: 0o700 })
+  const trustedFile = path.join(approvalDirectory, writerTurn + ".json")
   const trusted = {
-    ...c, remote, writerSocket: config.writerSocket,
-    confirmReadiness(request) {
-      return hash(request) === hash(JSON.parse(fs.readFileSync(trustedFile, "utf8")))
-    },
-    get gantus() { assert.fail("Publication accessed the board") }
+    ...c, remote, base: "main", writerSocket: config.writerSocket,
+    env: { HOME: c.root, GITLAB_TOKEN: "publisher-fixture", GANTUS_SESSION_COOKIE: "session=publisher-fixture", MCP_SECRET: "not-for-publisher" }
   }
-  await assert.rejects(publish(trusted, state, ready), /Trusted GitLab\/Gantus publisher is unavailable/)
+  configureDockerRuntime(trusted)
+  const unconfiguredPublisher = { ...trusted, publisherEnv: null, get gantus() { assert.fail("Publication accessed the board") } }
+  assert.equal(fs.readFileSync(path.join(dir, input), "utf8"), expected)
+  const approval = { version: 1, requestDigest: hash({ controllerRoot: c.root, remote, base: "main", turn, snapshot }) }
+  atomicJSON(path.join(data, writerTurn + ".json"), approval)
+  await assert.rejects(publish(unconfiguredPublisher, state, ready), /Independent readiness confirmation is missing or stale/)
+  fs.symlinkSync(path.join(data, writerTurn + ".json"), trustedFile)
+  await assert.rejects(publish(unconfiguredPublisher, state, ready), /Independent readiness confirmation is missing or stale/)
+  fs.unlinkSync(trustedFile)
+  fs.writeFileSync(trustedFile, '{"version":1,', { mode: 0o600 })
+  await assert.rejects(publish(unconfiguredPublisher, state, ready), /Independent readiness confirmation is missing or stale/)
+  atomicJSON(trustedFile, approval)
+  fs.chmodSync(trustedFile, 0o644)
+  await assert.rejects(publish(unconfiguredPublisher, state, ready), /Independent readiness confirmation is missing or stale/)
+  fs.chmodSync(trustedFile, 0o600)
+  await assert.rejects(publish(unconfiguredPublisher, state, ready), /Trusted GitLab\/Gantus publisher is unavailable/)
+  assert.deepEqual(trusted.publisherEnv, { HOME: c.root, GITLAB_TOKEN: "publisher-fixture" })
+  assert.equal(typeof trusted.publisherOps.stage, "function")
   atomicJSON(turnFile, { ...turn, containerId: "f".repeat(64) })
-  await assert.rejects(publish(trusted, state, ready), /Independent readiness confirmation is missing or stale/)
+  await assert.rejects(publish(unconfiguredPublisher, state, ready), /Independent readiness confirmation is missing or stale/)
   atomicJSON(turnFile, turn)
 
   const replacement = createEvidenceSnapshot({ ...evidence, changedFiles: ["replaced"] })
   const replacementProof = { ...proof, evidence: { ...proof.evidence, digest: replacement.digest } }
   atomicJSON(evidenceFile, replacement)
   atomicJSON(readyFile, replacementProof)
-  await assert.rejects(publish(trusted, state, ready), /Readiness receipt is missing or stale/)
-  await assert.rejects(publish(trusted, state, { ...ready, proof: replacementProof }), /Independent readiness confirmation is missing or stale/)
+  await assert.rejects(publish(unconfiguredPublisher, state, ready), /Readiness receipt is missing or stale/)
+  await assert.rejects(publish(unconfiguredPublisher, state, { ...ready, proof: replacementProof }), /Independent readiness confirmation is missing or stale/)
   atomicJSON(evidenceFile, snapshot)
   atomicJSON(readyFile, proof)
   fs.writeFileSync(path.join(dir, input), "12 cm\n")
   assert.equal(git(dir, "status", "--porcelain"), "")
-  await assert.rejects(publish(trusted, state, ready), /Readiness receipt is missing or stale/)
+  await assert.rejects(publish(unconfiguredPublisher, state, ready), /Readiness receipt is missing or stale/)
   fs.writeFileSync(path.join(dir, input), expected)
   for (const file of [readyFile, evidenceFile]) {
     fs.chmodSync(file, 0o644)
@@ -280,20 +296,26 @@ test("an isolated build receipt rejects a replaced snapshot and a different Dock
   const columns = [{ id: "work", status: "inprogress" }, { id: "review", status: "review" }]
   const card = { ...task, id: job.id, taskKey: job.key, columnId: "work", commentsEnabled: true }
   const events = [], comments = []
-  let remoteHead = null, mr = null
+  let remoteHead = null, mr = null, failRemoteRead = true
   const publisher = {
     ...c, remote, writerSocket: trusted.writerSocket, confirmReadiness: trusted.confirmReadiness,
     get gantus() { assert.fail("Publication accessed the live board") },
-    base: "main", project: "team/project", publisherEnv: { HOME: c.root },
+    base: trusted.base, project: "team/project", publisherEnv: { HOME: c.root },
     publisherOps: {
-      snapshot: () => ({ identity: { id: 7 }, work: columns[0], review: columns[1], board: { columns } }),
+      snapshot: () => ({ identity: { id: 7 }, work: columns[0], review: columns[1], board: { columns }, feedback: new Set(["review"]) }),
       exactCard: () => card,
       task: () => task,
       sameRequirements: (a, b) => requirementsFingerprint(a) === requirementsFingerprint(b),
       identity: () => 7,
       stage: () => ({ gitDir: dir, cleanup() {} }),
       verifyCommit: (_dir, sha) => assert.equal(sha, head),
-      remoteHead: () => remoteHead,
+      remoteHead() {
+        if (failRemoteRead) {
+          failRemoteRead = false
+          throw Object.assign(Error("Remote read failed"), { code: "network", ambiguous: true })
+        }
+        return remoteHead
+      },
       push(_dir, { head: sha, branch, expected }) {
         assert.deepEqual(state.get(job.id).publicationIntent, {
           version: 1, id: job.id, key: job.key, cycle: job.cycle, head, branch: job.branch,
@@ -305,7 +327,9 @@ test("an isolated build receipt rejects a replaced snapshot and a different Dock
         return { flag: "*" }
       },
       pages: () => mr ? [mr] : [],
-      gitlab: () => mr,
+      gitlab: (_c, endpoint) => endpoint.startsWith("repository/branches/")
+        ? { name: job.branch, commit: { id: remoteHead } }
+        : mr,
       gitlabWrite(_c, request) {
         assert.equal(request.method, "POST")
         events.push("MR")
@@ -329,7 +353,12 @@ test("an isolated build receipt rejects a replaced snapshot and a different Dock
     }
   }
   const publishable = state.save(ready, { task })
-  await assert.rejects(publish(publisher, state, publishable), { ambiguous: true, write: "move" })
+  await assert.rejects(publish(publisher, state, publishable), { message: "Remote read failed", code: "network", ambiguous: false })
+  const retry = state.get(job.id)
+  assert.equal(retry.phase, "ready")
+  assert.equal(retry.publicationIntent, null)
+  assert.deepEqual(events, [])
+  await assert.rejects(publish(publisher, state, retry), { ambiguous: true, write: "move" })
   assert.deepEqual(events, ["push", "MR", "QA", "move"])
   const pending = state.get(job.id)
   assert.equal(pending.phase, "publishing")
@@ -337,10 +366,197 @@ test("an isolated build receipt rejects a replaced snapshot and a different Dock
   await assert.rejects(publish(publisher, state, pending), /verified SHA/)
   assert.deepEqual(events, ["push", "MR", "QA", "move"])
   mr.sha = head
+  remoteHead = "a".repeat(head.length)
+  await assert.rejects(publish(publisher, state, pending), /Remote branch changed/)
+  assert.deepEqual(events, ["push", "MR", "QA", "move"])
+  remoteHead = head
   fs.unlinkSync(readyFile)
   publisher.confirmReadiness = () => assert.fail("Reconciliation requested new readiness confirmation")
   assert.equal((await publish(publisher, state, pending)).phase, "awaiting_review")
   assert.deepEqual(events, ["push", "MR", "QA", "move"])
+
+  const feedback = [{ source: "gantus", id: "thread", body: "Recheck existing behavior" }]
+  const feedbackSnapshot = createEvidenceSnapshot({
+    ...evidence, noChange: true,
+    acceptanceTask: { ...evidence.acceptanceTask, requirements: hash([requirementsFingerprint(task), feedback]) }
+  })
+  const feedbackProof = { ...proof, noChange: true, evidence: { ...proof.evidence, digest: feedbackSnapshot.digest } }
+  atomicJSON(readyFile, feedbackProof)
+  atomicJSON(evidenceFile, feedbackSnapshot)
+  atomicJSON(trustedFile, {
+    ...approval, requestDigest: hash({ controllerRoot: c.root, remote, base: trusted.base, turn, snapshot: feedbackSnapshot })
+  })
+  publisher.confirmReadiness = trusted.confirmReadiness
+  card.columnId = "work"
+  const previousPublication = { branch: job.branch, mr: mr.iid, publishedHead: head }
+  const feedbackReady = state.save(state.get(job.id), { phase: "ready", proof: feedbackProof, previousPublication, feedback, returnColumn: "review" })
+  await assert.rejects(publish(publisher, state, feedbackReady), { ambiguous: true, write: "move" })
+  assert.deepEqual(events, ["push", "MR", "QA", "move", "move"])
+  const restoring = state.get(job.id)
+  assert.equal(restoring.publicationKind, "restore")
+  fs.unlinkSync(readyFile)
+  fs.unlinkSync(trustedFile)
+  assert.equal((await publish(publisher, state, restoring)).phase, "awaiting_review")
+  assert.deepEqual(events, ["push", "MR", "QA", "move", "move"])
+})
+
+test("a fresh Docker controller publishes and reconciles through the production clients", { skip: !dockerTestImage }, t => {
+  const { c, home, dir, state, job } = fixture(t)
+  const bin = path.join(home, "bin")
+  const remote = git(dir, "remote", "get-url", "origin")
+  const bare = path.join(home, "remote.git")
+  git(home, "init", "--bare", bare)
+  git(dir, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "--allow-empty", "-m", "verified")
+  const head = git(dir, "rev-parse", "HEAD")
+  fs.writeFileSync(path.join(bin, "fixture-ssh"), "#!/bin/sh\n" + `
+case "$*" in
+  *git-upload-pack*) exec git-upload-pack "$HOME/remote.git";;
+  *git-receive-pack*) exec git-receive-pack "$HOME/remote.git";;
+  *) exit 99;;
+esac
+`, { mode: 0o700 })
+  fs.appendFileSync(path.join(home, "test.env"), `GIT_SSH_COMMAND=${path.join(bin, "fixture-ssh")}\n`)
+  const task = { name: "Verified task", desc: "A verified change", priority: null, checklist: [], attachments: [] }
+  const acceptance = { id: job.id, key: job.key, cycle: job.cycle, taskRevision: 0, requirements: hash([requirementsFingerprint(task), []]) }
+  const turnId = "cc951950-4665-491a-980a-152acab5be2b"
+  const cycle = cycleDir(c, job)
+  const data = path.join(cycle, "writer-output")
+  fs.mkdirSync(data)
+  const sessionID = "ses_cycle2"
+  const ready = {
+    version: 1, id: job.id, key: job.key, cycle: job.cycle, sessionID, root: dir, branch: job.branch,
+    head, noChange: false, verifiedAt: 2, writerTurn: turnId
+  }
+  const turn = {
+    version: 2, backend: "docker", containerId: "e".repeat(64), root: c.root, id: job.id, cycle: job.cycle,
+    phase: "build", turn: turnId, stopConfirmed: true, outcome: "returned", code: 0, startedAt: 1, endedAt: 3
+  }
+  const input = "verified.txt"
+  fs.appendFileSync(path.join(dir, ".git/info/exclude"), `\n/${input}\n`)
+  fs.writeFileSync(path.join(dir, input), "confirmed")
+  const evidence = { sessionID, toolID: "check", kind: "command", outcome: "passed", claim: "Verified fixture input" }
+  const snapshot = createEvidenceSnapshot({
+    ...ready, startHead: head, turn: { writerTurn: turnId, messageID: "message", toolID: "ready" }, acceptanceTask: acceptance,
+    statuses: [{ id: "EV-01", text: evidence.claim, status: "VERIFIED", evidence }],
+    receipts: { "EV-01": { ...evidence, text: evidence.claim, inputs: [[input, createHash("sha256").update("confirmed").digest("hex")]] } },
+    review: { acceptance: "a".repeat(64) }
+  })
+  const readyFile = path.join(data, "ready.json")
+  const evidenceFile = snapshotFileFor(readyFile)
+  ready.evidence = { version: 1, file: path.basename(evidenceFile), digest: snapshot.digest }
+  atomicJSON(readyFile, ready)
+  atomicJSON(evidenceFile, snapshot)
+  atomicJSON(path.join(cycle, "turn.json"), turn)
+  atomicJSON(path.join(data, "session.json"), { sessionID, root: dir, cycle: job.cycle })
+  state.save(job, {
+    phase: "building", startHead: head, task, workerAttempt: "fixture",
+    previousPublication: { branch: job.branch + "-previous", mr: 2, publishedHead: head }
+  })
+
+  fs.writeFileSync(path.join(bin, "curl"), "#!/usr/bin/env node\n" + `
+const assert = require("node:assert/strict"), fs = require("node:fs")
+const { execFileSync } = require("node:child_process")
+const args = process.argv.slice(2), url = new URL(args.at(-1))
+const route = decodeURIComponent(url.pathname), method = args[args.indexOf("--request") + 1]
+const headers = fs.readFileSync(0, "utf8"), fixture = process.env.HOME + "/services.json"
+const data = JSON.parse(fs.readFileSync(fixture, "utf8"))
+const id = ${JSON.stringify(job.id)}, branch = ${JSON.stringify(job.branch)}
+const sha = () => execFileSync("git", ["--git-dir=" + process.env.HOME + "/remote.git", "rev-parse", "refs/heads/" + branch], { encoding: "utf8" }).trim()
+const body = () => JSON.parse(fs.readFileSync(args[args.indexOf("--data-binary") + 1].slice(1), "utf8"))
+let result
+if (url.host === "gitlab.test") {
+  assert.equal(headers, "PRIVATE-TOKEN: test-token\\n")
+  const project = "/api/v4/projects/team/project"
+  if (route === "/api/v4/user" && method === "GET") result = { id: 7 }
+  else if (route === project + "/repository/branches/" + branch && method === "GET") result = { name: branch, commit: { id: sha() } }
+  else if (route === project + "/merge_requests" && method === "GET") result = data.mr ? [data.mr] : []
+  else if (route === project + "/merge_requests" && method === "POST") {
+    assert.equal(data.mr, null)
+    const input = body()
+    assert.equal(input.source_branch, branch)
+    assert.equal(input.target_branch, "main")
+    data.events.push("MR")
+    result = data.mr = { iid: 3, source_branch: branch, target_branch: "main", state: "opened", source_project_id: 1, target_project_id: 1, sha: sha(), description: input.description, author: { id: 7 } }
+  } else if (route === project + "/merge_requests/3" && method === "GET") result = data.mr
+} else {
+  assert.equal(url.host, "gantus.test")
+  assert.match(headers, /^Cookie: session=x\\n/)
+  if (route === "/api/auth/me" && method === "GET") result = { id: 42, employeeId: "fixture" }
+  else if (route === "/api/data/bootstrap" && method === "GET") result = {
+    departments: [{ id: "dep", teamComments: { Team: true } }],
+    tasks: [{ ...${JSON.stringify(task)}, id, taskKey: ${JSON.stringify(job.key)}, dept: "dep", team: "Team", assignee: "fixture" }]
+  }
+  else if (route === "/api/kanban/boards/board" && method === "GET") result = {
+    board: { id: "board", deptId: "dep", teamId: "board", teamName: "Team" },
+    columns: [["todo", "todo"], ["work", "inprogress"], ["review", "review"]].map(([id, status]) => ({ id, status, boardId: "board" })),
+    cards: [{ id, columnId: data.column }]
+  }
+  else if (method === "GET" && ["/api/data/tasks/" + id + "/checklist", "/api/attachments/" + id].includes(route)) result = []
+  else if (route === "/api/data/tasks/" + id + "/comments" && method === "GET") result = data.comments
+  else if (route === "/api/data/tasks/" + id + "/comments" && method === "POST") {
+    data.events.push("QA")
+    data.comments.push({ ...body(), authorId: 42 })
+    result = {}
+  } else if (route === "/api/kanban/cards/" + id && method === "PATCH") {
+    assert.equal(data.column, "work")
+    assert.equal(body().columnId, "review")
+    data.events.push("move")
+    data.column = "review"
+    fs.writeFileSync(fixture, JSON.stringify(data))
+    process.exit(7)
+  }
+}
+assert.notEqual(result, undefined, method + " " + route)
+if (method !== "GET") fs.writeFileSync(fixture, JSON.stringify(data))
+process.stdout.write(JSON.stringify(result) + "\\n200")
+`, { mode: 0o700 })
+  const services = path.join(home, "services.json")
+  atomicJSON(services, { events: [], column: "work", comments: [], mr: null })
+  const locks = path.join(home, "runtime-locks")
+  fs.mkdirSync(locks)
+  for (const file of ["board.lock", "repository.lock"]) fs.writeFileSync(path.join(locks, file), "")
+  const source = path.resolve(import.meta.dirname, "../..")
+  const run = (operation, ...args) => spawnSync("docker", [
+    "run", "--rm", "--pull=never", "--network", "none", "--user", `${process.getuid()}:${process.getgid()}`,
+    "--env", "HOME=" + home, "--env", "PATH=" + bin + ":/usr/local/bin:/usr/bin:/bin",
+    "--env", "HARNESS_AUTOPILOT_DOCKER_BOARD=" + hash(["https://gantus.test", "board"]),
+    "--env", "HARNESS_AUTOPILOT_DOCKER_REPOSITORY=" + hash(["gitlab.test", "team/project"]),
+    "--volume", `${home}:${home}`, "--volume", `${locks}:/run/autopilot/locks`,
+    ...["autopilot", "opencode", "bin", "ai-hooks", "skills/gantus/scripts"].flatMap(dir => ["--volume", `${source}/${dir}:/opt/harness/${dir}:ro`]),
+    dockerTestImage, "flock", "/run/autopilot/locks/repository.lock", "flock", "/run/autopilot/locks/board.lock",
+    "flock", path.join(c.root, "service.lock"),
+    "node", "/opt/harness/autopilot/controller.mjs", operation, path.join(home, "test.json"), ...args
+  ], { encoding: "utf8", timeout: 30000 })
+  const readServices = () => JSON.parse(fs.readFileSync(services, "utf8"))
+
+  const blocked = run("worker", job.id, "fixture")
+  assert.equal(blocked.status, 1, blocked.stderr)
+  assert.equal(state.get(job.id).blockedFrom, "building")
+  assert.match(state.get(job.id).reason, /Independent readiness confirmation/)
+  assert.deepEqual(readServices().events, [])
+  assert.equal(git(home, "--git-dir=" + bare, "for-each-ref", "refs/heads"), "")
+  const approvals = path.join(c.root, "readiness-confirmations")
+  fs.mkdirSync(approvals, { mode: 0o700 })
+  atomicJSON(path.join(approvals, turnId + ".json"), { version: 1, requestDigest: hash({ controllerRoot: c.root, remote, base: "main", turn, snapshot }) })
+  state.save(state.get(job.id), { phase: "building", reason: null })
+
+  const attempted = run("worker", job.id, "fixture")
+  assert.equal(attempted.status, 0, attempted.stderr)
+  assert.equal(state.get(job.id).phase, "publishing", state.get(job.id).reason)
+  assert.deepEqual(readServices().events, ["MR", "QA", "move"])
+  assert.equal(readServices().mr.sha, head)
+  assert.match(readServices().comments[0].body, new RegExp("Autopilot-Commit: " + head))
+  assert.equal(git(home, "--git-dir=" + bare, "show-ref", "--heads"), `${head} refs/heads/${job.branch}`)
+  fs.unlinkSync(readyFile)
+  fs.unlinkSync(evidenceFile)
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const reconciled = run("internal", "publish", job.id)
+    assert.equal(reconciled.status, 0, reconciled.stderr)
+    assert.equal(state.get(job.id).phase, "awaiting_review", state.get(job.id).reason)
+    assert.equal(readServices().column, "review")
+    assert.deepEqual(readServices().events, ["MR", "QA", "move"])
+  }
 })
 
 test("a legacy turn in an earlier cycle still fences the current checkout",t=>{

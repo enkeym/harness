@@ -1,7 +1,7 @@
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { harnessRoot, loadEnv, readEnvFile } from "../bin/env.mjs"
+import { harnessEnvFile, harnessRoot, loadEnv, readEnvFile } from "../bin/env.mjs"
 
 export const runtimeRoot = (home = os.homedir()) => path.join(home, ".config", "harness", "autopilot")
 export const profileRoot = () => path.join(harnessRoot(), ".autopilot")
@@ -63,15 +63,69 @@ export function dockerEnvName(name, raw) {
 const platformEnv = /^(PATH|HOME|USER|LOGNAME|SHELL|TERM|COLORTERM|LANG|LANGUAGE|LC_[A-Z_]+|TMPDIR|TMP|TEMP|TZ|DISPLAY|WAYLAND_DISPLAY|DBUS_SESSION_BUS_ADDRESS|XDG_RUNTIME_DIR|SSH_AUTH_SOCK|BASH_ENV|OPENCODE_DEFAULT_MODEL|HARNESS_AUTOPILOT_DOCKER_BOARD|HARNESS_AUTOPILOT_DOCKER_REPOSITORY)$/
 const scopedEnv = /^(GANTUS_|GITLAB_|GLAB_|GIT_|SSH_|OPENCODE_CONFIG|XDG_CONFIG_HOME|XDG_DATA_HOME|XDG_STATE_HOME|XDG_CACHE_HOME|MCP_|AUTOPILOT_MANUAL_PRIORITIES$)/
 const reservedEnv = /^(HARNESS_AUTOPILOT_|HOME$|USER$|LOGNAME$|XDG_RUNTIME_DIR$|BASH_ENV$|GIT_TERMINAL_PROMPT$|GIT_ASKPASS$|SSH_ASKPASS$|GANTUS_TASK_KEY_PREFIX$)/
+const gitlabTransportEnv = /^(PATH|HOME|XDG_CONFIG_HOME|GLAB_CONFIG_DIR|SSL_CERT_FILE|SSL_CERT_DIR|CURL_CA_BUNDLE|https?_proxy|no_proxy|HTTPS?_PROXY|NO_PROXY)$/
+export class MissingProfileCredentials extends Error {}
+export const gitlabToken = env => env.GITLAB_TOKEN || env.GLAB_TOKEN || env.GITLAB_ACCESS_TOKEN
+export const gitlabHost = env => env.GITLAB_HOST || env.GL_HOST
+export const gitlabTransport = env => Object.fromEntries(Object.entries(env).filter(([key]) => gitlabTransportEnv.test(key)))
+export function matchesGitlabHost(source, host) {
+  const target = "https://" + host.toLowerCase()
+  const url = URL.parse(source?.includes("://") ? source : "https://" + (source ?? ""))
+  return url?.href === target + "/"
+}
+
 export function privateProfileEnv(file) {
   const stat = fs.lstatSync(file)
   if (!stat.isFile() || (stat.mode & 0o077) || !ownedProfileEntry(stat))
     throw new Error("Profile env file must be a regular owner-only file (chmod 600): " + path.basename(file))
 }
+function localProfileEnv(raw, file) {
+  const envFile = raw.envFile ? path.resolve(path.dirname(file), raw.envFile) : file.replace(/\.json$/, ".env")
+  try { privateProfileEnv(envFile) } catch (error) {
+    if (error.code === "ENOENT") return null
+    throw error
+  }
+  const local = readEnvFile(envFile)
+  if (Object.keys(local).some(key => reservedEnv.test(key))) throw new Error("Autopilot runtime flags cannot be supplied by a profile")
+  return local
+}
+
+export function diagnosticEnvironment(raw, file, harnessRoot, inherited = process.env) {
+  const local = localProfileEnv(raw, file) ?? {}
+  const common = inherited.HARNESS_AUTOPILOT_ISOLATED_ENV === "1" ? {} : readEnvFile(harnessEnvFile(harnessRoot))
+  const gantusSource = Object.hasOwn(inherited, "GANTUS_SESSION_COOKIE") ? inherited : common
+  const gitlabSource = gitlabToken(inherited) || !gitlabToken(common) ? inherited : common
+  const targetOrigin = URL.parse(local.GANTUS_BASE_URL ?? "")?.origin
+  const source = URL.parse(gantusSource.GANTUS_BASE_URL ?? "")
+  const sameBoard = source && source.href === source.origin + "/" && source.origin === targetOrigin &&
+    local.GANTUS_TEAM_ID === gantusSource.GANTUS_TEAM_ID && local.GANTUS_USER_ID === gantusSource.GANTUS_USER_ID
+  return {
+    gantusEnv: {
+      ...local,
+      GANTUS_GIT_REMOTE: local.GANTUS_GIT_REMOTE ?? raw.remote,
+      GANTUS_SESSION_COOKIE: local.GANTUS_SESSION_COOKIE || (sameBoard ? gantusSource.GANTUS_SESSION_COOKIE : undefined)
+    },
+    gitlabEnv(host) {
+      const transport = gitlabTransport(inherited)
+      const profileToken = gitlabToken(local)
+      if (profileToken && gitlabHost(local) && !matchesGitlabHost(gitlabHost(local), host))
+        throw new Error("Profile GitLab token is configured for a different host")
+      const hostToken = matchesGitlabHost(gitlabHost(gitlabSource), host) ? gitlabToken(gitlabSource) : undefined
+      const fallbackUser = hostToken ? gitlabSource.GITLAB_USER_ID : [inherited, common]
+        .find(env => env.GITLAB_USER_ID && matchesGitlabHost(gitlabHost(env), host))?.GITLAB_USER_ID
+      return {
+        ...transport,
+        NO_PROMPT: "1",
+        GITLAB_TOKEN: profileToken || hostToken || "",
+        GITLAB_USER_ID: local.GITLAB_USER_ID || (!profileToken && fallbackUser) || ""
+      }
+    }
+  }
+}
+
 export function profileEnvironment(raw, file, harnessRoot, inherited = process.env) {
-  const sibling = file.replace(/\.json$/, ".env")
-  const envFile = raw.envFile ? path.resolve(path.dirname(file), raw.envFile) : fs.existsSync(sibling) ? sibling : null
-  if (!envFile) throw new Error("Docker profile requires its own .env file")
+  const local = localProfileEnv(raw, file)
+  if (!local) throw new MissingProfileCredentials("Docker profile requires its own .env file")
   const shared = raw.sharedEnv ?? []
   if (!Array.isArray(shared) || shared.some(key => typeof key !== "string" || !/^[A-Z_][A-Z0-9_]*$/.test(key) || scopedEnv.test(key) || reservedEnv.test(key)))
     throw new Error("sharedEnv accepts only explicitly selected non-company environment variable names")
@@ -80,14 +134,11 @@ export function profileEnvironment(raw, file, harnessRoot, inherited = process.e
   const common = loadEnv({ harnessRoot, env: inherited })
   const runtime = { HARNESS_AUTOPILOT_ISOLATED_ENV: "1", GANTUS_TASK_KEY_PREFIX: prefix, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "/bin/false", SSH_ASKPASS: "/bin/false" }
   const ssh = "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=2"
-  privateProfileEnv(envFile)
-  const local = readEnvFile(envFile)
-  if (Object.keys(local).some(key => reservedEnv.test(key))) throw new Error("Autopilot runtime flags cannot be supplied by a profile")
   const base = Object.fromEntries(Object.entries(common).filter(([key]) => platformEnv.test(key) || shared.includes(key)))
   const env = { GIT_SSH_COMMAND: ssh, ...base, ...local }
   // An exact remote is part of the controller's existing Gantus preflight contract.
   env.GANTUS_GIT_REMOTE ??= raw.remote
-  if (!env.GITLAB_TOKEN && !env.GITLAB_ACCESS_TOKEN && !env.GLAB_TOKEN) throw new Error("An isolated profile requires its own GitLab token")
+  if (!gitlabToken(env)) throw new MissingProfileCredentials("An isolated profile requires its own GitLab token")
   return { env: { ...env, ...runtime }, isolated: true }
 }
 export function activateEnvironment(env) {

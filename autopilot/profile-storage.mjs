@@ -32,7 +32,7 @@ function matches(file, contents) {
   return true
 }
 
-function publish(file, contents) {
+function publish(file, contents, replace) {
   const directory = path.dirname(file)
   const temporary = path.join(directory, ".profile-" + randomUUID())
   const fd = fs.openSync(temporary, "wx", 0o600)
@@ -43,11 +43,27 @@ function publish(file, contents) {
     } finally {
       fs.closeSync(fd)
     }
-    fs.linkSync(temporary, file)
+    if (replace) {
+      if (!matches(file, replace)) throw new Error("Profile env disappeared during authorization")
+      fs.renameSync(temporary, file)
+    } else fs.linkSync(temporary, file)
   } finally {
-    fs.unlinkSync(temporary)
+    fs.rmSync(temporary, { force: true })
   }
   syncDirectory(directory)
+}
+
+export function updateProfileEnv(file, authorize, commit) {
+  const directory = path.dirname(file)
+  checkProfileDirectory(directory, fs.lstatSync(directory), directory === profileRoot())
+  const original = readFile(file)
+  const text = original.toString("utf8")
+  const updated = authorize(text)
+  commit(() => {
+    checkProfileDirectory(directory, fs.lstatSync(directory), directory === profileRoot())
+    if (updated !== text) publish(file, updated, original)
+    else if (!matches(file, original)) throw new Error("Profile env disappeared during authorization")
+  })
 }
 
 function archivedProfile(backup) {

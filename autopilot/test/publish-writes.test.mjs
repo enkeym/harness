@@ -3,8 +3,11 @@ import assert from "node:assert/strict"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { spawnSync } from "node:child_process"
+import { checkout as jobCheckout } from "../project.mjs"
 import {
   PUBLICATION_INTENT_VERSION,
+  configurePublisher,
   parseLsRemote,
   parsePushReport,
   publicationIntent,
@@ -946,6 +949,36 @@ test("staging copies only the object database into a trusted bare repo", (t) => 
   assert.doesNotMatch(fs.readFileSync(path.join(staged.gitDir, "config"), "utf8"), /evil/)
 })
 
+test("the publisher accepts a real git porcelain report and pushes only the verified SHA", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "autopilot-push-"))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const remote = path.join(root, "target.git")
+  const subject = job()
+  const c = { root, remote, env: { HOME: root, PATH: process.env.PATH } }
+  const checkout = jobCheckout(c, subject)
+  fs.mkdirSync(checkout, { recursive: true })
+  const git = (...args) => spawnSync("git", args, { cwd: root, encoding: "utf8" })
+  for (const args of [
+    ["init", "--quiet", checkout],
+    ["init", "--bare", "--quiet", remote],
+    ["-C", checkout, "-c", "user.name=Publisher fixture", "-c", "user.email=fixture@example.test", "commit", "--quiet", "--allow-empty", "-m", "Verified"]
+  ]) {
+    const result = git(...args)
+    assert.equal(result.status, 0, result.stderr)
+  }
+  const head = git("-C", checkout, "rev-parse", "HEAD").stdout.trim()
+  const ref = "refs/heads/" + branch
+  configurePublisher(c)
+  const staged = c.publisherOps.stage(subject)
+  t.after(staged.cleanup)
+
+  assert.equal(c.publisherOps.verifyCommit(staged.gitDir, head), true)
+  assert.equal(c.publisherOps.remoteHead(staged.gitDir, branch), null)
+  assert.deepEqual(c.publisherOps.push(staged.gitDir, { head, branch, expected: null }), { flag: "*", summary: "[new branch]" })
+  assert.equal(c.publisherOps.remoteHead(staged.gitDir, branch), head)
+  assert.equal(git("ls-remote", remote).stdout.trim(), `${head}\t${ref}`)
+})
+
 test("staging refuses symlinked objects, alternates, shallow and linked worktrees", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "autopilot-stage-bad-"))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
@@ -972,6 +1005,12 @@ test("staging refuses symlinked objects, alternates, shallow and linked worktree
   fs.writeFileSync(path.join(root, "outside-object"), "x")
   fs.symlinkSync(path.join(root, "outside-object"), path.join(symlink, ".git", "objects", "ab", "c".repeat(38)))
   assert.throws(() => stageObjectDatabase(symlink, { root }), /regular file/)
+
+  const linkedPack = make("linked-pack")
+  const packDir = path.join(linkedPack, ".git", "objects", "pack")
+  fs.rmdirSync(packDir)
+  fs.symlinkSync(path.join(symlink, ".git", "objects", "pack"), packDir)
+  assert.throws(() => stageObjectDatabase(linkedPack, { root }), /Pack object directory/)
 })
 
 test("publication fails closed without a separate trusted credential environment", () => {

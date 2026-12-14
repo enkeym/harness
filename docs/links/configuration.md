@@ -1,6 +1,7 @@
 ---
 paths:
   - "bin/install-files.mjs"
+  - "bin/autopilot"
   - "bin/shell-install.mjs"
   - "ai-hooks/test/test-install-files.mjs"
   - "ai-hooks/test/test-project-init.mjs"
@@ -65,3 +66,4 @@ paths:
 - `OPENCODE_CONFIG_DIR` — `opencode/config.mjs:configDirectory` используется установщиком и MCP-синхронизацией; `opencode/harness.js`, `ai-hooks/test/test-opencode-install.mjs` и `ai-hooks/test/test-opencode-mcp.mjs` закрепляют приоритет JSONC, сохранение настроек и `--check` без записи.
 - `AI_HOOKS_STATE_DIR` → `ai-hooks/bin/project-init.sh:lock_dir`: общий init использует `$XDG_STATE_HOME/harness` по умолчанию, не каталог отдельного клиента; согласованно проверять `ai-hooks/test/test-project-init.mjs`.
 - Shell bootstrap и сохранение активных инструкций/hooks/config: `bin/install-files.mjs` и `bin/shell-install.mjs` используются установщиком OpenCode. `ai-hooks/test/test-install-files.mjs` проверяет конфликты, объединение и повторную установку; `test-opencode-install.mjs` — конфигурацию клиента. Не заменять объединение резервным копированием с последующей утратой активных настроек.
+- `bin/install-files.mjs:harnessLinks` регистрирует `agent` и совместимый `autopilot` через один `bin/autopilot`. Установка, `--check` и удаление используют этот список; проверять `ai-hooks/test/test-install-files.mjs` и `autopilot/test/cli-docker.test.mjs`.
