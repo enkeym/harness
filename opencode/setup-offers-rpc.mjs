@@ -10,10 +10,13 @@ const object = (properties) => ({
 export default {
   id: "harness.setup",
   methods: {
-    claim: {
+    claimImpactMap: {
+      input: object({}),
+      output: object({ impactMap: flag })
+    },
+    claimModel: {
       input: object({}),
       output: object({
-        impactMap: flag,
         models: { type: "array", items: object({ title: text, value: text }) }
       })
     },

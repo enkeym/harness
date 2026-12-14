@@ -5,7 +5,7 @@ import path from "node:path"
 import { test } from "node:test"
 import { contextPolicy } from "../bin/context-policy.mjs"
 import { registerLoopGuard } from "../../opencode/loop-guard.mjs"
-import { createPlan } from "../../opencode/plan-store.mjs"
+import { createPlan, planKey } from "../../opencode/plan-store.mjs"
 import { executeResearchEvidence, isUnchangedRead, nativeReadContinuation, readTexts, indexedReadActions, isIndexedResearchTool } from "../../opencode/read-results.mjs"
 
 async function fixture(
@@ -551,6 +551,24 @@ test("a repeated identical call points at the earlier tool call", async (t) => {
   assert.match(f.notice(second), /already ran as tool call call-1/)
 })
 
+test("repeated artifact reads get a repeat notice without flagging the next range", async (t) => {
+  const f = await fixture(t)
+  for (const tool of ["harness_read_artifact", "tokensave.harness_read_result", "tokensave_harness_read_result"]) {
+    const input = { path: "/fixture/result.json", offset: 15097, bytes: 8000 }
+    const first = {}
+    await f.after(tool, input, first)
+    assert.equal(f.notice(first), "")
+
+    const repeated = {}
+    await f.after(tool, input, repeated)
+    assert.match(f.notice(repeated), /already ran as tool call/)
+
+    const nextRange = {}
+    await f.after(tool, { ...input, offset: 17097 }, nextRange)
+    assert.equal(f.notice(nextRange), "")
+  }
+})
+
 test("large repeated tool results keep a bounded prefix, an artifact and the repeat notice", async (t) => {
   const outputDir = fs.mkdtempSync(
     path.join(os.tmpdir(), "harness-output-bounds-")
@@ -910,6 +928,21 @@ test("successful completion retires skills without restarting a closed task", as
   const resumed = JSON.stringify((await f.contextHook()).messages)
   assert.match(resumed, /Active skills before compaction: build/)
   assert.doesNotMatch(resumed, /review/)
+})
+
+test("compaction after a completed brief resumes the new request without the finished plan", async t => {
+  const f = await fixture(t)
+  const plan = await createPlan(f.context, {
+    sessionID: "session", directory: f.directory, objective: "Finished work"
+  })
+  await f.context.storage.set(planKey("session"), { ...plan, completedAt: Date.now() })
+  f.guard.startTurn("session")
+  await f.sessionHooks.get("compaction")({ sessionID: "session" })
+  f.guard.finishCompaction("session", true)
+
+  const resumed = JSON.stringify((await f.contextHook()).messages)
+  assert.match(resumed, /current user request/)
+  assert.doesNotMatch(resumed, /Cached context:|authorized by the plan|use the compaction summary and the plan file/)
 })
 
 

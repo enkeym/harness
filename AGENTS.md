@@ -9,7 +9,7 @@ Run focused tests for runtime changes; run the full runtime suite only when expl
 Keep personal settings in the separate `~/personal` repository; do not add them back to harness.
 For every authorized change via ChatGPT/mobile/GitHub or without installed
 runtime, and for material Harness changes or explicit verification requests,
-update one dated [verification record](docs/verification/README.md) before
+update one dated [verification record](docs/verification/) before
 committing: goal, context, changes, static evidence, PENDING live criteria,
 scenarios and reusable verification prompt. Read only the relevant record;
 no per-source-directory journal, managed-plan replacement or unrelated loading.

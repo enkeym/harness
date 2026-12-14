@@ -14,7 +14,7 @@ import {
   sessionExists,
   writePrivateJSON
 } from "./local-state.mjs"
-import { acceptanceStatus, verifyAcceptance, verificationReference, completePlan, planTarget, prunePlans, readPlan } from "./plan-store.mjs"
+import { acceptanceStatus, recentVerificationObservations, verifyAcceptance, verificationReference, completePlan, planTarget, prunePlans, readPlan } from "./plan-store.mjs"
 
 export const contextCacheKey = (sessionID) => `context-cache:${sessionID}`
 export const legacyContextCacheKey = (sessionID) => `task-context:${sessionID}`
@@ -366,15 +366,17 @@ export async function registerContextCache(context, projectCompaction) {
   await context.tool.transform((editor) => {
     const cacheTool = {
       name: "context_cache",
+      ...(process.env.HARNESS_AUTOPILOT_SCOPE && { options: { codemode: false } }),
       description:
-        "Save/restore observed native Read and TokenSave ranges; status/verify share check evidence for work and review; complete closes verified plans. cancelled=true only for explicit cancellation.",
+        "Save/restore observed native Read and TokenSave ranges; observations lists recent command and measured Playwright check IDs and results from this session for verify; status shows evidence; complete closes verified plans. cancelled=true only for explicit cancellation.",
       input: {
         type: "object",
         properties: {
-          action: { type: "string", enum: ["save", "restore", "status", "verify", "complete"] },
+          action: { type: "string", enum: ["save", "restore", "status", "observations", "verify", "complete"] },
           criterion: { type: "string", description: "Acceptance ID, or specific claim for ordinary work/review." },
           claim: { type: "string", description: "Which assertion establishes this criterion, why it is relevant, and its limits (exit zero alone is insufficient)." },
           toolID: { type: "string", description: "Observed native check tool ID." },
+          reuseReceipt: { type: "string", description: "EV ID of a relevant ordinary check to bind explicitly to an AC; omit toolID, evidenceSession and files. Inputs must still match." },
           evidenceSession: { type: "string", description: "Optional evidence source in this session family." },
           files: { type: "array", items: { type: "string" }, maxItems: 100, description: "Relevant project source/test/config inputs, including affected dependencies." },
           cancelled: { type: "boolean", description: "Close an explicitly cancelled plan without claiming acceptance." },
@@ -399,10 +401,11 @@ export async function registerContextCache(context, projectCompaction) {
         required: ["action"],
         additionalProperties: false
       },
-      execute: async ({ action, sources, cancelled, criterion, toolID, evidenceSession, files, claim }, invocation) => {
+      execute: async ({ action, sources, cancelled, criterion, toolID, evidenceSession, files, claim, reuseReceipt }, invocation) => {
         const { sessionID } = invocation
         if (action === "status") return { content: JSON.stringify(await acceptanceStatus(context, sessionID, invocation, criterion)) }
-        if (action === "verify") return { content: JSON.stringify(await verifyAcceptance(context, sessionID, { criterion, toolID, evidenceSession, files, claim }, invocation)) }
+        if (action === "observations") return { content: JSON.stringify(await recentVerificationObservations(context, sessionID)) }
+        if (action === "verify") return { content: JSON.stringify(await verifyAcceptance(context, sessionID, { criterion, toolID, evidenceSession, files, claim, reuseReceipt }, invocation)) }
         if (
           sources !== undefined &&
           (!Array.isArray(sources) ||

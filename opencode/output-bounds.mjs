@@ -16,8 +16,7 @@ export async function registerArtifactReader(context, dir = contextOutputDir()) 
           throw new Error("Artifact exceeds the full output limit; read ranges with offset and bytes.")
         return { content: artifact.text }
       }
-      const nextOffset = artifact.nextOffset === artifact.totalBytes ? null : artifact.nextOffset
-      return { content: JSON.stringify({ ...artifact, nextOffset }) }
+      return { content: JSON.stringify(artifact) }
     }
   }))
 }

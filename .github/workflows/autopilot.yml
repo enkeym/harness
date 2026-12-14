@@ -1,0 +1,27 @@
+name: Autopilot branch tests
+on:
+  push:
+    branches: [autopilot]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci --prefix opencode
+      - run: find autopilot -type f -name '*.mjs' -print0 | xargs -0 -n1 node --check
+      - run: node --check opencode/autopilot.mjs && node --check opencode/harness.js && node --check opencode/question-guard.mjs
+      - run: node --test autopilot/test/*.test.mjs
+      - run: node --test skills/gantus/test/*.test.mjs
+      - run: node ai-hooks/test/test-question-guard.mjs
+      - run: node --test ai-hooks/test/test-install-files.mjs ai-hooks/test/test-shell-env.mjs
+      - run: bash -n shell/harness.bash bin/autopilot autopilot/docker/entrypoint.sh
+      - name: Validate Docker Compose template
+        run: |
+          AUTOPILOT_IMAGE=harness-autopilot:test AUTOPILOT_CONTAINER=harness-autopilot-test AUTOPILOT_UID=$(id -u) AUTOPILOT_GID=$(id -g) AUTOPILOT_CPUS=2 AUTOPILOT_MEMORY=4096 AUTOPILOT_HOME="$RUNNER_TEMP" AUTOPILOT_PROFILE="$RUNNER_TEMP/test.json" AUTOPILOT_PROFILE_NAME=test AUTOPILOT_ENV="$RUNNER_TEMP/test.env" AUTOPILOT_ENV_NAME=test.env AUTOPILOT_BOARD_ID=board AUTOPILOT_REPOSITORY_ID=repo AUTOPILOT_BOARD_LOCK="$RUNNER_TEMP/board.lock" AUTOPILOT_REPOSITORY_LOCK="$RUNNER_TEMP/repo.lock" docker compose -f autopilot/docker/compose.yml config --quiet

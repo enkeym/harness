@@ -9,10 +9,14 @@ import path from 'node:path';
 const argsAt = process.argv.indexOf('--args');
 const { query, path_include = [], path_exclude = [] } = JSON.parse(process.argv[argsAt + 1]);
 const root = process.cwd();
+if (process.env.FAKE_TOKENSAVE_FAILURE_LOG) {
+  fs.appendFileSync(process.env.FAKE_TOKENSAVE_FAILURE_LOG, 'call\n');
+  process.exit(2);
+}
 
 function* files(dir) {
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (e.name.startsWith('.') || e.name === 'node_modules') continue;
+    if ((e.name.startsWith('.') && !(process.env.FAKE_INDEX_PROFILE && e.name === '.autopilot')) || e.name === 'node_modules') continue;
     const full = path.join(dir, e.name);
     if (e.isDirectory()) yield* files(full);
     else yield path.relative(root, full);
@@ -36,6 +40,6 @@ for (const rel of files(root)) {
 }
 
 let text = JSON.stringify({ literal: true, query, count: matches.length, matches }, null, 2);
-const cap = Number(process.env.FAKE_TOKENSAVE_MAX_CHARS || 0);
+const cap = process.env.FAKE_TOKENSAVE_TRUNCATE_QUERY === query ? 1 : Number(process.env.FAKE_TOKENSAVE_MAX_CHARS || 0);
 if (cap && text.length > cap) text = `${text.slice(0, cap)}\n\n[... truncated at ${cap} chars]`;
 process.stdout.write(JSON.stringify({ content: [{ type: 'text', text }] }));

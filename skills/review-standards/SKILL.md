@@ -16,11 +16,8 @@ For pre-edit or task-brief Impact use only step 4.
 
 1. Reuse scope, diff, project rules and observed checks; resolve missing
    [project facts](../shared/project-facts.md) once.
-2. Start with the highest-consequence changed invariant and the user's
-   requirement: broken behavior, data/state loss, contract and integration
-   failures before style. Look for actual reachable counterexamples, not
-   just a missing test or changed line. Rank by consequence, reachability and
-   uncertainty; investigate material risks before minor ones.
+2. Prioritize Critical/Important contracts before style. Seek reachable
+   counterexamples, not just missing tests or changed lines.
 3. Reuse and design: for new/changed logic, search beyond the diff for the
    same responsibility, operation and domain contract. If exact native search
    cannot settle reuse, use available structural similarity and semantic
@@ -29,7 +26,8 @@ For pre-edit or task-brief Impact use only step 4.
    check installed dependencies and shared types/constants/config. A second
    state owner, validation path or equivalent implementation is a finding;
    keep distinct contracts separate.
-4. Impact: trace changed behavior from real entries/events through state
+4. Impact: rank reachable risks by consequence and uncertainty; trace changed
+   behavior from real entries/events through state
    owners, transitions and side effects to direct, indirect and implicit
    consumers; follow until the invariant stops propagating. With a usable
    TokenSave graph follow [structural impact](../tokensave-routing/SKILL.md#structural-impact);
@@ -68,8 +66,9 @@ expected/actual effects and evidence. Revisit only affected paths after fixes.
 ## Checklist
 
 - Architecture: preserve layer boundaries and single owners; look for copied
-  logic, redundant abstractions, hardcoded values, config bypass, incompatible
-  types, swallowed errors, changed async order and missing boundary handling.
+  logic, redundant abstractions, hardcoded machine-specific paths, ids,
+  policy values, config bypass, incompatible types, swallowed errors, changed
+  async order and missing boundary handling.
 - Efficiency: scaled/hot-path repeated work, N+1, serial independent awaits,
   unbounded loading; not speculative micro-optimizations.
 - Verify deprecated APIs against installed version and project conventions.

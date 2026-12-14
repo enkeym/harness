@@ -3,6 +3,7 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import fs from "node:fs"
 import path from "node:path"
+import { pathToFileURL } from "node:url"
 import { contextOutputDir } from "../bin/context-state.mjs"
 import { researchSessionPermissions } from "../../opencode/subagent-routing.mjs"
 import { boundToolResult } from "../../opencode/output-bounds.mjs"
@@ -12,6 +13,63 @@ const directResearchPermissions = [
   ...researchSessionPermissions,
   { action: "execute", resource: "*", effect: "deny" }
 ]
+
+test("installed OpenCode discovers native check IDs and completes a tracked brief", async t => {
+  const moduleURL = name => JSON.stringify(pathToFileURL(path.resolve(import.meta.dirname, "../../opencode", name)).href)
+  const check = "node --check contract.mjs"
+  const call = (name, args) => ({ name, args })
+  let step = 0
+  const { directory, api, session } = await installedOpenCodeFixture(t, {
+    compaction: { auto: false },
+    pluginSource: `
+import fs from "node:fs/promises"
+import { createPlan } from ${moduleURL("plan-store.mjs")}
+import { registerContextCache } from ${moduleURL("evidence-cache.mjs")}
+export default { id: "harness", async setup(context) {
+  await registerContextCache(context)
+  await context.session.hook("prompt", async ({ sessionID }) => {
+    const plan = await createPlan(context, {
+      sessionID, directory: context.location.directory, objective: "Verify native checks",
+      stage: "implementation", trackAcceptance: true
+    })
+    await fs.appendFile(plan.file, "\\n## Acceptance\\n\\n- [ ] Contract parser passes.\\n")
+  })
+} }
+`,
+    answer(input) {
+      switch (step++) {
+        case 0: return call("context_cache", { action: "complete" })
+        case 1: return call("shell", { command: check })
+        case 2: return call("context_cache", { action: "observations" })
+        case 3: {
+          const output = input.input.findLast(item => item.type === "function_call_output")?.output
+          const text = typeof output === "string" ? output : output?.find(item => item.text?.startsWith("["))?.text
+          const toolID = JSON.parse(text ?? "[]").find(item => item.command === check)?.toolID
+          return toolID ? call("context_cache", {
+            action: "verify", criterion: "AC-01", toolID,
+            files: ["contract.mjs"], claim: "The installed process checked the parser input."
+          }) : "Native check ID was not exposed."
+        }
+        case 4: return call("context_cache", { action: "complete" })
+        default: return "Tracked acceptance checked."
+      }
+    }
+  })
+  fs.writeFileSync(path.join(directory, "contract.mjs"), "export const contract = true\n")
+  const id = await session("Native validator acceptance", [{ action: "execute", resource: "*", effect: "allow" }])
+
+  await api(`/session/${id}/prompt`, { text: "Run the native check and complete the brief." })
+  await api(`/experimental/session/${id}/wait`, {})
+
+  const { data } = await api(`/session/${id}/message?order=asc&limit=100`)
+  const actions = data.flatMap(message => message.content ?? [])
+    .filter(part => part.type === "tool" && part.name === "context_cache")
+  assert.deepEqual(actions.map(part => part.state.input.action), ["complete", "observations", "verify", "complete"])
+  assert.match(JSON.stringify(actions[0].state), /Unchecked acceptance criteria remain: AC-01/)
+  assert.match(JSON.stringify(actions[2].state.content), /VERIFIED/)
+  assert.match(JSON.stringify(actions[3].state.content), /Plan marked complete/)
+  assert.equal(step, 6)
+})
 
 test("installed OpenCode simple turns carry no research overhead", async (t) => {
   const { directory, api, session, requests } = await installedOpenCodeFixture(

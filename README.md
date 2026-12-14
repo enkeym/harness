@@ -6,6 +6,8 @@
 ./install.sh
 ./install.sh --check
 ./install.sh --venv
+./install.sh --uninstall
+./install.sh --uninstall --purge
 ```
 
 Нужны OpenCode, tokensave и Node 22.13+, 23.4+ или 24+. Linux, WSL и macOS.
@@ -13,7 +15,9 @@
 и регистрирует MCP из mcp/servers.json. Существующие заменяемые файлы
 сохраняются в .bak-<timestamp>; чужие skills и MCP остаются.
 Модель, авторизация, sandbox и approval policy не заменяются.
-
+Переменные и личные значения хранятся только в `~/harness/.env.local`
+(шаблон — `.env.example`); старые env-файлы переносятся при установке.
+`--uninstall` убирает интеграции, сохраняя `.env.local`; `--purge` удаляет его и бэкапы env.
 Нативные `instructions` задают выбор MCP и загрузку skills.
 Плагин OpenCode прогревает модель RAG и обновляет существующие индексы в фоне.
 Доверие к hooks и разрешения управляются клиентом.
@@ -48,4 +52,6 @@ node bin/mcp-sync.mjs --check
 доступным инструментом редактирования; разрешения и sandbox остаются под
 управлением активного клиента.
 
-[Проверки](docs/verification/README.md): сценарии и фактические результаты; история изменений — в Git.
+[Открытый долг и результаты проверки](docs/verification/REMARKS.md); история прогонов — в Git.
+
+[Autopilot (опциональный автономный режим Gantus → OpenCode → GitLab)](autopilot/README.md).

@@ -3,6 +3,7 @@ import { createHash } from "node:crypto"
 import fs from "node:fs/promises"
 import path from "node:path"
 import { createInterface } from "node:readline"
+import { artifactReaderName, mcpArtifactReaderName } from "../ai-hooks/bin/context-artifact.mjs"
 import { contextPolicy } from "../ai-hooks/bin/context-policy.mjs"
 import { briefEditTargets, isFileEdit } from "./brief-edits.mjs"
 import { deduplicateContext } from "./context-cache.mjs"
@@ -10,6 +11,7 @@ import { projectedTextLines } from "./instructions.mjs"
 import { boundToolResult, registerArtifactReader } from "./output-bounds.mjs"
 import { sanitizeMessageTexts } from "./dsml.mjs"
 import { inside } from "./local-state.mjs"
+import { readPlan } from "./plan-store.mjs"
 import { cacheCompletion, executeResearchEvidence, isIndexedResearchTool, isUnchangedRead, nativeReadContinuation, repeatNoticePrefix, researchEvidence, tokenSaveReadRange } from "./read-results.mjs"
 import { canonicalProfile, researchProfiles } from "./subagent-profiles.mjs"
 
@@ -24,6 +26,11 @@ const repeatTools = new Set([
   "websearch",
   "ragsave_rag_search"
 ])
+const isArtifactReader = (name) =>
+  name === artifactReaderName ||
+  name === mcpArtifactReaderName ||
+  name?.endsWith(`.${mcpArtifactReaderName}`) ||
+  name?.endsWith(`_${mcpArtifactReaderName}`)
 const resumeParts = new WeakSet()
 const stableKey = (value) => {
   if (Array.isArray(value)) return `[${value.map(stableKey).join(",")}]`
@@ -178,7 +185,7 @@ async function researchActionPrompt(event, messages, retainedCalls, directory) {
       const error = toolErrorMessage(part)
       if (!error) continue
       const indexed = /^(?:tokensave_|ragsave_)/.test(part.name ?? "") || part.name === "execute"
-      const artifact = part.name === "harness_read_artifact" || part.name === "tokensave_harness_read_result"
+      const artifact = isArtifactReader(part.name)
       const denied = /permission (?:denied|rejected)|cannot ask the user for permission, so the request was rejected|access denied|not allowed|external_directory/i.test(error)
       const disconnected = /MCP server [^\r\n]+ lost its connection|\bMCP backend exited\b/i.test(error)
       if (indexed && /outside (?:the )?selected graph root|outside (?:the )?graph root|graph root.*(?:not initialized|not indexed)|(?:index|graph).*not (?:initialized|found)|not an indexed project/i.test(error))
@@ -370,10 +377,11 @@ export async function registerLoopGuard(
       s.resume = null
       if (event.messages.some(message => message.content?.some?.(part => resumeParts.has(part)))) return
       const projectedLines = projectedTextLines(event.messages)
-      const reference = await contextCache.reference(event.sessionID)
+      const closed = Boolean((await readPlan(context, event.sessionID))?.completedAt)
+      const reference = closed ? "" : await contextCache.reference(event.sessionID)
       const cacheInstructions = reference
         ? reference.split("\n").filter((line) => !projectedLines.has(line)).join("\n")
-        : "No cached ranges. Do not rebuild the plan; use the compaction summary and the plan file."
+        : closed ? "" : "No cached ranges. Do not rebuild the plan; use the compaction summary and the plan file."
       const resume = {
         type: "text",
         text: [
@@ -382,7 +390,9 @@ export async function registerLoopGuard(
           skills.size
             ? `Active skills before compaction: ${[...skills].join(", ")}. Select only skills relevant to the current step. Reload only a skill whose text is missing from the current context or has changed; a name alone does not prove its text is loaded.`
             : "",
-          "Resume protocol: continue the next unfinished step authorized by the plan or user request. Prefer named ranges; read a whole file only when you need the entire contract of a small file."
+          closed
+            ? "Resume protocol: the previous plan is complete. Continue only the current user request."
+            : "Resume protocol: continue the next unfinished step authorized by the plan or user request. Prefer named ranges; read a whole file only when you need the entire contract of a small file."
         ]
           .filter(Boolean)
           .join("\n")
@@ -422,7 +432,7 @@ export async function registerLoopGuard(
     if (
       event.status === "completed" &&
       !event.error && !event.result?.isError &&
-      (repeatTools.has(event.tool) || isIndexedResearchTool(event.tool)) &&
+      (repeatTools.has(event.tool) || isIndexedResearchTool(event.tool) || isArtifactReader(event.tool)) &&
       event.input &&
       typeof event.input === "object"
     ) {

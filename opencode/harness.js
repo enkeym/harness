@@ -44,6 +44,7 @@ import { deepseekModels } from "./model-routing.mjs"
 import {
   applyResearchPermissions,
   canonicalProfile,
+  configureCompactionAgent,
   configureSubagentAgents,
   inheritedPermissionKey,
   researchProfiles,
@@ -161,6 +162,8 @@ export default {
     }
     let refreshSubagentModels
     const envOptions = { harnessRoot: fileURLToPath(new URL("..", import.meta.url)) }
+    if (!process.env.HARNESS_AUTOPILOT_SCOPE && context.rpc?.register)
+      await registerSetupOffers(context, { envOptions, listModels: context.model?.list ? listModels : undefined })
     if (context.agent?.transform && context.model?.list) {
       let reference
       try {
@@ -169,16 +172,16 @@ export default {
         process.stderr.write("Harness could not read the subagent model setting; launches will report the configuration error.\n")
       }
       let models = reference ? await listModels().catch(() => []) : []
-      await context.agent.transform((editor) =>
+      await context.agent.transform((editor) => {
         configureSubagentAgents(editor, { reference, models })
-      )
+        configureCompactionAgent(editor, { reference, models })
+      })
       if (reference && context.agent.reload) {
         refreshSubagentModels = async () => {
           models = await listModels()
           await context.agent.reload()
         }
       }
-      await registerSetupOffers(context, { envOptions, listModels })
     }
     const refreshBudgetDay = async () => {
       if (budgetDate === null || budgetDate === localDate(Date.now())) return
@@ -340,6 +343,7 @@ export default {
     const loopGuard = await registerLoopGuard(context, contextCache)
     const handoff = await registerHandoff(context)
     const brief = await registerBrief(context, handoff)
+    const autopilot = process.env.HARNESS_AUTOPILOT_SCOPE ? await (await import("./autopilot.mjs")).registerAutopilot(context) : undefined
     await context.tool.hook("execute.before", async (event) => {
       if (event.tool === "subagent" && context.model?.list) {
         const route = await routeSubagentLaunch(context, event, listModels, subagentModelReference(envOptions))
@@ -358,9 +362,9 @@ export default {
         await contextCache.share(session.parentID, event.sessionID).catch((error) => {
           process.stderr.write(`Harness context cache share failed: ${error.message}\n`)
         })
-      await applyResearchPermissions(context, event.sessionID, event.agent)
+      await applyResearchPermissions(context, event.sessionID, event.agent, autopilot?.reviewTool ? [autopilot.reviewTool] : [])
     })
-    const questionGuard = await registerQuestionGuard(context)
+    const questionGuard = await registerQuestionGuard(context, { onPending: autopilot?.onQuestion })
     const emptyResponseGuard = await registerEmptyResponseGuard(context, notify)
     await registerFirstResponse(context, directory)
     const sanitizeHttpResponse = (event) => {

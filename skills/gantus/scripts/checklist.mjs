@@ -15,7 +15,7 @@ function checklistItem(item, id) {
   return { id: item.id, text: item.text, done: item.done, position: item.position };
 }
 
-function fetchChecklist(config, card) {
+export function fetchChecklist(config, card) {
   const list = request(config, { method: 'GET', path: checklistRoute(card) });
   if (!Array.isArray(list)) throw new GantusError('сервер не вернул чек-лист', 'protocol');
   const items = list.map((item) => checklistItem(item, card.id));

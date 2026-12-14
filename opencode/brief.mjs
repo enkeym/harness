@@ -108,7 +108,7 @@ export async function registerBrief(context, handoff, policy = readBriefPolicy("
       event.system.push({ type: "text", text: `Implementation is authorized.${pointer} ${noImplementationTransfer} Read the plan and continue its next unfinished step. Record scope changes and the next step there; use context_cache for verification evidence. When work is finished, use context_cache(action=complete) to mark the plan complete and release its cached context.` })
       event.system.push({ type: "text", text: verificationOrder })
       if (plan.trackAcceptance)
-        event.system.push({ type: "text", text: "Use context_cache(action=status) on resume/before completion; verify only missing or invalidated evidence." })
+        event.system.push({ type: "text", text: "Use context_cache(action=status) on resume and before completion. Get native check IDs with context_cache(action=observations). For a suggested reuseReceipt, check relevance to the current AC and explicitly bind it via verify; otherwise verify missing or invalidated evidence. After all criteria are VERIFIED, call complete before reporting completion. If a criterion is blocked, report its ID and the concrete blocker." })
     }
   })
   if (typeof context.tool?.hook === "function") {

@@ -13,7 +13,7 @@ import {
   redactDiagnostic,
   plainTextResult
 } from "./context-state.mjs"
-import { artifactInput, readArtifactResult } from "./context-artifact.mjs"
+import { artifactInput, mcpArtifactReaderName, readArtifactResult } from "./context-artifact.mjs"
 import { mcpPolicy as policy, retryAllowed, retryDelay } from "./mcp-policy.mjs"
 import { execFileSync } from "node:child_process"
 import { playwrightEnv } from "../../bin/playwright-env.mjs"
@@ -40,12 +40,13 @@ if (
 }
 const compact = options.includes("--compact")
 const playwrightCompat = options.includes("--playwright-compat")
+const playwrightHeadless = playwrightCompat && options.includes("--playwright-headless")
 let legacyFallback = !catalog && options.includes("--restart-on-legacy-fallback")
 let discoveryId
 let playwrightContentTab = false
 const backendArgs = args.slice(split + 2)
 const extensionTokenRequired =
-  playwrightCompat && backendArgs.includes("--extension")
+  playwrightCompat && !playwrightHeadless && backendArgs.includes("--extension")
 const symbolAliases = new Map([
   ["tokensave_body", ["symbol", "node_id"]],
   ["tokensave_callers", ["symbol", "node_id"]],
@@ -105,9 +106,9 @@ const artifactDir = contextOutputDir()
 let generation
 let generationStamp
 const artifactTool = {
-  name: "harness_read_result",
+  name: mcpArtifactReaderName,
   description:
-    "Read a full_result artifact from this proxy. offset and bytes select a UTF-8 byte range; an offset inside a character moves forward to the next one and the reply carries the effective offset. full=true returns the complete original text as structuredContent {harnessArtifact, full, text}; returned unchanged from execute it passes the client output bound up to a hard ceiling, and larger replies are bounded like other results.",
+    "Read a full_result artifact from this proxy. offset and bytes select a UTF-8 byte range; an offset inside a character moves forward to the next one and the reply carries the effective offset. Continue at nextOffset until it is null. When it is null, the artifact is complete; do not read it again. full=true returns the complete original text as structuredContent {harnessArtifact, full, text}; returned unchanged from execute it passes the client output bound up to a hard ceiling, and larger replies are bounded like other results.",
   inputSchema: artifactInput,
   annotations: { readOnlyHint: true }
 }
@@ -133,11 +134,14 @@ function artifactCall(message) {
           text: artifact.text
         }
       })
-    else
-      replyArtifact({
-        content: [{ type: "text", text: artifact.text }],
-        structuredContent: artifact
-      })
+    else {
+      const content = artifact.text ? [{ type: "text", text: artifact.text }] : []
+      const pagination = artifact.nextOffset === null
+        ? "End of artifact (nextOffset=null). Do not read this range again."
+        : `Continue reading at nextOffset=${artifact.nextOffset}.`
+      content.push({ type: "text", text: pagination })
+      replyArtifact({ content, structuredContent: artifact })
+    }
   } catch (error) {
     send({
       jsonrpc: "2.0",
@@ -709,7 +713,12 @@ function launch() {
       console.error("mcp-proxy: Windows Chrome was not detected; using Playwright defaults")
     }
   }
-  const launched = spawn(command, args.slice(split + 2), {
+  const browserRoot = path.resolve(import.meta.dirname, "../../autopilot/browser")
+  const launched = spawn(playwrightHeadless ? path.join(browserRoot, "node_modules/.bin/playwright-mcp") : command,
+    playwrightHeadless ? [
+      "--headless", "--isolated", "--no-sandbox", "--executable-path", path.join(browserRoot, "chromium"),
+      ...backendArgs.slice(backendArgs.indexOf("--timeout-action"))
+    ] : backendArgs, {
     detached: process.platform !== "win32",
     env,
     stdio: ["pipe", "pipe", "inherit"]
