@@ -4,10 +4,91 @@ import { test } from "node:test"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { createServer } from "node:http"
 import { pathToFileURL } from "node:url"
 import { createPlan } from "../../opencode/plan-store.mjs"
 import { researchSessionPermissions } from "../../opencode/subagent-routing.mjs"
 import { installedOpenCodeFixture } from "./opencode-support.mjs"
+
+const root = path.resolve(import.meta.dirname, "../..")
+const chromium = path.join(root, "autopilot/browser/chromium")
+test("installed OpenCode records headless Playwright measurements under writer isolation", {
+  skip: !fs.existsSync(chromium), timeout: 90_000
+}, async t => {
+  const html = width => `<style>body{margin:0}output{display:block;width:${width}}</style><output>12 m</output>`
+  const page = createServer((request, response) => {
+    response.setHeader("Content-Type", "text/html")
+    response.end(html(request.url === "/fixed" ? "100%" : "420px"))
+  })
+  await new Promise(resolve => page.listen(0, "127.0.0.1", resolve))
+  t.after(() => { page.closeAllConnections(); return new Promise(resolve => page.close(resolve)) })
+  const url = `http://127.0.0.1:${page.address().port}`
+  const catalog = path.join(root, "mcp/playwright-tools.json")
+  const backend = JSON.parse(fs.readFileSync(catalog, "utf8"))
+  const prefix = "playwright_browser_"
+  const measure = `() => {
+    const scrollWidth = document.documentElement.scrollWidth;
+    return { url: location.href, viewport: { width: innerWidth, height: innerHeight },
+      scrollWidth, passed: scrollWidth <= innerWidth };
+  }`
+  let pending
+  const { directory, api, session } = await installedOpenCodeFixture(t, {
+    compaction: { auto: false },
+    mcp: { playwright: { type: "local", codemode: false, command: [
+      "node", path.join(root, "ai-hooks/bin/mcp-proxy.mjs"),
+      "--playwright-headless", "--playwright-compat", "--catalog", catalog, "--", backend.command, ...backend.args
+    ] } },
+    answer({ tools }) {
+      if (!pending) return "Fixture step complete."
+      assert.ok(tools.some(({ name }) => name === pending.name), pending.name)
+      const call = pending
+      pending = undefined
+      return call
+    }
+  })
+  const source = "fixture.html"
+  fs.writeFileSync(path.join(directory, source), html("100%"))
+  const id = await session("Local browser acceptance", [
+    { action: `${prefix}*`, resource: "*", effect: "allow" },
+    { action: "read", resource: "*", effect: "allow" },
+    { action: "execute", resource: "*", effect: "allow" }
+  ])
+  const run = async (name, args, expectedStatus = "completed") => {
+    pending = { name, args }
+    await api(`/session/${id}/prompt`, { text: `Measure ${name}.` })
+    await api(`/experimental/session/${id}/wait`, {})
+    const { data } = await api(`/session/${id}/message?order=asc&limit=100`)
+    const result = data.flatMap(message => message.content ?? []).findLast(part => part.name === name)
+    assert.ok(result, `Missing native ${name} part`)
+    assert.equal(result.state.status, expectedStatus, JSON.stringify(result.state))
+    return result
+  }
+  const browser = (name, args) => run(prefix + name, args)
+  await browser("tabs", { action: "list" })
+  await browser("navigate", { url: url + "/broken" })
+  await browser("resize", { width: 375, height: 600 })
+  const broken = await browser("evaluate", { function: measure })
+  assert.match(broken.state.content.map(part => part.text).join("\n"), /"scrollWidth"\s*:\s*420/)
+  for (const [file, width] of [["fixed", 375], ["broken", 420]]) {
+    await browser("navigate", { url: `${url}/${file}` })
+    const result = await browser("evaluate", { function: measure })
+    const script = `return await tools.context_cache(${JSON.stringify({
+      action: "verify", criterion: "Label fits at 375×600", toolID: result.id, files: [source],
+      claim: "Measured document scrollWidth against the 375px viewport."
+    })})`
+    const receipt = await run("execute", { code: script })
+    assert.match(JSON.stringify(receipt.state.content), width === 375 ? /VERIFIED/ : /FAILED/)
+  }
+  assert.equal((await browser("console_messages", { level: "error" })).state.status, "completed")
+  assert.equal((await browser("network_requests", { static: false })).state.status, "completed")
+  const error = await run(prefix + "evaluate", { function: "() => { throw new Error('fixture error') }" }, "error")
+  const invalid = await run("execute", { code: `return await tools.context_cache(${JSON.stringify({
+    action: "verify", criterion: "Label fits at 375×600", toolID: error.id, files: [source],
+    claim: "A renderer error cannot establish this criterion."
+  })})` })
+  assert.match(JSON.stringify(invalid.state.content), /No completed native observation/)
+  await browser("close", {})
+})
 
 const directResearchPermissions = [
   ...researchSessionPermissions,

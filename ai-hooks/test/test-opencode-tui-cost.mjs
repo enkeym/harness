@@ -57,7 +57,81 @@ const metadataContext = (sessions, models = [], providers = []) => ({
   }
 })
 
-test("offers setup after a turn in the open parent session and saves the selected model", async () => {
+test("offers the map at startup without waiting for a turn or for the dialog to close", async () => {
+  const f = context([], [])
+  const location = { directory: "/project/worktree" }
+  f.value.data.location = { default: () => location }
+  const locations = []
+  f.value.client.rpc = () => ({
+    events: { on: () => () => {} },
+    claimImpactMap: async (_, request) => {
+      locations.push(request.location)
+      return { impactMap: true }
+    }
+  })
+  const closed = Promise.withResolvers()
+  f.value.ui.dialog.alert = (input) => {
+    f.dialogs.push(input)
+    return closed.promise
+  }
+
+  const dispose = await plugin.setup(f.value)
+  await new Promise(setImmediate)
+  assert.deepEqual(locations, [location])
+  assert.match(f.dialogs[0]?.message ?? "", /\/impact-map/)
+  closed.resolve()
+  dispose()
+})
+
+test("does not show a late map dialog after cleanup or claim without an alert API", async () => {
+  const f = context([], [])
+  f.value.location = { directory: "/project" }
+  const claim = Promise.withResolvers()
+  let claims = 0
+  f.value.client.rpc = () => ({
+    events: { on: () => () => {} },
+    claimImpactMap: () => {
+      claims++
+      return claim.promise
+    }
+  })
+  const disposeWithoutDialog = await plugin.setup(f.value)
+  assert.equal(claims, 0)
+  disposeWithoutDialog()
+
+  f.value.ui.dialog.alert = async (input) => { f.dialogs.push(input) }
+  const dispose = await plugin.setup(f.value)
+  dispose()
+  claim.resolve({ impactMap: true })
+  await new Promise(setImmediate)
+  assert.equal(claims, 1)
+  assert.deepEqual(f.dialogs, [])
+})
+
+test("retries the map claim when the server plugin is still starting", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const f = context([], [])
+  f.value.location = { directory: "/project" }
+  f.value.ui.dialog.alert = async (input) => { f.dialogs.push(input) }
+  let claims = 0
+  f.value.client.rpc = () => ({
+    events: { on: () => () => {} },
+    claimImpactMap: async () => {
+      if (++claims === 1) throw Object.assign(new Error("RPC is unavailable"), { type: "rpc.unavailable" })
+      return { impactMap: true }
+    }
+  })
+
+  const dispose = await plugin.setup(f.value)
+  assert.equal(claims, 1)
+  t.mock.timers.runAll()
+  await new Promise(setImmediate)
+  assert.equal(claims, 2)
+  assert.equal(f.dialogs.length, 1)
+  dispose()
+})
+
+test("offers a model after a turn in the open parent session and saves the selected model", async () => {
   const notifications = []
   const f = context([], notifications, [
     { id: "ses_test" },
@@ -73,10 +147,9 @@ test("offers setup after a turn in the open parent session and saves the selecte
   }
   f.value.client.rpc = () => ({
     events: { on: () => () => {} },
-    claim: async (_, { location }) => {
+    claimModel: async (_, { location }) => {
       locations.push(location)
       return {
-        impactMap: true,
         models: [{ title: "Test model", value: "test/model" }]
       }
     },
@@ -93,12 +166,69 @@ test("offers setup after a turn in the open parent session and saves the selecte
   assert.equal(f.dialogs.length, 0)
   const location = { directory: "/project/worktree" }
   await onSucceeded?.({ data: { sessionID: "ses_test" }, location })
-  assert.match(notifications[0]?.message ?? "", /\/impact-map/)
+  assert.match(notifications[0]?.message ?? "", /Модель сохранена/)
   assert.equal(f.dialogs[0].options[0].value, "")
   assert.deepEqual(saved, ["test/model"])
   assert.deepEqual(locations, [location, location])
   dispose()
   assert.equal(onSucceeded, undefined)
+})
+
+test("cancelling the default model offer falls back to the session model without a warning", async () => {
+  const notifications = []
+  const f = context([], notifications, [{ id: "ses_test" }])
+  let onSucceeded
+  const saved = []
+  f.value.data.on = (type, handler) => {
+    assert.equal(type, "session.execution.succeeded")
+    onSucceeded = handler
+    return () => { onSucceeded = undefined }
+  }
+  f.value.client.rpc = () => ({
+    events: { on: () => () => {} },
+    claimModel: async () => ({
+      models: [{ title: "Test model", value: "test/model" }]
+    }),
+    saveModel: async ({ value }) => {
+      saved.push(value)
+      return { saved: true }
+    }
+  })
+  await plugin.setup(f.value)
+
+  await onSucceeded?.({ data: { sessionID: "ses_test" } })
+  assert.equal(f.dialogs.length, 1)
+  assert.match(f.dialogs[0].title, /compaction\/handoff/)
+  assert.deepEqual(saved, [])
+  assert.equal(notifications.some(({ variant }) => variant === "warning"), false)
+})
+
+test("choosing the session model in the default model offer keeps the fallback without saving", async () => {
+  const notifications = []
+  const f = context([], notifications, [{ id: "ses_test" }])
+  let onSucceeded
+  const saved = []
+  f.value.data.on = (type, handler) => {
+    assert.equal(type, "session.execution.succeeded")
+    onSucceeded = handler
+    return () => { onSucceeded = undefined }
+  }
+  f.value.client.rpc = () => ({
+    events: { on: () => () => {} },
+    claimModel: async () => ({
+      models: [{ title: "Test model", value: "test/model" }]
+    }),
+    saveModel: async ({ value }) => {
+      saved.push(value)
+      return { saved: true }
+    }
+  })
+  f.setSelection("")
+  await plugin.setup(f.value)
+
+  await onSucceeded?.({ data: { sessionID: "ses_test" } })
+  assert.deepEqual(saved, [])
+  assert.match(notifications.at(-1)?.message ?? "", /модель текущей сессии/)
 })
 
 test("/cost recomputes the open session from message time and tariffs", async () => {

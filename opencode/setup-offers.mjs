@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import fs from "node:fs"
 import path from "node:path"
-import { LEGACY_MAP, hasIndex, mapDirOf } from "../ai-hooks/links-core.mjs"
+import { LEGACY_MAP, mapDirOf } from "../ai-hooks/links-core.mjs"
 import { repoRootOr } from "../ai-hooks/state-core.mjs"
 import { harnessEnvFile } from "../bin/env.mjs"
 import { defaultStateDirectory } from "./state-retention.mjs"
@@ -12,7 +12,7 @@ import {
   subagentModelReference
 } from "./subagent-routing.mjs"
 
-export async function registerSetupOffers(context, { envOptions, listModels }) {
+export async function registerSetupOffers(context, { envOptions, listModels = async () => [] }) {
   const state = path.join(defaultStateDirectory(), "offers")
   const modelOffer = path.join(state, "subagent-model")
   const envFile = harnessEnvFile()
@@ -42,8 +42,14 @@ export async function registerSetupOffers(context, { envOptions, listModels }) {
   }
   let offeredModels = []
   await context.rpc.register(setupRpc, {
-    claim: async () => {
+    claimImpactMap: async () => {
       const root = repoRootOr(context.location.directory)
+      const impactMap = !mapDirOf(root) &&
+        !fs.existsSync(path.join(root, LEGACY_MAP)) &&
+        firstTime(path.join(state, `impact-map-${createHash("sha256").update(root).digest("hex")}`))
+      return { impactMap }
+    },
+    claimModel: async () => {
       let options = []
       if (!fs.existsSync(modelOffer) && canSetModel()) {
         options = await models()
@@ -51,10 +57,7 @@ export async function registerSetupOffers(context, { envOptions, listModels }) {
         if (options.length) offeredModels = options
       }
 
-      const impactMap = hasIndex(root) && !mapDirOf(root) &&
-        !fs.existsSync(path.join(root, LEGACY_MAP)) &&
-        firstTime(path.join(state, `impact-map-${createHash("sha256").update(root).digest("hex")}`))
-      return { impactMap, models: options }
+      return { models: options }
     },
     saveModel: async ({ value }) => {
       if (!offeredModels.some((option) => option.value === value) || !canSetModel())

@@ -41,6 +41,8 @@ export function harnessLinks(home) {
     [path.join(home, '.config/harness/repo'), '.'],
     [path.join(home, '.config/harness/bashrc'), 'shell/harness.bash'],
     [path.join(home, '.local/bin/ragsave'), 'bin/ragsave'],
+    [path.join(home, '.local/bin/agent'), 'bin/autopilot'],
+    [path.join(home, '.local/bin/autopilot'), 'bin/autopilot'],
   ];
 }
 

@@ -9,24 +9,20 @@
 // группе, литерал с одной строкой помечен. Строки вне кода (доки, конфиги, SQL,
 // файлы вне графа), где стоит тот же литерал, — секция «Контракты и доки»: из
 // индекса tokensave и, при `.ragsave/rag.db`, из `ragsave search --outside`.
-// Без графа (есть только ragsave) строки ищет `git grep` по рабочему дереву:
-// те же стороны без символа, а упоминания вне кода он находит сам — ragsave
-// не зовётся, его `--outside` без индекса tokensave вернул бы весь проект.
-//
 // Использование: seed-impact-map.mjs [cwd] — проект берётся от cwd (git-корень).
-// Код 0 — кандидаты напечатаны (пусть даже ноль); 1 — нет индекса или tokensave.
 // AI_HOOKS_TOKENSAVE_CMD, AI_HOOKS_RAGSAVE_CMD — подмена бинарей в тестах.
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { repoRootOr } from '../state-core.mjs';
-import { indexesOf, hasIndex, MAP_DIR } from '../links-core.mjs';
+import { indexesOf, MAP_DIR } from '../links-core.mjs';
 
 const TOKENSAVE = process.env.AI_HOOKS_TOKENSAVE_CMD || 'tokensave';
 const LIMIT = 500;
 const RAGSAVE = process.env.AI_HOOKS_RAGSAVE_CMD || 'ragsave';
 const RAG_LIMIT = 20;
+const SEARCH_TIMEOUT_MS = 120_000;
 // Каждый вызов ragsave грузит модель эмбеддингов (~4 с) — литералов на прогон
 // столько, чтобы фон сессии уложился в несколько минут.
 const RAG_LITERALS_MAX = 50;
@@ -50,7 +46,17 @@ const TEST_FILE_RE = /\.(spec|test|stories)\.[jt]sx?$|(^|\/)(test|tests|__tests_
 // Карта и документация цитируют те же строки — это не вторая сторона связи.
 const PATH_EXCLUDE = ['node_modules', 'dist', 'build', MAP_DIR];
 // Имена переменных окружения — из примера, сам `.env` гард читать не даёт.
-const ENV_EXAMPLE_RE = /^\.env(\.[\w-]+)*\.(example|sample|template)$/;
+const ENV_EXAMPLE_RE = /^\.env([.-][\w-]+)*[.-](example|sample|template|dist|tpl)$/i;
+const SECRET_FILE_RE = /^(?:\.envrc|\.?(?:npmrc|pypirc|netrc|pgpass)|\.git-credentials|id_(?:rsa|dsa|ecdsa|ed25519)(?:[_-][\w-]+)?|\.?(?:credentials|auth|secrets?|service-account[\w-]*)\.(?:json|ya?ml))$|\.(?:pem|key|p12|pfx|keystore|jks|tfstate(?:\.backup)?|tfvars(?:\.json)?)$/i;
+const CLI_SECRET_PATH_RE = /(?:^|\/)(?:\.aws\/credentials|\.docker\/config\.json|\.kube\/config|gh\/hosts\.ya?ml|glab-cli\/config\.ya?ml)$/i;
+// Apply the same path policy to native, graph and semantic search results.
+function isSecretPath(file) {
+  const normalized = file.replaceAll('\\', '/');
+  const name = normalized.split('/').at(-1);
+  return normalized.split('/').includes('.autopilot') ||
+    SECRET_FILE_RE.test(name) || CLI_SECRET_PATH_RE.test(normalized) ||
+    (/^\.env(?:[.-]|$)/i.test(name) && !ENV_EXAMPLE_RE.test(name));
+}
 // Связь живёт в коде; строка из docs/ или .md цитирует её, а не образует.
 const CODE_FILE_RE = /\.(m?[jt]sx?|cjs|vue)$/;
 // `.on('click')`, `.on('style.load')`, socket.io lifecycle, `process.on(SIG…)`
@@ -108,30 +114,31 @@ const say = (line) => process.stdout.write(`${line}\n`);
 
 const indexes = indexesOf(root);
 const graph = indexes.tokensave;
-if (!hasIndex(root)) {
-  say(`кандидаты: в ${root} нет индекса tokensave или ragsave — impact через grep, карта не нужна`);
-  process.exit(1);
-}
+const grepScope = fs.existsSync(path.join(root, '.git'))
+  ? ['--untracked']
+  : ['--no-index', '--exclude-standard'];
 
 // Без графа — `git grep` по отслеживаемым и неигнорируемым файлам. Ответ не
 // режется, символа у строки нет. Код 1 у git grep — ноль совпадений.
 function grep(query) {
   let raw;
   try {
-    raw = execFileSync('git', ['grep', '-n', '-z', '-I', '-F', '--untracked', '-e', query], {
+    raw = execFileSync('git', ['grep', '-n', '-z', '-I', '-F', ...grepScope, '-e', query], {
       cwd: root,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       maxBuffer: 64 * 1024 * 1024,
+      timeout: SEARCH_TIMEOUT_MS,
     });
   } catch (e) {
     if (e.status === 1) return { matches: [], truncated: [] };
-    throw e;
+    throw new Error(`git grep: ${e.code ?? e.signal ?? `exit ${e.status}`}`);
   }
   const matches = [];
   for (const row of raw.split('\n')) {
     const [file, line, text] = row.split('\0');
-    if (text === undefined || PATH_EXCLUDE.some((p) => file.includes(p))) continue;
+    if (text === undefined || PATH_EXCLUDE.some((p) => `/${file}`.includes(`/${p}/`))) continue;
+    if (isSecretPath(file)) continue;
     matches.push({ file, line: Number(line), text });
   }
   return { matches, truncated: [] };
@@ -147,13 +154,14 @@ function searchOnce(query, scope) {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       maxBuffer: 64 * 1024 * 1024,
+      timeout: SEARCH_TIMEOUT_MS,
     });
   } catch (e) {
     if (e.code === 'ENOENT') {
       say(`кандидаты: нет ${TOKENSAVE} в PATH — собирать вручную через tokensave_search`);
       process.exit(1);
     }
-    return null;
+    throw new Error(`tokensave search failed: ${e.code ?? e.signal ?? `exit ${e.status}`}`);
   }
   // `tool … --json` оборачивает ответ MCP: текст лежит в content[0].text.
   const text = JSON.parse(raw).content[0].text;
@@ -168,8 +176,9 @@ function searchOnce(query, scope) {
 function children(scope) {
   const dir = path.join(root, scope);
   return fs.readdirSync(dir, { withFileTypes: true })
-    .filter((e) => !e.name.startsWith('.') && e.name !== 'node_modules')
-    .map((e) => (scope ? `${scope}/${e.name}` : e.name));
+    .filter((e) => !e.name.startsWith('.') && e.name !== 'node_modules' && (e.isDirectory() || e.isFile()))
+    .map((e) => (scope ? `${scope}/${e.name}` : e.name))
+    .filter((file) => !isSecretPath(file) && !PATH_EXCLUDE.some((p) => file.split('/').includes(p)));
 }
 
 // Полный список совпадений: обрезанный ответ пересобирается из ответов по
@@ -177,7 +186,7 @@ function children(scope) {
 function search(query, scope = '') {
   if (!graph) return grep(query);
   const one = searchOnce(query, scope);
-  if (one) return { matches: one.matches, truncated: [] };
+  if (one) return { matches: one.matches.filter((m) => !isSecretPath(m.file)), truncated: [] };
   const target = path.join(root, scope);
   if (scope && !fs.statSync(target).isDirectory()) return { matches: [], truncated: [scope] };
   const matches = [];
@@ -279,15 +288,18 @@ function ragMentions(literal) {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       maxBuffer: 16 * 1024 * 1024,
+      timeout: SEARCH_TIMEOUT_MS,
     });
   } catch (e) {
-    return e.code === 'ENOENT' ? null : [];
+    if (e.code === 'ENOENT') return null;
+    if (e.code === 'ETIMEDOUT') throw new Error('ragsave search timed out');
+    throw new Error(`ragsave search failed: ${e.code ?? e.signal ?? `exit ${e.status}`}`);
   }
   // Пустой ответ и с `--json` — строка «Ничего не найдено.», не `[]`.
   if (!raw.trimStart().startsWith('[')) return [];
   const hits = [];
   for (const hit of JSON.parse(raw)) {
-    if (PATH_EXCLUDE.some((p) => hit.path.includes(p)) || TEST_FILE_RE.test(hit.path)) continue;
+    if (isSecretPath(hit.path) || PATH_EXCLUDE.some((p) => hit.path.includes(p)) || TEST_FILE_RE.test(hit.path)) continue;
     const chunk = hit.text.split('\n');
     const at = chunk.findIndex((l) => l.includes(literal));
     if (at < 0) continue;
@@ -321,7 +333,7 @@ for (const kind of KINDS) {
       lines.push({ key, literal, line: entry({ file: m.file, line: m.line, text, symbol: symbolOf(m) }) });
     }
   }
-  if (!lines.length) continue;
+  if (!lines.length && !truncated.length) continue;
   total += lines.length;
   const inKind = new Map();
   for (const l of lines) if (l.literal) inKind.set(l.literal, (inKind.get(l.literal) || 0) + 1);
@@ -343,7 +355,10 @@ const notes = [];
 const mentions = new Map();
 for (const literal of literals) {
   const found = new Map();
-  for (const m of search(literal).matches) {
+  const result = search(literal);
+  if (result.truncated.length)
+    notes.push(`не влезли контракты ${literal}: ${result.truncated.join(', ')} — дочитать tokensave_search по файлу`);
+  for (const m of result.matches) {
     if (CODE_FILE_RE.test(m.file) || TEST_FILE_RE.test(m.file)) continue;
     found.set(`${m.file}:${m.line}`, { file: m.file, line: m.line, text: m.text.trim() });
   }
@@ -376,9 +391,9 @@ if (migrationDirs.length) {
 
 say(`кандидаты: ${total} — ${root}${names.length ? ` — флаги из примера env: ${names.join(', ')}` : ''}`);
 for (const note of notes) say(`кандидаты: ${note}`);
-if (!total) {
+if (!sections.length) {
   say('связей, которых граф не видит, по таблице не нашлось — контракты через границу ищутся руками');
 } else {
   say(sections.join('\n\n'));
-  say('\nконтракты через границу без литерала в таблице (ключи ответа, query-параметры, имена полей формы) — rag_search по имени поля');
+  say('\nконтракты через границу без литерала в таблице (ключи ответа, query-параметры, имена полей формы) — поиск по имени поля');
 }

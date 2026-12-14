@@ -15,50 +15,37 @@ import {
 import { contextPolicy } from "../ai-hooks/bin/context-policy.mjs"
 import { removeLegacySubagentTools } from "../opencode/subagent-routing.mjs"
 import {
+  canonicalInstructionPath,
   harnessInstructionEntries,
-  harnessInstructionFiles
+  isHarnessInstruction
 } from "../opencode/instructions.mjs"
+import { migrateEnvironment, migrateOpencodeEnv } from "./env-migrate.mjs"
 
 const root = path.resolve(import.meta.dirname, "..")
 const home = os.homedir()
 const directory = configDirectory()
 const args = process.argv.slice(2)
-if (args.some((arg) => arg !== "--check")) {
-  console.error("Использование: ./install.sh [--check]")
+const allowed = new Set(["--check", "--uninstall", "--purge"])
+if (args.some((arg) => !allowed.has(arg)) || args.includes("--purge") && !args.includes("--uninstall")) {
+  console.error("Использование: ./install.sh [--check | --uninstall [--purge]]")
   process.exit(2)
 }
 const check = args.includes("--check")
+const uninstall = args.includes("--uninstall")
+const purge = args.includes("--purge")
+const migration = migrateEnvironment({ root, home, check })
+const opencodeMigration = migrateOpencodeEnv({ root, directory, check })
+let drift = migration.drift + opencodeMigration.drift
+if (uninstall) {
+  const { uninstallHarness } = await import("./opencode-uninstall.mjs")
+  const backups = [...migration.backups, ...opencodeMigration.backups]
+  process.exitCode = uninstallHarness({ root, home, check, purge, backups }) + drift
+  process.exit()
+}
 const defaults = readBundledConfig()
 const { settings, current } = loadConfig(directory)
 const desired = structuredClone(mergeConfig(defaults, current))
 removeLegacySubagentTools(desired)
-const canonicalInstructionPath = (entry) => {
-  if (
-    typeof entry !== "string" ||
-    /^[a-z][a-z0-9+.-]*:\/\//i.test(entry) ||
-    entry.includes("*")
-  )
-    return null
-  const expanded = entry.startsWith("~/")
-    ? path.join(home, entry.slice(2))
-    : entry
-  if (!path.isAbsolute(expanded)) return null
-  try {
-    return fs.realpathSync(expanded)
-  } catch {
-    return path.normalize(expanded)
-  }
-}
-const harnessIdentities = new Set(
-  harnessInstructionFiles
-    .map((file) => canonicalInstructionPath(file))
-    .filter(Boolean)
-)
-const isHarnessInstruction = (entry) => {
-  if (harnessInstructionEntries.includes(entry)) return true
-  const identity = canonicalInstructionPath(entry)
-  return identity !== null && harnessIdentities.has(identity)
-}
 const instructions = []
 const seenInstructions = new Set()
 for (const entry of Array.isArray(current.instructions)
@@ -101,7 +88,6 @@ desired.plugins = [
 ]
 for (const agent of Object.values(desired.agents ?? {}))
   if (agent && typeof agent === "object") delete agent.disable
-let drift = 0
 const legacyPlugin = path.join(directory, "plugins/harness.js")
 try {
   const stat = fs.lstatSync(legacyPlugin)

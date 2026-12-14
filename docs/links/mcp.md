@@ -14,6 +14,9 @@ paths:
   - "mcp/playwright-tools.json"
   - "ai-hooks/test/test-mcp-serve.mjs"
   - "ai-hooks/test/test-mcp-proxy.mjs"
+  - "autopilot/docker/Dockerfile"
+  - "autopilot/docker/writer-entrypoint.sh"
+  - "ai-hooks/test/test-opencode-installed.mjs"
 ---
 
 ## Реестр и запуск MCP
@@ -24,8 +27,12 @@ paths:
 `mcp/servers.json` — общий источник списка серверов: `bin/mcp-sync.mjs:syncOpenCode` регистрирует его через `bin/opencode-install.mjs`; `ai-hooks/test/test-opencode-mcp.mjs` проверяет регистрацию и сохранение пользовательских настроек. `ai-hooks/bin/mcp-serve.sh` выбирает ближайший проект с нужным индексом и запускает один сервер; `ai-hooks/test/test-mcp-serve.mjs` проверяет выбор корня, команду запуска и коды отказа. При смене транспорта или правил выбора обновлять документацию и соответствующие проверки.
 
 `mcp-proxy.mjs` сокращает описания TokenSave и запускает Playwright при первом
-браузерном вызове. Без `PLAYWRIGHT_MCP_EXTENSION_TOKEN` такой вызов сразу получает
-ошибку, а backend не запускается. Версия и аргументы Playwright связаны с
+браузерном вызове. В режиме extension без `PLAYWRIGHT_MCP_EXTENSION_TOKEN`
+такой вызов сразу получает ошибку, а backend не запускается. Изолированный
+Autopilot writer получает native MCP-инструменты через `mcp-sync.mjs` и запускает
+Chromium из образа без extension, с `--no-sandbox` внутри Docker-изоляции
+writer. Проверка тракта до `context_cache` находится в
+`ai-hooks/test/test-opencode-installed.mjs`. Версия и аргументы Playwright связаны с
 `playwright-tools.json`; после их изменения обновить каталог через
 `bin/mcp-catalog.mjs playwright` и проверить `--check`. `test-mcp-proxy.mjs` проверяет
 запуск по первому вызову, отказ без токена, один backend при параллельных вызовах
@@ -33,17 +40,29 @@ paths:
 
 - `harness_read_result` и `_meta.harnessFullResult` — пишет
   `ai-hooks/bin/context-state.mjs:boundTextResult`, читает
-  `ai-hooks/bin/mcp-proxy.mjs:artifactCall`. Путь доступен через MCP, полный ответ
+  `ai-hooks/bin/mcp-proxy.mjs:artifactCall`. MCP и `opencode/output-bounds.mjs`
+  используют `ai-hooks/bin/context-artifact.mjs:readArtifactResult`: последний
+  диапазон возвращает `nextOffset: null`, MCP дублирует курсор каждого диапазона
+  в текстовой подсказке.
+  `opencode/loop-guard.mjs` отмечает точные повторы чтения артефакта. Полный ответ
   обходит усечение; удаление свежего артефакта ломает восстановление результата.
 - `HARNESS_MCP_POLICY_FILE` — читает `ai-hooks/bin/mcp-policy.mjs:loadMcpPolicy`;
   `ai-hooks/bin/context-state.mjs:safeRead` и `ai-hooks/bin/mcp-proxy.mjs:prepareCall`
   используют общую retry-политику.
 - `PLAYWRIGHT_MCP_EXECUTABLE_PATH` — определяет `bin/playwright-env.mjs:playwrightEnv`,
   применяет `ai-hooks/bin/mcp-proxy.mjs:launch` при старте браузерного backend.
-- `PLAYWRIGHT_MCP_EXTENSION_TOKEN` — берётся из `~/.config/harness/env`;
-  `bin/mcp-sync.mjs:syncOpenCode` передаёт ссылку `{env:...}`. `mcp/playwright-tools.json` не должен закреплять путь, профиль
-  или токен в аргументах.
-- Ссылки на переменные окружения в env OpenCode сохраняет `bin/mcp-sync.mjs:syncOpenCode`; `ai-hooks/test/test-opencode-mcp.mjs` проверяет, что локальное значение не заменяет ссылку в opencode.jsonc.
+- `PLAYWRIGHT_MCP_EXTENSION_TOKEN` — берётся из `~/harness/.env.local`;
+  `bin/mcp-sync.mjs:syncOpenCode` не записывает переменные в конфиг OpenCode,
+  процесс наследует окружение. `mcp/playwright-tools.json` не должен закреплять
+  путь, профиль или токен в аргументах.
+- `bin/env-migrate.mjs` переносит значения из старых env-файлов и MCP-окружения
+  OpenCode в `.env.local`, а `bin/mcp-sync.mjs:syncOpenCode` удаляет ссылки
+  `{env:...}`; `ai-hooks/test/test-opencode-mcp.mjs` проверяет отсутствие
+  переменных в opencode.jsonc.
+- Дополнительные `mcp.servers` сохраняются при синхронизации штатного реестра.
+  `autopilot/host-writer.mjs:validateWriterEnvironment` допускает явные ключи
+  `WRITER_MCP_*` из приватного env файла writer; `autopilot/test/host-writer.test.mjs`
+  проверяет запуск и отсутствие значений в аргументах Docker.
 - `project` у RAG и `graph_root` у TokenSave — `ai-hooks/bin/mcp-proxy.mjs:prepareCall`
   выбирает по ним БД для снятия защиты ошибок; отслеживание cwd вместо явно
   выбранного проекта задерживает восстановление до истечения circuit.

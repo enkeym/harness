@@ -96,14 +96,20 @@ export function writeConfig(file, desired) {
     update(current, desired, [])
     return text === original && fs.existsSync(target) ? [] : [{ target, text }]
   })
+  const backups = []
   for (const { target, text } of changes) {
     fs.mkdirSync(path.dirname(target), { recursive: true })
-    if (fs.existsSync(target))
+    if (fs.existsSync(target)) {
+      const backup = `${target}.bak-${Date.now()}`
       fs.copyFileSync(
         target,
-        `${target}.bak-${Date.now()}`,
+        backup,
         fs.constants.COPYFILE_EXCL
       )
+      fs.chmodSync(backup, 0o600)
+      backups.push(backup)
+    }
     fs.writeFileSync(target, text, { mode: 0o600 })
   }
+  return backups
 }

@@ -6,7 +6,7 @@ Read by `review-standards` and `test-coverage` before the impact pass, and by
 "who calls this". This file answers the rest: links that exist at runtime but
 not in any call edge, and that a change silently breaks.
 
-Check relevant implicit links during Impact even without an index; use tokensave-routing for retrieval.
+During Impact, verify relevant links and their evidence even without an index.
 
 ## Where it lives
 
@@ -76,7 +76,7 @@ paths:
 
 ## What goes in
 
-A line earns its place only if a name search cannot settle the link. Six kinds:
+A line earns its place if a name search cannot settle the link or its invariant:
 
 - **Events and queues** — emitter and handlers found by a string name:
   `order.paid`, a job name, a socket channel, a NestJS `@OnEvent`.
@@ -88,11 +88,15 @@ A line earns its place only if a name search cannot settle the link. Six kinds:
 - **Contracts across the boundary** — field names a client and a server agree
   on outside a shared type: response keys, query params, form field names.
 - **Migration order** — a migration that must land before or after another, or
-  before a deploy step.
+   before a deploy step.
+- **Hidden invariants and workarounds** — name the trigger, why the branch is
+  needed, what consumer or order it protects, and what breaks if removed.
+  Cite code and a test or ADR when available; state when it can go only if
+  verified. Keep this in the existing link if it covers the same rule.
 
 Out: anything the graph already returns, module structure, architecture notes,
-how something works, history, status of a migration, plans, measurements,
-decisions.
+implementation walkthroughs, history, migration status, plans, measurements,
+and inferred intent.
 
 ## Line format
 
@@ -118,7 +122,7 @@ paths:
 
 - Every side is `path:symbol`, exact — the checker resolves them and a line
   that does not resolve is reported as broken. `path` alone only when the side
-  came from `git grep` and no symbol encloses it.
+  came from native search and no symbol encloses it.
 - The consequence in the same line: what breaks if one side changes alone.
 - Russian, matching the rest of the project's docs.
 

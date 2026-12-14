@@ -8,6 +8,8 @@ import { OPENCODE_GO_PROVIDER_ID } from "./opencode-go-tuning/tuning.mjs"
 import { requestedEffortFor } from "./subagent-profiles.mjs"
 import setupRpc from "./setup-offers-rpc.mjs"
 
+const SETUP_RPC_RETRY_MS = [250, 500, 1000, 2000, 4000]
+
 const sessionMessages = (context, sessionID) =>
   context.data?.session?.message?.list?.(sessionID) ??
   context.state?.session?.messages?.(sessionID) ??
@@ -285,6 +287,29 @@ export default {
         context.ui.router.navigate({ type: "session", sessionID: data.targetID })
       }
     })
+    let disposed = false
+    const offerImpactMap = async () => {
+      if (!context.ui.dialog?.alert) return
+      const location = context.location ?? context.data?.location?.default?.()
+      if (!location) return
+      for (let attempt = 0; !disposed; attempt++) {
+        let offer
+        try {
+          offer = await context.client.rpc(setupRpc).claimImpactMap({}, { location })
+        } catch (error) {
+          const retryMs = SETUP_RPC_RETRY_MS[attempt]
+          if (disposed || error?.type !== "rpc.unavailable" || retryMs === undefined) return
+          await new Promise((resolve) => setTimeout(resolve, retryMs))
+          continue
+        }
+        if (!disposed && offer.impactMap) await context.ui.dialog.alert({
+          title: "Карта связей проекта",
+          message: "Введите /impact-map, чтобы создать карту скрытых связей проекта."
+        })
+        return
+      }
+    }
+    const impactMapOffer = offerImpactMap().catch(() => {})
     let offering = false
     const stopOffers = context.data?.on?.("session.execution.succeeded", async ({ data, location }) => {
       const current = context.ui.router.current()
@@ -293,30 +318,43 @@ export default {
 
       offering = true
       try {
+        await impactMapOffer
+        const active = context.ui.router.current()
+        if (disposed || active.type !== "session" || active.sessionID !== data.sessionID) return
         const rpc = context.client.rpc(setupRpc)
         const request = { location: location ?? context.location }
-        const offers = await rpc.claim({}, request).catch(() => null)
-        if (!offers) return
-        const { impactMap, models } = offers
-        if (impactMap) context.ui.toast.show({
-          title: "Карта связей проекта",
-          message: "В проекте есть индекс. Запустите /impact-map, чтобы создать карту связей.",
-          variant: "info"
-        })
+        const offer = await rpc.claimModel({}, request).catch(() => null)
+        if (!offer || disposed) return
+        const { models } = offer
         if (!models.length) return
         const value = await context.ui.dialog.select({
-          title: "Выбрать модель для субагентов",
+          title: "Модель по умолчанию для субагентов и compaction/handoff",
           options: [
-            { title: "Использовать модель текущей сессии", value: "" },
-            ...models.map((model) => ({ ...model, description: model.value }))
+            {
+              title: "Модель текущей сессии",
+              value: "",
+              description: "Фолбек: compaction и /handoff используют модель сессии"
+            },
+            ...models.map((model) => ({
+              ...model,
+              description: `${model.value} — субагенты и compaction/handoff`
+            }))
           ]
         })
-        if (!value) return
+        if (value === undefined || value === null) return
+        if (value === "") {
+          context.ui.toast.show({
+            title: "Модель по умолчанию",
+            message: "Оставлена модель текущей сессии: субагенты и compaction/handoff будут использовать её.",
+            variant: "info"
+          })
+          return
+        }
         const { saved } = await rpc.saveModel({ value }, request)
         context.ui.toast.show({
-          title: "Модель субагентов",
+          title: "Модель по умолчанию",
           message: saved
-            ? "Модель сохранена в ~/.config/harness/env. Для применения выполните opencode reload в терминале."
+            ? "Модель сохранена в ~/.config/harness/repo/.env.local. Для применения выполните opencode reload в терминале."
             : "Выбранная модель не сохранена: настройка или список моделей изменились.",
           variant: saved ? "success" : "warning"
         })
@@ -331,6 +369,7 @@ export default {
       }
     })
     return () => {
+      disposed = true
       stopOffers?.()
       stopHandoff()
     }

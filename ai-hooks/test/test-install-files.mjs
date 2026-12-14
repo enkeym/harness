@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { installShell } from '../../bin/shell-install.mjs';
-import { installDefaults, installLink } from '../../bin/install-files.mjs';
+import { harnessLinks, installDefaults, installLink } from '../../bin/install-files.mjs';
 
 function sandbox(t) {
   t.mock.method(console, 'error', () => {});
@@ -97,6 +97,14 @@ test('link conflicts preserve active user directories, files and dangling links'
   assert.equal(fs.existsSync(target), false);
   assert.equal(installLink(target, source, false), 0);
   assert.equal(installLink(target, source, true), 0);
+});
+
+test('the installer exposes agent and the compatible autopilot command through the same wrapper', t => {
+  const home = sandbox(t);
+  const links = new Map(harnessLinks(home));
+
+  assert.equal(links.get(path.join(home, '.local/bin/agent')), links.get(path.join(home, '.local/bin/autopilot')));
+  assert.equal(links.get(path.join(home, '.local/bin/agent')), 'bin/autopilot');
 });
 
 test('macOS bash updates the selected login profile and preserves user shell settings', t => {

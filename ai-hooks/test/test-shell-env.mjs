@@ -22,14 +22,14 @@ function sandbox(t) {
 }
 
 function settings(home, text) {
-  fs.writeFileSync(path.join(home, '.config/harness/env'), text);
+  fs.writeFileSync(path.join(home, 'env'), text);
 }
 
 function runBash(home, script, cwd = home) {
   return new Promise((resolve) => {
     const child = spawn('bash', ['-c', script, 'bash', process.execPath, gantusCli], {
       cwd,
-      env: { PATH: process.env.PATH, HOME: home }
+      env: { PATH: process.env.PATH, HOME: home, HARNESS_ENV_FILE: path.join(home, 'env') }
     });
     let stdout = '';
     let stderr = '';

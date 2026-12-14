@@ -26,7 +26,9 @@
 set -u
 
 detach_mode=0
+required=0
 [ "${1:-}" = "--detach" ] && { detach_mode=1; shift; }
+[ "${1:-}" = "--required" ] && { required=1; shift; }
 
 project_dir="${1:-$PWD}"
 [ "$project_dir" = "$HOME" ] && exit 0
@@ -40,6 +42,23 @@ ts_bin="${AI_HOOKS_TOKENSAVE_CMD:-$(command -v tokensave || { [ -x "$HOME/.local
 rag_bin="${AI_HOOKS_RAGSAVE_CMD:-$HOME/.local/bin/ragsave}"
 log_dir="${AI_HOOKS_LOG_DIR:-$HOME/.ai-hooks/logs}"
 log_file="$log_dir/project-init.log"
+
+init_tokensave() {
+  if [ -f "$repo_root/.tokensave/tokensave.db" ]; then
+    run_step "tokensave sync" "$ts_bin" sync "$repo_root"
+  else
+    run_step "tokensave init" "$ts_bin" init "$repo_root" --no-git-hook --cpu-usage low
+  fi
+}
+
+if [ "$required" = 1 ]; then
+  run_step() { shift; "$@" >&2; }
+  init_tokensave || exit "$?"
+  if [ ! -f "$repo_root/.ragsave-disable" ]; then
+    "$rag_bin" init "$repo_root" --quiet >&2 || exit "$?"
+  fi
+  exit 0
+fi
 
 need_ts() {
   [ -x "$ts_bin" ] && { [ ! -f "$repo_root/.tokensave/tokensave.db" ] || [ -f "$repo_root/.tokensave/dirty" ]; }
@@ -105,13 +124,7 @@ run_step() {
   rm -f "$tmp"
 }
 
-if need_ts; then
-  if [ -f "$repo_root/.tokensave/tokensave.db" ]; then
-    run_step "tokensave sync" "$ts_bin" sync "$repo_root"
-  else
-    run_step "tokensave init" "$ts_bin" init "$repo_root" --no-git-hook --cpu-usage low
-  fi
-fi
+need_ts && init_tokensave
 
 # Потоков ONNX не больше 6, как у фонового синка; RAGSAVE_THREADS из окружения главнее.
 export RAGSAVE_THREADS="${RAGSAVE_THREADS:-6}"

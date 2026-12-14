@@ -54,18 +54,15 @@ the contract rather than stopping at a name match:
 - Config only through the project's config layer: never `process.env` in
   module code, never a default that is a secret; a new variable → `.env.example`
   in the same change (name only, no secret); explain it in external docs.
-- A value that differs between environments (host, URL, port, credentials,
-  external account or resource id, a switch, a per-environment limit) is
-  config, never a constant. A required variable has no fallback in code: a
-  missing one fails at startup instead of pointing at another environment.
+- A value that differs between environments or a user may tune (host, URL,
+  port, path, credentials, account/resource id, priority, role, limit) is
+  config, never a constant; resolve paths from the project/config root, not a
+  home directory or cwd. A required variable has no fallback: a missing one
+  fails at startup rather than pointing at another environment.
 
 ## Styles
 
-- Only project tokens: colors, spacing, fonts, radii, shadows, z-index,
-  breakpoints, transitions. A raw `px`/`hex`/`rgba`/`rem` is the signal a token
-  is needed; none exists → report, don't invent.
-- One styling method — the neighbours' (CSS modules, styled, utility classes);
-  no inline style objects next to modules.
+Apply [css-styles](../css-styles/SKILL.md) to UI styling.
 
 ## Naming and shape
 

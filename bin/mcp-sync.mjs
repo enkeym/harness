@@ -4,11 +4,11 @@ import { fileURLToPath } from 'node:url';
 import { expandHome } from './home-path.mjs';
 import { good, warn, bad } from './report.mjs';
 import { resolveCommand } from './command-path.mjs';
-import { loadEnv } from './env.mjs';
+import { harnessEnvFile } from './env.mjs';
 
 const HARNESS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SERVERS = path.join(HARNESS, 'mcp', 'servers.json');
-const LOCAL_ENV = path.join(HARNESS, '.env.local');
+const LOCAL_ENV = harnessEnvFile(HARNESS);
 const CHECK = process.argv.includes('--check');
 const args = process.argv.slice(2);
 if (args.some(arg => arg !== '--check')) {
@@ -36,15 +36,11 @@ function ensureLocalEnvPermissions() {
 }
 
 ensureLocalEnvPermissions();
-const resolvedEnv = loadEnv({ harnessRoot: HARNESS });
-function serverEnv(name, configuredEnv = {}) {
-  const prefix = `${name.toUpperCase().replace(/[^A-Z0-9]/g, '_')}_MCP_`;
-  const local = Object.fromEntries(Object.entries(resolvedEnv).filter(([key, value]) => value && key.startsWith(prefix)));
-  return { ...local, ...configuredEnv };
-}
 
 const servers = {};
 const unresolved = new Set();
+const dockerWriter = process.env.HARNESS_AUTOPILOT_ISOLATED_ENV === "1" &&
+  Boolean(process.env.HARNESS_AUTOPILOT_WRITER);
 for (const [name, s] of Object.entries(readJson(SERVERS))) {
   const command = resolveCommand(s.command);
   if (!command) {
@@ -52,7 +48,9 @@ for (const [name, s] of Object.entries(readJson(SERVERS))) {
     unresolved.add(name);
     continue;
   }
-  servers[name] = { command, args: (s.args ?? []).map(expandHome), env: serverEnv(name, s.env ?? {}) };
+  const args = (s.args ?? []).map(expandHome);
+  if (name === "playwright" && dockerWriter) args.splice(1, 0, "--playwright-headless");
+  servers[name] = { command, args, env: s.env ?? {} };
 }
 const canonicalJson = (value) => JSON.stringify(value, (_key, item) => (
   item && typeof item === 'object' && !Array.isArray(item)
@@ -61,12 +59,12 @@ const canonicalJson = (value) => JSON.stringify(value, (_key, item) => (
 ));
 const sameJson = (a, b) => canonicalJson(a) === canonicalJson(b);
 
-const opencodeEnvironment = (environment) => {
-  return Object.fromEntries(Object.keys(environment).sort().map((key) => {
-    const value = environment[key];
-    return [key, typeof value === 'string' && /^\{env:[A-Za-z_][A-Za-z0-9_]*\}$/.test(value) ? value : `{env:${key}}`];
-  }));
-};
+const ENV_REFERENCE = /^\{env:[A-Za-z_][A-Za-z0-9_]*\}$/;
+const opencodeEnvironment = (environment) => Object.fromEntries(
+  Object.entries(environment)
+    .filter(([, value]) => !(typeof value === 'string' && ENV_REFERENCE.test(value)))
+    .sort(([a], [b]) => a.localeCompare(b))
+);
 
 async function syncOpenCode() {
   const { loadConfig, writeConfig } = await import('../opencode/config.mjs');
@@ -78,8 +76,12 @@ async function syncOpenCode() {
     const have = current.mcp.servers[name];
     const environment = opencodeEnvironment({ ...server.env, ...have?.environment });
     const command = [server.command, ...server.args];
-    const desired = { ...have, type: 'local', command, environment };
+    const desired = { ...have, type: 'local', command };
     delete desired.url;
+    if (name === 'playwright' && dockerWriter) desired.codemode = false;
+    else if (have?.command?.includes('--playwright-headless')) delete desired.codemode;
+    if (Object.keys(environment).length) desired.environment = environment;
+    else delete desired.environment;
     if (sameJson(have, desired)) { good(name); continue; }
     drift++;
     if (CHECK) { warn(`${name} — требуется синхронизация OpenCode`); continue; }
