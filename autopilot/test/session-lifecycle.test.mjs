@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import {spawn} from "node:child_process"
+import {execFileSync,spawn} from "node:child_process"
 import {once} from "node:events"
 import {openState} from "../state.mjs"
 import {checkout} from "../project.mjs"
@@ -12,6 +12,7 @@ import {turnOutcome,recovery,readRetry,sessionStatus,completedBuildTurn,doneObse
 import {cycleDir,sessionHistory,resolveSession,describeSession,manualLock,controlLock} from "../sessions.mjs"
 import {changeOwnership} from "../ownership.mjs"
 import {recordWorkerError} from "../controller.mjs"
+import {checkoutFingerprint} from "../checkout-progress.mjs"
 
 const result=(patch={})=>({code:0,signal:null,failure:null,held:false,timedOut:false,...patch})
 
@@ -33,6 +34,39 @@ test("build retries terminate for unchanged, cyclic and always-changing outputs"
     }
     assert.equal(tries, expected, pattern)
   }
+})
+
+test("build remembers the original checkout across the automatic turn budget", () => {
+  const c = { interval: 600_000, attempts: 3 }
+  let job = {}
+  for (let i = 0; i < 8; i++) {
+    const attempt = buildTurnAttempt(job, c)
+    assert.equal(attempt.blocked, undefined)
+    job = { ...job, ...attempt, ...buildProgress(job, `before-${i}`, `after-${i}`, c) }
+  }
+  assert.equal(buildProgress(job, "different", "before-0", c).noProgress, 1)
+})
+
+test("checkout progress remains observable when an untracked file cannot be read", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "autopilot-checkout-progress-"))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const git = (...args) => execFileSync("git", args, { cwd: root })
+  git("init", "-q")
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "--allow-empty", "-qm", "baseline")
+  const unreadable = path.join(root, "unreadable")
+  const editable = path.join(root, "editable")
+  fs.writeFileSync(unreadable, "private")
+  fs.writeFileSync(editable, "first")
+
+  const open = fs.openSync
+  t.mock.method(fs, "openSync", (file, ...args) => {
+    if (String(file) === unreadable) throw Object.assign(new Error("Permission denied"), { code: "EACCES" })
+    return open(file, ...args)
+  })
+  const before = checkoutFingerprint(root, git)
+  assert.equal(checkoutFingerprint(root, git), before)
+  fs.writeFileSync(editable, "second")
+  assert.notEqual(checkoutFingerprint(root, git), before)
 })
 test("operator intent is independent of native interruption and completion",()=>{
   assert.equal(turnOutcome(result({held:true,signal:"SIGTERM"})),"operator_hold")
@@ -241,4 +275,17 @@ test("corrupt auxiliary scope metadata does not hide a valid historical native I
   assert.equal(old.sessionID,"ses_cycle1")
   assert.equal(old.metadataError,"invalid_scope_record")
   assert.throws(()=>resolveSession(c,state,"ses_cycle1",{currentOnly:true}),/Historical session/)
+})
+
+test("historical lookup loads auxiliary metadata only for matching sessions and rejects duplicates", t => {
+  const { c, state, job } = fixture(t)
+  const activeScope = path.join(cycleDir(c, job), "scope.json")
+  const open = fs.openSync
+  const calls = t.mock.method(fs, "openSync", (...args) => open(...args))
+
+  assert.equal(resolveSession(c, state, "ses_cycle1").session.cycle, 1)
+  assert.equal(calls.mock.calls.some(call => call.arguments[0] === activeScope), false)
+
+  atomicJSON(path.join(cycleDir(c, job), "session.json"), { cycle: job.cycle, root: checkout(c, job), sessionID: "ses_cycle1" })
+  assert.throws(() => resolveSession(c, state, "ses_cycle1"), /ambiguous/)
 })

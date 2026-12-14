@@ -617,6 +617,31 @@ test("steering during the final session lookup prevents delivery of a cancelled 
   assert.equal(f.stored.has("brief-delivered:source"), false)
 })
 
+test("cancelling queued delivery preserves the plan on either side of implementation authorization", async (t) => {
+  const f = fixture(t)
+  const brief = await registerBrief(f.context, await registerHandoff(f.context), f.policy)
+  await f.call("source", "plan")
+  const planning = await readPlan(f.context, "source")
+  const wait = f.context.session.wait
+  f.context.session.wait = async () =>
+    f.hooks.prompt({ sessionID: "source", prompt: { text: "Hold delivery before implementation" } })
+  assert.equal(await brief.settle("source", true), false)
+  assert.equal((await readPlan(f.context, "source")).stage, "planning")
+
+  await f.call("source", "implement", planPath(planning))
+  f.context.session.wait = async () =>
+    f.hooks.prompt({ sessionID: "source", prompt: { text: "Hold delivery after implementation" } })
+  assert.equal(await brief.settle("source", true), false)
+  f.context.session.wait = wait
+
+  const implementation = await readPlan(f.context, "source")
+  assert.equal(implementation.id, planning.id)
+  assert.equal(implementation.file, planning.file)
+  assert.equal(implementation.stage, "implementation")
+  assert.equal(f.stored.get("brief:source").pending, undefined)
+  assert.equal(f.prompts.length, 0)
+})
+
 test("a failed continuation keeps the pending brief even when its prompt hook ran twice", async (t) => {
   const f = fixture(t)
   const brief = await registerBrief(f.context, await registerHandoff(f.context), f.policy)
@@ -902,7 +927,7 @@ test("completion preserves a tracked brief until every criterion is checked", as
     { type: "tool", id: "http-check", name: "shell", time, state: { status: "completed", input: { command: "node --test http.test.mjs" }, metadata: { exitCode: 0 }, content: [{ type: "text", text: "private stdout" }] } },
     { type: "tool", id: "read-check", name: "read", time, state: { status: "completed", input: { path: "http.mjs" }, content: [{ type: "text", text: "private source" }] } },
     { type: "tool", id: "replay-check", name: "shell", time, state: { status: "completed", input: { command: "node --test replay.test.mjs" }, metadata: { exitCode: 0 } } },
-    { type: "tool", id: "failed-check", name: "shell", time, state: { status: "completed", input: { command: "false" }, metadata: { exitCode: 1 } } },
+    { type: "tool", id: "failed-check", name: "shell", time: { ...time, completed: time.completed - 1 }, state: { status: "completed", input: { command: "false" }, metadata: { exitCode: 1 } } },
     { type: "tool", id: "old-check", name: "shell", time: { created: 1, completed: 2 }, state: { status: "completed", input: { command: "node --test http.test.mjs" }, metadata: { exitCode: 0 } } }
   ] }]
   const verify = (criterion, toolID, files) => run({ action: "verify", criterion, toolID, files, claim: "Observed result checks the named contract." })
@@ -1101,10 +1126,14 @@ test("metres and visual criteria require their own successful native results", a
       metadata: { exitCode: spawnSync(process.execPath, args).status }
     }
   }
-  const native = (id, name, state) => ({
-    type: "tool", id, name, time: { created: Date.now() + 10, completed: Date.now() + 20 },
-    state: { status: "completed", ...state }
-  })
+  let observedAt = Date.now() + 10
+  const native = (id, name, state) => {
+    observedAt += 10
+    return {
+      type: "tool", id, name, time: { created: observedAt, completed: observedAt + 1 },
+      state: { status: "completed", ...state }
+    }
+  }
   const metric = passed => ({ url: "http://127.0.0.1:8080/", viewport: { width: 375, height: 600 }, scrollWidth: passed ? 375 : 420, passed })
   const browser = (id, observation, state = {}) => native(id, "playwright_browser_evaluate", {
     input: { function: "() => measure()" },
@@ -1267,6 +1296,141 @@ test("older passing observation cannot erase a newer current failure", async t =
   await verify("new-fail")
   await assert.rejects(verify("old-pass"), /newer current observation/)
   assert.equal(JSON.parse((await run({ action: "status" })).content)[0].status, "FAILED")
+})
+
+test("an older success must cover the changed inputs of the newer failure", async t => {
+  const f = fixture(t)
+  await registerContextCache(f.context)
+  for (const file of ["a.mjs", "b.mjs"]) fs.writeFileSync(path.join(f.directory, file), "old input")
+  const now = Date.now() + 10_000
+  const check = (id, offset, exitCode) => ({ type: "tool", id, name: "shell",
+    time: { created: now + offset, completed: now + offset + 1 },
+    state: { status: "completed", input: { command: "node --test contract.test.mjs" }, metadata: { exitCode } } })
+  f.context.session.context = async () => [{ content: [check("old-pass", 10, 0), check("new-fail", 20, 1)] }]
+  const run = input => f.tools.get("context_cache").execute(input, { sessionID: "source" })
+  const verify = (toolID, files) => run({ action: "verify", criterion: "Contract passes", toolID, files, claim: "Observed contract check." })
+  await verify("new-fail", ["b.mjs"])
+  fs.writeFileSync(path.join(f.directory, "b.mjs"), "new input")
+  await assert.rejects(verify("old-pass", ["a.mjs"]), /newer|changed input/)
+  assert.equal(JSON.parse((await run({ action: "status" })).content)[0].status, "PENDING")
+  assert.equal(JSON.parse((await verify("old-pass", ["b.mjs"])).content)[0].status, "VERIFIED")
+})
+
+test("a passing observation cannot supersede a current failure with indistinguishable time", async t => {
+  const f = fixture(t)
+  await registerContextCache(f.context)
+  fs.writeFileSync(path.join(f.directory, "contract.mjs"), "contract")
+  const now = Date.now()
+  const check = (id, offset, exitCode) => ({ type: "tool", id, name: "shell",
+    time: { created: now + offset, completed: now + offset + 1 },
+    state: { status: "completed", input: { command: "node --test contract.test.mjs" }, metadata: { exitCode } } })
+  f.context.session.context = async () => [{ content: [check("passing", 10, 0), check("failing", 10, 1), check("confirmed", 20, 0)] }]
+  const run = input => f.tools.get("context_cache").execute(input, { sessionID: "source" })
+  const verify = toolID => run({ action: "verify", criterion: "Contract passes", toolID, files: ["contract.mjs"], claim: "Observed contract check." })
+  await verify("failing")
+  await assert.rejects(verify("passing"), /newer|same time/)
+  assert.equal(JSON.parse((await run({ action: "status" })).content)[0].status, "FAILED")
+  assert.equal(JSON.parse((await verify("confirmed")).content)[0].status, "VERIFIED")
+
+  const verifyReverse = toolID => run({ action: "verify", criterion: "Second contract passes", toolID, files: ["contract.mjs"], claim: "Observed contract check." })
+  assert.equal(JSON.parse((await verifyReverse("passing")).content)[0].status, "VERIFIED")
+  assert.equal(JSON.parse((await verifyReverse("failing")).content)[0].status, "FAILED")
+})
+
+test("superseded checks remain scoped while changing plans", async t => {
+  const f = fixture(t)
+  await registerContextCache(f.context)
+  let now = Date.now() + 100
+  t.mock.method(Date, "now", () => now)
+  const binding = { sessionID: "source", directory: f.directory }
+  const create = async objective => {
+    const plan = await createPlan(f.context, { ...binding, objective, stage: "planning", trackAcceptance: true })
+    fs.appendFileSync(plan.file, "\n## Acceptance\n\n- [ ] The contract passes.\n")
+    await updatePlan(f.context, { sessionID: "source", stage: "implementation" })
+    return plan
+  }
+  fs.writeFileSync(path.join(f.directory, "contract.mjs"), "contract")
+  const checks = []
+  f.context.session.context = async () => [{ content: checks }]
+  const addCheck = id => {
+    now += 10
+    checks.push({ type: "tool", id, name: "shell", time: { created: now, completed: now + 1 },
+      state: { status: "completed", input: { command: "node --test contract.test.mjs" }, metadata: { exitCode: 0 } } })
+  }
+  const run = input => f.tools.get("context_cache").execute(input, { sessionID: "source" })
+  const verify = (toolID, criterion = "AC-01") => run({
+    action: "verify", criterion, toolID, files: ["contract.mjs"], claim: "Observed contract check."
+  })
+
+  const first = await create("First contract task")
+  addCheck("initial")
+  await verify("initial")
+  addCheck("replacement")
+  await verify("replacement")
+  now += 10
+  await create("Second contract task")
+
+  await assert.rejects(verify("initial"), /another tracked plan|predates/)
+  assert.equal(JSON.parse((await run({ action: "status" })).content)[0].status, "PENDING")
+  addCheck("current")
+  await verify("current")
+  assert.equal(JSON.parse((await run({ action: "status" })).content)[0].evidence.toolID, "current")
+  await completePlan(f.context, "source")
+  await assert.rejects(verify("initial", "The contract passes."), /another tracked plan/)
+  await adoptPlan(f.context, { ...binding, file: first.file })
+  assert.equal(JSON.parse((await run({ action: "status" })).content)[0].evidence.toolID, "replacement")
+})
+
+test("ordinary reuse cannot revive a superseded observation before or after eviction", async t => {
+  const f = fixture(t)
+  await registerContextCache(f.context)
+  fs.writeFileSync(path.join(f.directory, "contract.mjs"), "contract")
+  const binding = { sessionID: "source", directory: f.directory }
+  const create = async objective => {
+    const plan = await createPlan(f.context, { ...binding, objective, stage: "planning", trackAcceptance: true })
+    fs.appendFileSync(plan.file, "\n## Acceptance\n\n- [ ] The contract passes.\n")
+    await updatePlan(f.context, { sessionID: "source", stage: "implementation" })
+    return plan
+  }
+  const checks = []
+  f.context.session.context = async () => [{ content: checks }]
+  const now = Date.now() + 10_000
+  const addCheck = (id, exitCode = 0) => {
+    const start = now + checks.length * 10
+    checks.push({ type: "tool", id, name: "shell", time: { created: start, completed: start + 1 },
+      state: { status: "completed", input: { command: "node --test contract.test.mjs" }, metadata: { exitCode } } })
+  }
+  const run = input => f.tools.get("context_cache").execute(input, { sessionID: "source" })
+  const claim = "Observed contract check."
+  const verify = (toolID, criterion = "AC-01") => run({
+    action: "verify", criterion, toolID, files: ["contract.mjs"], claim
+  })
+
+  addCheck("ordinary")
+  const [ordinary] = JSON.parse((await verify("ordinary", "The contract passes.")).content)
+  const reuse = () => run({ action: "verify", criterion: "AC-01", reuseReceipt: ordinary.id, claim })
+  const first = await create("First contract task")
+  assert.equal(JSON.parse((await reuse()).content)[0].status, "VERIFIED")
+  addCheck("failure", 1)
+  await verify("failure")
+  const second = await create("Second contract task")
+  await assert.rejects(reuse(), /explicit current ordinary/)
+  assert.equal(JSON.parse((await run({ action: "status" })).content)[0].reuseReceipt, undefined)
+
+  await adoptPlan(f.context, { ...binding, file: first.file })
+  for (let i = 0; i < 128; i++) {
+    addCheck(`replacement-${i}`)
+    await verify(`replacement-${i}`)
+  }
+  const registry = await f.context.storage.get(verificationKey(binding.sessionID))
+  assert.equal(Object.keys(registry.superseded).length, 128)
+  assert.equal(registry.observationCutoff, checks[0].time.completed)
+  await adoptPlan(f.context, { ...binding, file: second.file })
+  await assert.rejects(verify("ordinary"), /predates retained verification history/)
+  await assert.rejects(reuse(), /explicit current ordinary/)
+  assert.equal(JSON.parse((await run({ action: "status" })).content)[0].reuseReceipt, undefined)
+  addCheck("fresh")
+  assert.equal(JSON.parse((await verify("fresh")).content)[0].status, "VERIFIED")
 })
 
 test("an explicitly cancelled tracked brief closes without claiming acceptance", async (t) => {

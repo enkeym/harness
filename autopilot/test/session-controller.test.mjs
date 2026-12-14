@@ -191,6 +191,7 @@ test("an isolated build receipt rejects a replaced snapshot and a different Dock
   const proof = { version: 1, id: job.id, key: job.key, cycle: job.cycle, sessionID, root: dir, branch: job.branch, head, noChange: false, verifiedAt: 2, writerTurn }
   const input = "local-output.txt"
   const expected = "12 m\n"
+  const task = { name: "", desc: "", checklist: [], attachments: [] }
   fs.appendFileSync(path.join(dir, ".git/info/exclude"), `\n/${input}\n`)
   fs.writeFileSync(path.join(dir, input), expected)
   const check = { sessionID, toolID: "measurement", kind: "command", outcome: "passed", claim: "Reports 12 m" }
@@ -198,7 +199,7 @@ test("an isolated build receipt rejects a replaced snapshot and a different Dock
     ...proof,
     startHead: head,
     turn: { writerTurn, messageID: "message", toolID: "tool" },
-    acceptanceTask: { id: job.id, key: job.key, cycle: job.cycle, taskRevision: 0, requirements: hash([requirementsFingerprint({}), []]) },
+    acceptanceTask: { id: job.id, key: job.key, cycle: job.cycle, taskRevision: 0, requirements: hash([requirementsFingerprint(task), []]) },
     statuses: [{ id: "EV-01", text: check.claim, status: "VERIFIED", evidence: check }],
     receipts: { "EV-01": { ...check, text: check.claim, inputs: [[input, createHash("sha256").update(expected).digest("hex")]] } },
     review: { acceptance: "a".repeat(64) }
@@ -214,8 +215,9 @@ test("an isolated build receipt rejects a replaced snapshot and a different Dock
   const turnFile = path.join(cycle, "turn.json")
   atomicJSON(turnFile, turn)
   const config = { ...c, remote, writerSocket: "/unused", get gantus() { assert.fail("Publication accessed the board") } }
-  const ready = state.save(job, { phase: "ready", proof, startHead: head })
+  const ready = state.save(job, { phase: "ready", proof, startHead: head, task })
 
+  await assert.rejects(publish(config, state, ready), /Independent readiness confirmation is missing or stale/)
   assert.deepEqual(receipt(config, ready), proof)
   assert.equal(receipt(config, { ...ready, taskRevision: 1 }), null)
   for (const invalid of [
@@ -234,10 +236,32 @@ test("an isolated build receipt rejects a replaced snapshot and a different Dock
   }
   atomicJSON(evidenceFile, snapshot)
   atomicJSON(readyFile, proof)
-  await assert.rejects(publish(config, state, ready), /Trusted GitLab\/Gantus publisher is unavailable/)
+  const trustedFile = path.join(c.root, "fixture-observation.json")
+  assert.equal(fs.readFileSync(path.join(dir, input), "utf8"), expected)
+  atomicJSON(trustedFile, { controllerRoot: c.root, remote, turn, snapshot })
+  const trusted = {
+    ...c, remote, writerSocket: config.writerSocket,
+    confirmReadiness(request) {
+      return hash(request) === hash(JSON.parse(fs.readFileSync(trustedFile, "utf8")))
+    },
+    get gantus() { assert.fail("Publication accessed the board") }
+  }
+  await assert.rejects(publish(trusted, state, ready), /Trusted GitLab\/Gantus publisher is unavailable/)
+  atomicJSON(turnFile, { ...turn, containerId: "f".repeat(64) })
+  await assert.rejects(publish(trusted, state, ready), /Independent readiness confirmation is missing or stale/)
+  atomicJSON(turnFile, turn)
+
+  const replacement = createEvidenceSnapshot({ ...evidence, changedFiles: ["replaced"] })
+  const replacementProof = { ...proof, evidence: { ...proof.evidence, digest: replacement.digest } }
+  atomicJSON(evidenceFile, replacement)
+  atomicJSON(readyFile, replacementProof)
+  await assert.rejects(publish(trusted, state, ready), /Readiness receipt is missing or stale/)
+  await assert.rejects(publish(trusted, state, { ...ready, proof: replacementProof }), /Independent readiness confirmation is missing or stale/)
+  atomicJSON(evidenceFile, snapshot)
+  atomicJSON(readyFile, proof)
   fs.writeFileSync(path.join(dir, input), "12 cm\n")
   assert.equal(git(dir, "status", "--porcelain"), "")
-  await assert.rejects(publish(config, state, ready), /Readiness receipt is missing or stale/)
+  await assert.rejects(publish(trusted, state, ready), /Readiness receipt is missing or stale/)
   fs.writeFileSync(path.join(dir, input), expected)
   for (const file of [readyFile, evidenceFile]) {
     fs.chmodSync(file, 0o644)
@@ -251,6 +275,72 @@ test("an isolated build receipt rejects a replaced snapshot and a different Dock
   atomicJSON(evidenceFile, snapshot)
   atomicJSON(turnFile, { ...turn, turn: "aa951950-4665-491a-980a-152acab5be2b" })
   assert.equal(receipt(config, ready), null)
+
+  atomicJSON(turnFile, turn)
+  const columns = [{ id: "work", status: "inprogress" }, { id: "review", status: "review" }]
+  const card = { ...task, id: job.id, taskKey: job.key, columnId: "work", commentsEnabled: true }
+  const events = [], comments = []
+  let remoteHead = null, mr = null
+  const publisher = {
+    ...c, remote, writerSocket: trusted.writerSocket, confirmReadiness: trusted.confirmReadiness,
+    get gantus() { assert.fail("Publication accessed the live board") },
+    base: "main", project: "team/project", publisherEnv: { HOME: c.root },
+    publisherOps: {
+      snapshot: () => ({ identity: { id: 7 }, work: columns[0], review: columns[1], board: { columns } }),
+      exactCard: () => card,
+      task: () => task,
+      sameRequirements: (a, b) => requirementsFingerprint(a) === requirementsFingerprint(b),
+      identity: () => 7,
+      stage: () => ({ gitDir: dir, cleanup() {} }),
+      verifyCommit: (_dir, sha) => assert.equal(sha, head),
+      remoteHead: () => remoteHead,
+      push(_dir, { head: sha, branch, expected }) {
+        assert.deepEqual(state.get(job.id).publicationIntent, {
+          version: 1, id: job.id, key: job.key, cycle: job.cycle, head, branch: job.branch,
+          base: "main", project: "team/project", remote, mr: null
+        })
+        assert.deepEqual([sha, branch, expected], [head, job.branch, null])
+        events.push("push")
+        remoteHead = sha
+        return { flag: "*" }
+      },
+      pages: () => mr ? [mr] : [],
+      gitlab: () => mr,
+      gitlabWrite(_c, request) {
+        assert.equal(request.method, "POST")
+        events.push("MR")
+        mr = {
+          iid: 3, source_branch: job.branch, target_branch: "main", state: "opened",
+          source_project_id: 1, target_project_id: 1, sha: head, description: task.desc, author: { id: 7 }
+        }
+        return mr
+      },
+      comments: () => comments,
+      comment(_c, _card, body) {
+        events.push("QA")
+        comments.push({ body, authorId: 7 })
+      },
+      qa: () => comments.some(item => item.body.includes(head)),
+      move(_c, _s, _card, target) {
+        events.push("move")
+        card.columnId = target.id
+        throw Object.assign(Error("Lost response to move"), { code: "network" })
+      }
+    }
+  }
+  const publishable = state.save(ready, { task })
+  await assert.rejects(publish(publisher, state, publishable), { ambiguous: true, write: "move" })
+  assert.deepEqual(events, ["push", "MR", "QA", "move"])
+  const pending = state.get(job.id)
+  assert.equal(pending.phase, "publishing")
+  mr.sha = "a".repeat(head.length)
+  await assert.rejects(publish(publisher, state, pending), /verified SHA/)
+  assert.deepEqual(events, ["push", "MR", "QA", "move"])
+  mr.sha = head
+  fs.unlinkSync(readyFile)
+  publisher.confirmReadiness = () => assert.fail("Reconciliation requested new readiness confirmation")
+  assert.equal((await publish(publisher, state, pending)).phase, "awaiting_review")
+  assert.deepEqual(events, ["push", "MR", "QA", "move"])
 })
 
 test("a legacy turn in an earlier cycle still fences the current checkout",t=>{

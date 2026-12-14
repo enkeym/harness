@@ -9,6 +9,7 @@ import test from "node:test"
 import { hash } from "../state.mjs"
 import { dockerName, writerLaunchJournal } from "../docker.mjs"
 import { writerLogs, writerRequest, serveWriter } from "../host-writer.mjs"
+import { contactWriter } from "../writer-client.mjs"
 
 const name = "host-writer-fixture"
 const id = "job-fixture"
@@ -115,8 +116,17 @@ if (operation === "inspect") {
   if (fs.existsSync(${JSON.stringify(path.join(root, "fail-list"))})) process.exit(1)
   if (!fs.existsSync(${JSON.stringify(removed)})) console.log(${JSON.stringify(writerId)})
 } else if (operation === "logs") {
-  console.log("writer stdout")
-  console.error("writer stderr")
+  assert.equal(args.at(-1), ${JSON.stringify(writerId)})
+  const file = ${JSON.stringify(path.join(root, "writer-events"))}
+  if (fs.existsSync(file)) {
+    const lifecycle = ${JSON.stringify(path.join(locks, "lifecycle-" + profile + ".lock"))}
+    assert.equal(spawnSync("flock", ["-n", lifecycle, "true"]).status, 0)
+    const lines = fs.readFileSync(file, "utf8").split("\\n")
+    process.stdout.write((args[0] === "--tail" ? lines.slice(-Number(args[1]) - 1) : lines).join("\\n"))
+  } else {
+    console.log("writer stdout")
+    console.error("writer stderr")
+  }
 } else {
   process.exitCode = 99
 }
@@ -311,6 +321,57 @@ test("preflight reports setup without exposing credential values", t => {
   assert.equal(result.socketPath, path.join(setup.settings.writerDirectory, "socket"))
   assert.equal(JSON.stringify(result).includes("sk-secret"), false)
   assert.throws(() => ping({ operation: "ping", id }), /Ping accepts no job binding/)
+})
+
+test("the broker preserves early Build observations beyond the diagnostic tail", async t => {
+  const setup = fixture(t)
+  setup.run("launch")
+  fs.writeFileSync(path.join(setup.root, "stopped"), "")
+  const sessionID = "ses_progress"
+  const repo = `/home/autopilot/.local/state/harness/autopilot/${project}/jobs/${hash(id)}/repo`
+  const sessionFile = path.join(setup.cycleDir, "writer-output", "session.json")
+  fs.writeFileSync(sessionFile, JSON.stringify({ sessionID, cycle, root: repo }), { mode: 0o600 })
+  const event = (tool, output, input = {}, session = sessionID) => JSON.stringify({
+    type: "tool_use", sessionID: session,
+    part: { type: "tool", id: tool, sessionID: session, tool, state: { status: "completed", output, input } }
+  })
+  const read = file => `Read file ${repo}/${file}, lines 1-1\n1: source`
+  const verify = (id, text, status, proofSession = sessionID) => event("context_cache",
+    JSON.stringify([{ id, text, status, evidence: { sessionID: proofSession, kind: "command", outcome: "passed" } }]),
+    { action: "verify", criterion: id })
+  const tail = Array.from({ length: 250 }, () => "x".repeat(1024))
+  fs.writeFileSync(path.join(setup.root, "writer-events"), [
+    event("read", read("first.mjs")),
+    event("read", read("first.mjs")),
+    event("read", read("other.mjs"), {}, "ses_other"),
+    verify("AC-01", "Revoked", "VERIFIED"),
+    verify("AC-02", "Valid", "VERIFIED"),
+    verify("AC-03", "Wrong receipt session", "VERIFIED", "ses_other"),
+    "x".repeat(2 * 1024 * 1024) + event("read", read("oversized.mjs")),
+    ...tail,
+    verify("AC-01", "Revoked", "PENDING"),
+    ""
+  ].join("\n"))
+  const broker = serveWriter(name, setup.settings, { root: setup.root, env: setup.env })
+  t.after(() => broker.close())
+  await broker.listening
+
+  const response = await contactWriter(broker.socketPath, setup.request("observe"))
+
+  assert.equal(response.containerId, writerId)
+  assert.equal(response.stopped, true)
+  assert.ok(response.log.length <= 131072)
+  assert.ok(!response.log.includes("first.mjs"))
+  assert.deepEqual(response.progress, {
+    sessionID,
+    research: [hash(["first.mjs", 1, ["source"]])],
+    criteria: [hash("valid")]
+  })
+
+  const outside = path.join(setup.root, "outside-session.json")
+  fs.renameSync(sessionFile, outside)
+  fs.symlinkSync(outside, sessionFile)
+  assert.equal((await contactWriter(broker.socketPath, setup.request("observe"))).progress, null)
 })
 
 test("the request server answers line-delimited JSON on a private socket", async t => {

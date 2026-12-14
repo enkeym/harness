@@ -5,11 +5,14 @@ import os from "node:os"
 import path from "node:path"
 import { createServer } from "node:net"
 import { createServer as createHttpServer } from "node:http"
+import { execFile, execFileSync } from "node:child_process"
 import { once } from "node:events"
+import { promisify } from "node:util"
 import {setTimeout as sleep} from "node:timers/promises"
 import {openState} from "../state.mjs"
-import {checkout, folder} from "../project.mjs"
+import {checkout, folder, git} from "../project.mjs"
 import {agent,buildTaskPatch,executionBusy,recoverDockerWriter} from "../runtime.mjs"
+import { observeBuildProgress } from "../build-observations.mjs"
 import { loadConfig } from "../../skills/gantus/scripts/config.mjs"
 
 function live(pid) {
@@ -113,6 +116,131 @@ async function serveBuildBoard(t, c, respond) {
     GANTUS_REVIEW_COLUMN_ID: "review", GANTUS_REVIEW_FROM_COLUMN_IDS: "work"
   })
   c.feedbackColumns = []
+}
+
+for (const [backend, scenario] of ["native", "docker"].flatMap(backend =>
+  ["research", "untracked"].map(scenario => [backend, scenario]))) {
+  test(`${backend} build recognizes ${scenario} progress without accepting replay`, async t => {
+    const { c, state, job } = fixture(t)
+    const task = { name: "Pay", desc: "Check the payment contract", priority: "P3", checklist: [], attachments: [] }
+    await serveBuildBoard(t, c, () => ({ ...task, assignee: "employee", columnId: "work" }))
+    const repo = checkout(c, job)
+    git(repo, "init", "-b", job.branch)
+    git(repo, "remote", "add", "origin", c.remote)
+    for (let i = 0; i < 7; i++) fs.writeFileSync(path.join(repo, `source-${i}.mjs`), `export const page = ${i}\n`)
+    fs.writeFileSync(path.join(repo, ".gitignore"), "ignored.txt\n")
+    git(repo, "add", ".")
+    git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "-m", "baseline")
+    state.save(job, { task, startHead: git(repo, "rev-parse", "HEAD") })
+    c.attempts = scenario === "research" ? 2 : 3
+    c.interval = 1000
+    c.env = { HOME: c.env.HOME, PATH: c.env.PATH, NO_PROXY: "127.0.0.1" }
+    const cycle = path.join(folder(c, job), "cycle-1")
+    const sessionID = "ses_progress"
+    const output = backend === "docker" ? path.join(cycle, "writer-output") : cycle
+    fs.mkdirSync(output, { recursive: true })
+    const sessionFile = path.join(output, "session.json")
+    const log = path.join(c.env.HOME, "turn.log")
+    const edits = path.join(c.env.HOME, "edits.json")
+    const executable = path.join(c.env.HOME, "bin", "opencode")
+    fs.writeFileSync(executable, `#!/usr/bin/env node
+const fs = require("node:fs")
+const { changes, stage } = JSON.parse(fs.readFileSync(${JSON.stringify(edits)}))
+for (const [file, text] of Object.entries(changes)) {
+  fs.mkdirSync(require("node:path").dirname(file), { recursive: true })
+  if (text === null) fs.rmSync(file)
+  else fs.writeFileSync(file, text)
+}
+if (stage?.length) require("node:child_process").execFileSync("git", ["add", "--", ...stage])
+const sessionFile = ${JSON.stringify(sessionFile)}
+if (!fs.existsSync(sessionFile)) fs.writeFileSync(sessionFile, ${JSON.stringify(JSON.stringify({ sessionID, cycle: job.cycle, root: repo }))})
+process.stdout.write(fs.readFileSync(${JSON.stringify(log)}))
+`)
+    if (backend === "docker") {
+      c.writerSocket = path.join(c.env.HOME, "writer.sock")
+      const server = createServer(socket => socket.once("data", async data => {
+        assert.equal(JSON.parse(data).operation, "launch")
+        const fullLog = execFileSync(process.execPath, [executable], { cwd: repo })
+        const progress = await observeBuildProgress([fullLog], sessionID, repo)
+        socket.end(JSON.stringify({ ok: true, value: {
+          containerId: "a".repeat(64), stopped: true, started: true, code: 0, progress,
+          log: fullLog.subarray(-131072).toString("utf8")
+        } }) + "\n")
+      }))
+      server.listen(c.writerSocket)
+      await once(server, "listening")
+      t.after(() => new Promise(resolve => server.close(resolve)))
+    }
+
+    const runtime = new URL("../runtime.mjs", import.meta.url).href
+    const database = new URL("../state.mjs", import.meta.url).href
+    const run = promisify(execFile)
+    const next = async (events, changes = {}, stage = []) => {
+      fs.writeFileSync(log, events.map(event => JSON.stringify(event)).join("\n") + "\n")
+      fs.writeFileSync(edits, JSON.stringify({ changes, stage }))
+      const { env, ...config } = c
+      await run(process.execPath, ["--input-type=module", "-e", `
+        import { build } from ${JSON.stringify(runtime)}
+        import { openState } from ${JSON.stringify(database)}
+        const c = { ...${JSON.stringify(config)}, env: process.env }
+        const state = openState(c.root)
+        try { await build(c, state, state.get("one")) } finally { state.close() }
+      `], { env })
+      assert.equal(state.get(job.id).phase, "building")
+      assert.equal(state.get(job.id).proof, undefined)
+    }
+    const tool = (id, name, input, output, metadata = {}, session = sessionID) => ({
+      type: "tool_use", sessionID: session, timestamp: Date.now(),
+      part: { type: "tool", id, sessionID: session, tool: name, state: {
+        status: "completed", input, output, metadata: { metadata }
+      } }
+    })
+    const read = (file, id, session) => {
+      const source = path.join(repo, `source-${file}.mjs`)
+      const output = `Read file ${source}, lines 1-1\n1: export const page = ${file}`
+      const event = tool(id, "read", { path: source, offset: 1, limit: 1 }, output, { truncated: false }, session)
+      event.part.state.metadata.content = [{ type: "text", text: output }]
+      return event
+    }
+
+    if (scenario === "untracked") {
+      const file = "src/new\tfile\n.mjs "
+      await next([], { [file]: "first" })
+      assert.equal(state.get(job.id).noProgress, 0)
+      await next([], { [file]: "second" })
+      assert.equal(state.get(job.id).noProgress, 0)
+      await next([], { "ignored.txt": "noise", ".opencode/plans/plan.md": "noise" }, [file])
+      assert.equal(state.get(job.id).noProgress, 1)
+      await next([], { [file]: null }, [file])
+      assert.equal(state.get(job.id).noProgress, 2)
+      await assert.rejects(next([], { [file]: "first" }), /No verified progress/)
+      return
+    }
+
+    const noisyTail = Array.from({ length: 250 }, () => "x".repeat(1024))
+    for (let i = 0; i < 4; i++) {
+      await next([null, read(i, `read-${i}`), ...noisyTail])
+      assert.equal(state.get(job.id).noProgress, 0)
+    }
+    const check = tool("check", "shell", { command: "node --test" }, "1 passing test", { exit: 0 })
+    const criterion = "AC-01"
+    const verification = { action: "verify", criterion, toolID: "check" }
+    const verified = JSON.stringify([{ id: criterion, text: "The contract passes.", status: "VERIFIED", evidence: {
+      sessionID, toolID: "check", receiptID: "EV-11111111111111111111", kind: "command", outcome: "passed"
+    } }])
+    const wrapper = tool("wrapper", "execute", {}, verified, {
+      toolCalls: [{ tool: "context_cache", status: "completed", input: verification }]
+    })
+    await next([read(4, "read-4"), check, wrapper])
+    assert.equal(state.get(job.id).buildTurns, 5)
+    await next([tool("verify", "context_cache", verification, verified), ...noisyTail])
+    assert.equal(state.get(job.id).buildTurns, 0)
+    await next([read(5, "new-research")])
+    await next([read(5, "same-result-new-call"), read(6, "foreign-session", "ses_other"),
+      tool("verify-again", "context_cache", verification, verified), { type: "text", text: "Progress!" }])
+    await assert.rejects(next([read(5, "same-result-new-call-again")]), /No verified progress/)
+    assert.equal(state.get(job.id).proof, undefined)
+  })
 }
 
 for (const [card, reason] of [

@@ -471,8 +471,7 @@ function gitlabMutation(c, { method, endpoint, json, write = "mr" }) {
   }
 }
 
-function publicationGuard(c, state, intent, subject) {
-  const ownershipVersion = state.ownership(intent.key)?.updatedAt ?? null
+function publicationGuard(c, state, intent, subject, ownershipVersion) {
   return (beforeWrite) => {
     if (state.mode(intent.key, intent.id) !== "auto" ||
         (state.ownership(intent.key)?.updatedAt ?? null) !== ownershipVersion)
@@ -736,11 +735,11 @@ function ensureMerge(c, guard, job, intent, mr, author, ops) {
  * reconcile read-only. Returns { head, branch, base, push, mr, qa, moved,
  * columnId, merged, stagedBytes }.
  */
-export function publishWrites(c, state, job, ops = productionOps(c)) {
+export function publishWrites(c, state, job, ops = productionOps(c), ownershipVersion = state.ownership(job.key)?.updatedAt ?? null) {
   publisherEnvironment(c)
   const intent = Object.freeze(publicationIntent(job, c))
   const subject = Object.freeze({ ...structuredClone(job), publicationIntent: intent })
-  const guard = publicationGuard(c, state, intent, subject)
+  const guard = publicationGuard(c, state, intent, subject, ownershipVersion)
   guard()
   const author = verifyGitlabUser(c, state, ops)
   assertMergeAccess(c, ops)

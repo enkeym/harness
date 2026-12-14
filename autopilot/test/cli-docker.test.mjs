@@ -39,10 +39,11 @@ function fixture(t, inspect, list = { status: 1 }, afterStop = inspect, writer =
   const composed = path.join(home, "composed")
   fs.mkdirSync(bin)
   fs.mkdirSync(cwd)
-  for (const directory of ["autopilot", "bin", "skills/gantus/scripts"])
+  for (const directory of ["autopilot", "bin", "ai-hooks", "opencode", "skills/gantus/scripts"])
     fs.cpSync(new URL("../../" + directory, import.meta.url), path.join(checkout, directory), {
-      recursive: true, filter: source => !source.endsWith("/test")
+      recursive: true, filter: source => !["test", "node_modules"].includes(path.basename(source))
     })
+  fs.symlinkSync(fs.realpathSync(new URL("../../opencode/node_modules", import.meta.url)), path.join(checkout, "opencode/node_modules"))
   fs.mkdirSync(profiles, { recursive: true })
   fs.symlinkSync(checkout, path.join(path.dirname(profiles), "repo"))
   fs.symlinkSync(path.join(checkout, "bin", "autopilot"), path.join(bin, "autopilot"))

@@ -37,6 +37,9 @@ import { contactWriter } from "./writer-client.mjs"
 import { withPollReader } from "./poll-reader.mjs"
 import { snapshotFileFor, verifyReadyBinding } from "../opencode/autopilot-evidence.mjs"
 import { verificationInputsCurrent } from "../opencode/plan-store.mjs"
+import { observeBuildProgress, progressForSession } from "./build-observations.mjs"
+import { checkoutFingerprint } from "./checkout-progress.mjs"
+import { PUBLICATION_INTENT_VERSION, publicationIntent, publishWrites } from "./publish-writes.mjs"
 
 export function readJSON(file, { privateRecord = false } = {}) {
   let fd
@@ -135,9 +138,14 @@ export function rotateLog(file, limit = 10 * 1024 * 1024) {
 // controller or writer before it can verify the file type.
 export function openAppendLog(file) {
   const { O_WRONLY, O_APPEND, O_CREAT, O_NONBLOCK, O_NOFOLLOW } = fs.constants
-  const fd = fs.openSync(file, O_WRONLY | O_APPEND | O_CREAT | O_NONBLOCK | O_NOFOLLOW, 0o600)
+  return openRegularLog(file, O_WRONLY | O_APPEND | O_CREAT | O_NONBLOCK | O_NOFOLLOW)
+}
+function openRegularLog(file, flags, expected) {
+  const fd = fs.openSync(file, flags, 0o600)
   try {
-    if (!fs.fstatSync(fd).isFile()) throw new Error("Log path is not a regular file: " + file)
+    const stat = fs.fstatSync(fd)
+    if (!stat.isFile() || (expected && (stat.ino !== expected.ino || stat.dev !== expected.dev)))
+      throw new Error("Log path changed or is not a regular file: " + file)
     return fd
   } catch (error) {
     fs.closeSync(fd)
@@ -257,8 +265,10 @@ const cloneConfig = new Map([
   ["extensions.objectformat", /^sha256$/],
   ["remote.origin.fetch", /^\+refs\/heads\/\*:refs\/remotes\/origin\/\*$/]
 ])
-function checkoutGit(c, dir) {
-  if (!c.writerSocket) return (...args) => git(dir, ...args)
+function checkoutGit(c, dir, options = {}) {
+  if (!c.writerSocket && !options.encoding) return (...args) => git(dir, ...args)
+  if (!c.writerSocket) return (...args) =>
+    command("git", args, { cwd: dir, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" }, ...options })
   const metadata = path.join(dir, ".git")
   const config = path.join(metadata, "config")
   if (fs.realpathSync(metadata) !== metadata || !fs.lstatSync(metadata).isDirectory() ||
@@ -283,7 +293,8 @@ function checkoutGit(c, dir) {
     else if (!allowed(key, value)) fail("An isolated writer supplied unsupported checkout Git configuration: " + key)
   }
   if (remotes !== 1) fail("Checkout identity changed")
-  return (...args) => command("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args], { cwd: dir, env })
+  return (...args) => command("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args],
+    { cwd: dir, env, ...options })
 }
 export function validateWorkspace(c, job) {
   const dir = checkout(c, job)
@@ -520,7 +531,7 @@ export async function recoverDockerWriter(c, job) {
     code: confirmation.code, signal: "SIGINT", failure: null, stopUnconfirmed: false
   })
 }
-async function dockerBuild(c, state, job, f, identity, args, startedAt, cardStop) {
+async function dockerBuild(c, state, job, f, identity, args, startedAt, cardStop, saved) {
   const execution = beginExecution(jobLock(c, job), { ...identity, backend: "docker" })
   const binding = { ...identity, backend: "docker", turn: execution.turn }
   const turnFile = path.join(f.base, "turn.json")
@@ -552,11 +563,12 @@ async function dockerBuild(c, state, job, f, identity, args, startedAt, cardStop
     if (!observation.stopped && operation === "stop") fail("Docker writer stop is unconfirmed")
     if (!observation.stopped) await sleep(writerPollMs)
   }
+  const sessionID = readJSON(f.session)?.sessionID
   const result = {
     code: observation.code, signal: null, held, timedOut, stopUnconfirmed: false,
     cardError: cardStop.reason?.requirementsChanged ? undefined : cardStop.reason?.message,
     requirementsChanged: cardStop.reason?.requirementsChanged === true,
-    failure: observation.log ? classifyTurnFailure(observation.log, readJSON(f.session)?.sessionID) : null
+    failure: observation.log ? classifyTurnFailure(observation.log, sessionID) : null
   }
   if (observation.log) {
     const fd = openAppendLog(logFile)
@@ -564,7 +576,12 @@ async function dockerBuild(c, state, job, f, identity, args, startedAt, cardStop
   }
   settleDockerTurn(turnFile, binding, observation, startedAt, result)
   if (observation.started !== false) execution.release()
-  return result
+  if (turnOutcome(result) !== "returned" || !sessionID || (saved && saved.sessionID !== sessionID)) return result
+  const summary = observation.progress === undefined && observation.log
+    ? await observeBuildProgress([Buffer.from(observation.log)], sessionID, checkout(c, job))
+    : observation.progress
+  const progress = progressForSession(summary, sessionID)
+  return progress ? { ...result, progress } : result
 }
 // Scope edits retain the job, checkout, branch, cycle, session and local
 // commits. Only the requirements generation and its readiness change.
@@ -574,7 +591,7 @@ export function buildTaskPatch(job, task) {
       task: { ...job.task, ...task },
       taskRevision: (job.taskRevision ?? 0) + 1,
       requirementsChangedAt: Date.now(),
-      proof: null, buildTurns: 0, noProgress: 0, progressHistory: [], workerCrashes: 0,
+      proof: null, buildTurns: 0, noProgress: 0, progressHistory: [], researchHistory: [], buildMilestones: [], workerCrashes: 0,
       turnCrashes: 0, providerRetries: 0, readRetries: 0, retryAt: 0,
       reason: "Task requirements updated; expand the existing plan"
     }
@@ -700,7 +717,7 @@ function runAgent(c, state, job, prompt, phase, cardStop) {
   const identity = { root: c.root, id: job.id, cycle: job.cycle, phase }
   if (docker) {
     removeFile(f.ready)
-    return dockerBuild(c, state, job, f, identity, args, startedAt, cardStop)
+    return dockerBuild(c, state, job, f, identity, args, startedAt, cardStop, saved)
   }
   scope(c, job, phase, f)
   const writerTag = randomUUID()
@@ -716,14 +733,14 @@ function runAgent(c, state, job, prompt, phase, cardStop) {
   rotateLog(logFile)
   return new Promise((resolve, reject) => {
     const log = openAppendLog(logFile)
-    let logOffset, execution, child, recordedLaunch
+    let initialLog, execution, child, recordedLaunch
     const releaseUnstarted = () => {
       removeFile(turnFile)
       execution.release()
       if (recordedLaunch) state.save(recordedLaunch, { turnStarted: false })
     }
     try {
-      logOffset = fs.fstatSync(log).size
+      initialLog = fs.fstatSync(log)
       execution = beginExecution(jobLock(c, job), identity)
       atomicJSON(turnFile, { ...identity, turn: execution.turn, startedAt, outcome: "running" })
       if (phase === "build")
@@ -830,35 +847,42 @@ function runAgent(c, state, job, prompt, phase, cardStop) {
         reject(error)
         return
       }
-      let failure = null
-      {
-        try {
-          const end = fs.statSync(logFile).size,
-            start = Math.max(logOffset, end - 131072)
-          const data = Buffer.alloc(Math.max(0, end - start)),
-            fd = fs.openSync(logFile, "r")
-          try {
-            fs.readSync(fd, data, 0, data.length, start)
-          } finally {
-            fs.closeSync(fd)
-          }
-          failure = classifyTurnFailure(
-            data.toString("utf8"),
-            readJSON(f.session)?.sessionID
-          )
-        } catch {
-          /* No reliable error observation. */
-        }
-      }
       const result = {
         code,
         signal,
-        failure,
+        failure: null,
         held,
         timedOut,
         cardError: cardStop.reason?.requirementsChanged ? undefined : cardStop.reason?.message,
         requirementsChanged: cardStop.reason?.requirementsChanged === true,
         stopUnconfirmed: !stopped
+      }
+      try {
+        const { O_RDONLY, O_NONBLOCK, O_NOFOLLOW } = fs.constants
+        const fd = openRegularLog(logFile, O_RDONLY | O_NONBLOCK | O_NOFOLLOW, initialLog)
+        try {
+          const end = fs.fstatSync(fd).size
+          const start = Math.max(initialLog.size, end - 131072)
+          const data = Buffer.alloc(Math.max(0, end - start))
+          const bytes = fs.readSync(fd, data, 0, data.length, start)
+          const sessionID = readJSON(f.session)?.sessionID
+          result.failure = classifyTurnFailure(data.toString("utf8", 0, bytes), sessionID)
+          if (phase === "build" && stopped && turnOutcome(result) === "returned" &&
+              /^ses_[A-Za-z0-9_-]+$/.test(sessionID ?? "") && (!saved || saved.sessionID === sessionID) &&
+              end > initialLog.size) {
+            result.progress = await observeBuildProgress(
+              fs.createReadStream(logFile, { fd, autoClose: false, start: initialLog.size, end: end - 1 }),
+              sessionID, checkout(c, job))
+          }
+        } finally {
+          fs.closeSync(fd)
+        }
+      } catch {
+        /* No reliable error observation. */
+      }
+      if (cardStop.aborted) {
+        result.requirementsChanged = cardStop.reason?.requirementsChanged === true
+        result.cardError = result.requirementsChanged ? undefined : cardStop.reason?.message
       }
       const nativeOutcome = turnOutcome(result)
       try {
@@ -873,7 +897,7 @@ function runAgent(c, state, job, prompt, phase, cardStop) {
           stopConfirmed: stopped,
           code,
           signal,
-          failure,
+          failure: result.failure,
           held,
           timedOut,
           cardError: result.cardError,
@@ -904,6 +928,7 @@ export function classifyTurnFailure(output, sessionID) {
     } catch {
       continue
     }
+    if (!event || typeof event !== "object") continue
     const eventSession =
       event.sessionID ??
       event.properties?.sessionID ??
@@ -944,7 +969,7 @@ export function classifyTurnFailure(output, sessionID) {
   }
   return null
 }
-export function receipt(c, job) {
+function readiness(c, job) {
   const f = taskFiles(c, job),
     isolated = path.dirname(f.ready) !== f.base,
     proof = readJSON(f.ready, { privateRecord: isolated }),
@@ -969,8 +994,10 @@ export function receipt(c, job) {
     workspace("status", "--porcelain", "--untracked-files=normal") !== ""
   )
     return null
+  const turn = readJSON(path.join(f.base, "turn.json"))
+  let snapshot
   if (isolated || proof.evidence || job.taskRevision) {
-    const snapshot = readJSON(snapshotFileFor(f.ready), { privateRecord: true })
+    snapshot = readJSON(snapshotFileFor(f.ready), { privateRecord: true })
     if (!verifyReadyBinding({ ready: proof, snapshot, readyFile: f.ready }).ok ||
         proof.key !== job.key || snapshot.startHead !== job.startHead ||
         (isolated && !snapshot.acceptanceTask) ||
@@ -978,25 +1005,38 @@ export function receipt(c, job) {
         (snapshot.acceptanceTask && snapshot.acceptanceTask.requirements !== acceptanceRequirements(job)))
       return null
     if (isolated) {
-      const turn = readJSON(path.join(f.base, "turn.json"))
       if (turn?.backend !== "docker" || turn.root !== c.root || turn.id !== job.id || turn.cycle !== job.cycle ||
           !writerTurnId.test(proof.writerTurn ?? "") || !isDockerContainerId(turn.containerId) ||
           proof.writerTurn !== turn.turn || snapshot.turn?.writerTurn !== turn.turn || !completedBuildTurn(proof, turn))
         return null
     }
   }
-  return proof
+  return { proof, snapshot, turn, isolated }
 }
 
-async function currentReceipt(c, job) {
-  const proof = receipt(c, job)
-  if (!proof?.evidence) return proof
-  const { ready } = taskFiles(c, job)
-  const snapshot = readJSON(snapshotFileFor(ready), { privateRecord: true })
-  if (!verifyReadyBinding({ ready: proof, snapshot, readyFile: ready }).ok) return null
-  if (snapshot.acceptanceTask && !await verificationInputsCurrent(proof.root, snapshot.criteria.flatMap(item => item.inputs)))
+export function receipt(c, job) {
+  return readiness(c, job)?.proof ?? null
+}
+
+async function currentReadiness(c, job) {
+  const ready = readiness(c, job)
+  if (!ready?.snapshot?.acceptanceTask) return ready
+  const { proof, snapshot } = ready
+  if (!await verificationInputsCurrent(proof.root, snapshot.criteria.flatMap(item => item.inputs)))
     return null
-  return proof
+  const latest = readiness(c, job)
+  return latest && hash(latest) === hash(ready) ? latest : null
+}
+
+function independentlyConfirmed(c, ready) {
+  if (!ready.isolated) return true
+  if (typeof c.confirmReadiness !== "function") return false
+  return c.confirmReadiness({
+    controllerRoot: c.root,
+    remote: c.remote,
+    turn: ready.turn,
+    snapshot: ready.snapshot
+  }) === true
 }
 const buildPrompt = (c, job, continuation) =>
   [
@@ -1027,44 +1067,8 @@ const buildPrompt = (c, job, continuation) =>
     JSON.stringify({ task: job.task, feedback: job.feedback ?? [] })
   ].join("\n\n")
 function progress(c, job) {
-  const dir = checkout(c, job)
-  const workspace = checkoutGit(c, dir)
-  const status = workspace("status", "--porcelain", "--untracked-files=normal")
-  const plans = path.join(dir, ".opencode", "plans")
-  const untracked = workspace("ls-files", "--others", "--exclude-standard", "-z")
-    .split("\0")
-    .filter(Boolean)
-    .map((name) => {
-      const file = path.join(dir, name)
-      const stat = fs.lstatSync(file)
-      return [
-        name,
-        stat.isFile()
-          ? workspace("hash-object", "--", name)
-          : stat.isSymbolicLink()
-            ? fs.readlinkSync(file)
-            : null
-      ]
-    })
-  const planState = fs.existsSync(plans) && fs.realpathSync(plans) === plans
-    ? fs
-        .readdirSync(plans)
-        .filter((name) => name.endsWith(".md"))
-        .sort()
-        .map((name) => {
-          const file = path.join(plans, name)
-          return fs.lstatSync(file).isFile()
-            ? hash(fs.readFileSync(file, "utf8"))
-            : null
-        })
-    : []
-  return hash([
-    workspace("rev-parse", "HEAD"),
-    workspace("diff", "--no-ext-diff", "--no-textconv", "--binary", "HEAD"),
-    status,
-    untracked,
-    planState
-  ])
+  const root = checkout(c, job)
+  return checkoutFingerprint(root, checkoutGit(c, root, { encoding: "buffer" }))
 }
 export async function build(c, state, job) {
   if (state.mode(job.key, job.id) !== "auto") return job
@@ -1077,16 +1081,18 @@ export async function build(c, state, job) {
   const f = buildFiles(c, job)
   const priorBlock = readJSON(f.blocked)
   if (priorBlock) fail(priorBlock.reason)
-  const existing = await currentReceipt(c, job)
+  const existing = await currentReadiness(c, job)
   const previousTurn = readJSON(path.join(f.base, "turn.json"))
-  if (completedBuildTurn(existing, previousTurn))
+  if (existing && completedBuildTurn(existing.proof, existing.turn)) {
+    if (!independentlyConfirmed(c, existing)) fail("Independent readiness confirmation is missing or stale")
     return state.saveAutomatic(job, {
       phase: "ready",
-      proof: existing,
+      proof: existing.proof,
       reason: null,
       retryAt: 0,
       readRetries: 0
     }, ownershipVersion) ?? state.get(job.id)
+  }
   // A stale receipt is not a substitute for the successful end of its turn.
   // Resume the same session and ask the existing native gate for fresh evidence.
   invalidateReady(c, job)
@@ -1127,15 +1133,16 @@ export async function build(c, state, job) {
       })
     return state.save(job, patch)
   }
-  const proof = await currentReceipt(c, job)
-  if (completedBuildTurn(proof, readJSON(path.join(f.base, "turn.json")))) {
+  const ready = await currentReadiness(c, job)
+  if (ready && completedBuildTurn(ready.proof, ready.turn)) {
+    if (!independentlyConfirmed(c, ready)) fail("Independent readiness confirmation is missing or stale")
     // The writer can finish between polling ticks. Never publish a receipt
     // for an older task snapshot just because the last poll was unchanged.
     const latest = refreshBuildTask(c, state, job, ownershipVersion)
     if (!latest || (latest.taskRevision ?? 0) !== launchedRevision) return state.get(job.id)
     return state.saveAutomatic(latest, {
       phase: "ready",
-      proof,
+      proof: ready.proof,
       reason: null,
       noProgress: 0,
       turnCrashes: 0,
@@ -1144,18 +1151,18 @@ export async function build(c, state, job) {
       retryAt: 0
     }, ownershipVersion) ?? state.get(job.id)
   }
-  const next = buildProgress(job, before, progress(c, job), c)
+  const next = buildProgress(job, before, progress(c, job), c, Date.now(), result.progress)
   if (next.blocked) fail(next.reason)
-  return state.save(job, {
+  return state.saveAutomatic(job, {
     ...next,
     workerCrashes: 0,
     turnCrashes: 0,
     providerRetries: 0,
     readRetries: 0,
     reason: "Implementation has no confirmed readiness receipt"
-  })
+  }, ownershipVersion) ?? state.get(job.id)
 }
-function published(c, state, job, mr, s, card) {
+function published(c, state, job, mr, s, card, ownershipVersion, ops) {
   checkMR(c, mr, job)
   const column = s.board.columns.find((col) => col.id === card.columnId)
   const done = doneObservation(column, { state: mr.state, head: mrHead(mr) }, job.proof.head)
@@ -1164,27 +1171,30 @@ function published(c, state, job, mr, s, card) {
     mr.state === "merged" &&
     (column?.status === "testing" ||
       column?.status === "done" ||
-      card.columnId === c.gantus.testingColumnId)
+      (!ops && card.columnId === c.gantus.testingColumnId))
+  const author = ops ? ops.identity(c) : gitlabIdentity(c)
+  const pinned = state.meta("gitlabOwner")
   if (
     !["opened", "merged"].includes(mr.state) ||
     mr.draft === true ||
     mr.work_in_progress === true ||
     mrHead(mr) !== job.proof.head ||
-    String(mr.author?.id) !== String(gitlabIdentity(c)) ||
+    (pinned !== null && author !== pinned) ||
+    String(mr.author?.id) !== String(author) ||
     (card.columnId !== s.review.id && !later) ||
     card.desc !== mr.description ||
-    !confirmedQA(c, s, card, mr, job)
+    !(ops ? ops.qa(c, s, card, mr, job) : confirmedQA(c, s, card, mr, job))
   )
     fail(
       "Publication is not fully confirmed (MR identity, SHA, synchronized description, QA, or Gantus column)"
     )
   const pendingMerge = mergeObservation(c.autoMerge, mr)
   if (pendingMerge) fail(pendingMerge)
-  const current = taskSnapshot(c, card)
+  const current = ops ? ops.task(c, card) : taskSnapshot(c, card)
   // Only the controller's known description synchronization is accepted as baseline.
   // Checklist/attachment/name changes made during publication remain detectable feedback.
   const baseline = { ...job.task, desc: mr.description }
-  return state.save(job, {
+  return state.saveAutomatic(job, {
     phase: done ?? "awaiting_review",
     mr: mr.iid,
     publishedHead: job.proof.head,
@@ -1193,21 +1203,68 @@ function published(c, state, job, mr, s, card) {
     reason: null,
     retryAt: 0,
     readRetries: 0,
-    publicationKind: null
-  })
+    publicationKind: null,
+    publicationIntent: null
+  }, ownershipVersion) ?? state.get(job.id)
 }
+
+function reconcileCreate(c, state, job, ownershipVersion) {
+  const ops = c.publisherOps
+  if (!ops || !c.publisherEnv) fail("Trusted GitLab/Gantus publisher is unavailable")
+  const intent = publicationIntent(job, c)
+  const s = ops.snapshot(c)
+  const card = ops.exactCard(s, job)
+  const mr = publicationMR(c, { ...job, mr: intent.mr }, ops)
+  return published(c, state, job, mr, s, card, ownershipVersion, ops)
+}
+
+async function publishCreate(c, state, job, ready, ownershipVersion) {
+  const ops = c.publisherOps
+  if (!ops || !c.publisherEnv || !ready.isolated)
+    fail("Trusted GitLab/Gantus publisher is unavailable")
+  const s = ops.snapshot(c)
+  const card = workCard(s, job, ops.exactCard)
+  const patch = buildTaskPatch(job, ops.task(c, card))
+  if (patch?.taskRevision) {
+    const updated = state.saveAutomatic(job, { ...patch, phase: "building" }, ownershipVersion)
+    if (updated) invalidateReady(c, updated)
+    return updated ?? state.get(job.id)
+  }
+  const latest = await currentReadiness(c, job)
+  if (!latest || hash(latest) !== hash(ready) || !independentlyConfirmed(c, latest))
+    fail("Readiness receipt is missing or stale")
+  if (executionBusy(c, job)) return state.get(job.id)
+  const { id, key, cycle, branch } = job
+  const intent = {
+    version: PUBLICATION_INTENT_VERSION, id, key, cycle, branch,
+    head: ready.proof.head, base: c.base, project: c.project, remote: c.remote,
+    mr: job.previousPublication?.mr ?? null
+  }
+  const publishing = state.saveAutomatic(job, {
+    ...patch, phase: "publishing", publicationKind: "create", publicationIntent: intent
+  }, ownershipVersion)
+  if (!publishing) return state.get(job.id)
+  publishWrites(c, state, publishing, ops, ownershipVersion)
+  return reconcileCreate(c, state, publishing, ownershipVersion)
+}
+
 export async function publish(c, state, job) {
   if (state.mode(job.key, job.id) !== "auto" || executionBusy(c, job))
     return job
   const ownershipVersion = state.ownership(job.key)?.updatedAt ?? null
-  const proof = await currentReceipt(c, job)
+  if (job.phase === "publishing" && job.publicationIntent)
+    return reconcileCreate(c, state, job, ownershipVersion)
+  const ready = await currentReadiness(c, job)
+  const proof = ready?.proof
   if (!proof || proof.head !== job.proof?.head || proof.evidence?.digest !== job.proof.evidence?.digest)
     fail("Readiness receipt is missing or stale")
-  if (job.phase !== "publishing") {
-    const turn = readJSON(path.join(taskFiles(c, job).base, "turn.json"))
-    if (!completedBuildTurn(proof, turn))
+  if (job.phase === "ready") {
+    if (!completedBuildTurn(proof, ready.turn))
       fail("Build turn is not confirmed for this readiness receipt")
-    if (!proof.noChange || proof.writerTurn) fail("Trusted GitLab/Gantus publisher is unavailable")
+    if (!independentlyConfirmed(c, ready))
+      fail("Independent readiness confirmation is missing or stale")
+    if (!proof.noChange) return await publishCreate(c, state, job, ready, ownershipVersion)
+    if (proof.writerTurn) fail("Trusted GitLab/Gantus publisher is unavailable")
   }
   const s = boardSnapshot(c),
     card = exactCard(s, job)
@@ -1230,7 +1287,7 @@ export async function publish(c, state, job) {
   }
   if (job.phase === "publishing") {
     const mr = publicationMR(c, job)
-    return published(c, state, job, mr, s, card)
+    return published(c, state, job, mr, s, card, ownershipVersion)
   }
   if (card.columnId !== s.work.id) fail("Card changed before publication")
   const patch = buildTaskPatch(job, taskSnapshot(c, card))
