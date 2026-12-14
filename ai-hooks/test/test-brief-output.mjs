@@ -82,8 +82,18 @@ for (let i = 0; i < 505; i++) {
 const activeLog = path.join(bulkDir, 'harness-output.active');
 fs.writeFileSync(activeLog, 'active', { mode: 0o600 });
 fs.utimesSync(activeLog, staleTime, staleTime);
+const portableBin = fs.mkdtempSync(path.join(process.env.TMPDIR, 'brief-output-portable-'));
+const realFind = spawnSync('sh', ['-c', 'command -v find'], { encoding: 'utf8' }).stdout.trim();
+fs.writeFileSync(path.join(portableBin, 'find'), `#!/bin/sh
+for arg do
+  if [ "$arg" = -printf ]; then exit 1; fi
+done
+exec "$BRIEF_TEST_FIND" "$@"
+`, { mode: 0o700 });
 const bulkResult = spawnSync('flock', [activeLog, 'bash', script, process.execPath, '-e', 'process.stdout.write("ok")'], {
-  encoding: 'utf8', env: { ...process.env, TMPDIR: bulkDir },
+  encoding: 'utf8', env: {
+    ...process.env, TMPDIR: bulkDir, PATH: portableBin + path.delimiter + process.env.PATH, BRIEF_TEST_FIND: realFind,
+  },
 });
 assert.equal(bulkResult.status, 0, bulkResult.stderr);
 const bulkLog = bulkResult.stdout.match(/full_log=(.+)/)?.[1];
