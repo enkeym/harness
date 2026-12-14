@@ -26,10 +26,22 @@ remove_unlocked() (
 while IFS= read -r -d '' old_log; do
   remove_unlocked "$old_log"
 done < <(find "${logs[@]}" -mmin "+$((LOG_RETENTION_DAYS * 1440))" -print0 2>/dev/null)
-while IFS= read -r -d '' entry; do
-  remove_unlocked "${entry#* }"
-done < <(find "${logs[@]}" -mmin "+$LOG_GRACE_MINUTES" -printf '%T@ %p\0' 2>/dev/null |
-  sort -zrn | tail -zn "+$((LOG_KEEP_FILES + 1))")
+while IFS= read -r -d '' old_log; do
+  remove_unlocked "$old_log"
+done < <(find "${logs[@]}" -mmin "+$LOG_GRACE_MINUTES" -print0 2>/dev/null |
+  node -e '
+    const fs = require("node:fs");
+    const files = [];
+    for (const file of fs.readFileSync(0, "utf8").split("\0")) {
+      if (!file) continue;
+      const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (stat?.isFile()) files.push({ file, modifiedAt: stat.mtimeMs });
+    }
+    files.sort((a, b) => b.modifiedAt - a.modifiedAt);
+    for (const { file } of files.slice(Number(process.argv[1]))) {
+      process.stdout.write(file + "\0");
+    }
+  ' "$LOG_KEEP_FILES")
 "$@" >&9 2>&1
 status=$?
 touch -- "$log"
