@@ -5,7 +5,7 @@ import { spawn, spawnSync } from "node:child_process"
 import { setTimeout as sleep } from "node:timers/promises"
 import { openState, hash, fingerprintFeedback, newFeedback, runnable } from "./state.mjs"
 import { config, boardSnapshot, exactCard, gitlabIdentity, mrHead, checkMR, folder, fail, sameRequirements, git, command, harnessRoot, checkout } from "./project.mjs"
-import { jobLock, boardLock, lockBusy, runLocked, readJSON, script, claim, build, publish, executionBusy, executionLock, clearBlock, rotateLog, openAppendLog, recoverableWriter, recoverDockerWriter } from "./runtime.mjs"
+import { jobLock, boardLock, lockBusy, runLocked, readJSON, script, claim, build, publish, executionBusy, executionLock, clearBlock, rotateLog, openAppendLog, recoverableWriter, recoverDockerWriter, recoverNativeWriter, workspaceTurn } from "./runtime.mjs"
 
 import { activateEnvironment } from "./profiles.mjs"
 import { createAdmission } from "./admission.mjs"
@@ -220,11 +220,27 @@ function activeJobs(c, jobs) {
     }
   })
 }
+export async function recoverWriter(c, state, id) {
+  const job = state.get(id)
+  if (!job || !lockBusy(jobLock(c, job)) || !recoverableWriter(c, job)) return false
+  if (workspaceTurn(c, job)) {
+    await recoverDockerWriter(c, job)
+    return true
+  }
+  if (!recoverNativeWriter(c, job)) return false
+  const current = state.get(job.id)
+  if (current && runnable.has(current.phase) && current.workerAttempt) {
+    state.saveAutomatic(current, { workerAttempt: null, reason: "Recovered dead native writer; retry", retryAt: 0 }, ownershipVersionOf(state, current))
+  }
+  return true
+}
+
 export async function serve(c, state) {
   const children = new Map(), admission = createAdmission()
+  const owned = new Map()
   const recoveries = new Map()
   const shutdown = new AbortController()
-  let stopping = false
+  let stopping = false, admissionClosed = false
   let nextPoll = 0, failures = 0
   state.meta("pollingSince", null)
   state.meta("pollError", null)
@@ -257,7 +273,7 @@ export async function serve(c, state) {
     while (!stopping) {
       if (!polling && Date.now() >= nextPoll) polling = poll()
       const jobs = state.all()
-      if (c.writerSocket) for (const job of jobs) {
+      for (const job of jobs) {
         if (children.has(job.id) || (recoveries.get(job.id) ?? 0) > Date.now()) continue
         try {
           const file = jobLock(c, job)
@@ -292,16 +308,22 @@ export async function serve(c, state) {
           continue
         }
         const key = hash([c.root, job.id])
-        let token
+        let reservation
         try {
-          token = admission.reserve({ key, lockfile: file, execution: executionLock(c, job), memory: c.memory, disk: c.disk })
+          reservation = admission.reserveDetailed({ key, lockfile: file, execution: executionLock(c, job), memory: c.memory, disk: c.disk })
         } catch (error) {
           recordWorkerError(c, state, job, error, ownershipVersion)
           continue
         }
-        if (!token) break
+        if (!reservation.token) {
+          if (reservation.reason === "key") continue
+          break
+        }
+        const token = reservation.token
+        owned.set(key, token)
         const attempt = state.saveAutomatic(job, { workerAttempt: token }, ownershipVersion)
         if (!attempt) {
+          owned.delete(key)
           admission.release(key, token)
           continue
         }
@@ -310,8 +332,9 @@ export async function serve(c, state) {
         try {
           rotateLog(workerLog)
           log = openAppendLog(workerLog)
-          child = spawn("flock", ["-n", "-E", "75", file, process.execPath, script, "worker", c.file, job.id, token], { stdio: ["ignore", log, log], detached: false })
+          child = spawn("flock", ["-n", "-E", "75", file, process.execPath, script, "worker", c.file, job.id, token], { stdio: ["ignore", log, log], detached: true })
         } catch (error) {
+          owned.delete(key)
           admission.release(key, token)
           recordWorkerError(c, state, attempt, error, ownershipVersion)
           state.meta("workerError", { key: job.key, reason: errorText(error), at: Date.now() })
@@ -327,7 +350,10 @@ export async function serve(c, state) {
         // child's reservation once, not from both error and close callbacks.
         child.once("close", (code, signal) => {
           if (children.get(job.id) === child) children.delete(job.id)
-          if (!stopping) admission.release(key, token)
+          if (owned.get(key) === token) {
+            owned.delete(key)
+            if (!admissionClosed) admission.release(key, token)
+          }
           if (stopping || code === 0 || code === 75 || state.mode(job.key, job.id) !== "auto") return
           // An unexpected worker exit must not cause a 5-second respawn loop.
           // Apply the crash only to the attempt that spawned this worker; a late
@@ -349,9 +375,30 @@ export async function serve(c, state) {
   } finally {
     stop()
     await polling
-    // Docker removes the entire container process tree on stop.
-    for (const child of children.values()) child.kill("SIGTERM")
+    const signalChildren = signal => {
+      for (const child of children.values()) {
+        try {
+          if (child.pid) process.kill(-child.pid, signal)
+          else child.kill(signal)
+        } catch (error) {
+          if (error.code !== "ESRCH") throw error
+        }
+      }
+    }
+    const waitChildren = async timeout => {
+      const end = Date.now() + timeout
+      while (children.size && Date.now() < end) await sleep(25)
+    }
+    signalChildren("SIGTERM")
+    await waitChildren(1500)
+    if (children.size) {
+      signalChildren("SIGKILL")
+      await waitChildren(300)
+    }
+    for (const [key, token] of owned) admission.release(key, token)
+    owned.clear()
     for (const signal of ["SIGINT", "SIGTERM"]) process.off(signal, stop)
+    admissionClosed = true
     admission.close()
     state.meta("service", { stoppedAt: Date.now() })
   }
@@ -434,8 +481,7 @@ async function main() {
     if (operation === "serve") await serve(c, state)
     else if (operation === "worker") await worker(c, state, arg, id)
     else if (operation === "recover-writer") {
-      const job = state.get(arg)
-      if (job && lockBusy(jobLock(c, job)) && recoverableWriter(c, job)) await recoverDockerWriter(c, job)
+      await recoverWriter(c, state, arg)
     }
     else if (operation === "internal") await internal(c, state, arg, id)
     else if (operation === "status") status(c, state, arg === "--json", arg === "--json" && id !== "--current")
