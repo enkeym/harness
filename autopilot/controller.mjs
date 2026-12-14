@@ -13,10 +13,11 @@ import { isStrictTaskKey } from "../skills/gantus/scripts/keys.mjs"
 import { changeOwnership, handoffStatus } from "./ownership.mjs"
 import { runtimeLocks } from "./locks.mjs"
 import { describeSession, resolveSession, cycleDir, manualLock, controlLock } from "./sessions.mjs"
-import { invalidateReady, validateWorkspace } from "./runtime.mjs"
+import { controllerReadinessConfirmation, invalidateReady, validateWorkspace } from "./runtime.mjs"
 import { claimWindowElapsed, initialTodoJob, doneObservation, readRetry, workerCrashPatch } from "./session-policy.mjs"
 import { withPollReader } from "./poll-reader.mjs"
 import { contactWriter } from "./writer-client.mjs"
+import { configurePublisher } from "./publish-writes.mjs"
 
 const errorText = error => String(error?.message ?? error).slice(0, 1000)
 const inTaskScope = (c, key) => c.taskKeys === null || c.taskKeys.has(key)
@@ -403,10 +404,17 @@ function manualSession(c,state,arg) {
   if(result.error) throw result.error
   if(result.status!==0) fail("Manual OpenCode client exited ("+(result.signal??result.status)+"); ownership remains manual")
 }
+export function configureDockerRuntime(c) {
+  if (!c.writerSocket) return
+  c.confirmReadiness = request => controllerReadinessConfirmation(c, request)
+  configurePublisher(c)
+}
+
 async function main() {
   const [operation, file, arg, id] = process.argv.slice(2)
   if (!operation || !file) fail("Usage: node autopilot/controller.mjs <run|status|doctor|logs|retry|manual|auto|pause|resume|open|takeover|inspect> CONFIG [--json|TASK_KEY|SESSION_ID]")
   const c = config(file, { allowDisabled: ["status", "logs", "doctor", "manual", "pause", "auto", "resume", "inspect", "open", "takeover", "manual-session", "ownership", "export-session"].includes(operation) })
+  configureDockerRuntime(c)
   activateEnvironment(c.env)
   fs.mkdirSync(c.root, { recursive: true, mode: 0o700 })
   if (operation === "run") {

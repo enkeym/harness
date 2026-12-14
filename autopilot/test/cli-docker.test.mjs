@@ -46,7 +46,8 @@ function fixture(t, inspect, list = { status: 1 }, afterStop = inspect, writer =
   fs.symlinkSync(fs.realpathSync(new URL("../../opencode/node_modules", import.meta.url)), path.join(checkout, "opencode/node_modules"))
   fs.mkdirSync(profiles, { recursive: true })
   fs.symlinkSync(checkout, path.join(path.dirname(profiles), "repo"))
-  fs.symlinkSync(path.join(checkout, "bin", "autopilot"), path.join(bin, "autopilot"))
+  for (const command of ["agent", "autopilot"])
+    fs.symlinkSync(path.join(checkout, "bin", "autopilot"), path.join(bin, command))
   fs.writeFileSync(path.join(profiles, name + ".json"), '{"backend":"docker"}', { mode: 0o600 })
   fs.writeFileSync(path.join(bin, "docker"), "#!/usr/bin/env node\n" + `
 const [operation, ...args] = process.argv.slice(2)
@@ -105,7 +106,7 @@ if (operation === "inspect") {
   const run = (...args) => runNode([], args)
   const installed = (...args) => spawnSync(path.join(bin, "autopilot"), args, { cwd, env, encoding: "utf8", timeout: 5000 })
   const broker = () => spawn(process.execPath, [cli, "writer-broker", name], { cwd, env, stdio: ["ignore", "pipe", "pipe"] })
-  return { name, profiles, local, cwd, run, runNode, installed, broker, stopped, controllerRename, writerStopped, writerRemoved, writerRecovery, writerHidden, composed }
+  return { name, profiles, local, cwd, env, bin, run, runNode, installed, broker, stopped, controllerRename, writerStopped, writerRemoved, writerRecovery, writerHidden, composed }
 }
 
 function enableProfile({ name, profiles }, dockerImage, envFile = name + ".env") {
@@ -124,6 +125,221 @@ function enableProfile({ name, profiles }, dockerImage, envFile = name + ".env")
     "GANTUS_REVIEW_FROM_COLUMN_IDS=work"
   ].join("\n"), { mode: 0o600 })
 }
+
+test("auth verifies both services before replacing credentials and keeps the cookie out of terminal output", { timeout: 15000 }, async t => {
+  const f = fixture(t, { status: 99 })
+  enableProfile(f, "harness:test", "custom.env")
+  const profileEnv = path.join(f.profiles, "custom.env")
+  const writerEnv = path.join(f.profiles, f.name + ".writer.env")
+  const login = path.join(f.bin, "login")
+  const cookie = "session=pty-fixture"
+  const original = fs.readFileSync(profileEnv, "utf8").replace("GITLAB_TOKEN=fixture", "GITLAB_TOKEN=") +
+    "\nGITLAB_USER_ID=7\n"
+  fs.writeFileSync(profileEnv, original)
+  fs.writeFileSync(writerEnv, "writer fixture\n", { mode: 0o600 })
+  Object.assign(f.env, { GITLAB_TOKEN: "unrelated-fixture", HARNESS_ENV_FILE: path.join(f.bin, "empty.env") })
+  fs.writeFileSync(path.join(f.bin, "glab"), "#!/usr/bin/env node\n" + `
+const fs = require("node:fs")
+const args = process.argv.slice(2).join(" ")
+if (process.env.GITLAB_TOKEN) process.exit(99)
+if (args === "auth login --hostname gitlab.test") fs.appendFileSync(${JSON.stringify(login)}, "logged in\\n")
+else if (args === "config get token --global --host gitlab.test" && fs.existsSync(${JSON.stringify(login)}))
+  console.log("gitlab-auth-fixture")
+else process.exit(1)
+`, { mode: 0o700 })
+  fs.writeFileSync(path.join(f.bin, "curl"), "#!/usr/bin/env node\n" + `
+const args = process.argv.slice(2), url = args.at(-1)
+const headers = require("node:fs").readFileSync(0, "utf8")
+const responses = ${JSON.stringify({
+  "https://gantus.test/api/auth/me": { id: 42, employeeId: "employee" },
+  "https://gantus.test/api/data/bootstrap": { departments: [], tasks: [] },
+  "https://gantus.test/api/kanban/boards/team": {
+    board: { id: "board", deptId: "dept", teamName: "Team", teamId: "team" },
+    columns: [["todo", "todo"], ["work", "inprogress"], ["review", "review"]]
+      .map(([id, status]) => ({ id, status, boardId: "board" })),
+    cards: []
+  },
+  "https://gitlab.test/api/v4/user": { id: 7 },
+  "https://gitlab.test/api/v4/projects/team%2Facceptance/repository/branches/main": { name: "main", commit: { id: "a".repeat(40) } }
+})}
+if (args[args.indexOf("--request") + 1] !== "GET" || !(url in responses) ||
+    !(url.includes("gantus.test") ? headers.includes("Cookie: ${cookie}\\n") : headers === "PRIVATE-TOKEN: gitlab-auth-fixture\\n"))
+  process.exit(99)
+process.stdout.write(JSON.stringify(responses[url]) + "\\n200")
+`, { mode: 0o700 })
+
+  async function auth(input, beforeInput) {
+    const child = spawn("script", ["-qec", "agent auth " + f.name, "/dev/null"], { cwd: f.cwd, env: f.env })
+    const timer = setTimeout(() => child.kill(), 5000)
+    let output = "", answered = false
+    child.stdout.on("data", chunk => {
+      output += chunk
+      if (!answered && output.includes("Gantus cookie")) {
+        answered = true
+        beforeInput?.()
+        child.stdin.write(input + "\n")
+      }
+    })
+    try {
+      const [status] = await once(child, "close")
+      return { status, output }
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  assert.match(f.installed("--help").stdout, /^agent projects.*auth NAME/)
+  assert.match(f.run("auth", f.name).stderr, /interactive terminal/)
+  const failed = await auth("session=invalid-fixture")
+  assert.equal(failed.status, 1, failed.output)
+  assert.match(failed.output, /Gantus.*failed/i)
+  assert.doesNotMatch(failed.output, /invalid-fixture|gitlab-auth-fixture/)
+  assert.equal(fs.readFileSync(profileEnv, "utf8"), original)
+
+  const wrongUser = original.replace("GITLAB_USER_ID=7", "GITLAB_USER_ID=8")
+  fs.writeFileSync(profileEnv, wrongUser)
+  const mismatched = await auth(cookie)
+  assert.equal(mismatched.status, 1, mismatched.output)
+  assert.match(mismatched.output, /GitLab user does not match/)
+  assert.doesNotMatch(mismatched.output, /Gantus cookie/)
+  assert.equal(fs.readFileSync(login, "utf8"), "logged in\nlogged in\n")
+  assert.equal(fs.readFileSync(profileEnv, "utf8"), wrongUser)
+  fs.writeFileSync(profileEnv, original)
+
+  const profileFile = path.join(f.profiles, f.name + ".json")
+  const lockDirectory = path.join(f.profiles, "locks")
+  const lifecycleLock = path.join(lockDirectory, "lifecycle-" + dockerName(f.name) + ".lock")
+  fs.mkdirSync(lockDirectory, { recursive: true, mode: 0o700 })
+  if (!fs.existsSync(lifecycleLock)) fs.writeFileSync(lifecycleLock, "", { mode: 0o600 })
+  const profile = fs.readFileSync(profileFile, "utf8")
+  let lockStatus
+  const changed = await auth(cookie, () => {
+    lockStatus = spawnSync("flock", ["-n", lifecycleLock, "true"]).status
+    fs.writeFileSync(profileFile, profile.replace('"enabled":true', '"enabled":false'))
+  })
+  assert.equal(changed.status, 1, changed.output)
+  assert.equal(lockStatus, 0, "The open prompt must not block Docker lifecycle commands")
+  assert.match(changed.output, /Profile JSON changed/)
+  assert.equal(fs.readFileSync(profileEnv, "utf8"), original)
+  fs.writeFileSync(profileFile, profile)
+
+  const success = await auth(cookie)
+  assert.equal(success.status, 0, success.output)
+  assert.match(success.output, /credentials saved/i)
+  assert.match(success.output, /restart.*if it is running/)
+  assert.doesNotMatch(success.output, /pty-fixture|gitlab-auth-fixture/)
+  const saved = fs.readFileSync(profileEnv, "utf8")
+  assert.match(saved, /^GITLAB_TOKEN="?gitlab-auth-fixture"?$/m)
+  assert.ok(saved.includes(cookie))
+  assert.match(saved, /^GITLAB_USER_ID=7$/m)
+  assert.equal(fs.statSync(profileEnv).mode & 0o777, 0o600)
+  assert.equal(fs.readFileSync(writerEnv, "utf8"), "writer fixture\n")
+  assert.equal(fs.existsSync(f.composed), false)
+})
+
+test("doctor checks exact host credentials by GET without entering Docker for an incomplete profile", t => {
+  const f = fixture(t, inspectState("exited"))
+  enableProfile(f, "harness:test")
+  const profileEnv = path.join(f.profiles, f.name + ".env")
+  const original = fs.readFileSync(profileEnv, "utf8")
+  const trace = path.join(f.bin, "requests")
+  Object.assign(f.env, {
+    HARNESS_ENV_FILE: path.join(f.bin, "empty.env"),
+    GANTUS_BASE_URL: "https://gantus.test/",
+    GANTUS_TEAM_ID: "team",
+    GANTUS_USER_ID: "42",
+    GANTUS_SESSION_COOKIE: "session=host-fixture",
+    GITLAB_TOKEN: "unrelated-fixture",
+    GITLAB_HOST: "other.test",
+    GLAB_TOKEN: "",
+    GITLAB_ACCESS_TOKEN: ""
+  })
+  const board = {
+    board: { id: "board", deptId: "dept", teamName: "Team", teamId: "team" },
+    columns: [["todo", "todo"], ["work", "inprogress"], ["review", "review"]]
+      .map(([id, status]) => ({ id, status, boardId: "board" })),
+    cards: []
+  }
+  fs.writeFileSync(path.join(f.bin, "curl"), "#!/usr/bin/env node\n" + `
+const fs = require("node:fs")
+const args = process.argv.slice(2), url = args.at(-1)
+const headers = fs.readFileSync(0, "utf8")
+if (args[args.indexOf("--request") + 1] !== "GET") process.exit(98)
+fs.appendFileSync(${JSON.stringify(trace)}, url + "\\n")
+const responses = ${JSON.stringify({
+  "https://gantus.test/api/auth/me": { id: 42, employeeId: "employee" },
+  "https://gantus.test/api/data/bootstrap": { departments: [], tasks: [] },
+  "https://gantus.test/api/kanban/boards/team": board,
+  "https://gitlab.test/api/v4/user": { id: 7 },
+  "https://gitlab.test/api/v4/projects/team%2Facceptance/repository/branches/main": { name: "main", commit: { id: "a".repeat(40) } }
+})}
+if (!(url in responses) || !(url.includes("gantus.test")
+  ? headers.includes("Cookie: session=host-fixture\\n")
+  : headers === "PRIVATE-TOKEN: unrelated-fixture\\n")) process.exit(99)
+process.stdout.write(JSON.stringify(responses[url]) + "\\n200")
+`, { mode: 0o700 })
+  fs.writeFileSync(path.join(f.bin, "glab"), "#!/usr/bin/env node\n" + `
+const fs = require("node:fs")
+const args = process.argv.slice(2), endpoint = args.at(-1)
+fs.appendFileSync(${JSON.stringify(trace)}, endpoint + "\\n")
+if (["GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "GLAB_TOKEN"].some(key => process.env[key])
+  || args.slice(0, -1).join(" ") !== "api --hostname gitlab.test --method GET --include") process.exit(99)
+const result = endpoint === "user" ? { id: 7 } :
+  endpoint === "projects/team%2Facceptance/repository/branches/main" ? { name: "main", commit: { id: "a".repeat(40) } } : null
+if (!result) process.exit(98)
+console.log("HTTP/2 200\\r\\n\\r\\n" + JSON.stringify(result))
+`, { mode: 0o700 })
+  fs.writeFileSync(profileEnv, original.replace(/^(GITLAB_TOKEN|GANTUS_SESSION_COOKIE)=.*$/gm, "$1="))
+
+  const doctor = () => f.run("doctor", f.name)
+  const output = result => result.stdout + result.stderr
+  const result = doctor()
+  assert.equal(result.status, 1)
+  assert.match(output(result), /Host Gantus: OK/)
+  assert.match(output(result), /Host GitLab: OK/)
+  assert.match(output(result), /Docker readiness: NOT CHECKED/)
+  assert.doesNotMatch(output(result), /host-fixture|unrelated-fixture/)
+  assert.deepEqual(fs.readFileSync(trace, "utf8").trim().split("\n"), [
+    "https://gantus.test/api/auth/me", "https://gantus.test/api/data/bootstrap", "https://gantus.test/api/kanban/boards/team",
+    "user", "projects/team%2Facceptance/repository/branches/main"
+  ])
+
+  for (const [key, unrelated] of [
+    ["GANTUS_BASE_URL", "https://unrelated.test"], ["GANTUS_TEAM_ID", "unrelated"], ["GANTUS_USER_ID", "43"]
+  ]) {
+    const previous = f.env[key]
+    f.env[key] = unrelated
+    fs.unlinkSync(trace)
+    assert.match(output(doctor()), /Host Gantus: FAILED/)
+    assert.doesNotMatch(fs.readFileSync(trace, "utf8"), /https:\/\//)
+    f.env[key] = previous
+  }
+  f.env.GITLAB_HOST = "gitlab.test"
+  fs.unlinkSync(trace)
+  assert.match(output(doctor()), /Host GitLab: OK/)
+  assert.match(fs.readFileSync(trace, "utf8"), /https:\/\/gitlab\.test\/api\/v4\/user/)
+
+  const hostBinding = "GITLAB_HOST=gitlab.test\nGANTUS_USER_ID=42\n"
+  fs.writeFileSync(f.env.HARNESS_ENV_FILE, hostBinding + "GITLAB_USER_ID=7\n")
+  delete f.env.GITLAB_HOST
+  delete f.env.GITLAB_TOKEN
+  delete f.env.GITLAB_USER_ID
+  delete f.env.GANTUS_USER_ID
+  fs.unlinkSync(trace)
+  const mixed = doctor()
+  assert.match(output(mixed), /Host Gantus: FAILED/)
+  assert.match(output(mixed), /Host GitLab: OK/)
+  assert.deepEqual(fs.readFileSync(trace, "utf8").trim().split("\n"), [
+    "user", "projects/team%2Facceptance/repository/branches/main"
+  ])
+  fs.writeFileSync(f.env.HARNESS_ENV_FILE, hostBinding + "GITLAB_USER_ID=8\n")
+  fs.unlinkSync(trace)
+  assert.match(output(doctor()), /Host GitLab: FAILED.*GitLab user does not match the configured profile/)
+  assert.equal(fs.readFileSync(trace, "utf8").trim(), "user")
+  assert.match(f.run("start", f.name).stderr, /requires its own GitLab token/)
+  assert.equal(fs.existsSync(f.composed), false)
+  assert.equal(fs.existsSync(path.join(f.env.HOME, ".local", "state", "harness", "autopilot")), false)
+})
 
 test("init creates two private checkout profiles from an unrelated working directory", t => {
   const { name, local, cwd, installed } = fixture(t, inspectState("exited"))
@@ -256,7 +472,7 @@ test("migration refuses running or inconclusive Docker state", t => {
 
     const result = run("migrate", name)
     assert.equal(result.status, 1)
-    assert.match(result.stderr, /Autopilot: (Stop |Docker inspect failed)/)
+    assert.match(result.stderr, /agent: (Stop |Docker inspect failed)/)
     assert.equal(fs.existsSync(local), false)
     assert.equal(fs.existsSync(path.join(profiles, name + ".json")), true)
   }

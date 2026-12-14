@@ -2,16 +2,17 @@
 import fs from "node:fs"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
-import { config, sshRemote } from "./project.mjs"
-import { profileNames, profileLocation, readProfile, runtimeRoot, dockerEnvName, validProfile, assertDistinctProfiles } from "./profiles.mjs"
+import { config, hostDoctor, sshRemote } from "./project.mjs"
+import { profileNames, profileLocation, readProfile, runtimeRoot, dockerEnvName, validProfile, assertDistinctProfiles, MissingProfileCredentials } from "./profiles.mjs"
 import { dockerSettings, dockerName, dockerHome, isDockerContainerId, profileStopMarker, writerLaunchJournal, writerStopJournal } from "./docker.mjs"
 import { dockerCall, dockerState, stoppedContainer, writerProfileLabel, writerState } from "./docker-control.mjs"
 import { withLifecycleLock } from "./locks.mjs"
 import { assertWriterBrokerStopped, serveWriter, settleManagedWriter, writerExecutionLock } from "./host-writer.mjs"
 import { initProfile, migrateProfile } from "./profile-storage.mjs"
+import { authorizeProfile } from "./auth.mjs"
 
 const template = fileURLToPath(new URL("./config.example.json", import.meta.url))
-const usage = "autopilot projects | init NAME | migrate NAME | status [NAME] [--json] | writer-broker NAME | start/stop/restart NAME|--all | doctor NAME | sessions [NAME] [--json] | logs NAME [TASK/SESSION] [--follow] | inspect/open/takeover NAME TASK/SESSION | retry/manual/auto/pause/resume NAME TASK/SESSION"
+const usage = "agent projects | init NAME | auth NAME | migrate NAME | status [NAME] [--json] | writer-broker NAME | start/stop/restart NAME|--all | doctor NAME | sessions [NAME] [--json] | logs NAME [TASK/SESSION] [--follow] | inspect/open/takeover NAME TASK/SESSION | retry/manual/auto/pause/resume NAME TASK/SESSION"
 const profileConflict = "Profile conflict: checkout and legacy JSON both exist"
 function selectedProfile(name) {
   const { file, conflict } = profileLocation(name)
@@ -133,6 +134,25 @@ function controllerCall(operation, name, args = [], capture = false, settings = 
   if (operation === "doctor") return compose(settings, ["run", "--rm", "--no-deps", "-T", "agent", ...controllerArgs], capture)
   return compose(settings, ["run", "--rm", "--no-deps", "-T", "--entrypoint", "node", "agent", "/opt/harness/autopilot/controller.mjs", ...controllerArgs], capture)
 }
+function doctor(name) {
+  const profile = selectedProfile(name)
+  let validated
+  try { validated = hostConfig(name, profile, true) } catch (error) {
+    if (!(error instanceof MissingProfileCredentials)) throw error
+    console.error("Docker readiness: NOT CHECKED — " + error.message)
+    for (const [service, read] of Object.entries(hostDoctor(profile))) {
+      try {
+        read()
+        console.log(`Host ${service}: OK`)
+      } catch (failure) {
+        console.error(`Host ${service}: FAILED — ${failure.message}`)
+      }
+    }
+    process.exitCode = 1
+    return
+  }
+  if (!controllerCall("doctor", name, [], false, selectedDockerSettings(name, profile, validated)).ok) process.exitCode = 1
+}
 function displayRemote(remote) {
   if (typeof remote !== "string") return null
   if (sshRemote.test(remote)) return remote
@@ -210,7 +230,7 @@ function init(name) {
   example.envFile = name + ".env"
   const { file, env } = profileLifecycle(name, () => initProfile(name, example,
     "# Fill in your project-specific credentials; never commit this file.\nGANTUS_BASE_URL=\nGANTUS_TEAM_ID=\nGANTUS_USER_ID=\nGANTUS_SESSION_COOKIE=\nGANTUS_REVIEW_COLUMN_ID=\nGANTUS_REVIEW_FROM_COLUMN_IDS=\nGITLAB_TOKEN=\nAUTOPILOT_MANUAL_PRIORITIES=\n"))
-  console.log(file + "\n" + env + "\nSet the project fields and credentials, then set enabled=true.")
+  console.log(file + "\n" + env + "\nSet the project fields, run agent auth " + name + ", then set enabled=true.")
 }
 async function main() {
   const [op, ...args] = process.argv.slice(2)
@@ -231,6 +251,12 @@ async function main() {
     return
   }
   const [name, task] = args
+  if (op === "auth" && args.length === 1 && names.includes(name)) {
+    const profile = selectedProfile(name)
+    requireDocker(name, profile.raw)
+    authorizeProfile(name, profile, save => profileLifecycle(name, save))
+    return
+  }
   if (["start", "stop", "restart"].includes(op)) {
     if (args.length !== 1 || (name !== "--all" && !names.includes(name))) throw new Error("Specify a project or --all")
     // Stop must work even when credentials/config are broken. Other operations
@@ -251,9 +277,9 @@ async function main() {
           assertDistinctProfiles([...enabled.filter(row => row.name !== target), { name: target, config: current }])
           const settings = selectedDockerSettings(target, profile, current)
           if (op === "restart") stopProfile(target, fd)
-          else if (writerLaunchJournal(target).pending.length) throw new Error("Docker writer launch not settled; run autopilot stop " + target)
-          else if (writerStopJournal(target).pending.size) throw new Error("Docker writer stop not confirmed; run autopilot stop " + target)
-          else if (profileStopMarker(target).pending) throw new Error("Docker profile stop not confirmed; run autopilot stop " + target)
+          else if (writerLaunchJournal(target).pending.length) throw new Error("Docker writer launch not settled; run agent stop " + target)
+          else if (writerStopJournal(target).pending.size) throw new Error("Docker writer stop not confirmed; run agent stop " + target)
+          else if (profileStopMarker(target).pending) throw new Error("Docker profile stop not confirmed; run agent stop " + target)
           if (!dockerCall([...settings.args, "up", "-d", "--no-build", ...(op === "restart" ? ["--force-recreate"] : [])], false, settings.env, fd).ok)
             process.exitCode = 1
         })
@@ -280,9 +306,9 @@ async function main() {
     } else if (args.length>3 || (args[2]&&args[2]!=="--follow")) throw new Error(usage)
     else if (!controllerCall("logs", name, [task,...(args[2]?[args[2]]:[])]).ok) process.exitCode = 1
   } else if (op === "doctor" && args.length === 1) {
-    if (!controllerCall("doctor", name).ok) process.exitCode = 1
+    doctor(name)
   } else if (["retry","manual","auto","pause","resume","open","takeover","inspect"].includes(op) && args.length === 2) {
     if (!controllerCall(op, name, [task]).ok) process.exitCode = 1
   } else throw new Error(usage)
 }
-main().catch(error => { console.error("Autopilot:", error.message); process.exitCode = 1 })
+main().catch(error => { console.error("agent:", error.message); process.exitCode = 1 })

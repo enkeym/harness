@@ -39,7 +39,8 @@ import { snapshotFileFor, verifyReadyBinding } from "../opencode/autopilot-evide
 import { verificationInputsCurrent } from "../opencode/plan-store.mjs"
 import { observeBuildProgress, progressForSession } from "./build-observations.mjs"
 import { checkoutFingerprint } from "./checkout-progress.mjs"
-import { PUBLICATION_INTENT_VERSION, publicationIntent, publishWrites } from "./publish-writes.mjs"
+import { PUBLICATION_INTENT_VERSION, publicationIntent, publisherMove, publishWrites } from "./publish-writes.mjs"
+import { checkProfileDirectory } from "./profiles.mjs"
 
 export function readJSON(file, { privateRecord = false } = {}) {
   let fd
@@ -1028,12 +1029,26 @@ async function currentReadiness(c, job) {
   return latest && hash(latest) === hash(ready) ? latest : null
 }
 
+export function controllerReadinessConfirmation(c, request) {
+  if (request.controllerRoot !== c.root || request.remote !== c.remote || request.base !== c.base ||
+      !writerTurnId.test(request.turn?.turn ?? "")) return false
+  const directory = path.join(c.root, "readiness-confirmations")
+  try {
+    checkProfileDirectory(directory, fs.lstatSync(directory))
+    const record = readJSON(path.join(directory, request.turn.turn + ".json"), { privateRecord: true })
+    return record?.version === 1 && record.requestDigest === hash(request)
+  } catch {
+    return false
+  }
+}
+
 function independentlyConfirmed(c, ready) {
   if (!ready.isolated) return true
   if (typeof c.confirmReadiness !== "function") return false
   return c.confirmReadiness({
     controllerRoot: c.root,
     remote: c.remote,
+    base: c.base,
     turn: ready.turn,
     snapshot: ready.snapshot
   }) === true
@@ -1215,6 +1230,11 @@ function reconcileCreate(c, state, job, ownershipVersion) {
   const s = ops.snapshot(c)
   const card = ops.exactCard(s, job)
   const mr = publicationMR(c, { ...job, mr: intent.mr }, ops)
+  if (mr.state === "opened") {
+    const branch = ops.gitlab(c, "repository/branches/" + encodeURIComponent(intent.branch))
+    if (branch?.name !== intent.branch || branch.commit?.id !== intent.head)
+      fail("Remote branch changed since publication")
+  }
   return published(c, state, job, mr, s, card, ownershipVersion, ops)
 }
 
@@ -1238,22 +1258,99 @@ async function publishCreate(c, state, job, ready, ownershipVersion) {
   const intent = {
     version: PUBLICATION_INTENT_VERSION, id, key, cycle, branch,
     head: ready.proof.head, base: c.base, project: c.project, remote: c.remote,
-    mr: job.previousPublication?.mr ?? null
+    mr: job.mr ?? null
   }
   const publishing = state.saveAutomatic(job, {
     ...patch, phase: "publishing", publicationKind: "create", publicationIntent: intent
   }, ownershipVersion)
   if (!publishing) return state.get(job.id)
-  publishWrites(c, state, publishing, ops, ownershipVersion)
+  let mutationStarted = false
+  try {
+    publishWrites(c, state, publishing, ops, ownershipVersion, () => { mutationStarted = true })
+  } catch (error) {
+    if (!mutationStarted) {
+      const reset = state.saveAutomatic(publishing, {
+        phase: "ready", publicationKind: null, publicationIntent: null
+      }, ownershipVersion)
+      if (reset && error?.code === "network") error.ambiguous = false
+    }
+    throw error
+  }
   return reconcileCreate(c, state, publishing, ownershipVersion)
+}
+
+function restoreOps(c, job) {
+  if (job.proof?.writerTurn && (!c.publisherOps || !c.publisherEnv))
+    fail("Trusted GitLab/Gantus publisher is unavailable")
+  return c.publisherOps ?? { snapshot: boardSnapshot, exactCard, task: taskSnapshot, gitlab, identity: gitlabIdentity, move }
+}
+
+function verifyRestoration(c, state, job, s, ops) {
+  const previous = job.previousPublication
+  if (!previous || !job.feedback?.length || !Number.isSafeInteger(previous.mr) || previous.mr <= 0)
+    fail("No-change is allowed only for a feedback cycle")
+  const destination = s.board.columns.find(col => col.id === job.returnColumn)
+  if (!destination || !s.feedback.has(destination.id)) fail("Cannot restore prior feedback column")
+  const mr = checkMR(c, ops.gitlab(c, "merge_requests/" + previous.mr), previous)
+  const author = ops.identity(c)
+  const pinned = state.meta("gitlabOwner")
+  if (mr.iid !== previous.mr || mrHead(mr) !== previous.publishedHead || !["opened", "merged"].includes(mr.state) ||
+      String(mr.author?.id) !== String(author) || (pinned !== null && pinned !== author))
+    fail("Previous MR changed during restoration")
+  return destination
+}
+
+function reconcileRestore(c, state, job, ownershipVersion) {
+  const ops = restoreOps(c, job)
+  const s = ops.snapshot(c)
+  const card = ops.exactCard(s, job)
+  const destination = verifyRestoration(c, state, job, s, ops)
+  if (card.columnId !== destination.id) fail("Interrupted feedback restoration was not confirmed")
+  return state.saveAutomatic(job, {
+    ...job.previousPublication,
+    generation: job.generation,
+    phase: "awaiting_review",
+    lastColumn: destination.id,
+    reason: null,
+    retryAt: 0,
+    publicationKind: null
+  }, ownershipVersion) ?? state.get(job.id)
+}
+
+async function publishRestore(c, state, job, ready, ownershipVersion) {
+  const ops = restoreOps(c, job)
+  const s = ops.snapshot(c)
+  const card = workCard(s, job, ops.exactCard)
+  const patch = buildTaskPatch(job, ops.task(c, card))
+  if (patch?.taskRevision) {
+    const updated = state.saveAutomatic(job, { ...patch, phase: "building" }, ownershipVersion)
+    if (updated) invalidateReady(c, updated)
+    return updated ?? state.get(job.id)
+  }
+  const latest = await currentReadiness(c, job)
+  if (!latest || hash(latest) !== hash(ready) || !independentlyConfirmed(c, latest))
+    fail("Readiness receipt is missing or stale")
+  const fresh = ops.snapshot(c)
+  const current = workCard(fresh, job, ops.exactCard)
+  if (!sameRequirements(ops.task(c, current), job.task)) fail("Task requirements changed before restoration")
+  const destination = verifyRestoration(c, state, job, fresh, ops)
+  if (executionBusy(c, job)) return state.get(job.id)
+  const publishing = state.saveAutomatic(job, {
+    ...(patch ?? {}), phase: "publishing", publicationKind: "restore"
+  }, ownershipVersion)
+  if (!publishing) return state.get(job.id)
+  publisherMove(c, fresh, current, destination, ops)
+  return reconcileRestore(c, state, publishing, ownershipVersion)
 }
 
 export async function publish(c, state, job) {
   if (state.mode(job.key, job.id) !== "auto" || executionBusy(c, job))
     return job
   const ownershipVersion = state.ownership(job.key)?.updatedAt ?? null
-  if (job.phase === "publishing" && job.publicationIntent)
-    return reconcileCreate(c, state, job, ownershipVersion)
+  if (job.phase === "publishing") {
+    if (job.publicationIntent) return reconcileCreate(c, state, job, ownershipVersion)
+    if (job.publicationKind === "restore") return reconcileRestore(c, state, job, ownershipVersion)
+  }
   const ready = await currentReadiness(c, job)
   const proof = ready?.proof
   if (!proof || proof.head !== job.proof?.head || proof.evidence?.digest !== job.proof.evidence?.digest)
@@ -1263,61 +1360,12 @@ export async function publish(c, state, job) {
       fail("Build turn is not confirmed for this readiness receipt")
     if (!independentlyConfirmed(c, ready))
       fail("Independent readiness confirmation is missing or stale")
-    if (!proof.noChange) return await publishCreate(c, state, job, ready, ownershipVersion)
-    if (proof.writerTurn) fail("Trusted GitLab/Gantus publisher is unavailable")
+    return proof.noChange
+      ? await publishRestore(c, state, job, ready, ownershipVersion)
+      : await publishCreate(c, state, job, ready, ownershipVersion)
   }
-  const s = boardSnapshot(c),
-    card = exactCard(s, job)
-  if (job.phase === "publishing" && job.publicationKind === "restore") {
-    const previous = job.previousPublication
-    if (!previous || card.columnId !== job.returnColumn)
-      fail("Interrupted feedback restoration was not confirmed")
-    const mr = checkMR(c, gitlab(c, "merge_requests/" + previous.mr), previous)
-    if (mrHead(mr) !== previous.publishedHead)
-      fail("Previous MR changed during restoration")
-    return state.save(job, {
-      ...previous,
-      generation: job.generation,
-      phase: "awaiting_review",
-      lastColumn: card.columnId,
-      reason: null,
-      retryAt: 0,
-      publicationKind: null
-    })
-  }
-  if (job.phase === "publishing") {
-    const mr = publicationMR(c, job)
-    return published(c, state, job, mr, s, card, ownershipVersion)
-  }
-  if (card.columnId !== s.work.id) fail("Card changed before publication")
-  const patch = buildTaskPatch(job, taskSnapshot(c, card))
-  if (patch?.taskRevision) {
-    const updated = state.saveAutomatic(job, { ...patch, phase: "building" }, ownershipVersion)
-    if (updated) invalidateReady(c, updated)
-    return updated ?? state.get(job.id)
-  }
-  const previous = job.previousPublication
-  if (!previous || !job.feedback?.length)
-    fail("No-change is allowed only for a feedback cycle")
-  const mr = checkMR(c, gitlab(c, "merge_requests/" + previous.mr), previous)
-  if (mrHead(mr) !== previous.publishedHead)
-    fail("MR changed during feedback")
-  const destination = s.board.columns.find((col) => col.id === job.returnColumn)
-  if (!destination || !s.feedback.has(destination.id))
-    fail("Cannot restore prior feedback column")
-  const publishing = state.saveAutomatic(job, {
-    ...(patch ?? {}), phase: "publishing", publicationKind: "restore"
-  }, ownershipVersion)
-  if (!publishing) return state.get(job.id)
-  job = publishing
-  move(c, s, card, destination)
-  return state.save(job, {
-    ...previous,
-    generation: job.generation,
-    phase: "awaiting_review",
-    lastColumn: destination.id,
-    reason: null,
-    retryAt: 0,
-    publicationKind: null
-  })
+  if (job.phase !== "publishing") return job
+  const s = boardSnapshot(c)
+  const card = exactCard(s, job)
+  return published(c, state, job, publicationMR(c, job), s, card, ownershipVersion)
 }

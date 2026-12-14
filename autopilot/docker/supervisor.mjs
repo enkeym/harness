@@ -27,7 +27,7 @@ async function main() {
     }
   })
   if (state.state === "circuit_open") {
-    console.error("Autopilot circuit open: repeated short-lived startup failures. Inspect logs; use autopilot restart after repair.")
+    console.error("Autopilot circuit open: repeated short-lived startup failures. Inspect logs; use agent restart after repair.")
     while (!stopping) await sleep(60000, undefined, { signal: abort.signal }).catch(() => {})
     return
   }

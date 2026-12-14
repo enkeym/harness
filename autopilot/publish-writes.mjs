@@ -114,6 +114,10 @@ export function parseLsRemote(stdout, ref) {
 export function parsePushReport(stdout, { head, branch }) {
   const ref = refFor(branch)
   const lines = String(stdout ?? "").split(/\r?\n/).filter(Boolean)
+  if (lines[0]?.startsWith("To ") && lines.at(-1) === "Done") {
+    lines.shift()
+    lines.pop()
+  }
   let update = null
   for (const line of lines) {
     const match = /^([ =*+!-])\t([^:\s]+):([^\s]+)\t(.*)$/.exec(line)
@@ -170,8 +174,14 @@ export function publicationIntent(job, c) {
   if (!job.task || typeof job.task.desc !== "string" || typeof job.task.name !== "string")
     throw publicationError("Publication intent requires the exact task name and description")
   if (intent.base !== c.base) throw publicationError("Publication intent base does not match the configured base branch")
+  if (intent.branch === intent.base) throw publicationError("Publication must not update the configured base branch")
   const { version, id, key, cycle, branch, base, head, project, remote, mr } = intent
   return { version, id, key, cycle, branch, base, head, project, remote, mr }
+}
+
+export function configurePublisher(c) {
+  c.publisherEnv = Object.freeze(Object.fromEntries(Object.entries(c.env).filter(([key]) => PUBLISH_ENV_KEYS.has(key))))
+  c.publisherOps = productionOps(c)
 }
 
 function publisherEnvironment(c) {
@@ -187,7 +197,7 @@ function publisherEnvironment(c) {
   }
   if (!selected.PATH && process.env.PATH) selected.PATH = process.env.PATH
   if (!selected.HOME) throw publicationError("Trusted publisher environment requires HOME")
-  const token = selected.GITLAB_TOKEN ?? selected.GITLAB_ACCESS_TOKEN ?? selected.GLAB_TOKEN
+  const token = selected.GITLAB_TOKEN || selected.GLAB_TOKEN || selected.GITLAB_ACCESS_TOKEN
   if (/^https:\/\//.test(c.remote) && !token)
     throw publicationError("Trusted HTTPS publisher token is not configured")
   return selected
@@ -258,7 +268,9 @@ export function stageObjectDatabase(sourceCheckout, { root = os.tmpdir(), keep =
   let bytes = 0
   try {
     const packDir = path.join(objects, "pack")
-    if (fs.existsSync(packDir)) {
+    const pack = fs.lstatSync(packDir, { throwIfNoEntry: false })
+    if (pack) {
+      assertDirectory(pack, "Pack object directory")
       for (const entry of fs.readdirSync(packDir, { withFileTypes: true })) {
         if (!PACK_FILE.test(entry.name)) continue
         bytes += copyRegular(path.join(packDir, entry.name), path.join(gitDir, "objects", "pack", entry.name), "Pack file")
@@ -288,7 +300,7 @@ export function stageObjectDatabase(sourceCheckout, { root = os.tmpdir(), keep =
   }
 }
 function askpassFile(env) {
-  const token = env.GITLAB_TOKEN ?? env.GITLAB_ACCESS_TOKEN ?? env.GLAB_TOKEN
+  const token = env.GITLAB_TOKEN || env.GLAB_TOKEN || env.GITLAB_ACCESS_TOKEN
   if (!token) return null
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "autopilot-auth-"))
   fs.chmodSync(directory, 0o700)
@@ -622,7 +634,6 @@ function ensureQa(c, guard, job, intent, mr, ops) {
       comment.body.replace(/\r\n/g, "\n").split("\n").includes(marker)
   )
   if (foreign) throw publicationError("QA marker is already present with another author")
-  guard("QA comment")
   const fresh = ops.snapshot(c)
   card = assertCard(c, job, fresh, ops)
   guard("QA comment")
@@ -641,16 +652,19 @@ function ensureQa(c, guard, job, intent, mr, ops) {
   return "posted"
 }
 
-function ensureMove(c, guard, job, intent, ops) {
-  guard("card move")
-  const fresh = ops.snapshot(c)
-  const card = assertCard(c, job, fresh, ops)
-  guard("card move")
+export function publisherMove(c, snapshot, card, target, ops) {
   try {
-    ops.move(c, fresh, card, fresh.review)
+    ops.move(c, snapshot, card, target)
   } catch (error) {
     throw uncertainWrite("move", "Gantus card move could not be verified", error)
   }
+}
+
+function ensureMove(c, guard, job, intent, ops) {
+  const fresh = ops.snapshot(c)
+  const card = assertCard(c, job, fresh, ops)
+  guard("card move")
+  publisherMove(c, fresh, card, fresh.review, ops)
   return fresh.review.id
 }
 
@@ -735,11 +749,15 @@ function ensureMerge(c, guard, job, intent, mr, author, ops) {
  * reconcile read-only. Returns { head, branch, base, push, mr, qa, moved,
  * columnId, merged, stagedBytes }.
  */
-export function publishWrites(c, state, job, ops = productionOps(c), ownershipVersion = state.ownership(job.key)?.updatedAt ?? null) {
+export function publishWrites(c, state, job, ops = productionOps(c), ownershipVersion = state.ownership(job.key)?.updatedAt ?? null, beforeMutation) {
   publisherEnvironment(c)
   const intent = Object.freeze(publicationIntent(job, c))
   const subject = Object.freeze({ ...structuredClone(job), publicationIntent: intent })
-  const guard = publicationGuard(c, state, intent, subject, ownershipVersion)
+  const assertCurrent = publicationGuard(c, state, intent, subject, ownershipVersion)
+  const guard = operation => {
+    assertCurrent(operation)
+    if (operation) beforeMutation?.()
+  }
   guard()
   const author = verifyGitlabUser(c, state, ops)
   assertMergeAccess(c, ops)

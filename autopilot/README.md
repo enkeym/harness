@@ -9,8 +9,8 @@
 ## Установка и запуск
 
 Ветка autopilot, Linux/WSL, Docker Engine + Compose, Node >=22.13 на хосте.
-Обычный install.sh создает ~/.local/bin/autopilot; запускайте из проверенного
-checkout, не перезаписывайте существующие ссылки. Docker daemon должен
+`./install.sh` создаёт `~/.local/bin/agent` и совместимый алиас `autopilot`.
+Запускайте установку из проверенного checkout. Docker daemon должен
 автоматически запускаться на хосте. Соберите образ из доверенного pinned runtime
 с Node >=22.13, OpenCode V2, Python >=3.12 с `venv` и расширениями SQLite,
 git/curl/bash/flock и инструментами проекта:
@@ -19,10 +19,10 @@ git/curl/bash/flock и инструментами проекта:
       --build-arg BASE_IMAGE=YOUR_PINNED_OPENCODE_RUNTIME_IMAGE \
       -t harness-autopilot:local .
     ./install.sh
-    autopilot init webgraza
-    autopilot init company-b
+    agent init webgraza
+    agent init company-b
 
-После установки запускайте `autopilot` на Docker-хосте из любой директории.
+После установки запускайте `agent` на Docker-хосте из любой директории.
 `init` создаёт файлы в `.autopilot/` установленного checkout Harness.
 Этот каталог исключён из Git и контекста сборки Docker. Для каждого проекта
 заполните `.autopilot/<name>.json` (`remote`, `baseBranch`, `branchPrefix`,
@@ -30,12 +30,31 @@ git/curl/bash/flock и инструментами проекта:
 `autoMerge=true`) и отдельный `<name>.env`
 в том же каталоге. У обоих файлов должны быть права `600`. В env укажите
 GANTUS_BASE_URL, GANTUS_TEAM_ID, GANTUS_USER_ID,
-GANTUS_SESSION_COOKIE, GANTUS_REVIEW_COLUMN_ID, GANTUS_REVIEW_FROM_COLUMN_IDS,
-GITLAB_TOKEN; при необходимости GANTUS_TESTING_COLUMN_ID, GITLAB_USER_ID,
+ GANTUS_REVIEW_COLUMN_ID, GANTUS_REVIEW_FROM_COLUMN_IDS;
+ при необходимости GANTUS_TESTING_COLUMN_ID, GITLAB_USER_ID,
 GANTUS_GIT_REMOTE (совпадает с remote), model/provider/MCP environment.
 Не помещайте секреты в JSON/образ/репозиторий. Gantus reviewFrom должен
 включать inprogress. Для контроллера настройте SSH identity и known_hosts в
 `~/.config/harness/autopilot/containers/<name>/home/`.
+
+### Вход в GitLab и Gantus
+
+    agent auth webgraza
+    agent doctor webgraza
+
+Запустите `agent auth` в терминале после заполнения адресов и ID профиля.
+Команда проверяет GitLab для хоста из `remote`: использует токен профиля,
+затем сохранённый вход `glab`, а при необходимости запускает `glab auth login`.
+Если `glab` отсутствует или не экспортирует токен после входа, команда запросит
+токен скрытым вводом. Укажите `GITLAB_USER_ID` в профиле, если нужен конкретный
+GitLab-аккаунт.
+
+Для Gantus войдите под указанным в профиле пользователем и вставьте одну
+выданную вам session cookie в формате `имя=значение`. Ввод скрыт. После
+проверки пользователя и доски Gantus, пользователя и базовой ветки GitLab
+команда сохранит оба секрета в `.env` контроллера с правами `600`. При ошибке
+файл останется прежним. Для уже запущенного профиля выполните
+`agent restart NAME`, чтобы Docker подключил обновлённый файл.
 
 Для Build создайте `.autopilot/<name>.writer.env` рядом с JSON (`chmod 600`)
 с учётными данными провайдера OpenCode. Для локальных коммитов укажите
@@ -75,24 +94,34 @@ OAuth требует авторизации с тем же HOME; авториз�
 автоматически не переносится. Модель и её провайдера задавайте штатным
 конфигом OpenCode и настройкой `model` профиля.
 
-Запустите `autopilot writer-broker webgraza` на Docker-хосте в отдельном
+Запустите `agent writer-broker webgraza` на Docker-хосте в отдельном
 процессе и оставьте его работающим. Повторите для каждого активного профиля.
 Broker доступен контроллеру через приватный Unix-сокет. Перед захватом
 новой карточки контроллер проверяет доступность broker и `.writer.env`.
 После изменения JSON профиля перезапустите broker вместе с профилем.
 
-    autopilot doctor webgraza
-    autopilot start webgraza
-    autopilot status
-    autopilot status webgraza --json
-    autopilot logs webgraza --follow
-    autopilot restart webgraza
-    autopilot stop webgraza
-    autopilot start --all
-    autopilot stop --all
+    agent doctor webgraza
+    agent start webgraza
+    agent status
+    agent status webgraza --json
+    agent logs webgraza --follow
+    agent restart webgraza
+    agent stop webgraza
+    agent start --all
+    agent stop --all
 
-doctor выполняет только preflight, а не пробную публикацию. restart
-пересоздает контейнер с тем же HOME, перечитывает env/config. stop не удаляет
+`doctor` выполняет preflight без пробной публикации. Если в профиле нет
+собственных учётных данных, команда отдельно проверяет Gantus и GitLab на
+хосте. Для Gantus она использует хостовую cookie только при совпадении origin,
+команды и пользователя с профилем. Для GitLab проверяются пользователь и
+базовая ветка через API: хостовый токен подходит при совпадении `GITLAB_HOST`
+или `GL_HOST`, иначе используется авторизация `glab` для хоста remote.
+Учётные данные и их привязка читаются из одного источника: окружения или
+`.env.local`. В этом режиме команда
+сообщает `Docker readiness: NOT CHECKED` и возвращает код 1. Хостовые учётные
+данные не передаются контроллеру или writer.
+
+`restart` пересоздает контейнер с тем же HOME, перечитывает env/config. `stop` не удаляет
 данные. Команды `start`, `stop` и `restart` требуют `flock` из util-linux
 и отклоняют параллельную lifecycle-команду для того же профиля.
 Если `stop` не подтвердил остановку, повторный вызов проверяет записанные
@@ -105,11 +134,11 @@ Docker. До подтверждения `start` и `restart` профиль не
 
 Профили с JSON в `~/.config/harness/autopilot/` работают до переноса:
 контроллер и broker берут файлы окружения рядом с выбранным JSON. Если JSON
-с одним именем есть в обоих каталогах, `autopilot projects` покажет конфликт.
+с одним именем есть в обоих каталогах, `agent projects` покажет конфликт.
 `stop` остаётся доступен при конфликте и повреждённых настройках.
 
-Чтобы перенести профиль, выполните `autopilot stop NAME`, завершите его
-процесс `writer-broker` и запустите `autopilot migrate NAME`. Команда
+Чтобы перенести профиль, выполните `agent stop NAME`, завершите его
+процесс `writer-broker` и запустите `agent migrate NAME`. Команда
 скопирует JSON, его `envFile` (по умолчанию `<name>.env`) и, при наличии,
 `<name>.writer.env` в `.autopilot/`. Различающиеся файлы не перезаписываются;
 после прерывания повторите команду с тем же именем. Исходный JSON сохранится
@@ -117,8 +146,8 @@ Docker. До подтверждения `start` и `restart` профиль не
 настройками. Старые env-файлы останутся на месте:
 их может использовать другой профиль.
 
-Запустите `autopilot writer-broker NAME` и `autopilot start NAME` с тем же
-именем, проверьте `autopilot sessions NAME`. После проверки можно убрать
+Запустите `agent writer-broker NAME` и `agent start NAME` с тем же
+именем, проверьте `agent sessions NAME`. После проверки можно убрать
 каталог с резервным JSON и старые env-файлы, на которые больше не ссылаются другие
 профили. С удалением checkout Harness удалятся настройки в `.autopilot/`.
 Docker-контейнеры и данные под `~/.config/harness/autopilot/`, включая HOME
@@ -130,6 +159,27 @@ Docker-контейнеры и данные под `~/.config/harness/autopilot/
 переноса checkout/session paths или завершения активных задач.
 
 ## Публикация и autoMerge
+
+Перед публикацией отдельный доверенный проверяющий подтверждает критерии и
+независимое ревью на точном SHA по своим нативным данным. После остановки
+writer он сверяет карточку и ревизию требований, сессию, turn и container ID,
+результаты проверок и хеши входов с `ready-evidence.json` текущего цикла и
+контроллерским `turn.json`. Запись делает только проверяющий с доступом к
+контроллерскому state root, указанному в `doctor`, вне checkout и `writer-output`.
+Команды из evidence не запускаются с полномочиями publisher.
+
+Для передачи результата создайте каталог `readiness-confirmations` в state
+root контроллера с правами `0700`. Проверяющий атомарно сохраняет в нём
+`<turn>.json` с правами `0600` и владельцем, совпадающим с UID контроллера.
+Формат: `{"version":1,"requestDigest":"<sha256>"}`. `requestDigest` — SHA‑256
+от UTF‑8 `JSON.stringify({ controllerRoot, remote, base, turn, snapshot })`
+именно в таком порядке ключей. `controllerRoot` — путь внутри контейнера,
+`remote` и `base` — значения профиля, `turn` и `snapshot` — разобранные
+контроллерская запись и проверенный evidence snapshot. Сам по себе хеш
+writer-файла проверкой не считается. Autopilot не создаёт подтверждение из
+данных writer; без независимой записи задача блокируется. После её появления
+`agent retry NAME TASK` перечитывает результат без запуска нового turn,
+если текущие входы и Build receipt ещё действительны.
 
 По умолчанию publisher создаёт MR, публикует QA и переносит карточку в
 review; авто-мёрж выключен. Флаг `"autoMerge": true` в JSON профиля включает
@@ -148,15 +198,19 @@ merge. Ограничения защищённой ветки (Allowed to merge,
 повторный merge вслепую не выполняется. Восстановление: слейте MR вручную или
 отключите `autoMerge` в профиле и перезапустите контроллер. Если задача
 в `blocked`, после ручной сверки используйте `retry` для возобновления
-reconciliation; перезапуск сам по себе блокировку не снимает. Флаг действует в доверенном publisher; пока публикация
-заблокирована до подключения D05, он не меняет live-цикл.
+reconciliation; перезапуск сам по себе блокировку не снимает. Publisher
+использует изолированные полномочия контроллера из профильного `.env` и его
+SSH HOME. Если чтение завершилось временной ошибкой до первой внешней записи,
+задача остаётся в `ready` и проверка повторяется. После неоднозначного
+результата записи `retry` сверяет сохранённый intent по чтению; если выполнена
+только часть публикации, нужна ручная сверка.
 
 ## Владение задачей
 
-    autopilot manual webgraza STR-153
-    autopilot auto webgraza STR-153
-    autopilot pause webgraza STR-154
-    autopilot resume webgraza STR-154
+    agent manual webgraza STR-153
+    agent auto webgraza STR-153
+    agent pause webgraza STR-154
+    agent resume webgraza STR-154
 
 auto по умолчанию: только назначенные текущему сотруднику карточки из todo,
 с уникальными ID/key. manual исключает карточку даже до discovery.
@@ -173,7 +227,7 @@ auto по умолчанию: только назначенные текущем
 Уже начатая работа и возвраты после review продолжаются по прежним правилам.
 Снижение приоритета или отключение правила не снимает сохранённый `manual`.
 Когда карточка перестанет совпадать с правилом, её можно вернуть командой
-`autopilot auto <профиль> <ключ>`.
+`agent auto <профиль> <ключ>`.
 
 После первого обнаружения новой карточки есть 10 минут на `manual`: до конца
 окна Autopilot не резервирует worker и не переносит карточку. Отсчёт
@@ -232,7 +286,7 @@ Build использует тот же параллельный опрос, бе
   запрещают запуск дублирующей сессии. Ошибки и явные deny не снимаются
   автоматически изменением приоритета.
 
-`autopilot sessions NAME --json` показывает `priority`, `taskRevision`,
+`agent sessions NAME --json` показывает `priority`, `taskRevision`,
 `requirementsChangedAt`, `sessionID`, `branch` и `checkout`. Локальные
 коммиты, staged/unstaged/untracked файлы остаются по указанному пути.
 План лежит в `.opencode/plans/` этого checkout. Для ручного редактирования
@@ -256,17 +310,17 @@ SQLite (ownership), не в памяти модели. Не удаляйте HOM
 
 ## Сессии OpenCode: просмотр и передача управления
 
-    autopilot status
-    autopilot sessions webgraza
-    autopilot sessions --json
-    autopilot logs webgraza ses_123 --follow
-    autopilot inspect webgraza ses_123
-    autopilot pause webgraza ses_123
-    autopilot resume webgraza ses_123
-    autopilot manual webgraza ses_123
-    autopilot open webgraza ses_123
-    autopilot takeover webgraza ses_123
-    autopilot auto webgraza ses_123
+    agent status
+    agent sessions webgraza
+    agent sessions --json
+    agent logs webgraza ses_123 --follow
+    agent inspect webgraza ses_123
+    agent pause webgraza ses_123
+    agent resume webgraza ses_123
+    agent manual webgraza ses_123
+    agent open webgraza ses_123
+    agent takeover webgraza ses_123
+    agent auto webgraza ses_123
 
 status показывает все проекты и текущие задачи с полным sessionID.
 sessions дополнительно перечисляет прежние циклы и наблюдения последнего turn.
@@ -327,7 +381,7 @@ Autopilot-Commit: <verified SHA>; старый QA того же MR не подт
 коммит. При незавершенной публикации из старой версии без этого маркера
 требуется ручная сверка, автоматического повторного push нет.
 Повторные short-lived crashes открывают circuit_open вместо бесконечного
-рестарта; после ремонта autopilot restart пересоздает контейнер. Docker
+рестарта; после ремонта `agent restart` пересоздает контейнер. Docker
 restart unless-stopped восстанавливает процесс после аварии/ребута, но
 не после ручного stop. Внешние действия не считаются успешными без сверки.
 
