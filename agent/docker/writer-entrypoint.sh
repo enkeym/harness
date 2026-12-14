@@ -18,7 +18,7 @@ fi
 
 mkdir -p "$HOME/.rag-mcp"
 if [[ ! -e "$HOME/.rag-mcp/venv" ]]; then
-  ln -sfnT /opt/harness/autopilot/search/venv "$HOME/.rag-mcp/venv"
+  ln -sfnT /opt/harness/agent/search/venv "$HOME/.rag-mcp/venv"
 fi
 
 exclude=$(git rev-parse --git-path info/exclude)

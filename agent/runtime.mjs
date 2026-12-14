@@ -41,6 +41,7 @@ import { observeBuildProgress, progressForSession } from "./build-observations.m
 import { checkoutFingerprint } from "./checkout-progress.mjs"
 import { PUBLICATION_INTENT_VERSION, publicationIntent, publisherMove, publishWrites } from "./publish-writes.mjs"
 import { checkProfileDirectory } from "./profiles.mjs"
+import { gitAuthEnvironment, gitNetworkCommands } from "./git-auth.mjs"
 
 export function readJSON(file, { privateRecord = false } = {}) {
   let fd
@@ -294,8 +295,16 @@ function checkoutGit(c, dir, options = {}) {
     else if (!allowed(key, value)) fail("An isolated writer supplied unsupported checkout Git configuration: " + key)
   }
   if (remotes !== 1) fail("Checkout identity changed")
-  return (...args) => command("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args],
-    { cwd: dir, env, ...options })
+  return (...args) => {
+    const auth = gitNetworkCommands.has(args[0]) ? gitAuthEnvironment(env) : null
+    try {
+      return command("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+        "-c", "credential.helper=", ...args],
+        { cwd: dir, env: auth?.env ?? env, ...options })
+    } finally {
+      auth?.cleanup()
+    }
+  }
 }
 export function validateWorkspace(c, job) {
   const dir = checkout(c, job)

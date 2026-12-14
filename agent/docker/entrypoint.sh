@@ -7,9 +7,9 @@ if [[ "$#" -eq 0 ]]; then
   exit 2
 fi
 if [[ "$1" == run ]]; then
-  exec node /opt/harness/autopilot/docker/supervisor.mjs "$@"
+  exec node /opt/harness/agent/docker/supervisor.mjs "$@"
 fi
 if [[ "$1" == doctor ]]; then
   ./install.sh
 fi
-exec node /opt/harness/autopilot/controller.mjs "$@"
+exec node /opt/harness/agent/controller.mjs "$@"

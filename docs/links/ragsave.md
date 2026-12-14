@@ -5,8 +5,8 @@ paths:
   - "ai-hooks/bin/ragsave-sync.sh"
   - "ai-hooks/bin/mcp-serve.sh"
   - "ai-hooks/bin/project-init.sh"
-  - "autopilot/docker/Dockerfile"
-  - "autopilot/docker/writer-entrypoint.sh"
+  - "agent/docker/Dockerfile"
+  - "agent/docker/writer-entrypoint.sh"
   - "ragsave/ragsave/config.py"
   - "ragsave/ragsave/indexer.py"
   - "ragsave/ragsave/server.py"
@@ -26,7 +26,7 @@ paths:
 `bin/ragsave-venv.sh` использует `RAGSAVE_HOME`, который читает `ragsave/ragsave/config.py:RAGSAVE_HOME`; при изменении каталога согласованно обновлять установочный путь и запускать `install.sh --check` вместе с Python-наборами RAG Save.
 
 Docker-образ готовит CPU venv и кеш своей модели при сборке.
-`autopilot/docker/writer-entrypoint.sh` использует venv из образа с отдельным
+`agent/docker/writer-entrypoint.sh` использует venv из образа с отдельным
 HOME writer для состояния RAGSave. Под `execution.lock` он вызывает
 `ai-hooks/bin/project-init.sh --required` перед OpenCode; временный отказ
 индексатора виден как ошибка запуска, повторный запуск обновляет оба индекса.

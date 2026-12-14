@@ -10,6 +10,32 @@ import { syncDirectory } from "./state.mjs"
 
 const composeFile = fileURLToPath(new URL("./docker/compose.yml", import.meta.url))
 const defaultDockerMemoryMiB = 8192
+const defaultNetworkMtu = 1500
+const minNetworkMtu = 576
+export function hostNetworkMtu(root = "/sys/class/net") {
+  let mtu = defaultNetworkMtu
+  let entries
+  try { entries = fs.readdirSync(root) } catch (error) {
+    if (["ENOENT", "EACCES", "EPERM"].includes(error.code)) return mtu
+    throw error
+  }
+  for (const entry of entries) {
+    if (entry === "lo") continue
+    const base = path.join(root, entry)
+    try {
+      if (fs.readFileSync(path.join(base, "operstate"), "utf8").trim() === "down") continue
+    } catch (error) {
+      if (error.code !== "ENOENT") continue
+    }
+    try {
+      const value = Number(fs.readFileSync(path.join(base, "mtu"), "utf8").trim())
+      if (Number.isSafeInteger(value) && value > 0) mtu = Math.min(mtu, value)
+    } catch (error) {
+      if (!["ENOENT", "EINVAL", "EACCES", "EPERM"].includes(error.code)) throw error
+    }
+  }
+  return Math.max(minNetworkMtu, mtu)
+}
 export const dockerName = name => "harness-autopilot-" + createHash("sha256").update(name).digest("hex").slice(0, 20)
 export const isDockerContainerId = id => typeof id === "string" && /^[a-f0-9]{64}$/.test(id)
 export const writerTurnPattern = "[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}"
@@ -229,6 +255,7 @@ export function dockerSettings(name, raw, root = runtimeRoot(), { file: profile 
       AUTOPILOT_CPUS: String(cpus), AUTOPILOT_MEMORY: String(memory), AUTOPILOT_HOME: home,
       AUTOPILOT_PROFILE: profile, AUTOPILOT_PROFILE_NAME: name, AUTOPILOT_ENV: envFile, AUTOPILOT_ENV_NAME: envName,
       AUTOPILOT_WRITER_DIRECTORY: writerDirectory,
+      AUTOPILOT_NETWORK_MTU: String(hostNetworkMtu()),
       AUTOPILOT_BOARD_LOCK: identity.boardFile, AUTOPILOT_REPOSITORY_LOCK: identity.repositoryFile,
       AUTOPILOT_BOARD_ID: identity.board, AUTOPILOT_REPOSITORY_ID: identity.repository }
   }

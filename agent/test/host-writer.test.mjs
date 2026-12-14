@@ -136,7 +136,7 @@ if (operation === "inspect") {
   fs.mkdirSync(writerDirectory, { recursive: true, mode: 0o700 })
   fs.chmodSync(path.join(root, "writers"), 0o700)
   const settings = {
-    home, image: "fixture:writer", containerHome: "/home/autopilot", boardLock, repositoryLock,
+    home, image: "fixture:writer", container: profile, containerHome: "/home/autopilot", boardLock, repositoryLock,
     taskKeyPrefix: "STR", uid: process.getuid(), gid: process.getgid(), backend: "docker", writerDirectory,
     writerCpus: 2, writerMemory: 1024 * 1024 * 1024
   }
@@ -158,6 +158,7 @@ test("launch mounts only task state and starts the immutable writer entry", t =>
   assert.deepEqual(result, { containerId: writerId, stopped: false, code: null, started: true })
   const args = JSON.parse(fs.readFileSync(setup.createdArgs, "utf8"))
   assert.ok(args.includes("--read-only"))
+  assert.equal(args[args.indexOf("--network") + 1], setup.settings.container + "_default")
   assert.ok(args.includes("--cap-drop") && args.includes("ALL"))
   assert.ok(args.includes("--security-opt") && args.includes("no-new-privileges:true"))
   assert.equal(args[args.indexOf("--cpus") + 1], String(setup.settings.writerCpus))
@@ -166,7 +167,7 @@ test("launch mounts only task state and starts the immutable writer entry", t =>
   assert.deepEqual(args.slice(args.indexOf("--workdir"), args.indexOf("--workdir") + 2), ["--workdir", "/home/autopilot/.local/state/harness/autopilot/" + project + "/jobs/" + hash(id) + "/repo"])
   assert.equal(args[args.indexOf("--env-file") + 1], setup.envFile)
   assert.ok(args.includes("fixture:writer"))
-  assert.equal(args[args.indexOf("fixture:writer") + 1], "/opt/harness/autopilot/docker/writer-entrypoint.sh")
+  assert.equal(args[args.indexOf("fixture:writer") + 1], "/opt/harness/agent/docker/writer-entrypoint.sh")
   assert.ok(args.includes("HARNESS_AUTOPILOT_ISOLATED_ENV=1"))
   assert.ok(args.includes("GANTUS_TASK_KEY_PREFIX=STR"))
   assert.ok(args.includes("HOME=/home/autopilot/.local/state/harness/autopilot/" + project + "/jobs/" + hash(id) + "/writer-home"))

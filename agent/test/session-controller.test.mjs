@@ -522,10 +522,10 @@ process.stdout.write(JSON.stringify(result) + "\\n200")
     "--env", "HARNESS_AUTOPILOT_DOCKER_BOARD=" + hash(["https://gantus.test", "board"]),
     "--env", "HARNESS_AUTOPILOT_DOCKER_REPOSITORY=" + hash(["gitlab.test", "team/project"]),
     "--volume", `${home}:${home}`, "--volume", `${locks}:/run/autopilot/locks`,
-    ...["autopilot", "opencode", "bin", "ai-hooks", "skills/gantus/scripts"].flatMap(dir => ["--volume", `${source}/${dir}:/opt/harness/${dir}:ro`]),
+    ...["agent", "opencode", "bin", "ai-hooks", "skills/gantus/scripts"].flatMap(dir => ["--volume", `${source}/${dir}:/opt/harness/${dir}:ro`]),
     dockerTestImage, "flock", "/run/autopilot/locks/repository.lock", "flock", "/run/autopilot/locks/board.lock",
     "flock", path.join(c.root, "service.lock"),
-    "node", "/opt/harness/autopilot/controller.mjs", operation, path.join(home, "test.json"), ...args
+    "node", "/opt/harness/agent/controller.mjs", operation, path.join(home, "test.json"), ...args
   ], { encoding: "utf8", timeout: 30000 })
   const readServices = () => JSON.parse(fs.readFileSync(services, "utf8"))
 

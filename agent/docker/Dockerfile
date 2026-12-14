@@ -22,35 +22,35 @@ RUN case "$TARGETARCH" in \
 COPY install.sh ./install.sh
 COPY bin/ragsave bin/ragsave-venv.sh ./bin/
 COPY ragsave/requirements.txt ./ragsave/requirements.txt
-ENV RAGSAVE_MODEL_CACHE=/opt/harness/autopilot/search/models \
+ENV RAGSAVE_MODEL_CACHE=/opt/harness/agent/search/models \
     RAGSAVE_DEVICE=cpu \
     RAGSAVE_THREADS=2
 RUN python3 -c 'import sys; sys.exit(sys.version_info < (3, 12))' \
-    && RAGSAVE_HOME=/opt/harness/autopilot/search bash ./install.sh --venv
+    && RAGSAVE_HOME=/opt/harness/agent/search bash ./install.sh --venv
 COPY ragsave/ ./ragsave/
-RUN export RAGSAVE_HOME=/opt/harness/autopilot/search RAGSAVE_DAEMON=0 \
+RUN export RAGSAVE_HOME=/opt/harness/agent/search RAGSAVE_DAEMON=0 \
     && fixture="$(mktemp -d)" \
     && git init -q "$fixture" \
     && printf 'Harness semantic search.\n' > "$fixture/fixture.md" \
     && ./bin/ragsave init "$fixture" --quiet \
     && rm -r "$fixture"
-ENV PLAYWRIGHT_BROWSERS_PATH=/opt/harness/autopilot/browser/browsers
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/harness/agent/browser/browsers
 COPY mcp/ ./mcp/
-RUN npm install --prefix autopilot/browser --ignore-scripts --no-save --no-audit --no-fund \
+RUN npm install --prefix agent/browser --ignore-scripts --no-save --no-audit --no-fund \
       "$(node -p "require('./mcp/playwright-tools.json').args.find(arg => arg.startsWith('@playwright/mcp@'))")" \
-    && autopilot/browser/node_modules/.bin/playwright install --with-deps chromium --no-shell \
-    && ln -s "$(node -p "require('./autopilot/browser/node_modules/playwright').chromium.executablePath()")" autopilot/browser/chromium
+    && agent/browser/node_modules/.bin/playwright install --with-deps chromium --no-shell \
+    && ln -s "$(node -p "require('./agent/browser/node_modules/playwright').chromium.executablePath()")" agent/browser/chromium
 COPY ai-hooks/ ./ai-hooks/
-COPY autopilot/ ./autopilot/
+COPY agent/ ./agent/
 COPY bin/ ./bin/
 COPY opencode/ ./opencode/
 COPY rules/ ./rules/
 COPY shell/ ./shell/
 COPY skills/ ./skills/
 COPY tokensave/ ./tokensave/
-RUN chmod +x autopilot/docker/entrypoint.sh bin/autopilot \
+RUN chmod +x agent/docker/entrypoint.sh bin/autopilot \
     && node --version && opencode --version && git --version && flock --version \
     && node -e "require('node:sqlite')" \
     && chmod -R a+rX /opt/harness
 ENV HOME=/home/autopilot
-ENTRYPOINT ["/opt/harness/autopilot/docker/entrypoint.sh"]
+ENTRYPOINT ["/opt/harness/agent/docker/entrypoint.sh"]

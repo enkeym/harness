@@ -6,6 +6,8 @@
 между хостами не реализована. Gantus не дает атомарный CAS переноса карточки.
 Доверенные проекты и ограниченные credentials обязательны.
 
+Полный справочник команд — [COMMANDS.md](COMMANDS.md).
+
 ## Установка и запуск
 
 Ветка autopilot, Linux/WSL, Docker Engine + Compose, Node >=22.13 на хосте.
@@ -15,7 +17,7 @@
 с Node >=22.13, OpenCode V2, Python >=3.12 с `venv` и расширениями SQLite,
 git/curl/bash/flock и инструментами проекта:
 
-    docker build -f autopilot/docker/Dockerfile \
+    docker build -f agent/docker/Dockerfile \
       --build-arg BASE_IMAGE=YOUR_PINNED_OPENCODE_RUNTIME_IMAGE \
       -t harness-autopilot:local .
     ./install.sh
@@ -120,6 +122,11 @@ Broker доступен контроллеру через приватный Uni
 `.env.local`. В этом режиме команда
 сообщает `Docker readiness: NOT CHECKED` и возвращает код 1. Хостовые учётные
 данные не передаются контроллеру или writer.
+
+Сеть профиля создаётся с MTU минимального активного интерфейса хоста (не выше
+1500), включая контейнеры writer. Если сеть профиля уже существовала до
+обновления, удалите её (`<container>_default`) и запустите профиль: `agent stop`
+сеть не удаляет.
 
 `restart` пересоздает контейнер с тем же HOME, перечитывает env/config. `stop` не удаляет
 данные. Команды `start`, `stop` и `restart` требуют `flock` из util-linux
@@ -410,7 +417,6 @@ acceptanceStatus переиспользуется. Readiness проверяет 
 
 ## Приемка
 
-Актуальные блокеры и критерии закрытия — в [реестре проверок](../docs/verification/REMARKS.md).
 Исторические приложения A/B (47 критериев и сценарий выделенного стенда)
 доступны через `git show cc21c755:autopilot/REMARKS.md`.
 

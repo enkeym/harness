@@ -38,7 +38,9 @@ exec ${JSON.stringify(curl)} "$@"
 `, { mode: 0o700 })
   const git = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim()
   fs.writeFileSync(path.join(bin, "git"), `#!/bin/sh
-if [ "$1" = "ls-remote" ]; then exit ${allowClaimGit ? 0 : 1}; fi
+for arg do
+  if [ "$arg" = "ls-remote" ]; then exit ${allowClaimGit ? 0 : 1}; fi
+done
 exec ${JSON.stringify(git)} "$@"
 `, { mode: 0o700 })
   const file = path.join(home, "profile.json")
