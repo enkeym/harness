@@ -6,7 +6,7 @@ import path from "node:path"
 import { completePlan, createPlan, recordSteering } from "../../opencode/plan-store.mjs"
 import { registerContextCache } from "../../opencode/evidence-cache.mjs"
 import { registerBrief } from "../../opencode/brief.mjs"
-import { taskCheckpoint } from "../../opencode/task-checkpoint.mjs"
+import { projectTaskCheckpoint, taskCheckpoint } from "../../opencode/task-checkpoint.mjs"
 import { cachePolicy } from "../../opencode/cache-policy.mjs"
 import { sandbox } from "./opencode-support.mjs"
 
@@ -205,4 +205,27 @@ test("brief restores only the active plan from its own completed compaction", as
   fs.unlinkSync(next.file)
   assert.match(await project(), /Managed plan file is missing/)
   assert.equal(authorizationChecks, 1)
+})
+
+
+test("reprojecting a checkpoint replaces its own old block and rechecks authorization", async t => {
+  const f = checkpointFixture(t)
+  const plan = await f.plan(["- ONLY_OLD_PLAN"])
+  const { summary } = await taskCheckpoint(f.context, "source")
+  f.context.session.context = async () => [{ type: "compaction", status: "completed", summary }]
+  f.context.permission = { assert: async () => {} }
+  const location = { directory: f.directory }
+  const event = { sessionID: "source", agent: "build", messages: [
+    { role: "user", content: [{ type: "text", text: summary }] }
+  ] }
+  assert.equal(await projectTaskCheckpoint(f.context, event, plan, location), true)
+  fs.writeFileSync(plan.file, fs.readFileSync(plan.file, "utf8").replaceAll("ONLY_OLD_PLAN", "ONLY_NEW_PLAN"))
+  assert.equal(await projectTaskCheckpoint(f.context, event, plan, location), true)
+  const text = event.messages[0].content[0].text
+  assert.match(text, /ONLY_NEW_PLAN/)
+  assert.doesNotMatch(text, /ONLY_OLD_PLAN/)
+  assert.equal((text.match(/Current bound plan/g) ?? []).length, 1)
+  f.context.permission.assert = async () => { throw new Error("Denied") }
+  assert.equal(await projectTaskCheckpoint(f.context, event, plan, location), false)
+  assert.equal(event.messages[0].content[0].text, summary)
 })

@@ -7,6 +7,7 @@ import { pathToFileURL } from "node:url"
 import { contextOutputDir } from "../bin/context-state.mjs"
 import { researchSessionPermissions } from "../../opencode/subagent-routing.mjs"
 import { boundToolResult } from "../../opencode/output-bounds.mjs"
+import { contextPolicy } from "../bin/context-policy.mjs"
 import { installedOpenCodeFixture } from "./opencode-support.mjs"
 
 const directResearchPermissions = [
@@ -402,12 +403,13 @@ test("installed OpenCode explore uses the shared research context", async (t) =>
 })
 
 test("installed OpenCode research action prompt points to an observed result and a verified cause advances the assigned action", async (t) => {
-  const readsBeforePrompt = 8
+  const readsBeforePrompt = contextPolicy.opencode.researchActionAfter
   const source = "evidence.mjs"
   const researchFiles = Array.from(
     { length: readsBeforePrompt - 1 },
     (_, index) => `context-${index}.mjs`
   ).concat(source)
+  const afterRedFiles = researchFiles.map((_, index) => "after-red-" + index + ".mjs")
   const command =
     'node --test --test-name-pattern "reproduces stale label" research.test.mjs'
   const steps = new Map()
@@ -452,7 +454,7 @@ test("installed OpenCode research action prompt points to an observed result and
       ) {
         return {
           name: "read",
-          args: { path: path.join(directory, researchFiles[afterReproduction]) }
+          args: { path: path.join(directory, afterRedFiles[afterReproduction]) }
         }
       }
       if (role === "build" && step === 2 * readsBeforePrompt + 1 && guidance) {
@@ -474,6 +476,7 @@ test("installed OpenCode research action prompt points to an observed result and
         ? "export const key = () => 'shared'\n"
         : `export const context = ${index}\n`
     fs.writeFileSync(path.join(directory, file), text)
+    fs.writeFileSync(path.join(directory, afterRedFiles[index]), "export const afterRed = " + index + "\n")
   }
   fs.writeFileSync(
     path.join(directory, "research.test.mjs"),
@@ -538,13 +541,8 @@ test("reproduces stale label", () => assert.notEqual(key("a"), key("b")))
         false
       )
     } else {
-      assert.ok(
-        guidance
-          .slice(readsBeforePrompt + 1)
-          .every((text) => text === undefined),
-        role
-      )
       assert.match(guidance[readsBeforePrompt], /answer/)
+      assert.match(guidance[readsBeforePrompt + 1], /End broad research/, role)
       assert.ok(
         calls.every((part) => part.name === "read"),
         role

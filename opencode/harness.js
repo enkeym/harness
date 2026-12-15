@@ -22,7 +22,7 @@ import { isFileEdit } from "./brief-edits.mjs"
 import { completedTaskBoundary, taskCheckpoint } from "./task-checkpoint.mjs"
 import { projectHarnessInstructions } from "./instructions.mjs"
 import { registerContextCache } from "./evidence-cache.mjs"
-import { planTarget, readPlan, verificationKey } from "./plan-store.mjs"
+import { isHarnessPrompt, planTarget, readPlan, verificationKey } from "./plan-store.mjs"
 import { registerLoopGuard } from "./loop-guard.mjs"
 import { registerQuestionGuard } from "./question-guard.mjs"
 import { registerEmptyResponseGuard } from "./empty-response.mjs"
@@ -350,7 +350,10 @@ export default {
     })
     await context.session.hook("prompt", async (event) => {
       const session = await context.session.get({ sessionID: event.sessionID }).catch(() => undefined)
-      loopGuard.startTurn(event.sessionID, { child: Boolean(session?.parentID) })
+      loopGuard.startTurn(event.sessionID, {
+        child: Boolean(session?.parentID),
+        continuation: typeof event.prompt?.text === "string" && isHarnessPrompt(event.sessionID, event.prompt.text)
+      })
       if (session?.parentID && !researchProfiles.includes(canonicalProfile(event.agent ?? session.agent)))
         await contextCache.share(session.parentID, event.sessionID).catch((error) => {
           process.stderr.write(`Harness context cache share failed: ${error.message}\n`)

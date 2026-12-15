@@ -12,20 +12,10 @@ import { boundToolResult, registerArtifactReader } from "./output-bounds.mjs"
 import { sanitizeMessageTexts } from "./dsml.mjs"
 import { inside } from "./local-state.mjs"
 import { acceptanceBlockerNotice, readPlan } from "./plan-store.mjs"
-import { cacheCompletion, cacheLifecycleKey, executeResearchEvidence, isIndexedResearchTool, isUnchangedRead, nativeReadContinuation, recordedCacheCompletion, repeatNoticePrefix, researchEvidence, tokenSaveReadRange } from "./read-results.mjs"
+import { cacheCompletion, cacheLifecycleKey, executeResearchEvidence, isIndexedResearchTool, isUnchangedRead, nativeReadContinuation, recordedCacheCompletion, readResultBlocks, researchEvidence, tokenSaveReadRange } from "./read-results.mjs"
 import { canonicalProfile, researchProfiles } from "./subagent-profiles.mjs"
 
-const repeatTools = new Set([
-  "read",
-  "grep",
-  "glob",
-  "shell",
-  "execute",
-  "skill",
-  "webfetch",
-  "websearch",
-  "ragsave_rag_search"
-])
+const auxiliaryTools = new Set(["execute", "skill", "subagent", "context_cache", "brief_transition"])
 const isArtifactReader = (name) =>
   name === artifactReaderName ||
   name === mcpArtifactReaderName ||
@@ -63,13 +53,14 @@ const hasReviewSource = (event) =>
     !/(?:^|\/)\.opencode\/plans\//.test(path.normalize(target))
   )
 
-const researchTools = new Set(["read", "grep", "glob", "ragsave_rag_search"])
+const researchTools = new Set(["read", "grep", "glob", "webfetch", "websearch", "ragsave_rag_search"])
 const shellTools = new Set(["shell", "bash"])
 const isShellResearch = call => {
   const command = call?.input?.command
   return shellTools.has(call?.name) && typeof command === "string" &&
-    !/[\r\n|;&<>`$]/.test(command) &&
-    /^(?:cat|head|tail|wc|grep|rg|ls|pwd|stat|file|readlink|realpath|sed\s+-n|git\s+(?:diff|show|log|status|ls-files|grep))(?=\s|$)/.test(command.trim())
+    !/[\r\n;<>`$]/.test(command) &&
+    command.split(/\s*(?:\|\||\||&&)\s*/).every(segment => !segment.includes("&") &&
+      /^(?:cat|head|tail|wc|grep|rg|ls|pwd|stat|file|readlink|realpath|sed\s+-n|git\s+(?:diff|show|log|status|ls-files|grep))(?=\s|$)/.test(segment.trim()))
 }
 const isResearchResult = (part, call, executeEvidence) => {
   if (part.type !== "tool-result" || part.providerExecuted || !part.id)
@@ -91,13 +82,41 @@ const isResearchResult = (part, call, executeEvidence) => {
     }
     return Boolean(tokenSaveReadRange(part.result))
   }
-  return researchTools.has(part.name) || isIndexedResearchTool(part.name) || isShellResearch(call)
+  return researchTools.has(part.name) || isIndexedResearchTool(part.name) ||
+    isArtifactReader(part.name) || isShellResearch(call)
 }
 
-const isResearchAction = (part) =>
-  part.type === "tool-call" &&
-      (isFileEdit(part.name, part.input) ||
-        (shellTools.has(part.name) && !isShellResearch(part)) || part.name === "subagent")
+const repeatable = name => researchTools.has(name) || shellTools.has(name) ||
+  auxiliaryTools.has(name) || isIndexedResearchTool(name) || isArtifactReader(name)
+
+const isProgressAction = (call, result) => {
+  if (!call || !result || ["error", "error-text"].includes(result.type)) return false
+  const edit = isFileEdit(call.name, call.input)
+  if (!edit && !shellTools.has(call.name) && call.name !== "subagent" && call.name !== "context_cache") return false
+  const text = readResultBlocks(result).join("\n").trim()
+  if (!text) return false
+  if (edit) {
+    const targets = briefEditTargets(call.name, call.input)
+    return !targets.length || targets.some(target => !/(?:^|\/)\.opencode\/plans\//.test(target.replace(/\\/g, "/")))
+  }
+  if (shellTools.has(call.name)) return !isShellResearch(call)
+  if (call.name === "subagent") {
+    if (/^(?:subagent|task|session)\b[^\n]{0,100}\b(?:started|queued|running|pending|launched)\b/i.test(text)) return false
+    try {
+      if (/^(?:started|queued|running|pending|launched)$/.test(JSON.parse(text)?.status ?? "")) return false
+    } catch { /* Completed tool output may be plain text. */ }
+    return true
+  }
+  if (call.name === "context_cache") {
+    if (cacheCompletion(call.input, result)) return true
+    if (call.input?.action !== "verify") return false
+    try {
+      const value = JSON.parse(text)
+      return (Array.isArray(value) ? value : [value]).some(entry => entry?.status === "VERIFIED")
+    } catch { return false }
+  }
+  return false
+}
 
 function researchRange(part, includeComplete) {
   if (part.name === "read") return nativeReadContinuation(part.result, includeComplete)
@@ -183,12 +202,109 @@ function toolErrorMessage(part) {
   return typeof message === "string" ? message : undefined
 }
 
-async function researchActionPrompt(event, messages, retainedCalls, directory) {
-  if (!Array.isArray(event.system) || messages?.at(-1)?.role !== "tool") return
+function sourceEvidenceKey(part, call, directory) {
+  if (!directory || !call?.input) return null
+  const range = researchRange(part, true)
+  if (!range?.observed.length || range.next) return null
+  let root = directory
+  if (part.name === "read" && !path.isAbsolute(range.file)) return null
+  if (part.name !== "read") {
+    if (part.name !== "tokensave_tokensave_read") return null
+    root = call.input.graph_root ?? call.input.project_root
+    if (!path.isAbsolute(root ?? "") || path.resolve(root) !== path.resolve(directory) ||
+        Object.keys(call.input).some(key => /branch|revision|snapshot|commit|ref/i.test(key))) return null
+  }
+  return stableKey([path.resolve(root, range.file), range.start, range.end, range.observed])
+}
 
-  const latest = messages.at(-1).content
+export function projectResearchProgress(messages, retainedCalls = new Map(), directory, carried) {
+  const history = messages.slice(messages.findLastIndex(message => message.role === "user") + 1)
+  const visible = carried?.rounds.length ? new Set(history.flatMap(message => message.role === "tool" && Array.isArray(message.content)
+    ? message.content.map(part => part.id) : [])) : null
+  let prior = carried?.rounds.filter(ids => !ids.some(id => visible.has(id))) ?? []
+  const actionIDs = new Set(carried?.actionIDs)
+  const calls = new Map(), seen = new Map(), observed = new Set(), executeEvidence = new Map()
+  let rounds = [], reads = [], latest = [], repeated = [], batch = []
+  let reset = false
+
+  const flush = () => {
+    if (!batch.length) return
+    const findings = [], repeats = []
+    let action = false, edit = false
+    for (const part of batch) {
+      if (part.type !== "tool-result" || part.providerExecuted || !part.id || observed.has(part.id)) continue
+      observed.add(part.id)
+      const call = calls.get(part.id)
+      const research = isResearchResult(part, call, executeEvidence)
+      const error = toolErrorMessage(part)
+      const eligible = repeatable(part.name) || error && isFileEdit(part.name, call?.input)
+      const complete = eligible ? researchEvidence(part.result) : null
+      const blocks = executeEvidence.get(part.id) ?? complete
+      const retained = retainedCalls.get(part.id)
+      const keys = []
+      const kind = error ? "error" : blocks ? "complete" : "preview"
+      if (eligible && call?.input) {
+        const scope = stableKey([part.namespace, part.name, call.input])
+        const preview = !error && !blocks ? readResultBlocks(part.result)
+          .map(text => text.replace(/full_result=[^;]+;/g, "full_result=<artifact>;")) : null
+        keys.push([kind, scope, error ?? blocks ?? preview])
+        if (error && schemaMissingKey(error)) keys.push(["schema", part.namespace, part.name, schemaMissingKey(error)])
+        // Wrapper changes alone do not add graph evidence.
+        if (research && part.name === "execute" && executeEvidence.has(part.id))
+          keys.push(["execute-evidence", part.namespace, blocks])
+        const source = research && sourceEvidenceKey(part, call, directory)
+        if (source && complete) keys.push(["source", source])
+      }
+      const hashes = keys.map(key => createHash("sha256").update(stableKey(key)).digest("hex"))
+      const retainedHere = retained && seen.has("id:" + retained)
+      const previous = hashes.map(key => seen.get(key)).find(Boolean) || (retainedHere ? retained : undefined)
+      if (previous && previous !== part.id) repeats.push({
+        part, previous, kind: retainedHere ? "complete" : kind, schema: Boolean(error && schemaMissingKey(error))
+      })
+      for (const key of hashes) if (!seen.has(key)) seen.set(key, part.id)
+      if (complete) seen.set("id:" + part.id, part.id)
+      if (research) findings.push(part)
+      if (!previous && isProgressAction(call, part.result)) {
+        action = true
+        edit ||= isFileEdit(call.name, call.input) || cacheCompletion(call.input, part.result) !== null
+        if (!actionIDs.has(part.id)) {
+          prior = []
+          reset = true
+        }
+        actionIDs.add(part.id)
+      }
+    }
+    if (action) {
+      rounds = []
+      reads = []
+      if (edit) seen.clear()
+    } else if (findings.length) {
+      rounds.push(findings.map(part => part.id))
+      reads.push(...findings)
+    }
+    latest = action ? [] : findings
+    repeated = action ? [] : repeats
+    batch = []
+  }
+
+  for (const message of history) {
+    if (!Array.isArray(message.content)) continue
+    if (message.role === "assistant") {
+      flush()
+      for (const part of message.content)
+        if (part.type === "tool-call" && part.id) calls.set(part.id, part)
+    } else if (message.role === "tool") batch.push(...message.content)
+  }
+  flush()
+  return { rounds: [...prior, ...rounds], actionIDs, reads, latest, repeated, reset }
+}
+
+async function researchActionPrompt(event, messages, retainedCalls, directory, state) {
+  if (!Array.isArray(event.system) || state?.compacting) return
+  const latest = messages.at(-1)?.role === "tool" ? messages.at(-1).content : null
+  if (!Array.isArray(latest) && !state?.resume) return
+  const hints = new Set()
   if (Array.isArray(latest)) {
-    const hints = new Set()
     for (const part of latest) {
       const error = toolErrorMessage(part)
       if (!error) continue
@@ -206,91 +322,29 @@ async function researchActionPrompt(event, messages, retainedCalls, directory) {
         hints.add("Do not retry the same route or query other tools on the disconnected MCP server for this step. Use permitted native read/search or ask the coordinator for the specific missing evidence.")
       else if (indexed && researchProfiles.includes(canonicalProfile(event.agent)) && (denied || /unknown tool|not available/i.test(error)))
         hints.add("Do not retry the same route. Discover a corrected callable only if it is actually exposed; otherwise use permitted native read/search or ask the coordinator for the specific missing evidence.")
-      else if ((indexed || artifact) && /invalid arguments|missing key|schema (?:error|validation)/i.test(error)) {
-        const start = messages.findLastIndex(message => message.role === "user")
-        const key = schemaMissingKey(error)
-        const previous = messages.slice(start + 1, -1).some(message =>
-          message.role === "tool" && Array.isArray(message.content) && message.content.some(other => {
-            if (other.id === part.id || other.name !== part.name) return false
-            const earlierError = toolErrorMessage(other)
-            return earlierError && (earlierError === error || (key !== null && schemaMissingKey(earlierError) === key))
-          }))
-        if (previous) hints.add("The same schema error already occurred. Do not retry unchanged arguments; use a different authorized route or request the missing evidence.")
-      }
-    }
-    if (hints.size) {
-      const text = "Harness research: " + [...hints].join(" ") + " Continue the assigned task with available evidence."
-      if (!event.system.some(part => part.text === text)) event.system.push({ type: "text", text })
     }
   }
-
-  let researchBatch = false
-  for (let index = messages.length - 1; index >= 0 && messages[index].role === "tool"; index--) {
-    if (messages[index].content?.some?.(part =>
-      part.type === "tool-result" && !part.providerExecuted && part.id &&
-      (researchTools.has(part.name) || isIndexedResearchTool(part.name) ||
-        part.name === "execute" || shellTools.has(part.name))
-    )) {
-      researchBatch = true
-      break
-    }
-  }
-  if (!researchBatch) return
 
   const threshold = contextPolicy.opencode.researchActionAfter
-  const calls = new Map()
-  for (let index = messages.length - 1; index >= 0; index--) {
-    const message = messages[index]
-    if (message.role === "user") break
-    if (message.role !== "assistant" || !Array.isArray(message.content)) continue
-    for (const part of message.content)
-      if (part.type === "tool-call" && part.id) calls.set(part.id, part)
-    if (message.content.some(isResearchAction)) break
+  const progress = projectResearchProgress(messages, retainedCalls, directory, state?.carriedProgress)
+  if (state) {
+    state.progress = { rounds: progress.rounds, actionIDs: progress.actionIDs }
+    if (progress.reset) state.carriedProgress = undefined
   }
-  let latestBatch = true
-  const latestBatches = []
-  const earlierBatches = []
-  const executeEvidence = new Map()
-  for (let index = messages.length - 1; index >= 0; index--) {
-    const { role, content } = messages[index]
-    if (role === "user") break
-    if (!Array.isArray(content)) continue
-    if (role === "assistant") {
-      latestBatch = false
-      if (content.some(isResearchAction)) break
-    }
-    if (role !== "tool") continue
-    const reads = content.filter(part => isResearchResult(part, calls.get(part.id), executeEvidence))
-    if (reads.length) (latestBatch ? latestBatches : earlierBatches).push(reads)
-  }
-  const latestReads = latestBatches.reverse().flat()
-  if (!latestReads.length) return
-  const earlierReads = earlierBatches.reverse().flat()
-  const fingerprint = part => {
-    if (part.name !== "execute" && !calls.get(part.id)?.input) return null
-    const blocks = part.name === "execute" ? executeEvidence.get(part.id) : researchEvidence(part.result)
-    return blocks && createHash("sha256").update(JSON.stringify([part.namespace, part.name, part.name === "execute" ? null : calls.get(part.id)?.input, blocks])).digest("hex")
-  }
-  const latestKeys = latestReads.map(part => ({ part, key: fingerprint(part) }))
-  const sought = new Set(latestKeys.map(item => item.key).filter(Boolean))
-  const names = new Set(latestKeys.filter(item => item.key).map(item => item.part.name))
-  const seen = new Map()
-  if (sought.size) for (const part of earlierReads) {
-    if (!names.has(part.name)) continue
-    const key = fingerprint(part)
-    if (sought.has(key) && !seen.has(key)) seen.set(key, part.id)
-    if (seen.size === sought.size) break
-  }
-  const repeated = latestKeys.flatMap(({ part, key }) => {
-    if (!key) return []
-    const previous = seen.get(key)
-    if (!previous) seen.set(key, part.id)
-    return previous && previous !== part.id ? [{part, previous}] : []
+  const { rounds, reads, latest: latestReads, repeated } = progress
+  const total = rounds.length
+  const due = total >= threshold && (latestReads.length > 0 || state?.resume && total > 0)
+  const continuation = latestReads.some(part => {
+    const range = researchRange(part)
+    return range?.next !== undefined || range?.hasArtifact
   })
-  const total = earlierReads.length + latestReads.length
-  // Keep the cadence, but do not go silent after the first boundary.
-  const due = Math.floor(total / threshold) > Math.floor(earlierReads.length / threshold)
-  if (!due && !repeated.length) return
+  const active = Boolean(due || repeated.length || continuation)
+  event.system = event.system.filter(part => typeof part.text !== "string" || !part.text.startsWith("Harness research:"))
+  if (!active && !hints.size) return
+  if (!active) {
+    event.system.push({ type: "text", text: "Harness research: " + [...hints].join(" ") + " Continue the assigned task with available evidence." })
+    return
+  }
 
   let evidence = repeated.at(-1)?.part ?? latestReads.at(-1)
   let range
@@ -302,10 +356,12 @@ async function researchActionPrompt(event, messages, retainedCalls, directory) {
       break
     }
   }
-  const action = event.agent === "build"
-    ? "With sufficient evidence, take the next authorized action now: the current plan step, focused check, implementation or delegation."
-    : "With sufficient evidence, take the next authorized action now or deliver the supported read-only conclusion."
-  let instruction = `Use the available ${evidence.name} result (tool call ${retainedCalls.get(evidence.id) ?? evidence.id}) and prior findings.`
+  const action = event.agent === "build" || canonicalProfile(event.agent) === "general"
+    ? "Take the next authorized action now when evidence is sufficient: the current plan step, focused check, implementation or delegation."
+    : "Take the next authorized action now or answer the supported read-only question."
+  let instruction = evidence
+    ? `Use the available ${evidence.name} result (tool call ${retainedCalls.get(evidence.id) ?? evidence.id}) and prior findings.`
+    : "Resume from the current checkpoint."
   if (range) {
     const root = directory ? await fs.realpath(directory).catch(() => null) : null
     const indexed = evidence.name !== "read"
@@ -327,7 +383,7 @@ async function researchActionPrompt(event, messages, retainedCalls, directory) {
       instruction += range.observed.length
         ? ` ${JSON.stringify(range.file)} already shows ${formatRange(range)}.`
         : ` ${JSON.stringify(range.file)} is only partially shown.`
-      const candidates = [...earlierReads, ...latestReads.filter(read => read.id !== evidence.id)]
+      const candidates = reads.filter(read => read.id !== evidence.id)
       const extensions = matches ? await extendCoverage(root, file, range, candidates) : []
       for (const { read, range: earlier } of extensions) {
         instruction += ` The tool call ${retainedCalls.get(read.id) ?? read.id} also shows ${formatRange(earlier)}.`
@@ -339,12 +395,15 @@ async function researchActionPrompt(event, messages, retainedCalls, directory) {
     }
   }
   if (repeated.length) {
-    const { part, previous } = repeated.at(-1)
-    instruction = `Tool call ${part.id} returned the same complete evidence as ${retainedCalls.get(previous) ?? previous}. No additional text evidence was returned; reuse the result if the scope and inputs match. ${instruction}`
+    const { part, previous, kind, schema } = repeated.at(-1)
+    if (kind === "error") instruction = `${schema ? "The same schema error already occurred. " : ""}Tool call ${part.id} repeated the failure from ${previous}. Correct the missing prerequisite or change the authorized route. Use earlier confirmed findings, not the failed result.`
+    else if (kind === "preview") instruction = `Tool call ${part.id} repeated the route from ${previous} without additional visible evidence. Do not assume the hidden output is identical; retrieve only the missing range if needed. ${instruction}`
+    else instruction = `Tool call ${part.id} returned the same complete evidence as ${retainedCalls.get(previous) ?? previous}. Reuse it if scope and inputs match; change the approach instead of repeating it. ${instruction}`
   }
-  const count = due ? `${total} research results since the last action. ` : ""
-  const text = `Harness research: ${count}${instruction} ${action} If a decision-critical fact is missing, retrieve only that fact, then proceed. Do not restart broad research or stop work merely because the threshold was reached.`
-  if (!event.system.some(part => part.text === text)) event.system.push({ type: "text", text })
+  const level = repeated.length ? "Repeated approach. " : due
+    ? `${total} research rounds since the last action. ${total > threshold ? "End broad research. " : ""}` : ""
+  const text = `Harness research: ${level}${[...hints, instruction].join(" ")} ${action} If a decision-critical fact is missing, retrieve only that fact, then proceed. Do not stop because of this guidance.`
+  event.system.push({ type: "text", text })
 }
 
 export async function registerLoopGuard(
@@ -359,7 +418,8 @@ export async function registerLoopGuard(
       sessions.set(sessionID, {
         skills: new Set(),
         skillVersions: new Map(),
-        repeats: new Map(),
+        progress: undefined,
+        carriedProgress: undefined,
         compacting: false,
         resume: null,
         dsmlLoopWarned: false,
@@ -371,7 +431,8 @@ export async function registerLoopGuard(
   const closeTask = s => {
     s.skills.clear()
     s.resume = null
-    s.repeats.clear()
+    s.progress = undefined
+    s.carriedProgress = undefined
     s.taskClosed = true
   }
   const syncLifecycle = async (sessionID, s, wrapper) => {
@@ -416,7 +477,7 @@ export async function registerLoopGuard(
       const { messages } = event
       const retainedCalls = new Map()
       event.messages = deduplicateContext(messages, retainedCalls, s?.skillVersions, s?.completionCall)
-      await researchActionPrompt(event, messages, retainedCalls, context.location?.directory)
+      await researchActionPrompt(event, messages, retainedCalls, context.location?.directory, s)
       if (s && repeated.length && !s.dsmlLoopWarned) {
         s.dsmlLoopWarned = true
         event.messages.push({
@@ -487,24 +548,7 @@ export async function registerLoopGuard(
     )
       s.skills.add(event.input.id)
     if (event.tool === "skill" && event.status === "completed") s.skillVersions.clear()
-    if (
-      event.status === "completed" &&
-      !event.error && !event.result?.isError &&
-      (repeatTools.has(event.tool) || isIndexedResearchTool(event.tool) || isArtifactReader(event.tool)) &&
-      event.input &&
-      typeof event.input === "object"
-    ) {
-      const key = `${event.tool}|${stableKey(event.input)}`
-      const previous = s.repeats.get(key)
-      if (previous && previous !== event.id)
-        appendNotice(
-          event,
-          `${repeatNoticePrefix}${event.tool} call already ran as tool call ${previous}. Use the current result. Reuse earlier findings only where the evidence still matches.`
-        )
-      else if (!previous) s.repeats.set(key, event.id ?? key)
-    }
     if (event.status !== "completed" || event.error || event.result?.isError || !isFileEdit(event.tool, event.input)) return
-    s.repeats.clear()
     s.skillVersions.clear()
     if (s.reviewReminded || !event.result || event.result.isError ||
         event.agent === "ask" || event.agent === "plan" ||
@@ -516,8 +560,12 @@ export async function registerLoopGuard(
   })
 
   return {
-    startTurn(sessionID, { child = false } = {}) {
+    startTurn(sessionID, { child = false, continuation = false } = {}) {
       const s = state(sessionID)
+      if (!continuation) {
+        s.progress = undefined
+        s.carriedProgress = undefined
+      }
       s.taskClosed = false
       s.denial = undefined
       s.startedAt = Date.now()
@@ -532,7 +580,7 @@ export async function registerLoopGuard(
       s.resume = s.taskClosed ? null : new Set([...(s.resume ?? []), ...s.skills])
       s.skills.clear()
       s.skillVersions.clear()
-      s.repeats.clear()
+      s.carriedProgress = s.taskClosed ? undefined : s.progress
     },
     forgetSession(sessionID) {
       sessions.delete(sessionID)
@@ -540,7 +588,6 @@ export async function registerLoopGuard(
     finishTurn(sessionID) {
       if (!sessionID) return
     const s = state(sessionID)
-      s.repeats.clear()
       s.reviewReminded = false
       s.dsmlLoopWarned = false
     }
