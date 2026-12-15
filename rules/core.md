@@ -2,7 +2,7 @@
 
 ## Skills and hooks
 
-Select the smallest applicable skill set when the task or scope changes; simple answers need none unless their domain requires one. Read applicable SKILL.md only when missing or changed. Never load the same skill twice in a session while its current text is retained. Restore missing instructions after compaction or transfer; a catalog, plan, summary or digest is not the skill. Name selected skills briefly.
+Select the smallest applicable skill set when the task or scope changes; simple answers need none unless their domain requires one. Read applicable SKILL.md only when its contents are missing from the current context or have changed. Never load the same skill twice in a session while its current text is retained; restore missing instructions after compaction or session transfer. A catalog, plan, summary or digest is not the skill. Name selected skills briefly.
 
 - For behavior changes (including config and one-line fixes), establish the invariant and load `review-standards` for its Impact step before the first implementation edit. Scope it to the affected contract; reuse evidence for tests and review. Formatting, exact lookup and non-behavioral docs need no Impact.
 - Substantial analysis, planning, risky implementation or uncertain debugging → task-brief; its own criteria decide whether to open a plan.

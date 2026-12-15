@@ -625,7 +625,7 @@ test("native read keeps a 6 KiB preview and exposes the full bounded result on d
   const text = "a".repeat(toolOutputBytes + 1)
   const result = { content: [{ type: "text", text }] }
   await f.after("read", { path: "bounded.mjs" }, result)
-  const preview = f.notice(result)
+  const preview = result.content.map(part => part.text).join("")
   assert.ok(Buffer.byteLength(preview) <= toolOutputBytes)
   const file = /full_result=([^;]+);/.exec(preview)[1]
   assert.match(preview, /full=true/)
@@ -1071,6 +1071,55 @@ test("research guidance remains active after the first threshold without stoppin
     assert.equal(projected.system.filter(p => p.text.startsWith("Harness research:")).length, i % contextPolicy.opencode.researchActionAfter === 0 ? 1 : 0)
     assert.ok(projected.tools.execute)
   }
+})
+
+test("read-only shell commands count as research; actual checks reset the cadence", async t => {
+  const f = await fixture(t)
+  const messages = [{ role: "user", content: "Investigate and fix." }]
+  const add = (name, id, input, value) => messages.push(
+    { role: "assistant", content: [{ type: "tool-call", name, id, input }] },
+    { role: "tool", content: [{ type: "tool-result", name, id, result: { type: "text", value } }] }
+  )
+  const threshold = contextPolicy.opencode.researchActionAfter
+  const project = () => f.contextHook({ messages })
+  for (let i = 1; i < threshold; i++) {
+    add("read", "r" + i, { path: "f" + i }, "Observed " + i)
+    assert.deepEqual((await project()).system, [])
+  }
+  add("shell", "cat", { command: "cat source.mjs" }, "Source")
+  assert.match((await project()).system[0].text, new RegExp(threshold + " research results.*next authorized action now"))
+  for (let i = 1; i < threshold; i++) {
+    add("bash", "grep" + i, { command: "git grep symbol" + i }, "New finding " + i)
+    assert.deepEqual((await project()).system, [])
+  }
+  add("shell", "status", { command: "git status --short" }, "Working tree")
+  assert.match((await project()).system[0].text, new RegExp(2 * threshold + " research results"))
+  add("shell", "test", { command: "node --test source.test.mjs" }, "Tests passed")
+  assert.deepEqual((await project()).system, [])
+  for (let i = 1; i < threshold; i++) {
+    add("read", "post" + i, { path: "after" + i }, "New source " + i)
+    assert.deepEqual((await project()).system, [])
+  }
+  add("read", "last", { path: "last" }, "Last source")
+  const event = await project()
+  assert.match(event.system[0].text, new RegExp(threshold + " research results"))
+  assert.doesNotMatch(event.system[0].text, new RegExp(2 * threshold + " research results"))
+  assert.ok(event.tools.edit)
+  assert.ok(event.tools.execute)
+})
+
+test("research guidance preserves read-only scope and never forces a worker to edit", async t => {
+  const f = await fixture(t)
+  const messages = [{ role: "user", content: "Audit the source without changes." }]
+  for (let i = 0; i < contextPolicy.opencode.researchActionAfter; i++)
+    messages.push(
+      { role: "assistant", content: [{ type: "tool-call", name: "grep", id: "g" + i, input: { pattern: "symbol" + i } }] },
+      { role: "tool", content: [{ type: "tool-result", name: "grep", id: "g" + i, result: { type: "text", value: "Evidence " + i } }] }
+    )
+  const event = await f.contextHook({ agent: "explore", messages })
+  assert.match(event.system[0].text, /next authorized action now or deliver the supported read-only conclusion/)
+  assert.match(event.system[0].text, /retrieve only that fact, then proceed/)
+  assert.doesNotMatch(event.system[0].text, /implementation or delegation/)
 })
 
 test("execute status metadata and unexecuted tool mentions do not count as research", async t => {
