@@ -1,11 +1,13 @@
 {
   "tokensave": {
     "command": "node",
-    "args": ["~/.ai-hooks/bin/mcp-proxy.mjs", "--compact", "--", "bash", "~/.ai-hooks/bin/mcp-serve.sh", "tokensave"]
+    "args": ["~/.ai-hooks/bin/mcp-proxy.mjs", "--compact", "--", "bash", "~/.ai-hooks/bin/mcp-serve.sh", "tokensave"],
+    "env": { "HARNESS_MCP_IDLE": "1" }
   },
   "ragsave": {
     "command": "node",
-    "args": ["~/.ai-hooks/bin/mcp-proxy.mjs", "--restart-on-legacy-fallback", "--", "bash", "~/.ai-hooks/bin/mcp-serve.sh", "ragsave"]
+    "args": ["~/.ai-hooks/bin/mcp-proxy.mjs", "--restart-on-legacy-fallback", "--", "bash", "~/.ai-hooks/bin/mcp-serve.sh", "ragsave"],
+    "env": { "HARNESS_MCP_IDLE": "1" }
   },
   "playwright": {
     "command": "node",

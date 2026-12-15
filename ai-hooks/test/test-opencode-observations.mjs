@@ -49,6 +49,23 @@ test("observations distinguish direct indexed results from unobserved execute in
   assert.doesNotMatch(JSON.stringify(record), /private graph|private error|if \(false\)/)
 })
 
+test("observations classify graph and line retrieval route", () => {
+  const msg = message()
+  msg.content = [
+    { type: "tool", id: "t1", name: "read", state: { status: "completed", input: { file: "a" }, content: [] } },
+    { type: "tool", id: "t2", name: "grep", state: { status: "error", input: { pattern: "x" } } },
+    { type: "tool", id: "t3", name: "tokensave_tokensave_callers", state: { status: "completed", input: { symbol: "x" }, content: [] } },
+    { type: "tool", id: "t4", name: "execute", state: { status: "completed", input: { code: "return tools.tokensave.tokensave_search({query:'x'})" }, content: [] } },
+    { type: "tool", id: "t5", name: "execute", state: { status: "completed", input: { code: "return 1" }, content: [] } },
+    { type: "tool", id: "t6", name: "skill", state: { status: "completed", input: { id: "demo" }, content: [] } }
+  ]
+  const record = summarizeSession({ info: info(), messages: [msg] }, "2.2.5")
+  assert.deepEqual(
+    record.sequence[0].tools.map(tool => tool.retrieval.routeKind),
+    ["line", "line", "graph", "graph", null, null]
+  )
+})
+
 test("observations keep stop, length and missing finish distinct", () => {
   const messages = [
     { ...message("msg_length"), finish: "length" },

@@ -256,6 +256,48 @@ const gitCommit = (dir) => spawnSync('git', ['-c', 'user.email=t@t', '-c', 'user
   check('ragsave: вложенный Git без индекса — отказ, не родитель', [res.status, res.calls], [1, []]);
 }
 
+// === idle-режим без индекса (для зарегистрированных MCP-серверов) ===
+
+{
+  const sb = sandbox({ indexes: [] });
+  const input = [
+    JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'test', version: '1' } } }),
+    JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+    JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+    JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'ping' }),
+  ].join('\n') + '\n';
+  const res = spawnSync('bash', [SCRIPT, 'tokensave'], {
+    cwd: sb.root, encoding: 'utf8', env: { ...process.env, HOME: sb.home, HARNESS_MCP_IDLE: '1', AI_HOOKS_TOKENSAVE_CMD: FAKE, FAKE_INDEXER_CALLS: path.join(sb.home, 'calls.jsonl'), FAKE_INDEXER_CWD: path.join(sb.home, 'cwd.txt') },
+    input,
+  });
+  const replies = res.stdout.split('\n').filter(Boolean).map((line) => JSON.parse(line));
+  check('idle: без индекса — код 0 и пустой stderr', [res.status, res.stderr], [0, '']);
+  check('idle: сервер отвечает на initialize', [replies[0]?.id, replies[0]?.result?.serverInfo?.name, replies[0]?.result?.protocolVersion], [1, 'tokensave', '2025-03-26']);
+  check('idle: tools/list пуст и ping отвечает', [replies[1]?.id, replies[1]?.result?.tools, replies[2]?.id, replies[2]?.result], [2, [], 3, {}]);
+  check('idle: backend индексатора не запускался', lines(path.join(sb.home, 'calls.jsonl')), []);
+}
+
+{
+  const sb = sandbox({ indexes: [] });
+  const input = [
+    JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } }),
+    'null',
+    JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'rag_search', arguments: {} } }),
+    'not-json',
+  ].join('\n') + '\n';
+  const res = spawnSync('bash', [SCRIPT, 'ragsave'], {
+    cwd: sb.root, encoding: 'utf8', env: { ...process.env, HOME: sb.home, HARNESS_MCP_IDLE: '1', AI_HOOKS_RAGSAVE_CMD: FAKE, FAKE_INDEXER_CALLS: path.join(sb.home, 'calls.jsonl') },
+    input,
+  });
+  const replies = res.stdout.split('\n').filter(Boolean).map((line) => JSON.parse(line));
+  check('idle ragsave: код 0 и пустой stderr', [res.status, res.stderr], [0, '']);
+  check('idle ragsave: initialize отвечает именем ragsave', [replies[0]?.id, replies[0]?.result?.serverInfo?.name], [1, 'ragsave']);
+  check('idle: null-запрос отклоняется как Invalid Request', [replies[1]?.id, replies[1]?.error?.code], [null, -32600]);
+  check('idle: tools/call без индекса сообщает о недоступности', [replies[2]?.id, replies[2]?.error?.code, /No ragsave index exists/.test(replies[2]?.error?.message)], [2, -32601, true]);
+  check('idle: невалидный JSON — Parse error', [replies[3]?.id, replies[3]?.error?.code], [null, -32700]);
+  check('idle ragsave: backend не запускался', lines(path.join(sb.home, 'calls.jsonl')), []);
+}
+
 // === аргументы ===
 
 {

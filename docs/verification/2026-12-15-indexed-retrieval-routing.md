@@ -1,6 +1,14 @@
 # Indexed retrieval routing regression — 2026-12-15
 
-Status: focused checks passed (134/134) and a fresh live OpenCode 2.5.1 indexed session used TokenSave; full live matrix and live post-compaction verification remain pending.
+Status: deterministic fixes are implemented and covered by focused Node tests; a fresh live OpenCode 2.5.1 indexed session used TokenSave. Full live matrix (including post-compaction, `/handoff` and child transfer) remains pending and is not claimed as verified.
+
+Current focused checks (2026-12-15, working tree):
+- `test-retrieval-routing`, `test-skill-catalog`, `test-opencode-model-default`, `test-opencode-routing`, `test-opencode-compaction`, `test-opencode-install`, `test-mcp-serve`, `test-mcp-proxy`, `test-opencode-loop-guard`, `test-brief`, `test-opencode-cost-policy`, `test-opencode-cost-report`, `test-evidence-cache`, `test-opencode-mcp` — 337/337 passed.
+- `test-mcp-serve.mjs` — passed, including idle MCP mode without an index (no stderr noise, empty `tools/list`, backend not started).
+- `mcp/servers.json` passes idle mode to `tokensave`/`ragsave`; `node bin/mcp-sync.mjs` must sync the environment into OpenCode config.
+- Earlier focused checks: `test-opencode-installed` native compaction, `test-opencode-cost-policy`, `test-opencode-cost-report`, `test-opencode-routing`, `test-retrieval-routing`, `test-brief`, `test-evidence-cache`, `test-opencode-loop-guard` — passed.
+- Static checks: `git diff --check`; `node --check` for changed runtime modules; `mcp/servers.json` JSON parse — passed.
+- Not run: full requested suite and live OpenCode 2.5.1 matrix (post-compaction, `/handoff`, child transfer).
 
 ## Objective
 Restore indexed retrieval for structural and semantic questions without forcing MCP for exact lookups or introducing quotas, repeated discovery, new state, or broader permissions.
@@ -27,11 +35,38 @@ A mock pass is not live behavioral proof; only the live checks recorded below we
 
 ## Fix implemented (working tree)
 
-- `opencode/retrieval-routing.mjs` now inspects `.tokensave/tokensave.db` and `.ragsave/rag.db` and appends the current routing policy to `event.system` on each context hook turn, including the full `tokensave-routing` body whenever it is missing from the current messages; duplicate route parts are stripped first. Exact path/text lookups stay native.
+- `opencode/retrieval-routing.mjs` now inspects `.tokensave/tokensave.db` and `.ragsave/rag.db` and appends a stable compact routing block (callable `tools.tokensave.*`/`tools.ragsave.*` paths, no full `tokensave-routing` body) to `event.system` on each context hook turn; duplicate route parts are stripped first. Exact path/text lookups stay native.
 - `opencode/harness.js` wires the context hook; `opencode/context-cache.mjs` sanitizes retained-skill references pointing to compacted-away tool calls; regression tests cover route injection before/after compaction, marker detection, namespace repair, stale skill references and proxy instructions.
 - Live check: archived session `ses_d86a44984ffe55UUxMJ19sF3TB` (`web_groza`, agent `build`, model `opencode-go/deepseek-v4.1-flash#high`) on prompt `Найди все места вызова функции withGoV2RateLimitRetry и опиши её зависимости по коду проекта.` called `tokensave_status`, `tokensave_search` and `tokensave_callers` before reading files; no user intervention or explicit skill load was needed.
 
-## Confirmed live regression (user-confirmed; fix implemented, live post-compaction matrix pending)
+## Additional audit fixes (working tree)
+
+- **Compaction projection / context loss:** `opencode/task-checkpoint.mjs` now projects bounded `## Checkpoint`, `## Оставшиеся шаги` and `## Acceptance` sections when a plan has no explicit `## Continuation` and does not fit `taskCheckpointChars`. The 175k threshold was not changed until this root cause (projection returning `null`, causing plan rereads after compact) is validated live.
+- **Read-only shell classification:** `opencode/loop-guard.mjs` classifies quoted/piped/redirect-safe read-only shell wrappers (`cd`, loops with `echo`/`printf`, `git -C`, safe stderr redirection) as research rounds instead of resetting evidence; mutating/unknown commands remain non-research.
+- **Resume/evidence text:** `opencode/brief.mjs` and `opencode/plan-store.mjs` tell the model to reuse matching evidence and recheck only gaps instead of repeating unchanged checks.
+- **Native DeepSeek budget isolation:** `opencode/harness.js` applies `applyDeepSeekBudget` only to native `providerID: "deepseek"`; `opencode/cost-report.mjs` computes DeepSeek breakdown only for native steps, leaving `opencode-go` models untouched.
+- **MCP noise:** `mcp/servers.json` sets `HARNESS_MCP_IDLE=1`; with no index, `ai-hooks/bin/mcp-serve.sh` starts `ai-hooks/bin/mcp-idle.mjs` (empty `tools/list`, no stderr failure) instead of exiting 1 and producing MCP backend errors.
+- **Mutation vs read-only repair:** `opencode/retrieval-routing.mjs` no longer rewrites `rag_index`; namespace repair stays limited to read-only tools. `opencode/agent/ask.md` explicitly denies `ragsave_rag_index`.
+- **Instructions:** `skills/task-brief/SKILL.md` links the shared verification policy; `skills/tokensave-routing/SKILL.md` lists direct callable tool names; `opencode/AGENTS.md` states child profile and effort are chosen by task; `retrieval-routing` detects line-numbered loaded skill bodies without injecting a duplicate copy.
+- **Tool error clarity:** `opencode/output-bounds.mjs` reports artifact byte size and the exact start for range reading when `full=true` exceeds `artifactFullOutputBytes`; its description states the limit before calling. `skills/shared/optimization-observations.md` records tested OpenCode v2.2.5/v2.5.1 commands.
+
+## Late state/compaction audit triage
+
+A late read-only audit of session state and compaction was verified against source:
+
+- **Confirmed and fixed:** the implementation-plan compaction summary (`opencode/task-checkpoint.mjs`) kept only `Cached context: <path>`, dropping `Cached ranges:` and the restore hint; it now includes the cached ranges, restore instructions and verification reference within `taskCheckpointChars`. `opencode/harness.js` now sanitizes message text and projects harness instructions before the checkpoint/summary branch. `clearTaskCheckpoint` removes managed plan-projection blocks even when the adjacent marker part is missing or was truncated.
+- **Not a defect (existing contract):** `handoff:<sessionID>` is no longer written because current `/handoff` and brief transitions compact the same session instead of creating a target session; `brief-delivered:<sessionID>` is read by `opencode/brief.mjs` to confirm transfer delivery. Legacy `handoff:` keys remain read for old observations.
+- **Not changed (intentional reservation):** interrupting a compaction whose native start was already observed keeps the native operation reserved until its terminal event or the next idle wait. `Handoff` calls `waitForIdleBeforeCompaction` before every attempt, and `test-handoff.mjs` covers both the reserved case and retry after idle/interrupted without a terminal event.
+- **Deferred follow-up:** persisting LoopGuard resume/skills and harness-prompt origin markers across plugin restarts/session transfers, and cleaning all session-scoped storage keys at `session.deleted`. These are state-continuity improvements, not part of the current routing/compaction delta.
+
+### Not changed in this pass
+
+- Compaction threshold remains at its current value (root cause fixed in projection first; live post-compaction verification still pending).
+- Personal DeepSeek/cost machinery remains in `opencode/harness.js` / `opencode/cost-policy.mjs` / `opencode/cost-report.mjs`; candidate extraction into a separate plugin/option and cleanup of unused `withMaxTokens` remain follow-up work.
+- Validator reports (`plan-store` double revalidation, `reuseReceipt`/candidate scan, edit-detector false positives) were reviewed but only message-level guidance was changed; structural validator changes remain follow-up.
+- `errors.log` sync noise and `/home/enkeym/main/gantus-mcp/.tokensave/tokensave.db` corruption were diagnosed as separate environment issues, not modified.
+
+## Confirmed live regression (historical, reproduced before the fix; deterministic fix implemented, live post-compaction matrix pending)
 
 The bug is **confirmed by the user** in a live session with both indexes present
 (`.tokensave/` and `.ragsave/rag.db`). During a verification task, the agent
@@ -39,9 +74,9 @@ answered structural/semantic questions using only native `grep`/`read`/`git diff
 and **did not load `tokensave-routing`, did not call `tokensave_status` or
 `tokensave_search`/`tokensave_callers`/`tokensave_impact`, and did not call
 `rag_status`/`rag_search`**. The indexed route worked only after the user
-intervened. This proves that the current fix (descriptions, `initialize.instructions`
-and document hints) does not ensure the model selects indexed retrieval, so the
-original regression is not resolved.
+intervened. This proved that the prior fix (descriptions, `initialize.instructions`
+and document hints) did not ensure the model selected indexed retrieval; that is
+why the deterministic context-hook route injection below was added.
 
 Additional live evidence (screenshot from the user's session): even **after**
 `tokensave-routing` was explicitly loaded, the assistant switched back to
@@ -111,17 +146,16 @@ Required fix-plan items:
   is still resident after compaction, whether it is re-injected or reloaded,
   and whether the model again skips `tokensave_status`/`tokensave_search`/
   `tokensave_callers`/`tokensave_impact` and `rag_status`/`rag_search`.
-- [ ] Fix post-compaction retention for the retrieval policy: either explicitly
-  re-inject the current `tokensave-routing` instructions (or a self-contained
-  routing contract) in the resume context, or make the resume/skill projection
-  guarantee that a missing skill body is reloaded before structural/semantic
-  work. Do not rely on a skill name alone.
-- [ ] Ensure stale projected skill references cannot point to a compacted-away
-  tool call, and that compacted history still exposes exact lookup vs indexed
-  retrieval rules without duplicating large policy text.
-- [ ] Add regression tests covering compaction followed by unknown-symbol,
-  callers/Impact and semantic questions: indexed tools must be selected again
-  after compaction, while exact path/text lookups remain native.
+- [x] Fix post-compaction retention for the retrieval policy in the deterministic
+  path: `opencode/retrieval-routing.mjs` re-injects the route and full current
+  policy whenever the body is missing from `event.messages`; the resume hint
+  says to reuse confirmed findings/ranges without repeating completed research.
+- [x] Ensure stale projected skill references cannot point to a compacted-away
+  tool call: `context-cache.mjs` sanitizes retained-skill references; covered by
+  the stale skill projection test.
+- [x] Add regression tests covering route injection before and after compaction
+  (including duplicate route stripping and stale skill projection), while exact
+  path/text lookups stay native: `ai-hooks/test/test-retrieval-routing.mjs`.
 - [ ] Include both auto-compaction and `/handoff`, plus child-session transfer,
   in the live OpenCode 2.5.1 verification before closing the regression.
 
@@ -150,3 +184,22 @@ Required fix-plan items:
 - [x] `./install.sh` применён, `./install.sh --check` завершился с кодом 0; свежий `bash -ic` загружает модель и токен из `.env` (проверены только длины: 31 и 43), явный `AI_HOOKS_TOKENSAVE_CMD` не затирается пустой заглушкой.
 - [x] После `opencode reload` живой Playwright MCP вызов `browser_tabs list` вернул вкладки, то есть новый MCP-прокси подхватил токен из `.env`.
 - [ ] Полный перезапуск сервиса OpenCode остаётся выполнить из нового shell/TUI: текущая сессия является потомком сервиса PID 1346367, а его исходное окружение всё ещё содержит пустые `OPENCODE_DEFAULT_MODEL`/`PLAYWRIGHT_MCP_EXTENSION_TOKEN`; перезапуск изнутри сессии оборвёт выполняемый ход. MCP-прокси уже читает `.env` самостоятельно.
+
+## Follow-up: routing/cache defect recommendations
+
+- [x] `opencode/retrieval-routing.mjs`: стабильный компактный системный route-блок (<1200 символов) с callable-путями `tools.tokensave.*`/`tools.ragsave.*`; полный SKILL.md больше не вставляется и не зависит от истории сообщений/загрузки skill/компакции. `applyIndexedRetrievalDirective` дописывает директиву в `prompt` новых субагентов только при наличии индекса, не трогая возобновляемых (`sessionID`) и не дублируя текст.
+- [x] `opencode/harness.js`: директива применяется в `execute.before` для `subagent` до выбора модели/маршрута субагента.
+- [x] `opencode/loop-guard.mjs`: одноразовое напоминание `Harness retrieval:` research-профилям после 3 native `read/grep/glob` без единого TokenSave/RAGSave-вызова в индексированном проекте; сбрасывается на новом ходе/закрытии задачи, не блокирует native-инструменты; resume после компакции запрещает повторную загрузку уже присутствующего skill.
+- [x] `opencode/observations.mjs`/`opencode/cost-report.mjs`: классификация `retrieval.routeKind` (`graph`/`line`), счётчики `graphCalls`/`lineCalls`, `toolErrors`, `uncachedInputPerStep` и строка наблюдаемости в `formatCostReport`.
+- [x] Тесты: `test-retrieval-routing` (4/4), `test-opencode-loop-guard` (54/54), `test-opencode-routing` + `test-opencode-installed` (37/38, 1 skip), `test-opencode-observations` + `test-opencode-cost-report` + `test-opencode-events` (59/59); `git diff --check` чист.
+- [x] Живые одиночные прогоны OpenCode 2.5.1 (`opencode run --standalone --archived`, `deepseek/deepseek-flash`, рабочий код):
+  - Build, структурный вопрос о вызовах и зависимостях: один раз загрузил `tokensave-routing`, вызвал через Code Mode `tools.tokensave.tokensave_status`, `tokensave_search`, `tokensave_callers`, `tokensave_callees`, затем нативно дочитал актуальный код.
+  - Ask, точный поиск символа: только нативный `grep`; точный поиск остался нативным.
+  - Ask, семантический вопрос: через Code Mode вызвал `tools.ragsave.rag_status`, `tools.ragsave.rag_search` и `tools.tokensave.tokensave_search`, затем нативно прочитал итоговый файл.
+  - Explore, оценка влияния по графу: через Code Mode вызвал `tools.tokensave.tokensave_status`, `tokensave_search`, `tokensave_callers`, `tokensave_callees`, `tokensave_impact`.
+  - Дочерний Explore из Build: в user prompt ребёнка добавлена ровно одна директива `Harness indexed retrieval:` с callable-путями; дубликата нет; ребёнок один раз загрузил skill и использовал нативный `grep` для точного символа.
+  - Проект без индексов (временный git-репозиторий, Ask): только нативные `read`/`grep`; вызовов TokenSave/RAGSave status/discovery не было.
+  - Не проверено живыми сессиями: stale/failed sync, недоступный/запрещённый инструмент, варианты с одним маркером, поведение модели после автокомпакции, `/handoff` и передачи дочерней сессии; механическая часть этих сценариев покрывается установленными тестами OpenCode 2.5.1 (`test-opencode-installed`), но не выдаётся за живую матрицу.
+- [ ] Live-матрица OpenCode 2.5.1 в полном объёме (автокомпакция, `/handoff`, передача дочерней сессии) не прогонялась; порог компакции 175k не менялся, автоinit/автосинк индекса не включались. Полный перезапуск службы OpenCode изнутри текущей сессии не выполнялся, чтобы не оборвать активный ход.
+- [x] Полный прогон `node --test --test-concurrency=1 ai-hooks/test/test-*.mjs`: exit 0, 636 passed, 0 failed (1 skip — playwright measurements под writer isolation).
+- [x] Независимое ревью диффа (критических замечаний нет) и исправление подтверждённых находок: `uncachedInputPerStep` делится на число известных шагов с usage (не на все сообщения); idle MCP отвечает `-32600 Invalid Request` на JSON `null`/не-объект; описание route-блока в этом журнале приведено к компактной реализации. Покрытие: `test-opencode-cost-report` (partial usage), `test-mcp-serve` (ragsave, null, tools/call, parse error); повторно `test-opencode-cost-report` + `test-mcp-serve` + `test-retrieval-routing` — 34/34.

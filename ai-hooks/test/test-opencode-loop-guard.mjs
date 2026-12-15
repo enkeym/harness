@@ -1126,6 +1126,40 @@ test("parallel reads are one round; shell reads, repeated status and checks cann
   assert.ok((await project()).tools.execute)
 })
 
+test("read-only shell wrappers remain research rounds instead of resetting evidence", async t => {
+  const f = await fixture(t)
+  const commands = [
+    "cd /workspace && rg -n symbol opencode",
+    "grep -n symbol source.mjs 2>/dev/null || true",
+    "for file in a.mjs b.mjs; do cat \"$file\"; done",
+    "git -C /workspace diff --stat",
+    "sed -n '1,20p' source.mjs | head -n 5",
+    "grep -n symbol source.mjs 2>&1"
+  ]
+  for (const [index, command] of commands.entries()) {
+    const messages = [{ role: "user", content: "Investigate." }]
+    observedCall(messages, "grep", `g1-${index}`, { pattern: "one" }, "One")
+    observedCall(messages, "grep", `g2-${index}`, { pattern: "two" }, "Two")
+    observedCall(messages, "shell", `s-${index}`, { command }, "Source")
+    const event = await f.contextHook({ messages })
+    assert.match(event.system[0]?.text ?? "", /3 research rounds/, command)
+  }
+  const actions = [
+    "cat source.mjs > copy.mjs",
+    "cat \"$(touch injected)\"",
+    "cat source.mjs &",
+    "cat source.mjs | sh"
+  ]
+  for (const [index, command] of actions.entries()) {
+    const messages = [{ role: "user", content: "Investigate." }]
+    observedCall(messages, "grep", `wg1-${index}`, { pattern: "one" }, "One")
+    observedCall(messages, "grep", `wg2-${index}`, { pattern: "two" }, "Two")
+    observedCall(messages, "shell", `ws-${index}`, { command }, "Source")
+    const event = await f.contextHook({ messages })
+    assert.doesNotMatch(event.system.map(part => part.text).join("\n"), /3 research rounds/, command)
+  }
+})
+
 test("read-only scope stays read-only and compaction carries round identity without stale references", async t => {
   const f = await fixture(t)
   const messages = [{ role: "user", content: "Audit the source without changes." }]
@@ -1325,4 +1359,56 @@ test("unidentified events cannot change another child's repeat or compaction sta
   await f.sessionHooks.get("compaction")({})
   f.guard.finishCompaction("child-b",true)
   assert.deepEqual((await f.contextHook({sessionID:"child-b"})).messages,[])
+})
+
+test("research profiles get one retrieval reminder after native reads in an indexed project", async t => {
+  const index = directory => {
+    fs.mkdirSync(path.join(directory, ".tokensave"))
+    fs.writeFileSync(path.join(directory, ".tokensave/tokensave.db"), "")
+  }
+  const messages = [{ role: "user", content: "Find callers." }]
+  observedCall(messages, "read", "r1", { path: "a.mjs" }, "Source A")
+  observedCall(messages, "grep", "g1", { pattern: "x" }, "Source B")
+
+  const research = await fixture(t)
+  index(research.directory)
+  const early = await research.contextHook({ agent: "explore", messages })
+  assert.doesNotMatch(early.system.map(part => part.text).join("\n"), /Harness retrieval:/)
+
+  observedCall(messages, "glob", "gl1", { pattern: "*.mjs" }, "Source C")
+  const event = await research.contextHook({ agent: "explore", messages })
+  const reminder = event.system.filter(part => part.text.startsWith("Harness retrieval:"))
+  assert.equal(reminder.length, 1)
+  assert.match(reminder[0].text, /3 native read\/grep calls used without the available TokenSave/)
+  assert.match(reminder[0].text, /Do not re-read evidence already in context or reload a skill whose current text is retained/)
+  const again = await research.contextHook({ agent: "explore", messages })
+  assert.equal(again.system.filter(part => part.text.startsWith("Harness retrieval:")).length, 0, "reminder must be one-time")
+
+  const worker = await fixture(t)
+  index(worker.directory)
+  const workerEvent = await worker.contextHook({ agent: "build", messages })
+  assert.doesNotMatch(workerEvent.system.map(part => part.text).join("\n"), /Harness retrieval:/)
+
+  const unindexed = await fixture(t)
+  const unindexedEvent = await unindexed.contextHook({ agent: "explore", messages })
+  assert.doesNotMatch(unindexedEvent.system.map(part => part.text).join("\n"), /Harness retrieval:/)
+
+  const graph = await fixture(t)
+  index(graph.directory)
+  const graphMessages = [{ role: "user", content: "Find callers." }]
+  observedCall(graphMessages, "tokensave_tokensave_callers", "g1", { symbol: "x" }, "Graph source")
+  observedCall(graphMessages, "read", "r1", { path: "a.mjs" }, "Source A")
+  observedCall(graphMessages, "read", "r2", { path: "b.mjs" }, "Source B")
+  observedCall(graphMessages, "read", "r3", { path: "c.mjs" }, "Source C")
+  const graphEvent = await graph.contextHook({ agent: "explore", messages: graphMessages })
+  assert.doesNotMatch(graphEvent.system.map(part => part.text).join("\n"), /Harness retrieval:/)
+
+  const resumed = await fixture(t)
+  await resumed.after("skill", { id: "tokensave-routing" }, {})
+  await resumed.sessionHooks.get("compaction")({ sessionID: "session" })
+  resumed.guard.finishCompaction("session", true)
+  assert.match(
+    JSON.stringify((await resumed.contextHook()).messages),
+    /do not load the same skill twice while its current text is present/
+  )
 })

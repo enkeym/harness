@@ -6,7 +6,7 @@ import path from "node:path"
 import { completePlan, createPlan, recordSteering } from "../../opencode/plan-store.mjs"
 import { registerContextCache } from "../../opencode/evidence-cache.mjs"
 import { registerBrief } from "../../opencode/brief.mjs"
-import { taskCheckpoint } from "../../opencode/task-checkpoint.mjs"
+import { clearTaskCheckpoint, taskCheckpoint } from "../../opencode/task-checkpoint.mjs"
 import { cachePolicy } from "../../opencode/cache-policy.mjs"
 import { sandbox } from "./opencode-support.mjs"
 
@@ -114,6 +114,8 @@ test("A1 auto compaction keeps one plan and cache reference", async (t) => {
     checkpoint.summary,
     /Cached context: \.opencode\/context-cache\//
   )
+  assert.match(checkpoint.summary, /Cached ranges: fixture\.mjs:1-3/)
+  assert.match(checkpoint.summary, /Use context_cache_restore or context_cache\(action=restore\)/)
   assert.equal((checkpoint.summary.match(/Task plan:/g) ?? []).length, 1)
   assert.equal((checkpoint.summary.match(/Cached context:/g) ?? []).length, 1)
   assert.match(checkpoint.summary, /continue the first unfinished step/)
@@ -216,6 +218,49 @@ test("brief restores only the active plan from its own completed compaction", as
   assert.equal(authorizationChecks, 2)
 })
 
+
+test("oversized plan without Continuation projects bounded checkpoint and remaining steps", async t => {
+  const f = checkpointFixture(t)
+  const plan = await f.plan(["- [ ] KEEP_OUT_OF_EXCERPT"])
+  fs.appendFileSync(
+    plan.file,
+    `\n## Оставшиеся шаги\n\n- NEXT_STEP_FROM_PLAN\n\n## Background\n\n${"OVERSIZED_DETAIL\n".repeat(300)}`
+  )
+  const { summary } = await taskCheckpoint(f.context, "source")
+  f.context.session.context = async () => [{ type: "compaction", status: "completed", summary }]
+  f.context.permission = { assert: async () => {} }
+  await registerBrief(f.context, {}, { enabled: true })
+  const event = {
+    sessionID: "source", agent: "build", system: [],
+    messages: [{ role: "user", content: [{ type: "text", text: summary }] }]
+  }
+  await f.hooks.get("context")(event)
+  const text = JSON.stringify(event.messages)
+  assert.match(text, /Current bound plan \(verified/)
+  assert.match(text, /NEXT_STEP_FROM_PLAN/)
+  assert.doesNotMatch(text, /OVERSIZED_DETAIL|Read the relevant section of the plan/)
+})
+
+test("clearing projections removes managed stale plan blocks without an adjacent marker", () => {
+  const messages = [
+    {
+      role: "user",
+      content: [
+        {
+          type: "text",
+          text: "Current bound plan (verified for this request; follow newer user instructions):\n\nSTALE_PLAN\n\nEnd current bound plan."
+        },
+        { type: "text", text: "Current user request" },
+        { type: "text", text: "Keep this text" }
+      ]
+    }
+  ]
+  clearTaskCheckpoint(messages)
+  assert.deepEqual(messages[0].content.map(part => part.text), [
+    "Current user request",
+    "Keep this text"
+  ])
+})
 
 test("reprojecting a checkpoint replaces its own old block and rechecks authorization", async t => {
   const f = checkpointFixture(t)

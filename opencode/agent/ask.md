@@ -36,6 +36,9 @@ permissions:
   - action: tokensave_tokensave_replace_lines
     resource: "*"
     effect: deny
+  - action: ragsave_rag_index
+    resource: "*"
+    effect: deny
   - action: shell
     resource: "*"
     effect: allow

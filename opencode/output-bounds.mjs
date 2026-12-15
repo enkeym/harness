@@ -6,14 +6,18 @@ export async function registerArtifactReader(context, dir = contextOutputDir()) 
   const { toolOutputBytes, artifactFullOutputBytes } = contextPolicy.opencode
   await context.tool.transform(editor => editor.add({
     name: artifactReaderName,
-    description: "Read only the exact full_result path from a Harness preview, not ordinary files or directories. Use full=true for a complete result within the output limit; otherwise read UTF-8 byte ranges and follow nextOffset until it is null.",
+    description: `Read only the exact full_result path from a Harness preview, not ordinary files or directories. Use full=true only when the preview reports at most ${artifactFullOutputBytes} bytes; otherwise read UTF-8 byte ranges and follow nextOffset until it is null.`,
     input: artifactInput,
     options: { codemode: false },
     execute: async (input) => {
       const artifact = readArtifactResult(input, dir, toolOutputBytes, toolOutputBytes)
       if (input.full) {
-        if (Buffer.byteLength(artifact.text) > artifactFullOutputBytes)
-          throw new Error("Artifact exceeds the full output limit; read ranges with offset and bytes.")
+        const bytes = Buffer.byteLength(artifact.text)
+        if (bytes > artifactFullOutputBytes)
+          throw new Error(
+            `Artifact is ${bytes} bytes; full=true is limited to ${artifactFullOutputBytes} bytes. ` +
+            `Read UTF-8 ranges with offset and bytes (start at offset=0, bytes=${artifactFullOutputBytes}).`
+          )
         return { content: artifact.text }
       }
       return { content: JSON.stringify(artifact) }

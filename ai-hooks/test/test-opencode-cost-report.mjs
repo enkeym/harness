@@ -6,6 +6,7 @@ import os from "node:os"
 import path from "node:path"
 import { buildCostReport, refreshCostReport, updateAssessment, defaultCostConfig, formatCostReport, readCostEvidence, checkDeepSeekBalance, costStateRoot, localDate } from "../../opencode/cost-report.mjs"
 import { observationDirectory } from "../../opencode/observations.mjs"
+import { deepseekCostBreakdownAt } from "../../opencode/cost-policy.mjs"
 
 const stamp = Date.parse("2026-11-02T12:00:00Z")
 const tokens = { input: 10, output: 2, reasoning: 1, cacheRead: 5, cacheWrite: 0 }
@@ -274,6 +275,38 @@ test("large tool outputs are measured separately on the trimmed text basis", () 
   assert.match(formatCostReport(data), />6 KB: 17408 байт в 2 вызовах/)
 })
 
+test("native cost budget ignores subscription and other-provider messages", () => {
+  const native = step("native", {
+    model: { providerID: "deepseek", id: "deepseek-flash", variant: "high" },
+    time: { created: Date.parse("2026-11-02T12:00:00Z") }
+  })
+  const subscription = step("subscription", {
+    model: { providerID: "opencode-go", id: "deepseek-flash", variant: "high" },
+    time: { created: Date.parse("2026-11-02T12:00:00Z") }
+  })
+  const other = step("other", {
+    model: { providerID: "openai", id: "deepseek-flash", variant: "high" },
+    time: { created: Date.parse("2026-11-02T12:00:00Z") }
+  })
+  const data = report([record("ses_daily", [native, subscription, other])], {
+    config: { ...defaultCostConfig, dailyNativeUSD: 0.000001 }
+  })
+
+  assert.equal(data.usage.recomputedMessages, 1)
+  assert.equal(data.usage.unpricedMessages, 2)
+  assert.ok(data.usage.recomputedUSD > 0)
+  assert.ok(Math.abs(data.usage.recomputedUSD - deepseekCostBreakdownAt("deepseek-flash", tokens, Date.parse("2026-11-02T12:00:00Z")).total) < 1e-15)
+  assert.ok(data.warnings.some(warning => warning.code === "native-estimate-budget"))
+
+  const subscriptionOnly = report([record("ses_subscription", [subscription, other])], {
+    config: { ...defaultCostConfig, dailyNativeUSD: 0.000001 }
+  })
+  assert.equal(subscriptionOnly.usage.recomputedMessages, 0)
+  assert.equal(subscriptionOnly.usage.unpricedMessages, 2)
+  assert.equal(subscriptionOnly.usage.recomputedUSD, 0)
+  assert.equal(subscriptionOnly.warnings.some(warning => warning.code === "native-estimate-budget"), false)
+})
+
 test("per-tool output bytes aggregate into a histogram sorted by bytes", () => {
   const readSmall = { name: "read", outputBytes: 1024 }
   const readLarge = { name: "read", outputBytes: 8 * 1024 }
@@ -293,6 +326,40 @@ test("per-tool output bytes aggregate into a histogram sorted by bytes", () => {
   assert.ok(shellRow >= 0)
   assert.ok(readRow > shellRow)
   assert.match(md, /Инструмент \| вызовов \| байт/)
+})
+
+test("cost report exposes graph and line calls, tool errors and uncached input per step", () => {
+  const tools = [
+    { name: "read", outputBytes: 100 },
+    { name: "grep", outputBytes: 100, status: "error" },
+    { name: "tokensave_tokensave_callers", outputBytes: 20 },
+    { name: "execute", outputBytes: 30, retrieval: { mentionedTools: ["tokensave_search"], mentionsAreExecutionProof: false } },
+    { name: "execute", outputBytes: 10, retrieval: { mentionedTools: [] } }
+  ]
+  const data = report([
+    record("ses_routes", [
+      step("a", { tools }),
+      step("b", { tools: [{ name: "ragsave_rag_search", outputBytes: 50 }] })
+    ])
+  ])
+
+  assert.equal(data.usage.graphCalls, 3)
+  assert.equal(data.usage.lineCalls, 2)
+  assert.equal(data.usage.toolErrors, 1)
+  assert.equal(data.usage.uncachedInputPerStep, 10)
+  const md = formatCostReport(data)
+  assert.match(md, /graph\/line-вызовов 3\/2/)
+  assert.match(md, /некэшируемый input\/известный запрос 10/)
+  assert.match(md, /ошибок инструментов 1/)
+
+  const partial = report([
+    record("ses_partial", [
+      step("known", { tokens: { ...tokens, input: 10, cacheRead: 0 } }),
+      step("unknown", { tokens: {} })
+    ])
+  ])
+  assert.equal(partial.usage.cacheMissTokens, 10)
+  assert.equal(partial.usage.uncachedInputPerStep, 10)
 })
 
 test("cache, compaction and tool-output controls warn only from complete measurements", () => {
