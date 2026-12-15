@@ -408,7 +408,7 @@ test('the new-tab shortcut is re-armed after a backend restart', async t => {
     extension: true,
     recordCalls: true,
     environment: { FAKE_MCP_HANG_NAMES: 'browser_evaluate' },
-    policy: { requestTimeoutMs: 200, shutdownGraceMs: 20 },
+    policy: { browserRequestTimeoutMs: 200, shutdownGraceMs: 20 },
   });
   await c.rpc('initialize', initialize);
 
@@ -809,13 +809,28 @@ test('catalog mode reports a request timeout and keeps serving after a backend r
   assert.equal(fs.readFileSync(c.starts, 'utf8'), 'start\nstart\n');
 });
 
+test('Playwright browser calls use the browser request timeout without restarting the backend', async t => {
+  const c = client(t, {
+    lazy: true,
+    playwright: true,
+    recordCalls: true,
+    environment: { FAKE_MCP_DELAY_ID: 'slow', FAKE_MCP_DELAY_MS: '400' },
+    policy: { requestTimeoutMs: 100, browserRequestTimeoutMs: 1000, shutdownGraceMs: 20 },
+  });
+  await c.rpc('initialize', initialize);
+  const response = await c.rpc('tools/call', { name: 'browser_navigate', arguments: { url: 'about:blank' } }, 'slow');
+  assert.equal(response.error, undefined);
+  assert.equal(response.result.structuredContent.arguments.url, 'about:blank');
+  assert.equal(fs.readFileSync(c.starts, 'utf8'), 'start\n');
+});
+
 test('Playwright timeout restart preserves unknown completion and adds tab recovery guidance', async t => {
   const c = client(t, {
     lazy: true,
     playwright: true,
     recordCalls: true,
     environment: { FAKE_MCP_HANG_NAMES: 'browser_evaluate,browser_navigate' },
-    policy: { requestTimeoutMs: 200, shutdownGraceMs: 20 },
+    policy: { browserRequestTimeoutMs: 200, shutdownGraceMs: 20 },
   });
   await c.rpc('initialize', initialize);
   const [evaluated, navigated] = await Promise.all([
@@ -844,7 +859,7 @@ test('Playwright restart serves fresh calls and does not replay timed-out browse
     playwright: true,
     recordCalls: true,
     environment: { FAKE_MCP_HANG_NAMES: 'browser_evaluate' },
-    policy: { requestTimeoutMs: 200, shutdownGraceMs: 20 },
+    policy: { browserRequestTimeoutMs: 200, shutdownGraceMs: 20 },
   });
   await c.rpc('initialize', initialize);
   const timedOut = await c.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: 'location.href' } }, 'reused');
@@ -871,7 +886,7 @@ test('a repeated Playwright timeout after restart keeps the recovery guidance', 
     playwright: true,
     recordCalls: true,
     environment: { FAKE_MCP_HANG_NAMES: 'browser_evaluate' },
-    policy: { requestTimeoutMs: 200, shutdownGraceMs: 20 },
+    policy: { browserRequestTimeoutMs: 200, shutdownGraceMs: 20 },
   });
   await c.rpc('initialize', initialize);
   for (const round of ['first', 'second']) {
@@ -899,7 +914,7 @@ test('a cancelled Playwright browser call gets no recovery text and is not repla
     playwright: true,
     recordCalls: true,
     environment: { FAKE_MCP_HANG_NAMES: 'browser_evaluate' },
-    policy: { requestTimeoutMs: 150, shutdownGraceMs: 20 },
+    policy: { browserRequestTimeoutMs: 150, shutdownGraceMs: 20 },
   });
   await c.rpc('initialize', initialize);
   const listed = await c.rpc('tools/call', { name: 'browser_tabs' });

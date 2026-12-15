@@ -984,7 +984,9 @@ input.on("line", (line) => {
     .then(() => {
       if (closing || (!catalog && child !== target)) return
       if (tracked && !pending.has(message.id)) return
-      if (tracked)
+      if (tracked) {
+        const browser =
+          playwrightCompat && message.params?.name?.startsWith("browser_")
         requestTimers.set(
           message.id,
           setTimeout(() => {
@@ -993,8 +995,9 @@ input.on("line", (line) => {
             )
             if (catalog) restartBackend(error)
             else fail(error)
-          }, policy.requestTimeoutMs)
+          }, browser ? policy.browserRequestTimeoutMs : policy.requestTimeoutMs)
         )
+      }
       write(message)
     })
     .catch(fail)
