@@ -45,6 +45,13 @@ Generate new token в расширении этого профиля и сохр
 Proxy принимает `browser_tabs` без `action` как `list`, `browser_click` с `ref`
 как `target`, `browser_evaluate` с `expression` как функцию и screenshot без
 `scale` с масштабом `css`.
+Proxy оборачивает `browser_run_code_unsafe`: обработчики событий, добавленные
+сниппетом к `page` или его контексту, снимаются после завершения вызова, а
+синхронная ошибка обработчика возвращается как ошибка инструмента и не роняет
+Playwright MCP. Иначе оставшийся обработчик (например, `requestfailed`,
+получающий сам `Request`) мог уронить backend, после чего OpenCode
+переподключал MCP, расширение создавало новое окно Chrome и оставляло
+`about:blank`.
 Первый `browser_tabs` с `action: "new"` и HTTP(S)-адресом, пока рабочей вкладки
 ещё нет, выполняется как навигация в уже открытой bootstrap-вкладке: лишняя
 `about:blank` не остаётся. После первой успешной браузерной операции `new` с URL
