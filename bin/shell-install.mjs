@@ -2,6 +2,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { writeWithBackup } from './install-files.mjs';
 
+const legacyEnvSource = /^(?:\[\s*-f\s+["']?(?:\$HOME|\$\{HOME\})\/\.config\/harness\/env["']?\s*\]\s*&&\s*)?(?:\.|source)\s+["']?(?:\$HOME|\$\{HOME\})\/\.config\/harness\/env["']?$/;
+
+function isLegacyEnvSource(line) {
+  return legacyEnvSource.test(line.trim());
+}
+
 function startupTargets(home, env, platform) {
   const shell = path.basename(env.SHELL || 'bash');
   if (!['bash', 'zsh', 'sh'].includes(shell)) return null;
@@ -37,7 +43,9 @@ function installStartup(target, check) {
   }
   const source = fs.existsSync(target) ? fs.readFileSync(target, 'utf8') : '';
   const bootstrap = '[ -f "$HOME/.config/harness/bashrc" ] && . "$HOME/.config/harness/bashrc"\n';
-  const user = source.split(/(?<=\n)/).filter(line => line.trimEnd() !== bootstrap.trimEnd()).join('');
+  const user = source.split(/(?<=\n)/)
+    .filter(line => line.trimEnd() !== bootstrap.trimEnd() && !isLegacyEnvSource(line))
+    .join('');
   const desired = bootstrap + user;
   if (source === desired) return 0;
   if (check) {
@@ -53,7 +61,9 @@ function uninstallStartup(target, check) {
   if (!fs.existsSync(target)) return 0;
   const source = fs.readFileSync(target, 'utf8');
   const bootstrap = '[ -f "$HOME/.config/harness/bashrc" ] && . "$HOME/.config/harness/bashrc"\n';
-  const desired = source.split(/(?<=\n)/).filter(line => line.trimEnd() !== bootstrap.trimEnd()).join('');
+  const desired = source.split(/(?<=\n)/)
+    .filter(line => line.trimEnd() !== bootstrap.trimEnd() && !isLegacyEnvSource(line))
+    .join('');
   if (source === desired) return 0;
   if (check) {
     console.error(`✗ ${target} — загрузка harness должна быть удалена`);

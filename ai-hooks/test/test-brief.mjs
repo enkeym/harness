@@ -2174,6 +2174,19 @@ test("planning keeps production edits behind the implementation transition", asy
     tool: "execute",
     input: { code: 'return tools.write({ path: "other.mjs" })' }
   }), /planning phase/i)
+  for (const [tool, input] of [
+    ["shell", { command: "printf x > limit.mjs" }],
+    ["bash", { command: "printf x > limit.mjs" }],
+    ["execute", { code: 'const w = tools.write; await w({ path: "other.mjs" })' }],
+    ["execute", { code: 'const { write } = tools; await write({ path: "other.mjs" })' }],
+    ["execute", { code: 'return tools.shell({ command: "printf x > limit.mjs" })' }]
+  ]) {
+    await assert.rejects(f.toolHooks["execute.before"]({
+      sessionID: "source",
+      tool,
+      input
+    }), /planning phase/i, `${tool} ${JSON.stringify(input)}`)
+  }
   await assert.doesNotReject(before(plan.file))
   const original = fs.readFileSync(plan.file, "utf8")
   fs.writeFileSync(plan.file, replaceSection(original, "## Стадия", "implementation"))

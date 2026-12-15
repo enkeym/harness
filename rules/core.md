@@ -25,11 +25,12 @@ Select the smallest applicable skill set when the task or scope changes; simple 
 - Coordinator: use [short review pass](../skills/shared/review-pass.md#short-pass) before staging or reporting changed behavior; verify exact staged diff before commit. Follow task-brief for plan acceptance and handoff for continuation.
 - Complete authorized edits, checks and commits autonomously. Ask before push, publication, deployment, data deletion, irreversible Git operations or secret changes; reuse explicit scoped authorization.
 - Resolve routine decisions from evidence. For material unresolved choices prefer the question tool (recommend an option with reason; allow typed answers); chat questions are valid. Reuse granted permissions. Non-interactive workers record concrete blockers instead of waiting.
-- Never commit secrets; ignore their files or reference values in ~/harness/.env.local by name.
+- Never commit secrets; ignore their files or reference values in ~/harness/.env by name.
 - Continue until every requested step is complete or concretely blocked. Completed substeps do not end a task.
 
 ## Browser and internet
 
 - Web search/retrieval for public research; Playwright MCP for browser interaction, authenticated dashboards, UI reproduction or requested checks. Honor explicitly requested tools.
-- Start with browser_tabs action "list", reuse/create target tab, inspect URL/snapshot; fresh refs after navigation. Browser calls require PLAYWRIGHT_MCP_EXTENSION_TOKEN from ~/harness/.env.local. Never treat, navigate or close extension Welcome/about:blank as target.
+- Start with browser_tabs action "list", reuse/create target tab, inspect URL/snapshot; fresh refs after navigation. Browser calls require PLAYWRIGHT_MCP_EXTENSION_TOKEN from ~/harness/.env. Never treat, navigate or close extension Welcome/about:blank as target.
+- Local Playwright/browser checks: open `http://localhost:<port>`.
 - Discovery or connection alone is not completion. After repeated connection/navigation failure report the blocker; use public retrieval only where sufficient. Public search cannot verify private settings; never guess them. Omit screenshot filename unless needed; use a relative workspace path.

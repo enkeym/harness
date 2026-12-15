@@ -27,7 +27,7 @@ function client(t, { lazy = false, playwright = false, restartOnLegacyFallback =
   const backendArgs = extension ? [backend, '--extension'] : [backend];
   fs.writeFileSync(catalog, JSON.stringify({ command: process.execPath, args: backendArgs, initialize, tools }));
   const p = spawn(process.execPath, [proxy, ...(lazy ? ['--catalog', catalog, ...(playwright ? ['--playwright-compat'] : [])] : ['--compact']), ...(restartOnLegacyFallback ? ['--restart-on-legacy-fallback'] : []), '--', process.execPath, ...backendArgs], {
-    env: { ...process.env, PLAYWRIGHT_MCP_EXTENSION_TOKEN: token ? 'test-token' : '', HARNESS_MCP_POLICY_FILE: policyFile, FAKE_MCP_STARTS: starts, FAKE_MCP_STUBBORN: stubborn ? '1' : '', FAKE_MCP_DESCENDANT: descendant ? '1' : '', FAKE_MCP_BREAK_ONCE: breakOnce ? '1' : '', FAKE_MCP_NAME: name ?? '', FAKE_MCP_RESOURCES: resources ? '1' : '', FAKE_MCP_HANDSHAKE_DELAY_MS: String(handshakeDelayMs), ...(calls ? { FAKE_MCP_CALLS: calls } : {}), ...(handshake ? { FAKE_MCP_INITIALIZE: handshake } : {}), ...(protocol ? { FAKE_MCP_PROTOCOL: protocol } : {}), ...environment }, stdio: ['pipe', 'pipe', 'pipe'],
+    env: { ...process.env, HARNESS_ENV_FILE: path.join(dir, 'harness.env'), PLAYWRIGHT_MCP_EXTENSION_TOKEN: token ? 'test-token' : '', HARNESS_MCP_POLICY_FILE: policyFile, FAKE_MCP_STARTS: starts, FAKE_MCP_STUBBORN: stubborn ? '1' : '', FAKE_MCP_DESCENDANT: descendant ? '1' : '', FAKE_MCP_BREAK_ONCE: breakOnce ? '1' : '', FAKE_MCP_NAME: name ?? '', FAKE_MCP_RESOURCES: resources ? '1' : '', FAKE_MCP_HANDSHAKE_DELAY_MS: String(handshakeDelayMs), ...(calls ? { FAKE_MCP_CALLS: calls } : {}), ...(handshake ? { FAKE_MCP_INITIALIZE: handshake } : {}), ...(protocol ? { FAKE_MCP_PROTOCOL: protocol } : {}), ...environment }, stdio: ['pipe', 'pipe', 'pipe'],
   });
   const pending = new Map();
   const notifications = [];
@@ -617,6 +617,17 @@ test('Playwright browser calls fail fast without the extension token instead of 
   assert.equal(invalidUrl.error.code, -32603);
   assert.match(invalidUrl.error.message, /PLAYWRIGHT_MCP_EXTENSION_TOKEN/);
   assert.equal(fs.existsSync(c.starts), false);
+});
+
+test('Playwright uses the extension token from the configured .env file', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-env-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const envFile = path.join(dir, '.env');
+  fs.writeFileSync(envFile, 'PLAYWRIGHT_MCP_EXTENSION_TOKEN=file-token\n', { mode: 0o600 });
+  const c = client(t, { lazy: true, playwright: true, extension: true, token: false, environment: { HARNESS_ENV_FILE: envFile } });
+  await c.rpc('initialize', initialize);
+  const response = await c.rpc('tools/call', { name: 'browser_tabs', arguments: {} });
+  assert.equal(response.result.structuredContent.tokenPresent, true);
 });
 
 test('Playwright resolves WSL Chrome at backend launch and preserves an explicit override', async t => {

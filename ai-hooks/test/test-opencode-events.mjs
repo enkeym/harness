@@ -48,6 +48,7 @@ function executionSandbox(t) {
     "state-retention.mjs",
     "dsml.mjs",
     "read-results.mjs",
+    "code-arguments.mjs",
     "AGENTS.md",
     "package.json"
   ]) {
@@ -422,7 +423,7 @@ test("compaction injects the continuation prompt into the native request without
 
 test("OpenCode refreshes subagent routing when its model catalog becomes available", (t) => {
   const { directory, harnessRoot, project, env } = executionSandbox(t)
-  const envFile = path.join(directory, ".env.local")
+  const envFile = path.join(directory, ".env")
   fs.writeFileSync(envFile, "OPENCODE_DEFAULT_MODEL=custom/selected\n")
   const runner = `
     import assert from 'node:assert/strict';

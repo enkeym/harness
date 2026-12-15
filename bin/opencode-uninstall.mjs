@@ -8,7 +8,7 @@ import {
 import { isHarnessInstruction } from "../opencode/instructions.mjs"
 import { harnessLinks, skillLinks } from "./install-files.mjs"
 import { uninstallShell } from "./shell-install.mjs"
-import { harnessEnvFile, legacyEnvFiles } from "./env.mjs"
+import { harnessEnvFile } from "./env.mjs"
 
 function removeLink(target, expected, check) {
   let stat
@@ -107,8 +107,7 @@ export function uninstallHarness({
   home,
   directory = configDirectory(),
   check = false,
-  purge = false,
-  backups = []
+  purge = false
 }) {
   let drift = 0
   const { settings, current } = loadConfig(directory)
@@ -152,15 +151,11 @@ export function uninstallHarness({
 
   if (purge) {
     const envFile = harnessEnvFile(root)
-    if (path.basename(envFile) !== ".env.local") {
-      console.error(`✗ ${envFile} — не .env.local; purge остановлен`)
+    if (path.basename(envFile) !== ".env") {
+      console.error(`✗ ${envFile} — не .env; purge остановлен`)
       drift++
     } else {
-      const owned = new Set([
-        ...backups,
-        ...backupsOf(envFile),
-        ...legacyEnvFiles(home).flatMap(backupsOf)
-      ])
+      const owned = new Set(backupsOf(envFile))
       for (const target of [envFile, ...owned]) {
         drift += removeFile(target, check)
       }

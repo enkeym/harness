@@ -29,46 +29,20 @@ test("MCP sync rejects removed and unknown client flags without writing", (t) =>
   }
 })
 
-test("installer migrates legacy env automatically and rejects the removed restore flag", (t) => {
+test("installer rejects the removed restore flag", (t) => {
   const home = sandbox(t)
   const directory = path.join(home, "opencode")
   fs.mkdirSync(directory, { recursive: true })
-  const envFile = path.join(home, ".env.local")
-  const legacy = path.join(home, ".config/harness/env")
-  fs.mkdirSync(path.dirname(legacy), { recursive: true })
-  fs.writeFileSync(legacy, "MIGRATED_FROM_LEGACY=yes\n")
-  const previousBackup = path.join(path.dirname(legacy), "env.bak-previous")
-  fs.writeFileSync(previousBackup, "PREVIOUS=1\n", { mode: 0o600 })
+  const envFile = path.join(home, ".env")
   const run = runInstaller(home)
 
   const rejected = run(directory, "--restore")
   assert.equal(rejected.status, 2)
   assert.match(rejected.stderr, /Использование/)
-  assert.equal(fs.existsSync(legacy), true)
   assert.equal(fs.existsSync(envFile), false)
-
-  const check = run(directory, "--check")
-  assert.match(check.stderr, /требуется объединение переменных/)
-  assert.equal(fs.existsSync(legacy), true)
-  assert.equal(fs.existsSync(envFile), false)
-
-  const installed = run(directory)
-  assert.equal(installed.status, 0, installed.stderr + installed.stdout)
-  assert.equal(fs.readFileSync(envFile, "utf8"), "MIGRATED_FROM_LEGACY=yes\n")
-  assert.equal(fs.existsSync(legacy), false)
-  assert.equal(fs.readFileSync(previousBackup, "utf8"), "PREVIOUS=1\n")
-  const backups = fs
-    .readdirSync(path.dirname(legacy))
-    .filter((name) => name.startsWith("env.bak-"))
-  assert.equal(backups.length, 2)
-  const migratedBackup = backups.find((name) => name !== "env.bak-previous")
-  assert.equal(
-    fs.readFileSync(path.join(path.dirname(legacy), migratedBackup), "utf8"),
-    "MIGRATED_FROM_LEGACY=yes\n"
-  )
 })
 
-test("installer creates no .env.local or backup when legacy env is absent", (t) => {
+test("installer creates no .env or backup when env is absent", (t) => {
   const home = sandbox(t)
   const directory = path.join(home, "opencode")
   fs.mkdirSync(directory, { recursive: true })
@@ -77,8 +51,7 @@ test("installer creates no .env.local or backup when legacy env is absent", (t) 
   const installed = run(directory)
 
   assert.equal(installed.status, 0, installed.stderr + installed.stdout)
-  assert.equal(fs.existsSync(path.join(home, ".env.local")), false)
-  assert.equal(fs.existsSync(path.join(home, ".config/harness/env")), false)
+  assert.equal(fs.existsSync(path.join(home, ".env")), false)
   const config = path.join(home, ".config")
   const files = fs.existsSync(config)
     ? fs.readdirSync(config, { recursive: true })
@@ -280,7 +253,6 @@ test("OpenCode installation preserves model selection", (t) => {
   )
   assert.equal(fallbackConfig.model, undefined)
   assert.equal(fallbackConfig.agents.compaction?.model, undefined)
-  assert.equal(fs.existsSync(path.join(home, ".config/harness/env")), false)
   const fallbackCheck = fallback(fallbackDirectory, "--check")
   assert.equal(
     fallbackCheck.status,

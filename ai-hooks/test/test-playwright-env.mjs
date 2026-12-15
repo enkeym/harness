@@ -36,7 +36,7 @@ function syncProfile(t, wsl = '') {
   const env = {
     ...process.env,
     HOME: home,
-    HARNESS_ENV_FILE: path.join(home, '.env.local'),
+    HARNESS_ENV_FILE: path.join(home, '.env'),
     XDG_CONFIG_HOME: config,
     OPENCODE_CONFIG_DIR: path.join(config, 'opencode'),
     PATH: bin,

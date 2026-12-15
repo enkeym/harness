@@ -84,8 +84,8 @@ cd ~/harness
 ./install.sh             # инструкции, skills, hooks, MCP, shell-окружение
 ./install.sh --venv      # Python-окружение RAG в ~/.rag-mcp
 ./install.sh --check     # проверить установку
-./install.sh --uninstall # убрать интеграции harness, сохранив .env.local
-./install.sh --uninstall --purge # убрать интеграции, .env.local и его бэкапы
+./install.sh --uninstall # убрать интеграции harness, сохранив .env
+./install.sh --uninstall --purge # убрать интеграции, .env и его бэкапы
 ```
 
 Что делает `install.sh`:
@@ -93,9 +93,7 @@ cd ~/harness
 - подключает `AGENTS.md`, skills, плагины и MCP-серверы `tokensave`, `ragsave`,
   `playwright`;
 - настраивает `~/.config/harness/bashrc` и ссылку `~/.config/harness/repo`;
-- хранит переменные только в `~/harness/.env.local`, шаблон — `~/harness/.env.example`;
-- переносит значения из старых `~/.config/harness/env` и env-файлов
-  `~/.config/opencode`, удаляя их после резервной копии;
+- хранит переменные только в `~/harness/.env`, шаблон — `~/harness/.env.example`;
 - существующие заменяемые файлы сохраняет в `.bak-*`;
 - не меняет авторизацию, sandbox и approval policy OpenCode.
 
@@ -140,13 +138,13 @@ opencode           # при первом запуске подтвердить �
 
 ### Модель субагентов harness
 
-В `~/harness/.env.local`:
+В `~/harness/.env`:
 
 ```bash
-cat >> ~/harness/.env.local <<'EOF'
+cat >> ~/harness/.env <<'EOF'
 OPENCODE_DEFAULT_MODEL=opencode-go/deepseek-v4.1-flash
 EOF
-chmod 600 ~/harness/.env.local
+chmod 600 ~/harness/.env
 ```
 
 Применить:
@@ -158,7 +156,7 @@ exec bash
 Проверить:
 
 ```bash
-grep OPENCODE_DEFAULT_MODEL ~/harness/.env.local
+grep OPENCODE_DEFAULT_MODEL ~/harness/.env
 grep '"model"' ~/.config/opencode/opencode.jsonc
 ```
 
@@ -166,13 +164,13 @@ grep '"model"' ~/.config/opencode/opencode.jsonc
 
 - провайдер OpenCode Go должен быть авторизован, а модель — видна в каталоге
   моделей OpenCode;
-- Harness читает `OPENCODE_DEFAULT_MODEL` из `.env.local` (или файла,
+- Harness читает `OPENCODE_DEFAULT_MODEL` из `.env` (или файла,
   указанного в `HARNESS_ENV_FILE`). Одноимённая переменная процесса OpenCode
   не перекрывает файл. Если модель есть в каталоге, Harness использует её для
   профилей субагентов и для компакции с вариантом `low`. Основную модель
   сессии задаёт `model` в конфиге OpenCode;
 - изолированный Autopilot получает модель через окружение. Профиль Docker может
-  переопределить модель из `.env.local`, а отдельный `.writer.env` — модель
+  переопределить модель из `.env`, а отдельный `.writer.env` — модель
   профиля для воркера;
 - варианты `low`, `high`, `max` поддерживаются; если вариант недоступен,
   субагент откатывается на настройки модели по умолчанию. Явно переданные
@@ -234,14 +232,14 @@ tokensave status
 
 ## 9. Личные настройки и секреты
 
-Переменные окружения и личные параметры хранить в `~/harness/.env.local`:
+Переменные окружения и личные параметры хранить в `~/harness/.env`:
 
 ```bash
 PLAYWRIGHT_MCP_EXTENSION_TOKEN=...
 OPENCODE_DEFAULT_MODEL=opencode-go/deepseek-v4.1-flash
 ```
 
-Полный список имён — в `~/harness/.env.example`. Сам `.env.local` не коммитить
+Полный список имён — в `~/harness/.env.example`. Сам `.env` не коммитить
 и держать с правами `600`. Персональные dotfiles и настройки клиентов держать
 в отдельном репозитории `~/personal`. Основная модель задаётся не здесь, а
 параметром `model` в `~/.config/opencode/opencode.jsonc`.
@@ -265,7 +263,7 @@ RAGSave вместе нужен WSL2 с Ubuntu.
 ./install.sh --check
 tokensave --version
 ragsave status
-grep OPENCODE_DEFAULT_MODEL ~/harness/.env.local
+grep OPENCODE_DEFAULT_MODEL ~/harness/.env
 grep '"model"' ~/.config/opencode/opencode.jsonc
 opencode --version
 ```

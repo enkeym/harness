@@ -5,6 +5,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { mcpPolicy, retryAllowed, retryDelay } from './mcp-policy.mjs';
 import { cacheMetrics } from './cache-metrics.mjs';
+import { readArtifactResult } from './context-artifact.mjs';
 
 export const hash = (value) => crypto.createHash('sha256').update(value).digest('hex');
 export const contextOutputDir = (stateDirectory = process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local/state')) =>
@@ -196,6 +197,10 @@ export const artifactMarker = /\r?\n\[full_result=([^;\r\n]+); bytes=(\d+); read
 
 function reusableArtifact(result, dir) {
   const root = path.resolve(dir);
+  const joined = result.content.map(block => block.text).join('');
+  const marker = artifactMarker.exec(joined);
+  const preview = marker ? joined.slice(0, marker.index) : joined;
+  if (!preview) return null;
   const candidates = [];
   if (typeof result._meta?.harnessFullResult === 'string')
     candidates.push([result._meta.harnessFullResult, Number(result._meta.originalTextBytes)]);
@@ -205,11 +210,12 @@ function reusableArtifact(result, dir) {
   }
   for (const [candidate, bytes] of candidates) {
     if (!Number.isFinite(bytes) || bytes < 0) continue;
-    if (path.dirname(candidate) !== root) continue;
-    if (!/^[a-f0-9-]{36}\.json$/.test(path.basename(candidate))) continue;
-    try { if (!fs.statSync(candidate).isFile()) continue; }
-    catch { continue; }
-    return { file: candidate, bytes };
+    try {
+      const artifact = readArtifactResult({ path: candidate, full: true }, root, 1);
+      if (Buffer.byteLength(artifact.text) !== bytes) continue;
+      if (!artifact.text.startsWith(preview)) continue;
+      return { file: candidate, bytes };
+    } catch { continue; }
   }
   return null;
 }
@@ -249,7 +255,7 @@ export function boundTextResult(result, budget, dir, policy = mcpPolicy, options
   if (!plainTextResult(result, options)) return result;
   const bytes = result.content.reduce((n, b) => n + Buffer.byteLength(b.text), 0);
   if (bytes <= budget) return result;
-  const reused = reusableArtifact(result, dir);
+  const reused = options?.validatedArtifact ?? reusableArtifact(result, dir);
   const file = reused ? reused.file : writeArtifact(result, dir, policy);
   const fullBytes = reused ? reused.bytes : bytes;
   const fullHint = options?.suggestFullRead === false || fullBytes > (options?.fullReadMaxBytes ?? Infinity) ? '' : ' or full=true';

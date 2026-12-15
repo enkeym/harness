@@ -6,7 +6,7 @@
 *.bak-*
 *.pre-harness
 .*/settings.local.json
-.env.local
+.env
 /.autopilot/
 .playwright-mcp/
 
