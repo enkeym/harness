@@ -10,6 +10,7 @@ import { registerSetupOffers } from "../../opencode/setup-offers.mjs"
 import {
   applyResearchPermissions,
   mergeResearchPermissions,
+  configureAskAgent,
   configureCompactionAgent,
   configureSubagentAgents,
   profileAliases,
@@ -307,6 +308,59 @@ test("pins compaction and handoff to the default model at low effort and falls b
   const empty = {}
   assert.equal(configureCompactionAgent(editor(empty), {}), false)
   assert.equal("compaction" in empty, false)
+})
+
+test("pins Ask to the default model without an effort variant and clears unavailable models", () => {
+  const permissions = [{ action: "read", resource: "*", effect: "allow" }]
+  const state = {
+    ask: {
+      id: "ask",
+      mode: "primary",
+      permissions,
+      model: { providerID: "stale", id: "old", variant: "max" }
+    }
+  }
+  assert.equal(
+    configureAskAgent(editor(state), {
+      reference: "custom/default#high",
+      models: [model(["low", "high", "max"])]
+    }),
+    true
+  )
+  assert.deepEqual(state.ask.model, { providerID: "custom", id: "default" })
+  assert.deepEqual(state.ask.permissions, permissions)
+  assert.equal(state.ask.mode, "primary")
+
+  const missing = {
+    ask: { id: "ask", model: { providerID: "fixture", id: "old" } }
+  }
+  assert.equal(
+    configureAskAgent(editor(missing), {
+      reference: "custom/missing",
+      models: [model(["low"])]
+    }),
+    false
+  )
+  assert.equal("model" in missing.ask, false)
+
+  const unset = {
+    ask: { id: "ask", model: { providerID: "fixture", id: "old" } }
+  }
+  assert.equal(
+    configureAskAgent(editor(unset), { models: [model(["low"])] }),
+    false
+  )
+  assert.equal("model" in unset.ask, false)
+
+  const empty = {}
+  assert.equal(
+    configureAskAgent(editor(empty), {
+      reference: "custom/default",
+      models: [model(["low"])]
+    }),
+    false
+  )
+  assert.equal("ask" in empty, false)
 })
 
 test("falls back to supported subagent efforts", () => {

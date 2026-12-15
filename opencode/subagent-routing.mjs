@@ -413,6 +413,16 @@ export function configureSubagentAgents(editor, { reference, models = [] }) {
   }
 }
 
+export function configureAskAgent(editor, { reference, models = [] } = {}) {
+  if (!editor.get("ask")) return false
+  const resolved = resolveSubagentModel({ reference, models })
+  editor.update("ask", (draft) => {
+    if (resolved) draft.model = resolved.model
+    else delete draft.model
+  })
+  return Boolean(resolved)
+}
+
 export function configureCompactionAgent(
   editor,
   { reference, models = [] } = {}
