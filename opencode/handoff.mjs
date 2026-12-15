@@ -50,7 +50,6 @@ export async function registerHandoff(context, onTransfer, options = {}) {
     prompt,
     transfer,
     isCurrent,
-    continueAfterCompaction = true,
     kind = "handoff"
   }) => {
     if (active.has(sessionID)) {
@@ -61,7 +60,6 @@ export async function registerHandoff(context, onTransfer, options = {}) {
           sessionID,
           transfer,
           isCurrent,
-          continueAfterCompaction,
           kind
         })
       }
@@ -108,7 +106,7 @@ export async function registerHandoff(context, onTransfer, options = {}) {
         throw new Error("Brief transfer requires its active task plan")
       const planText = activePlan ? await fs.readFile(activePlan.file, "utf8") : ""
       const reference = activePlan ? planReference(activePlan, directory) : ""
-      const manualResume = reference && continueAfterCompaction && !transfer
+      const manualResume = reference && !transfer
       const steeringBefore = manualResume
         ? await context.storage.get(steeringKey(sessionID))
         : undefined
@@ -169,7 +167,7 @@ export async function registerHandoff(context, onTransfer, options = {}) {
       const instruction = transfer || newSteering || (savedInstruction && steering.retryDelivery)
         ? savedInstruction
         : instructionBefore
-      const history = continueAfterCompaction && activePlan && (instruction || !result.text?.includes?.(reference.split("\n")[0]))
+      const history = activePlan && (instruction || !result.text?.includes?.(reference.split("\n")[0]))
         ? await context.session.context?.({ sessionID }).catch(() => undefined)
         : undefined
       const compacted = history?.findLast((message) =>
@@ -197,7 +195,7 @@ export async function registerHandoff(context, onTransfer, options = {}) {
         : null
       if (transfer && pendingState?.id !== transfer.id) return false
       let delivered = false
-      if (continueAfterCompaction && activePlan && continuation) {
+      if (activePlan && continuation) {
         if (savedInstruction && instruction === savedInstruction)
           await setSteeringDelivery(context, sessionID, steering, false)
         markHarnessPrompt(sessionID, continuation)

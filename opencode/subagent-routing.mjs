@@ -2,7 +2,6 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
-import { resolveEnv } from "../bin/env.mjs"
 import { artifactReaderName } from "../ai-hooks/bin/context-artifact.mjs"
 import { contextOutputDir } from "../ai-hooks/bin/context-state.mjs"
 import { serializeWrite } from "./local-state.mjs"
@@ -85,32 +84,45 @@ const researchReadActions = [
 
 const configDirectories = [
   process.env.OPENCODE_CONFIG_DIR,
-  process.env.XDG_CONFIG_HOME && path.join(process.env.XDG_CONFIG_HOME, "opencode"),
+  process.env.XDG_CONFIG_HOME &&
+    path.join(process.env.XDG_CONFIG_HOME, "opencode"),
   path.join(os.homedir(), ".config/opencode")
 ].filter(Boolean)
 
-const externalReadRoots = [...new Set([
-  os.tmpdir(),
-  ...(process.platform !== "win32" ? ["/tmp"] : []),
-  fileURLToPath(new URL("..", import.meta.url)),
-  contextOutputDir(),
-  ...configDirectories.map((directory) => path.join(directory, "skills"))
-].flatMap(directory => {
-  const resolved = path.resolve(directory)
-  if (resolved === path.parse(resolved).root) return []
-  try {
-    const canonical = fs.realpathSync(resolved)
-    return canonical === path.parse(canonical).root ? [] : [resolved, canonical]
-  } catch {
-    return [resolved]
-  }
-}).map(directory => directory.replaceAll("\\", "/")))]
+const externalReadRoots = [
+  ...new Set(
+    [
+      os.tmpdir(),
+      ...(process.platform !== "win32" ? ["/tmp"] : []),
+      fileURLToPath(new URL("..", import.meta.url)),
+      contextOutputDir(),
+      ...configDirectories.map((directory) => path.join(directory, "skills"))
+    ]
+      .flatMap((directory) => {
+        const resolved = path.resolve(directory)
+        if (resolved === path.parse(resolved).root) return []
+        try {
+          const canonical = fs.realpathSync(resolved)
+          return canonical === path.parse(canonical).root
+            ? []
+            : [resolved, canonical]
+        } catch {
+          return [resolved]
+        }
+      })
+      .map((directory) => directory.replaceAll("\\", "/"))
+  )
+]
 
 const externalReadPermissions = [
   { action: "external_directory", resource: "*", effect: "ask" },
-  ...externalReadRoots.flatMap(directory => [directory, directory + "/*"].map(resource => ({
-    action: "external_directory", resource, effect: "allow"
-  })))
+  ...externalReadRoots.flatMap((directory) =>
+    [directory, directory + "/*"].map((resource) => ({
+      action: "external_directory",
+      resource,
+      effect: "allow"
+    }))
+  )
 ]
 
 const researchReadPermissions = [
@@ -146,68 +158,103 @@ export function mergeResearchPermissions(existing = [], extraReadActions = []) {
     (rule) =>
       !researchSessionPermissions.some((policy) =>
         samePermission(policy, rule)
-      ) && !(rule.effect === "allow" && rule.resource === "*" && extraReadActions.includes(rule.action))
+      ) &&
+      !(
+        rule.effect === "allow" &&
+        rule.resource === "*" &&
+        extraReadActions.includes(rule.action)
+      )
   )
   return [
-    ...user.filter((rule) => rule.effect === "allow" && rule.action !== "external_directory"),
-    ...researchReadPermissions,
-    ...extraReadActions.map(action => ({ action, resource: "*", effect: "allow" })),
-    ...user.filter(rule => rule.action === "external_directory" && rule.effect === "allow"),
-    ...user.filter((rule) => rule.effect === "ask").flatMap((rule) =>
-      [...researchReadActions, ...extraReadActions, "external_directory"]
-        .filter((action) => path.matchesGlob(action, rule.action))
-        .map((action) => ({ ...rule, action }))
+    ...user.filter(
+      (rule) => rule.effect === "allow" && rule.action !== "external_directory"
     ),
+    ...researchReadPermissions,
+    ...extraReadActions.map((action) => ({
+      action,
+      resource: "*",
+      effect: "allow"
+    })),
+    ...user.filter(
+      (rule) => rule.action === "external_directory" && rule.effect === "allow"
+    ),
+    ...user
+      .filter((rule) => rule.effect === "ask")
+      .flatMap((rule) =>
+        [...researchReadActions, ...extraReadActions, "external_directory"]
+          .filter((action) => path.matchesGlob(action, rule.action))
+          .map((action) => ({ ...rule, action }))
+      ),
     ...researchReadRestrictions,
     ...user.filter((rule) => rule.effect === "deny")
   ]
 }
 
-export const inheritedPermissionKey = sessionID => `subagent-inherited-permissions:${sessionID}`
+export const inheritedPermissionKey = (sessionID) =>
+  `subagent-inherited-permissions:${sessionID}`
 const permissionWrites = new Map()
 
-export async function applyResearchPermissions(context, sessionID, agent, extraReadActions = []) {
+export async function applyResearchPermissions(
+  context,
+  sessionID,
+  agent,
+  extraReadActions = []
+) {
   if (!sessionID) return false
   const key = inheritedPermissionKey(sessionID)
   return serializeWrite(permissionWrites, sessionID, async () => {
     const source = await context.session.get({ sessionID })
     const effective = canonicalProfile(agent ?? source?.agent)
     const research = researchProfiles.includes(effective)
-    if (!research && !(workerProfiles.includes(effective) && source?.parentID)) return false
-    const parent = source?.parentID ? await context.session.get({ sessionID: source.parentID }) : null
-    const previous = await context.storage?.get(key) ?? []
-    // Forget only previously injected approvals; retain all restrictions.
-    const own = (source?.permissions ?? []).filter(rule => !previous.some(approval => samePermission(approval, rule)))
-    // Inherit approved external paths, not arbitrary parent grants to Explore.
-    // Keep parent restrictions even if the child has an overlapping allow.
-    const inherited = (parent?.permissions ?? []).filter(rule =>
-      rule.action !== "subagent" && (rule.effect !== "allow" ||
-        rule.action === "external_directory"))
-    const combined = [...inherited.filter(rule => rule.effect === "allow"), ...own,
-      ...inherited.filter(rule => rule.effect !== "allow")]
-    const merged = research ? mergeResearchPermissions(combined, parent ? extraReadActions : []) : combined
-    const permissions = merged.filter((rule, index) =>
-      merged.findLastIndex(other => samePermission(rule, other)) === index)
-    const injected = permissions.filter(rule => rule.effect === "allow" &&
-      inherited.some(parentRule => samePermission(parentRule, rule)) &&
-      !own.some(existing => samePermission(existing, rule)))
-    const added = injected.filter(rule => !previous.some(existing => samePermission(existing, rule)))
+    if (!research && !(workerProfiles.includes(effective) && source?.parentID))
+      return false
+    const parent = source?.parentID
+      ? await context.session.get({ sessionID: source.parentID })
+      : null
+    const previous = (await context.storage?.get(key)) ?? []
+    const own = (source?.permissions ?? []).filter(
+      (rule) => !previous.some((approval) => samePermission(approval, rule))
+    )
+    const inherited = (parent?.permissions ?? []).filter(
+      (rule) =>
+        rule.action !== "subagent" &&
+        (rule.effect !== "allow" || rule.action === "external_directory")
+    )
+    const combined = [
+      ...inherited.filter((rule) => rule.effect === "allow"),
+      ...own,
+      ...inherited.filter((rule) => rule.effect !== "allow")
+    ]
+    const merged = research
+      ? mergeResearchPermissions(combined, parent ? extraReadActions : [])
+      : combined
+    const permissions = merged.filter(
+      (rule, index) =>
+        merged.findLastIndex((other) => samePermission(rule, other)) === index
+    )
+    const injected = permissions.filter(
+      (rule) =>
+        rule.effect === "allow" &&
+        inherited.some((parentRule) => samePermission(parentRule, rule)) &&
+        !own.some((existing) => samePermission(existing, rule))
+    )
+    const added = injected.filter(
+      (rule) => !previous.some((existing) => samePermission(existing, rule))
+    )
     if (added.length) {
-      if (!context.storage) throw new Error("Cannot track inherited permissions without storage.")
+      if (!context.storage)
+        throw new Error("Cannot track inherited permissions without storage.")
       await context.storage.set(key, [...previous, ...added])
     }
     await context.session.update({ sessionID, permissions })
-    if (previous.some(rule => !injected.some(existing => samePermission(existing, rule))))
+    if (
+      previous.some(
+        (rule) => !injected.some((existing) => samePermission(existing, rule))
+      )
+    )
       await context.storage.set(key, injected)
     return true
   })
-}
-
-export const subagentModelEnv = "OPENCODE_DEFAULT_MODEL"
-
-export function subagentModelReference({ env = process.env, ...options } = {}) {
-  if (Object.hasOwn(env, subagentModelEnv)) return env[subagentModelEnv]?.trim() || undefined
-  return resolveEnv(subagentModelEnv, { ...options, env })?.trim() || undefined
 }
 
 export function parseModelReference(reference) {
@@ -222,9 +269,14 @@ export const isSubagentModel = (model) =>
 export function resolveSubagentModel({ reference, models = [], effort }) {
   const base = parseModelReference(reference)
   if (!base) return null
-  const candidates = models.filter((model) => model.providerID === base.providerID)
-  const model = candidates.find((candidate) => candidate.id === base.id) ??
-    candidates.find((candidate) => candidate.modelID === base.id && isSubagentModel(candidate))
+  const candidates = models.filter(
+    (model) => model.providerID === base.providerID
+  )
+  const model =
+    candidates.find((candidate) => candidate.id === base.id) ??
+    candidates.find(
+      (candidate) => candidate.modelID === base.id && isSubagentModel(candidate)
+    )
   if (!model || !isSubagentModel(model)) return null
   const available = model.variants?.map((variant) => variant.id) ?? []
   const order = effortFallback[effort] ?? []
@@ -237,7 +289,12 @@ export function resolveSubagentModel({ reference, models = [], effort }) {
   }
 }
 
-export async function routeSubagentLaunch(context, event, listModels, reference) {
+export async function routeSubagentLaunch(
+  context,
+  event,
+  listModels,
+  readReference
+) {
   const { agent, sessionID } = event.input ?? {}
   if (!requestedEffortFor(agent) && !sessionID) return
   if (sessionID) {
@@ -246,18 +303,33 @@ export async function routeSubagentLaunch(context, event, listModels, reference)
     if (!child || child.parentID !== event.sessionID)
       throw new Error("Continue only a direct child session.")
     if (agent && canonicalProfile(agent) !== canonicalProfile(child.agent))
-      throw new Error("Changing child effort requires a fresh subagent profile.")
+      throw new Error(
+        "Changing child effort requires a fresh subagent profile."
+      )
     const { model, ...input } = event.input
     event.input = input
     return
   }
+  if (event.input.model !== undefined) return
   const effort = requestedEffortFor(agent)
-  const parent = reference ? null : await context.session.get({ sessionID: event.sessionID })
-  const source = reference || (parent?.model?.providerID && parent?.model?.id
-    ? `${parent.model.providerID}/${parent.model.id}` : null)
-  const selected = resolveSubagentModel({ reference: source, models: await listModels(), effort })
+  const reference = readReference?.()
+  const parent = reference
+    ? null
+    : await context.session.get({ sessionID: event.sessionID })
+  const source =
+    reference ||
+    (parent?.model?.providerID && parent?.model?.id
+      ? `${parent.model.providerID}/${parent.model.id}`
+      : null)
+  const selected = resolveSubagentModel({
+    reference: source,
+    models: await listModels(),
+    effort
+  })
   if (!selected)
-    throw new Error(`Subagent model unavailable: ${source ?? "parent model unknown"}.`)
+    throw new Error(
+      `Subagent model unavailable: ${source ?? "parent model unknown"}.`
+    )
   const { providerID, id, variant } = selected.model
   event.input = {
     ...event.input,
@@ -326,12 +398,14 @@ export function configureSubagentAgents(editor, { reference, models = [] }) {
     if (!editor.get(id)) continue
     editor.update(id, (draft) => {
       const managed = parentSubagentPermissions(allowed)
-      const existing = (draft.permissions ?? []).filter(rule =>
-        !managed.some(policy => samePermission(policy, rule)))
-      const restrictions = existing.filter(rule =>
-        rule.effect !== "allow" && rule.action === "subagent")
+      const existing = (draft.permissions ?? []).filter(
+        (rule) => !managed.some((policy) => samePermission(policy, rule))
+      )
+      const restrictions = existing.filter(
+        (rule) => rule.effect !== "allow" && rule.action === "subagent"
+      )
       draft.permissions = [
-        ...existing.filter(rule => !restrictions.includes(rule)),
+        ...existing.filter((rule) => !restrictions.includes(rule)),
         ...managed,
         ...restrictions
       ]
@@ -339,7 +413,10 @@ export function configureSubagentAgents(editor, { reference, models = [] }) {
   }
 }
 
-export function configureCompactionAgent(editor, { reference, models = [] } = {}) {
+export function configureCompactionAgent(
+  editor,
+  { reference, models = [] } = {}
+) {
   const resolved = resolveSubagentModel({ reference, models, effort: "low" })
   if (resolved) {
     editor.update("compaction", (draft) => {

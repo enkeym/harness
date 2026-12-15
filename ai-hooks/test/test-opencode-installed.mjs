@@ -8,10 +8,119 @@ import { createServer } from "node:http"
 import { pathToFileURL } from "node:url"
 import { createPlan } from "../../opencode/plan-store.mjs"
 import { researchSessionPermissions } from "../../opencode/subagent-routing.mjs"
+import { contextPolicy } from "../bin/context-policy.mjs"
 import { installedOpenCodeFixture } from "./opencode-support.mjs"
 
 const root = path.resolve(import.meta.dirname, "../..")
 const chromium = path.join(root, "agent/browser/chromium")
+test("installed automatic compaction uses the model's context limit and full usage", async t => {
+  const { startTokens, maxTokens, keepTokens } = contextPolicy.opencode
+  const outputTokens = 20
+  let inputTokens = 1000
+  const { api, session } = await installedOpenCodeFixture(t, {
+    inputTokens: () => inputTokens,
+    compaction: {
+      auto: true,
+      background: false,
+      buffer: maxTokens - startTokens,
+      keep: { tokens: keepTokens }
+    },
+    models: {
+      small: {
+        modelID: "small",
+        settings: { api: "chat" },
+        limit: { context: 100_000, output: 1000 }
+      }
+    }
+  })
+  for (const [model, usage, expected, nextPrompt = "x"] of [
+    ["model", startTokens - 1, false],
+    ["model", startTokens, true],
+    ["model", startTokens + 1, true],
+    ["model", startTokens - outputTokens, true, "phrase ".repeat(60)],
+    ["small", 75_000 - 1, false],
+    ["small", 75_000, true],
+    ["small", 80_000 + outputTokens, true]
+  ]) {
+    const label = `${model}: ${usage} tokens, next prompt ${nextPrompt.length} chars`
+    const id = await session(label, undefined, {
+      model: { providerID: "fixture", id: model }
+    })
+    const prompt = async text => {
+      await api(`/session/${id}/prompt`, { text })
+      await api(`/experimental/session/${id}/wait`, {})
+    }
+    inputTokens = usage - outputTokens
+    await prompt("Record the first step.")
+    inputTokens = 1000
+    await prompt(nextPrompt)
+    const { data } = await api(`/session/${id}/message?order=asc&limit=100`)
+    const first = data.find(({ type }) => type === "assistant")
+    assert.equal(first.tokens.input + first.tokens.output, usage)
+    assert.deepEqual(data.filter(({ type }) => type === "compaction").map(
+      ({ reason, status }) => ({ reason, status })
+    ), expected ? [{ reason: "auto", status: "completed" }] : [], label)
+  }
+})
+
+test("installed OpenCode leaves the final answer visible below the automatic compaction threshold", async t => {
+  const fileURL = name => JSON.stringify(pathToFileURL(path.join(root, "opencode", name)).href)
+  let finishing = false
+  let completionIssued = false
+  const { api, session, wait } = await installedOpenCodeFixture(t, {
+    pluginSource: `
+import harness from ${fileURL("harness.js")}
+import { createPlan } from ${fileURL("plan-store.mjs")}
+export default { id: "harness", async setup(context) {
+  const teardown = await harness.setup(context)
+  await context.session.hook("prompt", ({ sessionID, prompt }) => {
+    if (prompt.text !== "Open the plan") return
+    return createPlan(context, {
+      sessionID, directory: context.location.directory, objective: "Check completion", stage: "implementation"
+    })
+  })
+  return teardown
+} }`,
+    inputTokens: () => finishing ? 149_000 : 1000,
+    answer() {
+      if (!finishing) return "The fixture plan is open."
+      if (completionIssued) return "The fixture plan is complete."
+      completionIssued = true
+      return { name: "execute", args: { code: 'return await tools.context_cache({action:"complete"})' } }
+    }
+  })
+  const id = await session("Finish below the threshold", [
+    { action: "read", resource: "*", effect: "allow" },
+    { action: "execute", resource: "*", effect: "allow" }
+  ])
+  const prompt = async text => {
+    await api(`/session/${id}/prompt`, { text })
+    await api(`/experimental/session/${id}/wait`, {})
+  }
+  await prompt("Open the plan")
+  finishing = true
+  await prompt("Finish the plan")
+  const finalAnswer = async () =>
+    (await api(`/session/${id}/message?order=asc&limit=100`)).data.findLast(
+      ({ type, content }) =>
+        type === "assistant" &&
+        content.some(
+          (part) =>
+            part.type === "text" &&
+            part.text === "The fixture plan is complete."
+        )
+    )
+  await wait(async () => Boolean(await finalAnswer()))
+
+  const { data } = await api(`/session/${id}/message?order=asc&limit=100`)
+  assert.ok(completionIssued)
+  assert.match(JSON.stringify(data), /Plan marked complete/)
+  assert.equal(data.some(({ type }) => type === "compaction"), false)
+  const final = data.findLast(({ type }) => type === "assistant")
+  assert.equal(final.tokens.input, 149_000)
+  assert.equal(final.content.find(({ type }) => type === "text")?.text, "The fixture plan is complete.")
+})
+
 test("installed OpenCode records headless Playwright measurements under writer isolation", {
   skip: !fs.existsSync(chromium), timeout: 90_000
 }, async t => {
@@ -174,8 +283,14 @@ const directResearchPermissions = [
   { action: "execute", resource: "*", effect: "deny" }
 ]
 
-for (const fixedDefault of [false, true])
-  test(`installed OpenCode routes subagent effort without changing the parent (default model ${fixedDefault ? "set" : "unset"})`, async (t) => {
+for (const [defaultSubagentModel, inheritedDefaultModel] of [
+  [undefined, "fixture/high-only"],
+  ["fixture/worker", ""],
+  ["fixture/worker", "fixture/high-only"]
+])
+  test(`installed OpenCode routes subagent and compaction effort (file ${defaultSubagentModel ?? "unset"}, inherited ${inheritedDefaultModel || "empty"})`, async (t) => {
+    const fixedDefault = Boolean(defaultSubagentModel)
+    const fullMatrix = fixedDefault && Boolean(inheritedDefaultModel)
     const fixtureModel = (id, efforts) => ({
       modelID: id,
       settings: { api: "chat" },
@@ -186,7 +301,7 @@ for (const fixedDefault of [false, true])
       }))
     })
     let pending
-    const { api, session, requests } = await installedOpenCodeFixture(t, {
+    const { api, session, requests, wait } = await installedOpenCodeFixture(t, {
       compaction: { auto: false },
       agents: {
         "general-high": { model: "fixture/model#low" },
@@ -197,7 +312,8 @@ for (const fixedDefault of [false, true])
         "high-only": fixtureModel("high-only", ["high"]),
         worker: fixtureModel("worker", ["low", "high", "max"])
       },
-      defaultSubagentModel: fixedDefault ? "fixture/worker" : "",
+      defaultSubagentModel,
+      inheritedDefaultModel,
       answer(input) {
         if (!pending || !input.tools?.some(({ name }) => name === "subagent"))
           return "Fixture step complete."
@@ -211,8 +327,8 @@ for (const fixedDefault of [false, true])
         model: { providerID: "fixture", id, variant }
       })
     const high = await parent("high")
-    const low = await parent("low")
-    const highOnly = await parent("high", "high-only")
+    const low = fullMatrix ? await parent("low") : undefined
+    const highOnly = fullMatrix || !fixedDefault ? await parent("high", "high-only") : undefined
     let exploreSession
     const cases = [
       {
@@ -220,7 +336,8 @@ for (const fixedDefault of [false, true])
         parentID: high,
         parentEffort: "high",
         agent: "explore",
-        effort: "low"
+        effort: "low",
+        probe: fixedDefault
       },
       {
         title: "explore-high under low",
@@ -249,14 +366,15 @@ for (const fixedDefault of [false, true])
         parentEffort: "high",
         agent: "explore",
         effort: fixedDefault ? "low" : "default",
-        modelID: "high-only"
+        modelID: "high-only",
+        probe: !fixedDefault
       },
       {
         title: "explicit tool model",
         parentID: low,
         parentEffort: "low",
         agent: "explore",
-        effort: "low",
+        effort: "high",
         model: "fixture/model#high"
       },
       {
@@ -264,7 +382,7 @@ for (const fixedDefault of [false, true])
         parentID: low,
         parentEffort: "low",
         agent: "explore-high",
-        effort: "high",
+        effort: "default",
         model: "fixture/model"
       },
       {
@@ -308,6 +426,7 @@ for (const fixedDefault of [false, true])
         parentEffort: "high",
         agent: "explore",
         effort: "low",
+        model: "fixture/high-only#high",
         resume: true
       }
     ]
@@ -320,7 +439,7 @@ for (const fixedDefault of [false, true])
       modelID = "model",
       model,
       resume
-    } of cases) {
+    } of cases.filter(({ probe }) => fullMatrix || probe)) {
       await t.test(title, async () => {
         if (resume)
           await api(`/session/${parentID}/model`, {
@@ -371,6 +490,7 @@ for (const fixedDefault of [false, true])
         assert.equal(wire[0].input.reasoning?.effort, parentEffort)
         const { data: parentState } = await api(`/session/${parentID}`)
         assert.deepEqual(parentState.model, parentModel)
+        const expectedModel = fixedDefault && (!model || resume) ? "worker" : modelID
         assert.deepEqual(
           {
             session: child.model,
@@ -383,22 +503,54 @@ for (const fixedDefault of [false, true])
           {
             session: {
               providerID: "fixture",
-              id: fixedDefault ? "worker" : modelID,
+              id: expectedModel,
               variant: effort
             },
             assistant: {
               providerID: "fixture",
-              id: fixedDefault ? "worker" : modelID,
+              id: expectedModel,
               variant: effort
             },
             wire: {
-              id: fixedDefault ? "worker" : modelID,
+              id: expectedModel,
               effort: effort === "default" ? undefined : effort
             }
           }
         )
         assert.equal(turns.length, resume ? 2 : 1)
       })
+    }
+    const assertCompaction = async (id, variant) => {
+      const compactSession = await parent("high")
+      await api(`/session/${compactSession}/prompt`, { text: "Checkpoint this conversation." })
+      await api(`/experimental/session/${compactSession}/wait`, {})
+      const start = requests.length
+      await api(`/session/${compactSession}/compact`, {})
+      let compacted
+      await wait(async () => {
+        compacted = (await api(`/session/${compactSession}/message?limit=100`)).data.find(
+          ({ type, status }) => type === "compaction" && status === "completed"
+        )
+        return compacted
+      })
+      assert.deepEqual(compacted.model, { providerID: "fixture", id, variant })
+      const summary = requests.slice(start).find(({ handoff }) => handoff)
+      assert.equal(summary?.model, id)
+      assert.equal(summary?.input.reasoning?.effort, variant)
+    }
+    if (fixedDefault) {
+      await assertCompaction("worker", "low")
+    } else {
+      await assertCompaction("model", "high")
+      const claim = await api("/rpc/harness.setup/claimModel", { input: {} })
+      assert.ok(claim.output.models.some(({ value }) => value === "fixture/worker"))
+      const saved = await api("/rpc/harness.setup/saveModel", { input: { value: "fixture/worker" } })
+      assert.deepEqual(saved.output, { saved: true, applied: true })
+      const { data: agents } = await api("/agent")
+      assert.deepEqual(agents.find(({ id }) => id === "explore-high")?.model, {
+        providerID: "fixture", id: "worker", variant: "high"
+      })
+      await assertCompaction("worker", "low")
     }
   })
 
@@ -795,7 +947,7 @@ export default { id: "harness", setup: async context => {
     ).length
     const before = await count()
     await prompt(automatic, step)
-    assert.ok(await count() > before, step)
+    assert.equal(await count(), before + 1, step)
     const input = JSON.stringify(requests.slice(start).find(request => request.primary)?.input)
     assert.match(input, /BOUND_PLAN_FIRST/, step)
     assert.doesNotMatch(input, mandatoryRead, step)
@@ -844,6 +996,7 @@ test("A16 A17 installed OpenCode retains usage metadata and resumes planless wor
   )
   const autoMessage = await compactionMessage(autoSession)
   assert.ok(autoMessage)
+  assert.equal(autoMessage.reason, "auto")
   assert.deepEqual(autoMessage.tokens, {
     input: 1000,
     output: 20,

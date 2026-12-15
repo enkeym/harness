@@ -7,7 +7,7 @@ import { canonicalProfile, workerProfiles } from "./subagent-profiles.mjs"
 import { projectedTextLines } from "./instructions.mjs"
 import { recordLifecycle } from "./lifecycle-metrics.mjs"
 import { briefEditTargets, isFileEdit, isPlanTarget, verificationOrder } from "./brief-edits.mjs"
-import { projectTaskCheckpoint } from "./task-checkpoint.mjs"
+import { clearTaskCheckpoint, projectTaskCheckpoint } from "./task-checkpoint.mjs"
 
 const registry = (name) =>
   (globalThis[Symbol.for(`harness.brief.${name}`)] ??= new Set())
@@ -119,6 +119,7 @@ export async function registerBrief(context, handoff, policy = readBriefPolicy("
     if (state?.pending || state?.submitted) await context.storage.set(key, {})
   })
   await context.session.hook("context", async event => {
+    clearTaskCheckpoint(event.messages)
     const state = await context.storage.get(briefKey(event.sessionID))
     if (state?.pending) {
       event.tools = {}

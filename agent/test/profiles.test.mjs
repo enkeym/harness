@@ -27,6 +27,7 @@ test("profile credentials are not inherited from the other company", t => {
     GANTUS_USER_ID: "42", GANTUS_SESSION_COOKIE: "b=2", PROVIDER_API_KEY: "shared", OTHER_SECRET: "not-shared" }
   const result = profileEnvironment(raw, file, root, inherited)
   assert.equal(result.isolated, true)
+  assert.equal(result.env.HARNESS_AUTOPILOT_ISOLATED_ENV, "1")
   assert.equal(result.env.GITLAB_TOKEN, "company-a")
   assert.equal(result.env.GLAB_TOKEN, undefined)
   assert.equal(result.env.GANTUS_USER_ID, undefined)
@@ -40,6 +41,41 @@ test("profile credentials are not inherited from the other company", t => {
   fs.chmodSync(env, 0o644)
   assert.throws(() => profileEnvironment(raw, file, root, inherited), /owner-only/)
 })
+test("a Docker profile gets the host model from the env file unless the profile overrides it", t => {
+  const root = tmp(t), file = profileFile("first", root)
+  const profileEnvFile = file.replace(/\.json$/, ".env")
+  fs.writeFileSync(path.join(root, ".env.local"), "OPENCODE_DEFAULT_MODEL=custom/default\n")
+  fs.writeFileSync(profileEnvFile, "GITLAB_TOKEN=test\n", { mode: 0o600 })
+  const raw = { remote: "git@gitlab.test:team/project.git" }
+  const inherited = { OPENCODE_DEFAULT_MODEL: "" }
+
+  assert.equal(profileEnvironment(raw, file, root, inherited).env.OPENCODE_DEFAULT_MODEL, "custom/default")
+
+  fs.appendFileSync(profileEnvFile, "OPENCODE_DEFAULT_MODEL=custom/profile\n")
+  assert.equal(profileEnvironment(raw, file, root, inherited).env.OPENCODE_DEFAULT_MODEL, "custom/profile")
+})
+
+test("invalid OPENCODE_DEFAULT_MODEL values are rejected at profile and Docker boundaries", t => {
+  const root = tmp(t), file = profileFile("first", root)
+  const profileEnvFile = file.replace(/\.json$/, ".env")
+  const raw = { remote: "git@gitlab.test:team/project.git" }
+  fs.writeFileSync(profileEnvFile, "GITLAB_TOKEN=test\n", { mode: 0o600 })
+  fs.writeFileSync(path.join(root, ".env.local"), "OPENCODE_DEFAULT_MODEL=custom/bad model\n")
+  assert.throws(() => profileEnvironment(raw, file, root, {}), /Invalid OPENCODE_DEFAULT_MODEL/)
+  fs.writeFileSync(path.join(root, ".env.local"), "OPENCODE_DEFAULT_MODEL=custom/default\n")
+  fs.writeFileSync(profileEnvFile, "GITLAB_TOKEN=test\nOPENCODE_DEFAULT_MODEL=custom/bad model\n", { mode: 0o600 })
+  assert.throws(() => profileEnvironment(raw, file, root, {}), /Invalid OPENCODE_DEFAULT_MODEL/)
+  fs.writeFileSync(profileEnvFile, "GITLAB_TOKEN=test\n", { mode: 0o600 })
+  const invalid = {
+    backend: "docker", dockerImage: "harness:local",
+    env: { OPENCODE_DEFAULT_MODEL: "custom/bad model" }
+  }
+  assert.throws(
+    () => dockerSettings("first", { ...raw, dockerImage: "harness:local" }, root, { validatedConfig: invalid }),
+    /Invalid OPENCODE_DEFAULT_MODEL/
+  )
+})
+
 test("manual priorities are validated and scoped to the profile env file", t => {
   const root = tmp(t)
   const raw = { remote: "git@gitlab.test:team/project.git", baseBranch: "main", branchPrefix: "feature" }

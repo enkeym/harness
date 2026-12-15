@@ -3,6 +3,7 @@ import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { createHash, randomUUID } from "node:crypto"
+import { opencodeDefaultModelEnv, validOpencodeModel } from "../bin/env.mjs"
 import { dockerEnvName, privateProfileEnv, profileFile, runtimeRoot } from "./profiles.mjs"
 import { config } from "./project.mjs"
 import { lockFiles, privateLockDirectory } from "./locks.mjs"
@@ -236,6 +237,8 @@ export function dockerSettings(name, raw, root = runtimeRoot(), { file: profile 
   if (!homeStat.isDirectory() || (homeStat.mode & 0o077) || (process.getuid && homeStat.uid !== process.getuid()))
     throw new Error("Docker HOME must be a private directory")
   const profileConfig = validatedConfig ?? config(profile, { allowDisabled: true, host: true })
+  const defaultModel = profileConfig.env[opencodeDefaultModelEnv]
+  if (defaultModel && !validOpencodeModel(defaultModel)) throw new Error("Invalid OPENCODE_DEFAULT_MODEL")
   const identity = lockFiles(root, profileConfig)
   const container = dockerName(name)
   const writerDirectory = path.join(root, "writers", container)
@@ -246,11 +249,12 @@ export function dockerSettings(name, raw, root = runtimeRoot(), { file: profile 
     throw new Error("Docker writer control directory must be private")
   return {
      container, home, writerDirectory, writerEnvFile: path.join(directory, name + ".writer.env"),
-     taskKeyPrefix: profileConfig.taskKeyPrefix, setupScript: profileConfig.setupScript,
+     taskKeyPrefix: profileConfig.taskKeyPrefix, setupScript: profileConfig.setupScript, defaultModel,
     writerCpus: cpus, writerMemory: Math.min(profileConfig.memory, memory * 1048576),
     uid: process.getuid?.() ?? 1000, gid: process.getgid?.() ?? 1000, profilePath: "/run/autopilot/" + name + ".json",
     args: ["compose", "--project-name", container, "--file", composeFile],
     env: { ...process.env, AUTOPILOT_IMAGE: raw.dockerImage, AUTOPILOT_CONTAINER: container,
+       [opencodeDefaultModelEnv]: defaultModel ?? "",
       AUTOPILOT_UID: String(process.getuid?.() ?? 1000), AUTOPILOT_GID: String(process.getgid?.() ?? 1000),
       AUTOPILOT_CPUS: String(cpus), AUTOPILOT_MEMORY: String(memory), AUTOPILOT_HOME: home,
       AUTOPILOT_PROFILE: profile, AUTOPILOT_PROFILE_NAME: name, AUTOPILOT_ENV: envFile, AUTOPILOT_ENV_NAME: envName,

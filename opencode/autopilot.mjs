@@ -179,7 +179,6 @@ export async function registerAutopilot(context) {
       return { content: "Blocker recorded. End the turn; the controller preserves state." }
     }
   }))
-  const onQuestion = async (sessionID, line) => { await block(sessionID, "Unresolved decision: " + line.slice(0, 800)); return line }
   await context.tool.hook("execute.before", async event => {
     if (event.tool === "question") {
       const source = await context.session.get({ sessionID: event.sessionID })
@@ -189,7 +188,7 @@ export async function registerAutopilot(context) {
       throw new Error("Autopilot is non-interactive; report the missing fact to the coordinator or use autopilot_block.")
     }
   })
-  if (scope.phase !== "build") return { onQuestion }
+  if (scope.phase !== "build") return
   await context.tool.transform(editor => editor.add({
     name: reviewToolName,
     options: { codemode: false },
@@ -299,7 +298,7 @@ export async function registerAutopilot(context) {
       return { content: "Autopilot readiness recorded for " + head + " with a verified evidence snapshot. End the turn without more edits or publication." }
     })
   }))
-  return { onQuestion, reviewTool: reviewToolName }
+  return { reviewTool: reviewToolName }
 }
 
 export async function revalidateReadyEvidence({

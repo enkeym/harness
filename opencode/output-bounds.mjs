@@ -42,12 +42,16 @@ const textBlocks = (content) => {
   return null
 }
 
-const fullArtifact = (content) => {
-  const text = content.map((part) => part.text).join("")
+const fullArtifact = (content, dir, budget) => {
+  const text = content.length === 1 ? content[0].text : ""
+  if (!text) return null
   if (!text.startsWith("{")) return null
   try {
     const value = JSON.parse(text)
-    return value?.harnessArtifact === true && value?.full === true ? value : null
+    if (value?.harnessArtifact !== true || value.full !== true || typeof value.text !== "string")
+      return null
+    const artifact = readArtifactResult({ path: value.path, full: true }, dir, budget)
+    return artifact.text === value.text ? value : null
   } catch {
     return null
   }
@@ -80,7 +84,7 @@ export function boundToolResult(
     bytes <= budget ||
     (event.tool === "skill" && bytes <= contextPolicy.opencode.artifactFullOutputBytes)
   ) return false
-  const artifact = fullArtifact(content)
+  const artifact = event.tool === "execute" ? fullArtifact(content, dir, budget) : null
   if (artifact && bytes <= contextPolicy.opencode.artifactFullOutputBytes)
     return false
   const source = typeof artifact?.path === "string" && typeof artifact.text === "string"

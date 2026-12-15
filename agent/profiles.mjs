@@ -1,7 +1,7 @@
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { harnessEnvFile, harnessRoot, loadEnv, readEnvFile } from "../bin/env.mjs"
+import { harnessEnvFile, harnessRoot, loadEnv, opencodeDefaultModel, opencodeDefaultModelEnv, readEnvFile, validOpencodeModel } from "../bin/env.mjs"
 
 export const runtimeRoot = (home = os.homedir()) => path.join(home, ".config", "harness", "autopilot")
 export const profileRoot = () => path.join(harnessRoot(), ".autopilot")
@@ -60,7 +60,7 @@ export function dockerEnvName(name, raw) {
   return envName
 }
 
-const platformEnv = /^(PATH|HOME|USER|LOGNAME|SHELL|TERM|COLORTERM|LANG|LANGUAGE|LC_[A-Z_]+|TMPDIR|TMP|TEMP|TZ|DISPLAY|WAYLAND_DISPLAY|DBUS_SESSION_BUS_ADDRESS|XDG_RUNTIME_DIR|SSH_AUTH_SOCK|BASH_ENV|OPENCODE_DEFAULT_MODEL|HARNESS_AUTOPILOT_DOCKER_BOARD|HARNESS_AUTOPILOT_DOCKER_REPOSITORY)$/
+const platformEnv = /^(PATH|HOME|USER|LOGNAME|SHELL|TERM|COLORTERM|LANG|LANGUAGE|LC_[A-Z_]+|TMPDIR|TMP|TEMP|TZ|DISPLAY|WAYLAND_DISPLAY|DBUS_SESSION_BUS_ADDRESS|XDG_RUNTIME_DIR|SSH_AUTH_SOCK|BASH_ENV|HARNESS_AUTOPILOT_DOCKER_BOARD|HARNESS_AUTOPILOT_DOCKER_REPOSITORY)$/
 const scopedEnv = /^(GANTUS_|GITLAB_|GLAB_|GIT_|SSH_|OPENCODE_CONFIG|XDG_CONFIG_HOME|XDG_DATA_HOME|XDG_STATE_HOME|XDG_CACHE_HOME|MCP_|AUTOPILOT_MANUAL_PRIORITIES$)/
 const reservedEnv = /^(HARNESS_AUTOPILOT_|HOME$|USER$|LOGNAME$|XDG_RUNTIME_DIR$|BASH_ENV$|GIT_TERMINAL_PROMPT$|GIT_ASKPASS$|SSH_ASKPASS$|GANTUS_TASK_KEY_PREFIX$)/
 const gitlabTransportEnv = /^(PATH|HOME|XDG_CONFIG_HOME|GLAB_CONFIG_DIR|SSL_CERT_FILE|SSL_CERT_DIR|CURL_CA_BUNDLE|https?_proxy|no_proxy|HTTPS?_PROXY|NO_PROXY)$/
@@ -135,7 +135,12 @@ export function profileEnvironment(raw, file, harnessRoot, inherited = process.e
   const runtime = { HARNESS_AUTOPILOT_ISOLATED_ENV: "1", GANTUS_TASK_KEY_PREFIX: prefix, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "/bin/false", SSH_ASKPASS: "/bin/false" }
   const ssh = "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=2"
   const base = Object.fromEntries(Object.entries(common).filter(([key]) => platformEnv.test(key) || shared.includes(key)))
+  const model = opencodeDefaultModel({ harnessRoot, env: inherited })
+  delete base[opencodeDefaultModelEnv]
+  if (model) base[opencodeDefaultModelEnv] = model
   const env = { GIT_SSH_COMMAND: ssh, ...base, ...local }
+  if (env[opencodeDefaultModelEnv] && !validOpencodeModel(env[opencodeDefaultModelEnv]))
+    throw new Error("Invalid OPENCODE_DEFAULT_MODEL")
   // An exact remote is part of the controller's existing Gantus preflight contract.
   env.GANTUS_GIT_REMOTE ??= raw.remote
   if (!gitlabToken(env)) throw new MissingProfileCredentials("An isolated profile requires its own GitLab token")

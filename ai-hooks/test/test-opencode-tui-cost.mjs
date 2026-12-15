@@ -156,7 +156,7 @@ test("offers a model after a turn in the open parent session and saves the selec
     saveModel: async ({ value }, { location }) => {
       locations.push(location)
       saved.push(value)
-      return { saved: true }
+      return { saved: true, applied: true }
     }
   })
   f.setSelection("test/model")
@@ -166,7 +166,8 @@ test("offers a model after a turn in the open parent session and saves the selec
   assert.equal(f.dialogs.length, 0)
   const location = { directory: "/project/worktree" }
   await onSucceeded?.({ data: { sessionID: "ses_test" }, location })
-  assert.match(notifications[0]?.message ?? "", /Модель сохранена/)
+  assert.match(notifications[0]?.message ?? "", /Модель сохранена и применена/)
+  assert.equal(notifications[0]?.variant, "success")
   assert.equal(f.dialogs[0].options[0].value, "")
   assert.deepEqual(saved, ["test/model"])
   assert.deepEqual(locations, [location, location])

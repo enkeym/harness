@@ -22,7 +22,7 @@ export default {
     },
     saveModel: {
       input: object({ value: text }),
-      output: object({ saved: flag })
+      output: object({ saved: flag, applied: flag })
     }
   },
   events: {}

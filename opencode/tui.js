@@ -350,13 +350,16 @@ export default {
           })
           return
         }
-        const { saved } = await rpc.saveModel({ value }, request)
+        const { saved, applied } = await rpc.saveModel({ value }, request)
+        const message = !saved
+          ? "Выбранная модель не сохранена: настройка или список моделей изменились."
+          : applied
+            ? "Модель сохранена и применена."
+            : "Модель сохранена. Выполните /reload, чтобы обновить профили."
         context.ui.toast.show({
           title: "Модель по умолчанию",
-          message: saved
-            ? "Модель сохранена в ~/.config/harness/repo/.env.local. Для применения выполните opencode reload в терминале."
-            : "Выбранная модель не сохранена: настройка или список моделей изменились.",
-          variant: saved ? "success" : "warning"
+          message,
+          variant: applied ? "success" : "warning"
         })
       } catch {
         context.ui.toast.show({

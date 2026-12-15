@@ -1299,6 +1299,45 @@ test("parallel workspace fingerprints are stable and still invalidate omitted in
   const run = input => f.tools.get("context_cache").execute(input, { sessionID: "source" })
   const omitted = path.join(f.directory, files[12])
   const open = fs.promises.open
+  const verify = () => run({
+    action: "verify", criterion: "AC-01", toolID: "batch-check", files: [files[0]],
+    claim: "The focused assertion passed."
+  })
+  if (os.availableParallelism() > 1) {
+    const failingFile = path.join(f.directory, files[2])
+    const peerFile = path.join(f.directory, files[1])
+    const peerStarted = Promise.withResolvers()
+    const releasePeer = Promise.withResolvers()
+    const workerFailed = Promise.withResolvers()
+    const failure = new Error("Injected workspace read failure")
+    let settled = false
+    fs.promises.open = async (...args) => {
+      if (args[0] === peerFile) {
+        peerStarted.resolve()
+        await releasePeer.promise
+      }
+      if (args[0] === failingFile) {
+        await peerStarted.promise
+        workerFailed.resolve()
+        throw failure
+      }
+      return open(...args)
+    }
+    const result = verify().catch(error => {
+      settled = true
+      return error
+    })
+    try {
+      await workerFailed.promise
+      await new Promise(setImmediate)
+      assert.equal(settled, false)
+    } finally {
+      releasePeer.resolve()
+      fs.promises.open = open
+    }
+    assert.equal(await result, failure)
+    assert.deepEqual(f.stored.get(verificationKey("source"))?.receipts ?? {}, {})
+  }
   let reads = 0
   let verified
   fs.promises.open = (...args) => {
@@ -1306,10 +1345,7 @@ test("parallel workspace fingerprints are stable and still invalidate omitted in
     return open(...args)
   }
   try {
-    ;[verified] = JSON.parse((await run({
-      action: "verify", criterion: "AC-01", toolID: "batch-check", files: [files[0]],
-      claim: "The focused assertion passed."
-    })).content)
+    ;[verified] = JSON.parse((await verify()).content)
   } finally {
     fs.promises.open = open
   }
@@ -1465,6 +1501,21 @@ test("completion preserves a tracked brief until every criterion is checked", as
   assert.equal(edited, true)
   assert.equal((await readPlan(f.context, "source")).completedAt, undefined)
   fs.writeFileSync(http, "http")
+
+  checkedReplay = false
+  let added = false
+  const extra = path.join(f.directory, "late.mjs")
+  f.context.storage.get = key => {
+    if (key === planKey("source") && checkedReplay && !added) {
+      fs.writeFileSync(extra, "a newly added project file")
+      added = true
+    }
+    return get(key)
+  }
+  await assert.rejects(complete(), /AC-01.*changed/)
+  assert.equal(added, true)
+  assert.equal((await readPlan(f.context, "source")).completedAt, undefined)
+  fs.unlinkSync(extra)
 
   await complete()
   assert.ok((await readPlan(f.context, "source")).completedAt)

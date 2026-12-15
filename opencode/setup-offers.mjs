@@ -3,19 +3,15 @@ import fs from "node:fs"
 import path from "node:path"
 import { LEGACY_MAP, mapDirOf } from "../ai-hooks/links-core.mjs"
 import { repoRootOr } from "../ai-hooks/state-core.mjs"
-import { harnessEnvFile } from "../bin/env.mjs"
+import { harnessEnvFile, opencodeDefaultModel, opencodeDefaultModelEnv } from "../bin/env.mjs"
 import { defaultStateDirectory } from "./state-retention.mjs"
 import setupRpc from "./setup-offers-rpc.mjs"
-import {
-  isSubagentModel,
-  subagentModelEnv,
-  subagentModelReference
-} from "./subagent-routing.mjs"
+import { isSubagentModel } from "./subagent-routing.mjs"
 
-export async function registerSetupOffers(context, { envOptions, listModels = async () => [] }) {
+export async function registerSetupOffers(context, { envOptions, listModels = async () => [], onModelSaved }) {
   const state = path.join(defaultStateDirectory(), "offers")
   const modelOffer = path.join(state, "subagent-model")
-  const envFile = harnessEnvFile()
+  const envFile = harnessEnvFile(envOptions?.harnessRoot, envOptions?.env)
   const models = async () =>
     (await listModels().catch(() => [])).filter(isSubagentModel).flatMap((model) => {
       const value = `${model.providerID}/${model.id}`
@@ -34,8 +30,9 @@ export async function registerSetupOffers(context, { envOptions, listModels = as
     }
   }
   const canSetModel = () => {
+    if ((envOptions?.env ?? process.env).HARNESS_AUTOPILOT_ISOLATED_ENV === "1") return false
     try {
-      return !subagentModelReference(envOptions)
+      return !opencodeDefaultModel(envOptions)
     } catch {
       return false
     }
@@ -61,22 +58,23 @@ export async function registerSetupOffers(context, { envOptions, listModels = as
     },
     saveModel: async ({ value }) => {
       if (!offeredModels.some((option) => option.value === value) || !canSetModel())
-        return { saved: false }
+        return { saved: false, applied: false }
       if (!(await models()).some((option) => option.value === value) || !canSetModel())
-        return { saved: false }
+        return { saved: false, applied: false }
 
       fs.mkdirSync(path.dirname(envFile), { recursive: true, mode: 0o700 })
       const { O_APPEND, O_CREAT, O_NOFOLLOW, O_NONBLOCK, O_WRONLY } = fs.constants
       const file = fs.openSync(envFile, O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_WRONLY, 0o600)
       try {
-        if (!fs.fstatSync(file).isFile()) return { saved: false }
+        if (!fs.fstatSync(file).isFile()) return { saved: false, applied: false }
         fs.fchmodSync(file, 0o600)
-        fs.appendFileSync(file, `\n${subagentModelEnv}=${value}\n`)
+        fs.appendFileSync(file, `\n${opencodeDefaultModelEnv}=${value}\n`)
       } finally {
         fs.closeSync(file)
       }
       offeredModels = []
-      return { saved: true }
+      const applied = await onModelSaved?.() ?? false
+      return { saved: true, applied }
     }
   })
 }

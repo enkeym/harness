@@ -154,6 +154,7 @@ if (operation === "inspect") {
 
 test("launch mounts only task state and starts the immutable writer entry", t => {
   const setup = fixture(t)
+  setup.settings.defaultModel = "fixture/worker"
   const result = setup.run("launch")
   assert.deepEqual(result, { containerId: writerId, stopped: false, code: null, started: true })
   const args = JSON.parse(fs.readFileSync(setup.createdArgs, "utf8"))
@@ -166,6 +167,7 @@ test("launch mounts only task state and starts the immutable writer entry", t =>
   assert.deepEqual(args.slice(args.indexOf("--entrypoint"), args.indexOf("--entrypoint") + 2), ["--entrypoint", "/bin/bash"])
   assert.deepEqual(args.slice(args.indexOf("--workdir"), args.indexOf("--workdir") + 2), ["--workdir", "/home/autopilot/.local/state/harness/autopilot/" + project + "/jobs/" + hash(id) + "/repo"])
   assert.equal(args[args.indexOf("--env-file") + 1], setup.envFile)
+  assert.ok(args.includes("OPENCODE_DEFAULT_MODEL=fixture/worker"))
   assert.ok(args.includes("fixture:writer"))
   assert.equal(args[args.indexOf("fixture:writer") + 1], "/opt/harness/agent/docker/writer-entrypoint.sh")
   assert.ok(args.includes("HARNESS_AUTOPILOT_ISOLATED_ENV=1"))
@@ -179,6 +181,28 @@ test("launch mounts only task state and starts the immutable writer entry", t =>
   assert.ok(mounts.every(value => !value.includes("/run/autopilot/locks/")))
   assert.equal(args.join("\n").includes("sk-secret"), false)
   assert.deepEqual(setup.commands().filter(command => command !== "inspect"), ["create", "start"])
+})
+
+test("launch preserves the writer's explicit default model setting", t => {
+  const setup = fixture(t)
+  setup.settings.defaultModel = "fixture/worker"
+  fs.appendFileSync(setup.envFile, "\nOPENCODE_DEFAULT_MODEL=\n")
+  setup.run("launch")
+
+  const args = JSON.parse(fs.readFileSync(setup.createdArgs, "utf8"))
+  assert.equal(args.some(arg => arg.startsWith("OPENCODE_DEFAULT_MODEL=")), false)
+  assert.equal(args[args.indexOf("--env-file") + 1], setup.envFile)
+})
+
+test("launch rejects an invalid default model before creating a writer", t => {
+  const setting = fixture(t)
+  setting.settings.defaultModel = "fixture/bad model"
+  assert.throws(() => setting.run("launch"), /Invalid writer model/)
+  assert.deepEqual(setting.commands().filter(command => command === "create"), [])
+
+  const env = fixture(t, { envText: "OPENAI_API_KEY=sk-secret\nOPENCODE_DEFAULT_MODEL=fixture/bad model\n" })
+  assert.throws(() => env.run("launch"), /Invalid OPENCODE_DEFAULT_MODEL/)
+  assert.deepEqual(env.commands().filter(command => command === "create"), [])
 })
 
 test("launch fails closed without a held job lock", t => {

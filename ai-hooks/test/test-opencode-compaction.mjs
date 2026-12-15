@@ -6,7 +6,7 @@ import path from "node:path"
 import { completePlan, createPlan, recordSteering } from "../../opencode/plan-store.mjs"
 import { registerContextCache } from "../../opencode/evidence-cache.mjs"
 import { registerBrief } from "../../opencode/brief.mjs"
-import { projectTaskCheckpoint, taskCheckpoint } from "../../opencode/task-checkpoint.mjs"
+import { taskCheckpoint } from "../../opencode/task-checkpoint.mjs"
 import { cachePolicy } from "../../opencode/cache-policy.mjs"
 import { sandbox } from "./opencode-support.mjs"
 
@@ -197,14 +197,23 @@ test("brief restores only the active plan from its own completed compaction", as
   assert.doesNotMatch(await project(), /ONLY_THE_BOUND_CHECKPOINT/)
   f.context.session.get = async () => ({ location: { directory: f.directory } })
 
+  let reused = {
+    sessionID: "source", agent: "build", system: [],
+    messages: [{ role: "user", content: [{ type: "text", text: summary }] }]
+  }
+  await f.hooks.get("context")(reused)
+  assert.match(JSON.stringify(reused.messages), /ONLY_THE_BOUND_CHECKPOINT/)
+  reused = structuredClone(reused)
   await completePlan(f.context, "source", { cancelled: true })
+  await f.hooks.get("context")(reused)
+  assert.deepEqual(reused.messages[0].content, [{ type: "text", text: summary }])
   assert.doesNotMatch(await project(), /ONLY_THE_BOUND_CHECKPOINT/)
   const next = await f.plan(["- A_NEW_CHECKPOINT"], { stage: "planning" })
   assert.notEqual(next.id, plan.id)
   assert.doesNotMatch(await project(), /ONLY_THE_BOUND_CHECKPOINT|A_NEW_CHECKPOINT|Implementation is authorized/)
   fs.unlinkSync(next.file)
   assert.match(await project(), /Managed plan file is missing/)
-  assert.equal(authorizationChecks, 1)
+  assert.equal(authorizationChecks, 2)
 })
 
 
@@ -214,18 +223,22 @@ test("reprojecting a checkpoint replaces its own old block and rechecks authoriz
   const { summary } = await taskCheckpoint(f.context, "source")
   f.context.session.context = async () => [{ type: "compaction", status: "completed", summary }]
   f.context.permission = { assert: async () => {} }
-  const location = { directory: f.directory }
-  const event = { sessionID: "source", agent: "build", messages: [
+  await registerBrief(f.context, {}, { enabled: true })
+  const project = f.hooks.get("context")
+  let event = { sessionID: "source", agent: "build", system: [], messages: [
     { role: "user", content: [{ type: "text", text: summary }] }
   ] }
-  assert.equal(await projectTaskCheckpoint(f.context, event, plan, location), true)
+  await project(event)
+  assert.match(JSON.stringify(event.messages), /ONLY_OLD_PLAN/)
+  event = structuredClone(event)
   fs.writeFileSync(plan.file, fs.readFileSync(plan.file, "utf8").replaceAll("ONLY_OLD_PLAN", "ONLY_NEW_PLAN"))
-  assert.equal(await projectTaskCheckpoint(f.context, event, plan, location), true)
-  const text = event.messages[0].content[0].text
+  await project(event)
+  const text = JSON.stringify(event.messages)
   assert.match(text, /ONLY_NEW_PLAN/)
   assert.doesNotMatch(text, /ONLY_OLD_PLAN/)
   assert.equal((text.match(/Current bound plan/g) ?? []).length, 1)
   f.context.permission.assert = async () => { throw new Error("Denied") }
-  assert.equal(await projectTaskCheckpoint(f.context, event, plan, location), false)
-  assert.equal(event.messages[0].content[0].text, summary)
+  event = structuredClone(event)
+  await project(event)
+  assert.deepEqual(event.messages[0].content, [{ type: "text", text: summary }])
 })

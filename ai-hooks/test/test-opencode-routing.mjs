@@ -21,6 +21,45 @@ import {
   writeModelResponse
 } from "./opencode-support.mjs"
 
+function assertCurrentCheckpoint(request, plan, required = false) {
+  const pattern = /Current bound plan \(verified for this request; follow newer user instructions\):\n\n([\s\S]*?)\n\nEnd current bound plan\./g
+  const checkpointBlocks = []
+  const stripCheckpoint = (text) => text.replace(pattern, (_, body) => {
+    checkpointBlocks.push(body.trim())
+    return ""
+  })
+  const withoutCheckpoint = structuredClone(request)
+  for (const item of withoutCheckpoint.input) {
+    if (item.role !== "user") continue
+    if (typeof item.content === "string") item.content = stripCheckpoint(item.content)
+    if (Array.isArray(item.content)) {
+      for (const part of item.content) {
+        if (typeof part?.text === "string") part.text = stripCheckpoint(part.text)
+      }
+    }
+  }
+  assert.ok(checkpointBlocks.length <= 1, "Only one verified bound plan may be projected")
+  if (required) assert.equal(checkpointBlocks.length, 1, "The current bound plan must be projected")
+  assert.doesNotMatch(JSON.stringify(request), /BRIEF_NATIVE_START/)
+  assert.doesNotMatch(JSON.stringify(withoutCheckpoint), /Answers: neutral nodata/)
+  if (checkpointBlocks.length) assert.ok(
+    checkpointBlocks[0] && plan.includes(checkpointBlocks[0]),
+    "The projected plan must be the current plan, not an earlier handoff"
+  )
+}
+
+test("the routing assertion accepts current user checkpoints and rejects stale text in other roles", () => {
+  const plan = "## Objective\n\nAnswers: neutral nodata"
+  const text = `Current bound plan (verified for this request; follow newer user instructions):\n\n${plan}\n\nEnd current bound plan.`
+  for (const content of [text, [{ type: "input_text", text }]]) {
+    assertCurrentCheckpoint({ input: [{ role: "user", content }] }, plan)
+    for (const role of ["assistant", "developer", "system", "tool"])
+      assert.throws(() => assertCurrentCheckpoint({ input: [{ role, content }] }, plan), /Answers: neutral nodata/)
+  }
+  assert.throws(() => assertCurrentCheckpoint({ input: [{ role: "user", content: text }] }, "# Other plan"), /earlier handoff/)
+  assert.throws(() => assertCurrentCheckpoint({ input: [], instructions: "BRIEF_NATIVE_START" }, plan), /BRIEF_NATIVE_START/)
+})
+
 test("OpenCode sends skill and search routing to custom and built-in agents", async (t) => {
   let child
   let server
@@ -827,22 +866,9 @@ export default { id: "harness", setup: async context => {
       JSON.stringify(implementationRequest)
     )?.[1]
   assert.ok(implementationPlan)
-  assert.match(
-    fs.readFileSync(path.join(directory, implementationPlan), "utf8"),
-    /Answers: neutral nodata/
-  )
-  const implementationInput = implementationRequest.input
-  const checkpointPattern = /Current bound plan \(verified for this request; follow newer user instructions\):[\s\S]*?End current bound plan\./g
-  const checkpointBlocks = implementationInput.filter(item => item.role === "user" && typeof item.content === "string")
-    .flatMap(item => [...item.content.matchAll(checkpointPattern)].map(match => match[0]))
-  assert.ok(checkpointBlocks.length <= 1, "Only one verified bound plan may be projected")
-  const withoutCheckpoint = implementationInput.map(item => typeof item.content === "string"
-    ? { ...item, content: item.content.replace(checkpointPattern, "") } : item)
-  assert.doesNotMatch(JSON.stringify(withoutCheckpoint), /BRIEF_NATIVE_START|Answers: neutral nodata/)
-  if (checkpointBlocks.length) assert.ok(
-    fs.readFileSync(path.join(directory, implementationPlan), "utf8").includes(checkpointBlocks[0].split("\n\n").slice(1, -1).join("\n\n").trim()),
-    "The projected plan must be the current plan, not an earlier handoff"
-  )
+  const planText = fs.readFileSync(path.join(directory, implementationPlan), "utf8")
+  assert.match(planText, /Answers: neutral nodata/)
+  assertCurrentCheckpoint(implementationRequest, planText, true)
   assert.equal(
     (JSON.stringify(implementationRequest).match(/BRIEF_NATIVE_ANSWERS/g) ?? [])
       .length,

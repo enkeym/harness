@@ -3,6 +3,7 @@ import net from "node:net"
 import path from "node:path"
 import { spawn, spawnSync } from "node:child_process"
 import { once } from "node:events"
+import { envValue, opencodeDefaultModelEnv, validOpencodeModel } from "../bin/env.mjs"
 import { hash } from "./state.mjs"
 import { observeBuildProgress } from "./build-observations.mjs"
 import { dockerName, writerLaunchJournal, writerTurnPattern } from "./docker.mjs"
@@ -16,7 +17,6 @@ const operations = new Set(["launch", "observe", "stop", "ping"])
 const requestKeys = new Set(["operation", "id", "cycle", "turn"])
 const writerTurnId = new RegExp(`^${writerTurnPattern}$`)
 const sessionId = /^ses_[A-Za-z0-9_-]+$/
-const modelName = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/
 const imageName = /^[a-zA-Z0-9][a-zA-Z0-9._/:@-]*$/
 const providerKey = /^(PATH|LANG|LANGUAGE|LC_[A-Z0-9_]+|TZ|TMPDIR|SSL_CERT_FILE|NODE_EXTRA_CA_CERTS|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE|HTTPS?_PROXY|NO_PROXY|ALL_PROXY|(OPENCODE|ANTHROPIC|OPENAI|GEMINI|GOOGLE|VERTEX|AZURE|AWS|XAI|DEEPSEEK|MISTRAL|GROQ|TOGETHER|OPENROUTER|CEREBRAS|FIREWORKS|COHERE|PERPLEXITY|OLLAMA|LMSTUDIO)_[A-Z0-9_]+)$/
 const writerMcpKey = /^WRITER_MCP_[A-Z0-9_]+$/
@@ -211,7 +211,7 @@ function validateArgs(args) {
       if (token === "--format" && value !== "json") fail("Writer format must be json")
       if (token === "--session" && !sessionId.test(value)) fail("Invalid writer session")
       if (token === "--agent" && value !== "build") fail("Writer agent must be build")
-      if (token === "--model" && !modelName.test(value)) fail("Invalid writer model")
+      if (token === "--model" && !validOpencodeModel(value)) fail("Invalid writer model")
       seen.add(token)
       if (token === "--session") session = true
       if (token === "--agent") agent = true
@@ -248,6 +248,9 @@ function validateWriterEnvironment(file) {
     const key = match[1]
     if (!commitIdentityKey.test(key) && (forbiddenKey.test(key) || !(providerKey.test(key) || writerMcpKey.test(key))))
       fail("Writer environment may contain only provider credentials, WRITER_MCP_* settings, platform settings and Git commit identity: " + key)
+    const value = key === opencodeDefaultModelEnv ? envValue(match[2]) : ""
+    if (value && !validOpencodeModel(value))
+      fail("Invalid OPENCODE_DEFAULT_MODEL in writer environment")
     keys.push(key)
   }
   if (!keys.length) fail("Writer environment is empty")
@@ -323,7 +326,8 @@ function launch(name, settings, binding, { root, env }) {
   const output = privateChild(path.join(cycle, "writer-output"), "Writer output")
   const writerHome = privateChild(path.join(job, "writer-home"), "Writer HOME")
   const envFile = writerEnvironmentFile(name, settings, root)
-  validateWriterEnvironment(envFile)
+  const writerEnvKeys = validateWriterEnvironment(envFile)
+  if (settings.defaultModel && !validOpencodeModel(settings.defaultModel)) fail("Invalid writer model")
   const jobContainer = path.posix.join(record.root, "jobs", hash(binding.id))
   const cycleContainer = path.posix.join(jobContainer, "cycle-" + binding.cycle)
   const checkoutContainer = path.posix.join(jobContainer, "repo")
@@ -344,6 +348,9 @@ function launch(name, settings, binding, { root, env }) {
     "--mount", "type=bind,src=" + mountPath(executionLock, "Execution lock") + ",dst=" + path.posix.join(outputContainer, "execution.lock") + ",readonly",
     "--mount", "type=bind,src=" + mountPath(serviceLock, "Service lock") + ",dst=" + path.posix.join(record.root, "service.lock") + ",readonly",
     "--env-file", mountPath(envFile, "Writer environment"),
+    ...(settings.defaultModel && !writerEnvKeys.includes(opencodeDefaultModelEnv)
+      ? ["--env", `${opencodeDefaultModelEnv}=${settings.defaultModel}`]
+      : []),
     "--env", "HOME=" + writerHomeContainer,
     "--env", "HARNESS_AUTOPILOT_ISOLATED_ENV=1",
     "--env", "HARNESS_AUTOPILOT_SCOPE=" + path.posix.join(outputContainer, "scope.json"),
