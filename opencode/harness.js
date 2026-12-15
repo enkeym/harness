@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process"
 import { fileURLToPath } from "node:url"
+import { opencodeDefaultModel } from "../bin/env.mjs"
 import {
   contextPolicy,
   continuationSummaryPrompt,
@@ -19,7 +20,7 @@ import {
 } from "./session-compaction.mjs"
 import { registerBrief } from "./brief.mjs"
 import { isFileEdit } from "./brief-edits.mjs"
-import { completedTaskBoundary, taskCheckpoint } from "./task-checkpoint.mjs"
+import { taskCheckpoint } from "./task-checkpoint.mjs"
 import { projectHarnessInstructions } from "./instructions.mjs"
 import { registerContextCache } from "./evidence-cache.mjs"
 import { isHarnessPrompt, planTarget, readPlan, verificationKey } from "./plan-store.mjs"
@@ -47,8 +48,7 @@ import {
   configureSubagentAgents,
   inheritedPermissionKey,
   researchProfiles,
-  routeSubagentLaunch,
-  subagentModelReference
+  routeSubagentLaunch
 } from "./subagent-routing.mjs"
 import { billingPolicy, isPeakAt } from "./cost-policy.mjs"
 import { registerSetupOffers } from "./setup-offers.mjs"
@@ -59,27 +59,22 @@ export async function handleSuccessfulTurn({
   questionGuard,
   emptyResponseGuard,
   readContext,
-  settle,
-  afterSettled
+  settle
 }) {
   if (!source) return settle()
   let messages
   const readOnce = readContext && (() => (messages ??= readContext()))
-  let pending = false
   try {
-    pending = Boolean(await questionGuard.check(sessionID, source, readOnce))
+    await questionGuard.check(sessionID, source, readOnce)
   } catch (error) {
-    pending = true
     process.stderr.write(`Harness question guard failed: ${error.message}\n`)
   }
   try {
-    pending = Boolean(await emptyResponseGuard.check(sessionID, source, readOnce)) || pending
+    await emptyResponseGuard.check(sessionID, source, readOnce)
   } catch (error) {
-    pending = true
     process.stderr.write(`Harness empty response guard failed: ${error.message}\n`)
   }
-  const transferred = await settle()
-  if (!pending && !transferred) await afterSettled?.(readOnce)
+  await settle()
 }
 
 const claimed = (globalThis[Symbol.for("harness.events.claimed")] ??= new Set())
@@ -156,12 +151,10 @@ export default {
     }
     let refreshSubagentModels
     const envOptions = { harnessRoot: fileURLToPath(new URL("..", import.meta.url)) }
-    if (!process.env.HARNESS_AUTOPILOT_SCOPE && context.rpc?.register)
-      await registerSetupOffers(context, { envOptions, listModels: context.model?.list ? listModels : undefined })
     if (context.agent?.transform && context.model?.list) {
       let reference
       try {
-        reference = subagentModelReference(envOptions)
+        reference = opencodeDefaultModel(envOptions)
       } catch {
         process.stderr.write("Harness could not read the subagent model setting; launches will report the configuration error.\n")
       }
@@ -170,13 +163,27 @@ export default {
         configureSubagentAgents(editor, { reference, models })
         configureCompactionAgent(editor, { reference, models })
       })
-      if (reference && context.agent.reload) {
+      if (context.agent.reload) {
         refreshSubagentModels = async () => {
-          models = await listModels()
-          await context.agent.reload()
+          try {
+            const refreshedModels = await listModels()
+            reference = opencodeDefaultModel(envOptions)
+            models = refreshedModels
+            await context.agent.reload()
+            return true
+          } catch (error) {
+            process.stderr.write(`Harness subagent model refresh failed: ${error.message}\n`)
+            return false
+          }
         }
       }
     }
+    if (!process.env.HARNESS_AUTOPILOT_SCOPE && context.rpc?.register)
+      await registerSetupOffers(context, {
+        envOptions,
+        listModels: context.model?.list ? listModels : undefined,
+        onModelSaved: refreshSubagentModels
+      })
     const refreshBudgetDay = async () => {
       if (budgetDate === null || budgetDate === localDate(Date.now())) return
       budgetDate = null
@@ -339,7 +346,7 @@ export default {
     const autopilot = process.env.HARNESS_AUTOPILOT_SCOPE ? await (await import("./autopilot.mjs")).registerAutopilot(context) : undefined
     await context.tool.hook("execute.before", async (event) => {
       if (event.tool === "subagent" && context.model?.list) {
-        const route = await routeSubagentLaunch(context, event, listModels, subagentModelReference(envOptions))
+        const route = await routeSubagentLaunch(context, event, listModels, () => opencodeDefaultModel(envOptions))
         if (route?.downgraded)
           notify("Subagent effort", `${event.input.agent}: requested ${route.requested}, using ${route.variant ?? "default model settings"} (variant unavailable).`)
         return
@@ -360,7 +367,7 @@ export default {
         })
       await applyResearchPermissions(context, event.sessionID, event.agent, autopilot?.reviewTool ? [autopilot.reviewTool] : [])
     })
-    const questionGuard = await registerQuestionGuard(context, { onPending: autopilot?.onQuestion })
+    const questionGuard = await registerQuestionGuard(context)
     const emptyResponseGuard = await registerEmptyResponseGuard(context, notify)
     await registerFirstResponse(context, directory)
     const sanitizeHttpResponse = (event) => {
@@ -404,9 +411,7 @@ export default {
       for await (const event of events) {
         if (event.type === "model.updated") {
           if (event.location?.directory === context.location?.directory)
-            await refreshSubagentModels?.().catch((error) => {
-              process.stderr.write(`Harness subagent model refresh failed: ${error.message}\n`)
-            })
+            await refreshSubagentModels?.()
           continue
         }
         const compactionFinished =
@@ -590,27 +595,7 @@ export default {
                 questionGuard,
                 emptyResponseGuard,
                 readContext: () => context.session.context({ sessionID }),
-                settle: settleTurn,
-                afterSettled: async readContext => {
-                  if (!readContext || source?.parentID) return
-                  const plan = await readPlan(context, sessionID).catch(() => null)
-                  if (!plan?.completedAt || plan.cancelledAt) return
-                  const minimum = contextPolicy.opencode.keepTokens
-                  const completion = (await contextCache.lifecycle(sessionID))?.completion
-                  const boundary = completedTaskBoundary(plan, await readContext(), minimum, completion)
-                  if (!boundary) return
-                  await handoff({
-                    sessionID,
-                    kind: "completed-task",
-                    continueAfterCompaction: false,
-                    isCurrent: async ({ afterCompaction = false } = {}) => {
-                      const current = await readPlan(context, sessionID).catch(() => null)
-                      if (current?.id !== plan.id || current.completedAt !== plan.completedAt) return false
-                      if (afterCompaction) return true
-                      return completedTaskBoundary(current, await context.session.context({ sessionID }), minimum, completion) === boundary
-                    }
-                  })
-                }
+                 settle: settleTurn
               })
             else await settleTurn()
             try {

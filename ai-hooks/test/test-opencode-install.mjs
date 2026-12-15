@@ -11,7 +11,6 @@ import {
   subagentProfiles,
   workerProfiles
 } from "../../opencode/subagent-routing.mjs"
-import { completedTaskBoundary } from "../../opencode/task-checkpoint.mjs"
 import {
   permissionEffect,
   runInstaller,
@@ -515,61 +514,4 @@ test("keeps delegated Ask work read only", () => {
     ])
       assert.equal(permissionEffect(agent, action), "allow", `${id} ${action}`)
   }
-})
-
-test("completed task cleanup requires a receipt and observed context growth", () => {
-  const model = { providerID: "fixture", id: "model" }
-  const assistant = (id, created, input) => ({
-    type: "assistant",
-    id,
-    agent: "build",
-    model,
-    time: { created },
-    finish: "stop",
-    tokens: { input, cache: { read: 100 } },
-    content: [{ type: "text", text: "answer" }]
-  })
-  const plan = { id: "task-1", completedAt: 4 }
-  const receipt = {
-    type: "assistant",
-    time: { created: 3 },
-    content: [
-      {
-        type: "tool",
-        name: "context_cache",
-        state: {
-          status: "completed",
-          input: { action: "complete" },
-          content:
-            "Context cache cleared. Plan marked complete: task-1. Other tasks and plan files were preserved."
-        }
-      }
-    ]
-  }
-  const history = [
-    assistant("baseline", 1, 20000),
-    { type: "user", time: { created: 2 } },
-    receipt,
-    assistant("final", 5, 31000),
-    { type: "idle", outcome: "succeeded" }
-  ]
-  assert.equal(completedTaskBoundary(plan, history, 10000), "final")
-  assert.equal(completedTaskBoundary(plan, history, 12000), null)
-  assert.equal(
-    completedTaskBoundary({ ...plan, cancelledAt: 4 }, history, 10000),
-    null
-  )
-  assert.equal(
-    completedTaskBoundary(
-      plan,
-      history.filter((message) => message !== receipt),
-      10000
-    ),
-    null
-  )
-  assert.equal(
-    completedTaskBoundary(plan, [...history, { type: "user" }], 10000),
-    null
-  )
-  assert.equal(completedTaskBoundary(plan, history.slice(1), 10000), null)
 })

@@ -11,6 +11,8 @@ services:
       USER: autopilot
       SHELL: /bin/bash
       PATH: /home/autopilot/.local/bin:/usr/local/bin:/usr/bin:/bin
+      HARNESS_AUTOPILOT_ISOLATED_ENV: "1"
+      OPENCODE_DEFAULT_MODEL: ${OPENCODE_DEFAULT_MODEL:-}
       HARNESS_AUTOPILOT_DOCKER_BOARD: ${AUTOPILOT_BOARD_ID}
       HARNESS_AUTOPILOT_DOCKER_REPOSITORY: ${AUTOPILOT_REPOSITORY_ID}
     working_dir: /opt/harness
@@ -49,7 +51,7 @@ services:
         bind:
           create_host_path: false
       - type: bind
-        source: ${AUTOPILOT_WRITER_DIRECTORY}
+        source: ${AUTOPILOT_WRITER_DIRECTORY:?set by the Agent controller}
         target: /run/autopilot/writer
         read_only: true
         bind:

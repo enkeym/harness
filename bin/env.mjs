@@ -6,8 +6,8 @@ const ASSIGNMENT = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/;
 
 export const harnessRoot = () => path.resolve(import.meta.dirname, '..');
 
-export const harnessEnvFile = (root = harnessRoot()) =>
-  process.env.HARNESS_ENV_FILE || path.join(root, '.env.local');
+export const harnessEnvFile = (root = harnessRoot(), env = process.env) =>
+  env.HARNESS_ENV_FILE || path.join(root, '.env.local');
 
 export const legacyEnvFiles = (home = os.homedir()) => [
   path.join(home, '.config/harness/env'),
@@ -99,7 +99,7 @@ export function readEnvFile(file) {
 
 export function loadEnv({ harnessRoot: root = harnessRoot(), env = process.env } = {}) {
   if (env.HARNESS_AUTOPILOT_ISOLATED_ENV === "1") return Object.fromEntries(Object.entries(env).filter(([, value]) => typeof value === "string"));
-  const merged = readEnvFile(harnessEnvFile(root));
+  const merged = readEnvFile(harnessEnvFile(root, env));
   for (const [key, value] of Object.entries(env)) {
     if (typeof value === 'string') merged[key] = value;
   }
@@ -108,4 +108,13 @@ export function loadEnv({ harnessRoot: root = harnessRoot(), env = process.env }
 
 export function resolveEnv(name, options) {
   return loadEnv(options)[name] || undefined;
+}
+
+export const opencodeDefaultModelEnv = 'OPENCODE_DEFAULT_MODEL';
+export const validOpencodeModel = value =>
+  typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/.test(value);
+
+export function opencodeDefaultModel({ harnessRoot: root, env = process.env } = {}) {
+  const source = env.HARNESS_AUTOPILOT_ISOLATED_ENV === '1' ? env : readEnvFile(harnessEnvFile(root, env));
+  return source[opencodeDefaultModelEnv]?.trim() || undefined;
 }

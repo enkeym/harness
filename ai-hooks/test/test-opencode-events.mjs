@@ -422,6 +422,8 @@ test("compaction injects the continuation prompt into the native request without
 
 test("OpenCode refreshes subagent routing when its model catalog becomes available", (t) => {
   const { directory, harnessRoot, project, env } = executionSandbox(t)
+  const envFile = path.join(directory, ".env.local")
+  fs.writeFileSync(envFile, "OPENCODE_DEFAULT_MODEL=custom/selected\n")
   const runner = `
     import assert from 'node:assert/strict';
     import plugin from ${JSON.stringify(pathToFileURL(path.join(harnessRoot, "opencode/harness.js")).href)};
@@ -471,7 +473,8 @@ test("OpenCode refreshes subagent routing when its model catalog becomes availab
       ...process.env,
       ...env,
       TEST_PROJECT: project,
-      OPENCODE_DEFAULT_MODEL: "custom/selected"
+      HARNESS_ENV_FILE: envFile,
+      OPENCODE_DEFAULT_MODEL: ""
     }
   })
   assert.equal(result.status, 0, result.stderr + result.stdout)

@@ -4,7 +4,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { test } from "node:test"
-import { harnessEnvFile } from "../../bin/env.mjs"
+import { harnessEnvFile, loadEnv, opencodeDefaultModel } from "../../bin/env.mjs"
 import { contextOutputDir } from "../bin/context-state.mjs"
 import { registerSetupOffers } from "../../opencode/setup-offers.mjs"
 import {
@@ -18,7 +18,6 @@ import {
   researchSessionPermissions,
   routeSubagentLaunch,
   subagentProfiles,
-  subagentModelReference,
   workerProfiles
 } from "../../opencode/subagent-routing.mjs"
 
@@ -32,23 +31,28 @@ function offerFixture(t) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "harness-offers-"))
   t.mock.method(os, "homedir", () => home)
   const previousEnvFile = process.env.HARNESS_ENV_FILE
+  const previousStateHome = process.env.XDG_STATE_HOME
   process.env.HARNESS_ENV_FILE = path.join(home, ".config/harness/env")
+  process.env.XDG_STATE_HOME = path.join(home, "state")
   t.after(() => {
     if (previousEnvFile === undefined) delete process.env.HARNESS_ENV_FILE
     else process.env.HARNESS_ENV_FILE = previousEnvFile
+    if (previousStateHome === undefined) delete process.env.XDG_STATE_HOME
+    else process.env.XDG_STATE_HOME = previousStateHome
   })
   let catalog = []
-  async function register(directory) {
+  async function register(directory, options = {}) {
     let methods
     await registerSetupOffers({
       location: { directory },
       rpc: { register: async (_, handlers) => { methods = handlers } }
     }, {
-      envOptions: { env: {} },
+      envOptions: { env: { HARNESS_ENV_FILE: harnessEnvFile() } },
       listModels: async () => {
         if (typeof catalog === "function") return catalog()
         return catalog
-      }
+      },
+      ...options
     })
     return methods
   }
@@ -115,9 +119,9 @@ test("offers an available subagent model once and saves only an explicit current
   assert.deepEqual(await (await f.register(f.home)).claimModel(), { models: [] })
   assert.equal(fs.existsSync(harnessEnvFile()), false)
   const selected = claims[0].models.length ? methods : reopened
-  assert.deepEqual(await selected.saveModel({ value: "custom/disabled" }), { saved: false })
+  assert.deepEqual(await selected.saveModel({ value: "custom/disabled" }), { saved: false, applied: false })
   f.setCatalog([])
-  assert.deepEqual(await selected.saveModel({ value: "custom/default" }), { saved: false })
+  assert.deepEqual(await selected.saveModel({ value: "custom/default" }), { saved: false, applied: false })
 
   fs.mkdirSync(path.dirname(harnessEnvFile()), { recursive: true })
   fs.writeFileSync(harnessEnvFile(), "OTHER_SETTING=value")
@@ -590,29 +594,109 @@ test("all six profiles use the default or parent model independently of parent e
   const catalog = [model(["low", "high", "max"]), { ...model(["low", "high", "max"]), id: "parent" }]
   for (const reference of [undefined, "custom/default#high"]) {
     for (const agent of subagentProfiles) {
-      const event = { sessionID: "parent", input: { agent, model: "other/override#high" } }
-      await routeSubagentLaunch(context, event, async () => catalog, reference)
+      const event = { sessionID: "parent", input: { agent } }
+      await routeSubagentLaunch(context, event, async () => catalog, () => reference)
       assert.equal(event.input.model, `custom/${reference ? "default" : "parent"}#${requestedEffortFor(agent)}`)
     }
   }
-  await assert.rejects(routeSubagentLaunch(context, { sessionID: "parent", input: { agent: "explore" } }, async () => catalog, "custom/missing"), /unavailable/)
+  await assert.rejects(routeSubagentLaunch(context, { sessionID: "parent", input: { agent: "explore" } }, async () => catalog, () => "custom/missing"), /unavailable/)
   assert.equal(parent.model.variant, "high")
+})
+
+test("an explicit child model bypasses model fallback", async () => {
+  const event = { sessionID: "parent", input: { agent: "explore", model: "custom/explicit#high" } }
+  await routeSubagentLaunch({}, event, async () => assert.fail("explicit model must not read the catalog"),
+    () => assert.fail("explicit model must not read the configured default"))
+  assert.equal(event.input.model, "custom/explicit#high")
 })
 
 test("reuse preserves child model and rejects profile change or unrelated child", async () => {
   const child = { parentID: "parent", agent: "explore", model: { providerID: "custom", id: "old", variant: "low" } }
   const context = { session: { get: async ({sessionID}) => sessionID === "child" ? child : {} } }
   const event = { sessionID: "parent", input: { agent: "explore", sessionID: "child", model: "custom/new#max" } }
-  await routeSubagentLaunch(context, event, async () => assert.fail("reuse must not resolve a new model"), "custom/new")
+  await routeSubagentLaunch(context, event, async () => assert.fail("reuse must not resolve a new model"),
+    () => assert.fail("reuse must not read the configured default"))
   assert.equal(event.input.model, undefined)
   assert.equal(child.model.variant, "low")
   await assert.rejects(routeSubagentLaunch(context, { ...event, input: { ...event.input, agent: "explore-max" } }, async () => []), /fresh subagent/)
   await assert.rejects(routeSubagentLaunch(context, { ...event, sessionID: "other" }, async () => []), /direct child/)
 })
 
-test("an explicitly empty default model uses the parent instead of the env file", () => {
-  assert.equal(subagentModelReference({ env: { OPENCODE_DEFAULT_MODEL: "" } }), undefined)
-  assert.equal(subagentModelReference({ env: { OPENCODE_DEFAULT_MODEL: " custom/default " } }), "custom/default")
+test("setup reads and writes the env file from its supplied environment", async t => {
+  const f = offerFixture(t)
+  const globalFile = harnessEnvFile()
+  fs.mkdirSync(path.dirname(globalFile), { recursive: true })
+  fs.writeFileSync(globalFile, "OPENCODE_DEFAULT_MODEL=custom/global\n")
+  const file = path.join(f.home, "alternate.env")
+  const envOptions = { env: { HARNESS_ENV_FILE: file } }
+  f.setCatalog([model(["low"])])
+  const methods = await f.register(f.home, { envOptions })
+
+  assert.equal(opencodeDefaultModel(envOptions), undefined)
+  assert.equal((await methods.claimModel()).models.length, 1)
+  assert.equal((await methods.saveModel({ value: "custom/default" })).saved, true)
+  assert.equal(opencodeDefaultModel(envOptions), "custom/default")
+  assert.equal(fs.readFileSync(globalFile, "utf8"), "OPENCODE_DEFAULT_MODEL=custom/global\n")
+})
+
+test("loadEnv reads the env file named by its supplied environment", (t) => {
+  offerFixture(t)
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "harness-env-"))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const file = path.join(root, "alternate.env")
+  fs.writeFileSync(file, "FOO=alternate\nHARNESS_ENV_FILE=" + file + "\nBAR=file\n")
+  assert.deepEqual(loadEnv({ harnessRoot: root, env: { HARNESS_ENV_FILE: file, BAR: "process" } }), {
+    FOO: "alternate",
+    HARNESS_ENV_FILE: file,
+    BAR: "process"
+  })
+})
+
+test("an isolated worker cannot claim or save the default model offer", async t => {
+  const f = offerFixture(t)
+  const file = path.join(f.home, "isolated.env")
+  const envOptions = { env: { HARNESS_ENV_FILE: file, HARNESS_AUTOPILOT_ISOLATED_ENV: "1" } }
+  f.setCatalog([model(["low"])])
+  const methods = await f.register(f.home, { envOptions })
+
+  assert.deepEqual(await methods.claimModel(), { models: [] })
+  assert.deepEqual(await methods.saveModel({ value: "custom/default" }), { saved: false, applied: false })
+  assert.equal(fs.existsSync(file), false)
+})
+
+test("saving a model reports when the catalog has not refreshed", async t => {
+  const f = offerFixture(t)
+  f.setCatalog([model(["low"])])
+  const methods = await f.register(f.home, { onModelSaved: async () => false })
+  await methods.claimModel()
+
+  assert.deepEqual(await methods.saveModel({ value: "custom/default" }), { saved: true, applied: false })
+  assert.equal(opencodeDefaultModel(), "custom/default")
+})
+
+test("the model reference uses the env file outside an isolated worker", (t) => {
+  offerFixture(t)
+  const file = harnessEnvFile()
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, "OPENCODE_DEFAULT_MODEL=custom/default\n")
+
+  for (const inherited of ["", "custom/stale"]) {
+    assert.equal(opencodeDefaultModel({ env: { HARNESS_ENV_FILE: file, OPENCODE_DEFAULT_MODEL: inherited } }), "custom/default")
+  }
+  fs.writeFileSync(file, "OTHER_SETTING=value\n")
+  assert.equal(opencodeDefaultModel({ env: { HARNESS_ENV_FILE: file, OPENCODE_DEFAULT_MODEL: "custom/stale" } }), undefined)
+})
+
+test("an isolated worker never reads the model reference from the host env file", (t) => {
+  offerFixture(t)
+  const file = harnessEnvFile()
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, "invalid env file\n")
+  const env = { HARNESS_AUTOPILOT_ISOLATED_ENV: "1" }
+
+  assert.equal(opencodeDefaultModel({ env }), undefined)
+  assert.equal(opencodeDefaultModel({ env: { ...env, OPENCODE_DEFAULT_MODEL: "" } }), undefined)
+  assert.equal(opencodeDefaultModel({ env: { ...env, OPENCODE_DEFAULT_MODEL: " custom/profile " } }), "custom/profile")
 })
 
 test("unsupported effort is explicit and never silently switches model families", async () => {

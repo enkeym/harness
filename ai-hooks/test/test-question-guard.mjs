@@ -1,5 +1,12 @@
+import "./env-isolate.mjs"
 import assert from "node:assert/strict"
 import { test } from "node:test"
+import { execFileSync, spawn } from "node:child_process"
+import { once } from "node:events"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import { registerAutopilot } from "../../opencode/autopilot.mjs"
 import { lastTurn, pendingQuestion, registerQuestionGuard } from "../../opencode/question-guard.mjs"
 
 const user = (id, text) => ({ id, type: "user", text })
@@ -157,11 +164,12 @@ test("a child session is not reported", async () => {
 })
 
 test("a one-line greeting on the first turn is not reported", async () => {
-  const { context, notices } = fixture(turn("Привет! Чем могу помочь в web_groza?"))
-  const guard = await registerQuestionGuard(context)
-
-  assert.equal(await guard.check("ses_1"), null)
-  assert.equal(notices.length, 0)
+  for (const reply of [say("Привет! Чем могу помочь в web_groza?"), say("Привет!", "Чем могу помочь?")]) {
+    const { context, notices } = fixture([user("msg_1", "x"), reply])
+    const guard = await registerQuestionGuard(context)
+    assert.equal(await guard.check("ses_1"), null)
+    assert.equal(notices.length, 0)
+  }
 })
 
 test("a one-line question after a tool in the first turn is reported", async () => {
@@ -176,14 +184,52 @@ test("a one-line question after a tool in the first turn is reported", async () 
   assert.equal(notices.length, 0)
 })
 
-test("a non-interactive first-turn material question is passed to the blocker callback", async () => {
-  const { context, notices } = fixture(turn("Which contract is required?"))
-  const blockers = []
-  const guard = await registerQuestionGuard(context, { onPending: async (id, line) => {
-    blockers.push([id, line])
-    return line
-  } })
-  assert.equal(await guard.check("ses_auto"), "Which contract is required?")
-  assert.deepEqual(blockers, [["ses_auto", "Which contract is required?"]])
-  assert.equal(notices.length, 0)
+test("Autopilot records explicit blockers without inferring one from final text", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "autopilot-question-"))
+  const directory = path.join(root, "workers", "one", "publish")
+  fs.mkdirSync(directory, { recursive: true })
+  const remote = path.join(root, "origin.git")
+  execFileSync("git", ["init", "-q", "-b", "fixture", root])
+  execFileSync("git", ["-C", root, "remote", "add", "origin", remote])
+  const file = path.join(directory, "scope.json")
+  const blockFile = path.join(directory, "blocked.json")
+  fs.writeFileSync(file, JSON.stringify({
+    version: 1, phase: "publish", root, remote, branch: "fixture", cycle: 1,
+    key: "STR-1", taskKeyPrefix: "STR", blockFile,
+    sessionFile: path.join(directory, "session.json"),
+    readyFile: path.join(directory, "ready.json")
+  }), { mode: 0o600 })
+  const restore = { ...process.env }
+  const workerEnv = {
+    HARNESS_AUTOPILOT_SCOPE: file,
+    HARNESS_AUTOPILOT_ISOLATED_ENV: "1",
+    GANTUS_TASK_KEY_PREFIX: "STR"
+  }
+  Object.assign(process.env, workerEnv)
+  t.after(() => {
+    for (const key of Object.keys(workerEnv)) {
+      if (restore[key] === undefined) delete process.env[key]
+      else process.env[key] = restore[key]
+    }
+  })
+  const lock = spawn("flock", [path.join(root, "service.lock"), "flock", path.join(directory, "execution.lock"),
+    process.execPath, "-e", "console.log('locked'); process.stdin.resume()"])
+  const exited = once(lock, "exit")
+  t.after(async () => { lock.stdin.end(); await exited })
+  assert.equal(String((await once(lock.stdout, "data"))[0]).trim(), "locked")
+  const { context } = fixture(turn("Все проверки прошли.\n\nНужен ещё отчёт?"))
+  const tools = new Map()
+  Object.assign(context.session, { get: async () => ({ location: { directory: root } }), hook: async () => {} })
+  Object.assign(context, {
+    location: { directory: root },
+    tool: { transform: async transform => transform({ add: tool => tools.set(tool.name, tool) }), hook: async () => {} }
+  })
+
+  const autopilot = await registerAutopilot(context)
+  assert.equal(autopilot?.onQuestion, undefined)
+  const guard = await registerQuestionGuard(context)
+  assert.equal(await guard.check("ses_auto"), "Нужен ещё отчёт?")
+  assert.equal(fs.existsSync(blockFile), false)
+  await tools.get("autopilot_block").execute({ reason: "Не задан контракт выгрузки" }, { sessionID: "ses_auto" })
+  assert.equal(JSON.parse(fs.readFileSync(blockFile, "utf8")).reason, "Не задан контракт выгрузки")
 })

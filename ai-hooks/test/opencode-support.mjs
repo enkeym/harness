@@ -268,6 +268,7 @@ export async function installedOpenCodeFixture(
   {
     respond,
     answer,
+    inputTokens,
     summarize,
     pluginSource,
     compaction,
@@ -275,6 +276,7 @@ export async function installedOpenCodeFixture(
     agents,
     models,
     defaultSubagentModel,
+    inheritedDefaultModel = "",
     gitProject = false
   } = {}
 ) {
@@ -330,12 +332,12 @@ export default { id: "harness", setup: async context => harness.setup(context) }
     )
     const primary = Boolean(input.tools?.length) && !handoff
     const auto = JSON.stringify(input).includes("A16_AUTO")
+    const tokens = primary ? inputTokens?.(input) ?? (auto ? contextPolicy.opencode.startTokens : 1000) : 1000
     const usage = {
-      input_tokens: primary && auto ? contextPolicy.opencode.startTokens : 1000,
+      input_tokens: tokens,
       input_tokens_details: { cached_tokens: 0 },
       output_tokens: 20,
-      total_tokens:
-        primary && auto ? contextPolicy.opencode.startTokens + 20 : 1020
+      total_tokens: tokens + 20
     }
     requests.push({ handoff, primary, auto, input, usage, model: input.model })
     const answerItem = handoff
@@ -403,14 +405,17 @@ export default { id: "harness", setup: async context => harness.setup(context) }
   )
   const env = { ...process.env }
   delete env.NODE_TEST_CONTEXT
+  const envFile = path.join(directory, ".env.local")
+  if (defaultSubagentModel !== undefined)
+    fs.writeFileSync(envFile, `OPENCODE_DEFAULT_MODEL=${defaultSubagentModel}\n`)
   const started = await startOpenCodeServer({
     directory,
     config,
     env: {
       ...env,
-      ...(defaultSubagentModel !== undefined && {
-        OPENCODE_DEFAULT_MODEL: defaultSubagentModel
-      })
+      HARNESS_ENV_FILE: envFile,
+      HARNESS_AUTOPILOT_ISOLATED_ENV: "",
+      OPENCODE_DEFAULT_MODEL: inheritedDefaultModel
     }
   })
   child = started.child

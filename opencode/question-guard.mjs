@@ -94,21 +94,22 @@ export function lastTurn(messages) {
       if (MENU_TOOLS.has(part.name)) menu = true
     }
     const texts = parts.filter((part) => part?.type === "text" && typeof part.text === "string" && part.text.trim())
-    replies += texts.length
-    if (texts.length) text = texts[texts.length - 1].text
+    if (texts.length) {
+      replies++
+      text = texts[texts.length - 1].text
+    }
   }
   const first = replies === 1 && !list.slice(0, start).some((message) => message?.type === "assistant")
   return { human, text, menu, tools, first }
 }
 
-export async function registerQuestionGuard(context, { onPending } = {}) {
+export async function registerQuestionGuard(context) {
   const check = async (sessionID, source, readContext = () => context.session.context({ sessionID })) => {
     if (!sessionID || source?.parentID) return null
     const { human, text, menu, tools, first } = lastTurn(await readContext())
     if (human === null || menu || !text) return null
-    if (!onPending && first && !tools && proseLines(text).length === 1) return null
-    const line = pendingQuestion(text)
-    return line && onPending ? onPending(sessionID, line) : line
+    if (first && !tools && proseLines(text).length === 1) return null
+    return pendingQuestion(text)
   }
   return { check }
 }
