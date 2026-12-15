@@ -7,8 +7,7 @@ description: "Review actual security boundaries and exploitable paths: secrets, 
 
 Start with the highest-impact reachable exposure or bypass, not stylistic
 hardening. Reuse the pinned scope, Impact evidence and checks; extend only
-unresolved trust boundaries through [structural impact](../tokensave-routing/SKILL.md#structural-impact)
-or native fallback. In delegated review the coordinator owns scope, tests,
+unresolved trust boundaries through [structural impact](../tokensave-routing/SKILL.md#structural-impact). In delegated review the coordinator owns scope, tests,
 triage and report.
 
 ## Procedure

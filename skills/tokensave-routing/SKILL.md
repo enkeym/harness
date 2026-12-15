@@ -1,61 +1,59 @@
 ---
 name: tokensave-routing
-description: "Indexed structural/semantic retrieval and regression impact via TokenSave/RAGSave; not exact lookup."
+description: "Symbol discovery, dependencies/Impact and semantic retrieval via TokenSave/RAGSave; not exact lookup."
 ---
 
 # Retrieval
 
-Check root markers by read (`.tokensave/` graph, `.ragsave/rag.db` semantic);
-glob/grep may miss ignored paths. Never open databases. No relevant marker →
-native search/read without discovery/status. Temporary diffs and unindexed
-snapshots use native read/Git, not another revision's graph. Use bounded native
-grep/glob/read for exact text, paths and current ranges; never duplicate a
-lookup just to use MCP.
+Check only the relevant marker via native directory read (`.tokensave/` graph,
+`.ragsave/` containing `rag.db` semantic); glob/grep may miss ignored paths.
+Never read DB contents. No marker → native tools without discovery/status.
+Temporary diffs and unindexed snapshots use native read/Git, not another
+revision's index. Follow core for exact lookup; prefer indexed retrieval for
+unresolved structural or semantic questions. Never duplicate a lookup for MCP.
 
-## Exact callable paths
+## Callable paths
 
-| Logical name | OpenCode execute | OpenCode direct |
-| --- | --- | --- |
-| tokensave_status | tools.tokensave.tokensave_status | tokensave_tokensave_status |
-| tokensave_search | tools.tokensave.tokensave_search | tokensave_tokensave_search |
-| tokensave_read | tools.tokensave.tokensave_read | tokensave_tokensave_read |
-| rag_status | tools.ragsave.rag_status | ragsave_rag_status |
-| rag_search | tools.ragsave.rag_search | ragsave_rag_search |
-
-Discover exact schemas/paths (execute: search({ namespace }); otherwise direct
-tools); no guessed aliases. Namespace: mcp/servers.json. tokensave_context uses
-task; tokensave_search uses query; path_include/path_exclude are string arrays.
-Load tokensave_more only for a named missing operation, never all; reuse schemas
-and return only needed entries.
+Use the active catalog's exact tool name and schema. In Code Mode, call
+`tools.tokensave.<tokensave_* name>` or `tools.ragsave.<rag_* name>`;
+e.g. `tools.tokensave.tokensave_callers`, `tools.ragsave.rag_search`.
+Direct tools use the server prefix (e.g. `tokensave_tokensave_callers`).
+Discover a named missing operation using the catalog's search and namespace;
+reuse known schemas. Do not guess aliases or list the entire catalog.
+Namespace source: mcp/servers.json. tokensave_context uses task;
+tokensave_search uses query; path_include/path_exclude are string arrays.
+Use tokensave_more only for a named missing operation.
 
 ## Index and failures
 
 - Before first graph query call tokensave_status({}) and verify project_root.
-  Reuse status while server, target and relevant index inputs are unchanged.
   Omit graph_root/graph_branch for served project; use a verified initialized
   graph_root for another project (graph_branch requires graph_root).
-  Same-project selector error → correct once without both.
-- For RAG-only queries call rag_status, not tokensave_status. RAG is not a
-  graph. If freshness is uncertain compare last_sync_at to HEAD commit time;
-  stale_commits alone is insufficient. Verify graph represents target revision
-  and worktree. Refresh only through authorized existing mechanisms; read-only
-  reviewers report stale index, never sync/write. No automatic init.
+  Same-project selector error → correct once without both. Verify revision and
+  worktree; compare last_sync_at to HEAD commit time if uncertain. stale_commits
+  alone is insufficient.
+- Before first semantic query call rag_status; verify project, indexed and
+  freshness via autosync, sync_health, sync_in_progress and last_sync.at.
+  No graph or tokensave_status required. Unconfirmed freshness is not proof
+  of absence; verify current source and use native fallback for gaps.
+- Reuse each status while its server, target and relevant inputs are unchanged.
+  Refresh only through authorized mechanisms; read-only reviewers never
+  sync/write. No automatic init.
 - Schema error → refresh affected schema once, retry corrected payload once.
-  Denied/absent tools or out-of-graph paths → authorized native route or
-  request missing evidence. No repeated route or unrelated MCP substitute.
-  Unknown tool does not prove missing index. Preserve error; use doctor for
-  repeated failures within permissions. Missing optional tool does not disable
-  others. Report limitation once, never restart the plan for diagnosis.
+  Unknown callable → discover exact path once; absent, denied or out of scope
+  → authorized native route or request missing evidence. No repeated route.
+  Unknown tool does not prove missing index; other available tools stay usable.
+  Preserve error; use doctor for repeated failures. Report once, do not restart.
 
 ## Tool selection
 
 | Question | Tool |
 | --- | --- |
-| Symbol identity/body | tokensave_search / tokensave_body |
+| Unknown symbol/definition | tokensave_search / tokensave_body |
 | Source around hit | Bounded native read or tokensave_read when its range/digest helps |
 | Unfamiliar structure | tokensave_context (include_code: false, small max_nodes) |
 | Callers/dependencies | tokensave_callers / tokensave_callees / tokensave_impact |
-| Concept in code/docs/config | rag_search (3–5 fragments; only_outside_tokensave: true for non-code) |
+| Concept in code/docs/config | rag_search (3–5 fragments; only_outside_tokensave: true only for outside-graph coverage) |
 | Edit | Active patch/edit tool; schema-compatible TokenSave edits when useful |
 
 ## Structural impact
@@ -82,7 +80,6 @@ Choose available tools for named risks (also in delegated Explore):
 | Complex logic | complexity, hotspots |
 | Security | unsafe_patterns |
 
-For other risks discover matching read-only operations via tokensave_more.
 Verify hits in source/tests; reuse unchanged evidence, refresh affected
 boundaries after edits or trace natively. Never call tools just to cover the catalog.
 
@@ -103,5 +100,5 @@ boundaries after edits or trace natively. Never call tools just to cover the cat
   and batch within limits; preserve real headers/line numbers.
 - No hits → verify spelling/path natively, broaden once if needed, RAG for
   synonyms where relevant. Semantic proximity is not exact proof.
-  Scope RAG by path, expand for named gaps only. Verify current source before
-  editing; indexes may lag. Compact tool descriptions do not replace evidence.
+  Scope RAG by path, expand for named gaps only. Compact tool descriptions do
+  not replace evidence.

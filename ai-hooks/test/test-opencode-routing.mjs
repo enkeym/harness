@@ -359,7 +359,7 @@ export default { id: "harness", setup: async context => {
         if (["read", "grep", "glob"].includes(name))
           assert.match(
             description,
-            /^Use bounded native search\/read for exact text and paths; use TokenSave for structural impact and RAGSave for semantic retrieval when indexed\./
+            /^Exact lookup: native\. Structural \(TokenSave\) and semantic \(RAGSave\): load tokensave-routing\./
           )
       }
       assert.ok(
@@ -407,8 +407,8 @@ export default { id: "harness", setup: async context => {
     )
     assert.match(system, /OpenCode: `\{"id":"opencode"\}`/, agent)
     assert.match(system, /repeat an unchanged invalid ID/, agent)
-    assert.match(system, /load `tokensave-routing`/, agent)
-    assert.match(system, /without an index, use local tools/i, agent)
+    assert.match(system, /symbol discovery, dependency\/Impact analysis and concept search in any task, load `tokensave-routing` first/, agent)
+    assert.match(system, /without the relevant index, use local tools/i, agent)
     assert.match(
       system,
       /Use bounded native grep\/glob\/read for exact text, paths and current source ranges, including indexed files/,
@@ -767,7 +767,7 @@ export default { id: "harness", setup: async context => {
   for (const name of ["read", "grep", "glob", "shell"]) {
     assert.match(
       nativeTools.find((tool) => tool.name === name)?.description ?? "",
-      /^Use bounded native search\/read for exact text and paths; use TokenSave for structural impact and RAGSave for semantic retrieval when indexed\./
+      /^Exact lookup: native\. Structural \(TokenSave\) and semantic \(RAGSave\): load tokensave-routing\./
     )
   }
   assert.match(

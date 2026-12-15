@@ -12,7 +12,7 @@ test("retrieval guidance reaches native tools without changing execution or sche
   for (const name of ["read", "grep", "glob", "shell", "execute"]) {
     const { description } = tools.get(name)
     assert.doesNotMatch(description, /call tokensave_status|demonstrated MCP\/coverage limitation/, name)
-    assert.match(description, /^Use bounded native search\/read for exact text and paths; use TokenSave for structural impact and RAGSave for semantic retrieval when indexed\./)
+    assert.match(description, /^Exact lookup: native\. Structural \(TokenSave\) and semantic \(RAGSave\): load tokensave-routing\./)
     assert.ok(description.endsWith(`\n\nOriginal ${name}`))
   }
   assert.match(tools.get("shell").description, /never scan \/ or the home tree/)
@@ -21,7 +21,7 @@ test("retrieval guidance reaches native tools without changing execution or sche
   assert.match(tools.get("skill").description, /Load only a skill whose described scope this task actually touches/)
   assert.equal(tools.get("skill").description.includes("before project exploration"), false)
   assert.match(tools.get("skill").description, /returned Base directory/)
-  assert.match(tools.get("execute").description, /Discover MCP schemas with search before calling them/)
+  assert.match(tools.get("execute").description, /discover only missing operations and reuse known schemas/)
   assert.match(tools.get("execute").description, /Narrow paths, ranges and limits before the call; do not slice serialized MCP results/)
   for (const name of ["execute", "tokensave_tokensave_read"]) {
     assert.match(tools.get(name).description, /Locate unknown file paths before reading/)
@@ -104,4 +104,35 @@ test("the namespace repair qualifies multiline, search and RAG calls", async () 
   const shell = { tool: "shell", input: { code: 'return tools.tokensave_read({});' } }
   await before(shell)
   assert.equal(shell.input.code, 'return tools.tokensave_read({});')
+})
+
+test("retrieval routing advertises both exact and indexed routes without repeated discovery", async () => {
+  const names = ["read", "grep", "glob", "shell", "skill", "execute"]
+  const tools = new Map(names.map(name => [name, { description: name }]))
+  const editor = { get: name => tools.get(name), update: (name, fn) => fn(tools.get(name)) }
+  let hook
+  const context = { tool: {
+    transform: async fn => { fn(editor); fn(editor) },
+    hook: async (name, fn) => { assert.equal(name, "execute.before"); hook = fn }
+  } }
+  await registerRetrievalRouting(context)
+  for (const name of ["read", "grep", "glob", "shell", "execute"]) {
+    const description = tools.get(name).description
+    assert.match(description, /Exact lookup: native/)
+    assert.match(description, /Structural \(TokenSave\) and semantic \(RAGSave\): load tokensave-routing/)
+    assert.equal(description.split("load tokensave-routing").length, 2)
+  }
+  assert.match(tools.get("execute").description, /discover only missing operations and reuse known schemas/)
+  const cases = [
+    ["return await tools.tokensave.tokensave_callers({symbol:'x'})", "return await tools.tokensave.tokensave_callers({symbol:'x'})"],
+    ["return await tools.tokensave_callers({symbol:'x'})", "return await tools.tokensave.tokensave_callers({symbol:'x'})"],
+    ["return await tools.rag_search({query:'x'})", "return await tools.ragsave.rag_search({query:'x'})"],
+    ["return await tools.tokensave.tokensave_diff_context({})", "return await tools.tokensave.tokensave_diff_context({})"],
+    ["return 'tools.tokensave_callers({})'", "return 'tools.tokensave_callers({})'"]
+  ]
+  for (const [code, expected] of cases) {
+    const event = { tool: "execute", input: { code, other: true } }
+    hook(event)
+    assert.deepEqual(event.input, { code: expected, other: true })
+  }
 })

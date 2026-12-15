@@ -42,13 +42,21 @@ test("every skill declares one single-line description", () => {
   }
 })
 
-test("graph protocol has one owner outside the global instructions", () => {
+test("indexed retrieval protocols have one owner outside global and agent instructions", () => {
   const core = fs.readFileSync(path.join(root, "rules/core.md"), "utf8")
   const routing = fs.readFileSync(path.join(skillsDirectory, "tokensave-routing/SKILL.md"), "utf8")
   assert.match(core, /load `tokensave-routing`/)
-  for (const contract of ["tokensave_status({})", "project_root", "graph_root", "graph_branch", "last_sync_at", "HEAD commit time"]) {
+  const ask = fs.readFileSync(path.join(root, "opencode/agent/ask.md"), "utf8")
+  const optimize = fs.readFileSync(path.join(skillsDirectory, "optimize/SKILL.md"), "utf8")
+  for (const source of [ask, optimize]) {
+    assert.match(source, /Follow `tokensave-routing`/)
+    assert.doesNotMatch(source, /TokenSave for structural|RAGSave for semantic/)
+  }
+  assert.match(routing, /No graph or tokensave_status required/)
+  assert.match(routing, /only_outside_tokensave: true only for outside-graph coverage/)
+  for (const contract of ["tokensave_status({})", "project_root", "graph_root", "graph_branch", "last_sync_at", "HEAD commit time", "rag_status", "sync_health", "sync_in_progress", "last_sync.at", "only_outside_tokensave"]) {
     assert.ok(routing.includes(contract), contract)
-    assert.ok(!core.includes(contract), `global instructions duplicate ${contract}`)
+    for (const source of [core, ask, optimize]) assert.ok(!source.includes(contract), `instructions duplicate ${contract}`)
   }
 })
 
