@@ -12,11 +12,10 @@ any fix or delivery. Subagents neither choose the scope nor write to the
 project, GitLab or Gantus.
 
 Resolve links from the installed skill base returned by `skill`, including
-after continuation. Read only the reference or section needed for the current
-step, once per session while retained. Read long references by section range;
-after compaction restore only missing guidance needed for the next step.
-Never search `/` or the home tree.
-Use bounded native source reads and follow `tokensave-routing` for indexed structural or semantic questions.
+after continuation. Read only the needed reference section once per session
+while retained; after compaction restore only missing guidance for the next
+step. Never search `/` or the home tree. Use bounded native source reads and
+follow `tokensave-routing` for indexed structural or semantic questions.
 
 1. **Start** with `git status --short -uall` and `git branch --show-current`.
    No checkout, stash, switch, pull or remote update. The pinned MR path is
@@ -35,15 +34,16 @@ Use bounded native source reads and follow `tokensave-routing` for indexed struc
 
 **MR delivery is draft-only.** «Отправь», «размести», «оставь комментарии»
 and approval of findings authorize [drafts](reference/gitlab.md#drafts) only.
-A standalone `/review` keeps its draft-only delivery in follow-ups; it never
-writes MR notes, publishes drafts or submits a review via API, CLI or browser.
-The user publishes manually in GitLab. An explicit publish or MR update of
-the branch goes through `git-flow` with its applicable read-only Gantus preflight and post-confirmation sync; that workflow is never a review fallback.
+A standalone `/review` keeps its draft-only delivery; it never writes MR notes,
+publishes drafts or submits a review via API, CLI or browser. The user
+publishes manually in GitLab. An explicit publish or MR update of the branch
+goes through `git-flow` with its applicable read-only Gantus preflight and
+post-confirmation sync; that workflow is never a review fallback.
 
-Only a complete clean pinned MR can reach the gated
+Only a complete clean pinned MR reaches the gated
 [merge menu](reference/gitlab.md#merge-a-clean-mr). Selecting the MR
-is not merge authorization. After explicit consent for that exact MR, only
-the main session may run `review-merge` and its review→testing move. Findings,
-incomplete coverage, a changed task or unclear state block merge. Ambiguous
-outcomes use only read-only `post-merge`; recovery requires a separate explicit
+is not merge authorization. After explicit consent for that exact MR, only the
+main session may run `review-merge` and its review→testing move; findings,
+incomplete coverage, a changed task or unclear state block it. Ambiguous
+outcomes use only read-only `post-merge`; recovery needs a separate explicit
 `move-to-testing` request. Do not write Gantus descriptions or comments.
