@@ -10,21 +10,7 @@ commit rules: [../SKILL.md](../SKILL.md).
    review, commit, push or MR-text request never writes Gantus. An explicit
    publish or update request runs this route; a plain MR in another repository
    does not depend on Gantus and never calls its board.
-2. Read-only intake before any push or MR write. If `gantus` is in the active skill catalog, follow the [read-only MR entry](../../gantus/reference/workflow.md#read-only-mr-entry) to run `preflight` once; otherwise skip optional board work and block explicit Gantus requests. It derives the strict key from the current named `source_branch`, never from the title or local `HEAD`; a supplied confirmed `--key` must equal it. `configured:false` or `applicable:false` for another repository
-   or remote means the board does not apply: a plain MR continues ordinary
-   GitLab delivery without a board call, while an explicit Gantus request stops
-   instead of degrading. A matching configured repo without a branch key
-   returns `needsLink` with `ready:false` and `reason:"no-key"`: stop plain
-   publication and run the scoped branch-only route (reuse or create exactly one
-   linked card, name the branch `<prefix>/<key>`, repeat preflight), or ask one
-   targeted question and stop. A non-zero exit, invalid or incomplete active
-   configuration, a fatal preflight reason or a mismatched explicit key blocks
-   publication; never invent `--key`. Read the GitLab `user` once for the
-   numeric user id, resolve the numeric `project.id` from the origin, and list
-   open MRs for `source_branch` with `projects/<encoded-project>/merge_requests?source_branch=<encoded-branch>&state=opened`. Several matches, fork or project mismatch, a
-   `source_project_id` or `target_project_id` that differs from the numeric
-   `project.id`, another `target_branch`, Draft, or a foreign `author.id`
-   blocks before any write. Zero matches → create; exactly one → update. Pin `description` (`--expected-mr-desc`), author, state, draft, branch and project IDs from this read for step 7. No
+2. Read-only intake before any push or MR write. If `gantus` is in the active skill catalog, follow the [read-only MR entry](../../gantus/reference/workflow.md#read-only-mr-entry) to run `preflight` once; otherwise skip optional board work and block explicit Gantus requests. It derives the strict key from the current named `source_branch`, never from the title or local `HEAD`; a supplied confirmed `--key` must equal it. `configured:false` or `applicable:false` for another repository or remote means the board does not apply: a plain MR continues ordinary GitLab delivery without a board call, while an explicit Gantus request stops. A matching configured repo without a branch key returns `needsLink` (`ready:false`, `reason:"no-key"`): stop publication and run the scoped branch-only route (one linked card, branch `<prefix>/<key>`, repeat preflight), or ask one targeted question and stop. Incomplete/invalid active config, a fatal preflight reason or mismatched explicit key blocks publication; never invent `--key`. Read the GitLab `user` once, resolve numeric `project.id` from the origin, and list open MRs for `source_branch` with `projects/<encoded-project>/merge_requests?source_branch=<encoded-branch>&state=opened`. Several matches, fork/project mismatch, `source_project_id` or `target_project_id` differing from numeric `project.id`, another `target_branch`, Draft or foreign `author.id` blocks before any write. Zero matches → create; exactly one → update. Pin `description` (`--expected-mr-desc`), author, state, draft, branch and project IDs from this read for step 7. No
    push yet.
 3. Requirements and internal review: inventory
    `git log --no-merges --format='%h %s' <base>..HEAD` and
@@ -51,13 +37,7 @@ commit rules: [../SKILL.md](../SKILL.md).
    request authorizes this push. The pushed SHA and content must equal the
    reviewed and checked one; any later change invalidates both and returns to
    step 3.
-7. MR write: use the candidate read in step 2, the final body from step 3 and
-   exactly one POST/PUT as described in *Opening the MR in GitLab*. For an
-   applicable Gantus update, re-read the exact `!iid` immediately before the
-   PUT and stop on description or metadata drift, or a failed GET, without the
-   PUT and without sync; a push already made is reported separately. Check the
-   returned `iid`, URL, state, target and author; an ambiguous response is
-   never retried.
+7. MR write: use the candidate read (step 2), body (step 3) and one POST/PUT per *Opening the MR in GitLab*. For an applicable Gantus update, re-read the exact `!iid` immediately before the PUT and stop on drift or a failed GET; never retry an ambiguous response.
 8. Gantus sync only after the caller's own confirmed POST/PUT, then report what
    actually completed. Jira text stays a chat block with no API.
 
@@ -96,31 +76,7 @@ encoded, written out in full.
 
 Follow steps 1–6 in [Procedure](#procedure) once; do not repeat intake, review, checks or push here.
 
-7. MR write. For an update when the Gantus integration applies, re-read the
-   exact `!iid` immediately before the PUT and require the same `description`
-   as the pinned `--expected-mr-desc`, and the same `author.id`, `state`,
-   `draft`, `source_branch`, `target_branch`, `source_project_id` and
-   `target_project_id` as the step 2 read. A changed description, any other
-   drift or a failed GET stops without the PUT and without sync; a push already
-   made is reported separately. This check is not compare-and-swap. An ordinary
-   MR outside the Gantus scope keeps its existing route without this gate.
-   Write one JSON body file with `source_branch`, `target_branch`,
-   title and the final description. Call
-   `node ~/.config/harness/repo/bin/gitlab-api.mjs --hostname <host>
-   --method POST --input <body.json> projects/<encoded-project>/merge_requests`;
-   an update uses `--method PUT --input <body.json>
-   projects/<encoded-project>/merge_requests/<iid>` with only title and
-   description. Check exit status, `iid`, `web_url`, `state`, `target_branch`,
-   `author.id` and the returned description. No labels, assignee, milestone,
-   squash flags. The user's explicit MR request authorizes this delivery; do
-   not rely on a hook confirmation. Success →
-   `MR !<iid> создан: <url>` (or `обновлён`), after the test results. A failed
-   call → one line distinguishing authorization, permissions, network or local
-   config access; retain the prepared body and report its path. Continue
-   authorized local work. Do not hand the user a login or secret-reading step.
-   Scenario: the step 2 read captured manual context, then the user appends a
-   note to the MR before the PUT. The pre-PUT read sees a different description
-   and stops: no PUT, no sync, no comment changes; the appended note stays.
+7. MR write. For an update when the Gantus integration applies, re-read the exact `!iid` immediately before the PUT and require the same `description` as the pinned `--expected-mr-desc`, and the same `author.id`, `state`, `draft`, `source_branch`, `target_branch`, `source_project_id` and `target_project_id` as the step 2 read. A changed description, any other drift or a failed GET stops without the PUT and without sync; a push already made is reported separately. This check is not compare-and-swap. An ordinary MR outside the Gantus scope keeps its existing route without this gate. Write one JSON body file with `source_branch`, `target_branch`, title and the final description. Call `node ~/.config/harness/repo/bin/gitlab-api.mjs --hostname <host> --method POST --input <body.json> projects/<encoded-project>/merge_requests`; an update uses `--method PUT --input <body.json> projects/<encoded-project>/merge_requests/<iid>` with only title and description. Check exit status, `iid`, `web_url`, `state`, `target_branch`, `author.id` and the returned description. No labels, assignee, milestone, squash flags. The explicit MR request authorizes this delivery; do not rely on a hook confirmation. Success → `MR !<iid> создан: <url>` (or `обновлён`), after the test results. A failed call → one line distinguishing authorization, permissions, network or local config access; retain the prepared body and report its path. Continue authorized local work. Do not hand the user a login or secret-reading step. If the user appends a note to the MR before the PUT, the pre-PUT read sees a different description and stops: no PUT, no sync, no comment changes; the appended note stays.
 8. Gantus sync only after the caller's own confirmed create or update, and only if applicable. Reuse the loaded skill's resolved base and follow [sync description, QA and review](../../gantus/reference/workflow.md#sync-description-qa-and-review):
    `node <gantus-base>/scripts/gantus.mjs sync --key <STR> --mr <json> --desc <body> --qa <text> --gitlab-user-id <id> --expected-desc <read-desc> --expected-card-id <id> [--expected-mr-desc <read-mr-desc>] [--replaced-desc <old-generated>]`.
    Keep the target repository as the unchanged cwd. Reuse the same body and confirmed POST/PUT receipt with operation, author and description; no duplicate POST/PUT and no post-confirmation GET to recreate it. The pre-PUT verification read is mandatory. Report each outcome separately; never retry an ambiguous write. Review notes are never published.

@@ -931,12 +931,6 @@ function assertMergeableMr(mr, pin, pins) {
       "conflict"
     )
   }
-  if (mr.force_remove_source_branch !== false) {
-    throw new GantusError(
-      "настройка проекта удалит source branch; merge отменён",
-      "conflict"
-    )
-  }
 }
 
 function assertMergedMr(mr, pin, pins, { requireMergedActor = false } = {}) {

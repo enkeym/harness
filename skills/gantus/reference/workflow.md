@@ -370,68 +370,64 @@ merge PUT, never patches the card, and only re-verifies an already merged MR by
 `iid` and reports the actual card column and status.
 
 Both commands take the authoritative MR URL (`--mr-url`) from the review
-report, not a local receipt, local `HEAD` or branch, plus the numeric
-`--project-id` pinned from the origin project during review. The URL must be
-HTTPS (a loopback fixture reaches it through the fake client) and must contain
-no credentials, query or fragment, and must resolve to the project of
-`GANTUS_GIT_REMOTE` and that `iid`. `--source-branch` must contain exactly one strict key equal to
-`--key`; the target equal the MR target. `post-merge` names them
-`--source-branch` and `--expected-target-branch`, and `--expected-sha` is the
-reviewed `head_sha`.
+report, plus the numeric `--project-id` pinned from the origin project during
+review. The URL must be HTTPS (a loopback fixture reaches it through the fake
+client), contain no credentials/query/fragment, and resolve to the project of
+`GANTUS_GIT_REMOTE` and that `iid`. `--source-branch` must contain exactly one
+strict key equal to `--key`; the target equals the MR target. `post-merge` names
+them `--source-branch` and `--expected-target-branch`, and `--expected-sha` is
+the reviewed `head_sha`.
 
-Before any merge request `review-merge` proves, in this order:
+Before any merge, `review-merge` proves, in order:
 
 - board identity and route: the card resolves from `--key` alone and its `id`
   equals `--card-id`; its `name` and `desc` SHA-256 equal `--name-sha256` and
   `--desc-sha256`, so a late requirement edit blocks the merge; `editProtected`
-  allows the authenticated user; the resolved review column and testing target
-  exist and differ (their ids are pinned internally, not passed in); the card
-  is in review or already in testing.
+  allows the authenticated user; the resolved review and testing columns exist
+  and differ (ids pinned internally, not passed in); the card is in review or
+  already in testing.
 - discussions: every page of `GET .../discussions` (100 per page, bounded at 50
   pages) is read. An open resolvable thread blocks. Standalone non-resolvable
   notes are not threads; the reviewer reads them and an actionable comment
   blocks the clean verdict in the report. A malformed note or discussion —
   including an empty `notes` array or a missing/contradictory
   `resolvable`/`resolved` flag — is never complete and blocks.
-- the same route, key, `id`, fingerprints and ACL are re-checked on one fresh
-  board snapshot after all discussion pages, immediately before the final MR
-  GET and PUT, so drift during page reads blocks the merge.
+- one new board snapshot after all discussion pages re-checks the same route,
+  key, `id`, fingerprints and ACL immediately before the final MR GET and PUT,
+  so drift during page reads blocks the merge.
 - MR state from a fresh `GET .../merge_requests/:iid`: `iid`, equal numeric
   project/source/target ids equal to `--project-id` (a fork or a re-resolved
   project blocks), `web_url`, source and target branches match the pins;
   `state:"opened"`, `draft:false`, `detailed_merge_status:"mergeable"`,
-  `blocking_discussions_resolved:true`, `has_conflicts:false`,
-  `force_remove_source_branch:false`; every present source-head field
-  (`diff_refs.head_sha`, `sha`) equals the reviewed pin — one stale or
-  mismatched field blocks even when the other matches.
+  `blocking_discussions_resolved:true`, `has_conflicts:false`; every present
+  source-head field (`diff_refs.head_sha`, `sha`) equals the reviewed pin — one
+  stale or mismatched field blocks even when the other matches. A project
+  auto-delete setting is accepted; no MR/project override is sent.
 
 Only then is one `PUT .../merge` sent with
 `{sha:<head_sha>,should_remove_source_branch:false}` through the strict
 single-attempt transport: a second outbound write is never attempted. A
 definitive 4xx rejection (400/401/405/409/422) is reported as failed and not
-retried. A 2xx body is accepted only when it already proves
-`state:"merged"`, `draft:false`, a parseable `merged_at`, the reviewed source
-head, and, when present, `merge_user.id` equal to `--gitlab-user-id`; a
-complete-looking 2xx with an incomplete or malformed receipt is settled by one
-authoritative `GET` of the same `iid`, and only a proven merge then uses the
-normal board move. A genuinely ambiguous transport — timeout, network failure
-or 5xx — is different: the PUT is never repeated, at most one read-only `GET`
-of the same `iid` is allowed, and **no board write ever follows** even when that
-GET proves the merge. The result is then `merged:true` with
-`testMove:{moved:false,reason:"ambiguous-merge"}`; recovery needs fresh explicit
-consent. If the GET does not prove the merge, the GitLab outcome is reported as
-unconfirmed and only the separate read-only `post-merge` may check it. A
-legitimate fast-forward or squash merge keeps the source head, so
-`merge_commit_sha` is not required. An open, draft, foreign, re-revised or
-otherwise unproven MR is never moved.
+retried. A 2xx body is accepted only when it already proves `state:"merged"`,
+`draft:false`, a parseable `merged_at`, the reviewed source head, and, when
+present, `merge_user.id` equal to `--gitlab-user-id`; an incomplete or
+malformed receipt is settled by one authoritative `GET` of the same `iid`, and
+only a proven merge then uses the normal board move. A genuinely ambiguous
+transport — timeout, network failure or 5xx — never repeats the PUT: at most
+one read-only `GET` of the same `iid` is allowed, and **no board write ever
+follows** even when that GET proves the merge; the result is `merged:true` with
+`testMove:{moved:false,reason:"ambiguous-merge"}` and recovery needs fresh
+explicit consent. If that GET does not prove the merge, the GitLab outcome is
+reported unconfirmed and only separate read-only `post-merge` may check it. A
+fast-forward or squash merge keeps the source head, so `merge_commit_sha` is
+not required. An open, draft, foreign, re-revised or otherwise unproven MR is
+never moved.
 
 `post-merge` repeats the identity, branch, project, `web_url` and reviewed-head
 checks on the authoritative GET, requires `state:"merged"`, and never sends the
 merge PUT or any card PATCH. It returns the confirmed MR plus the actual card
 `columnId`, column name and status. Use it after an ambiguous merge outcome or
 a restart; recovery only re-reads `GET .../merge_requests/:iid` for that `iid`.
-Moving a card after a confirmed merge is a separate action that requires fresh
-explicit consent; it is never automatic and `post-merge` does not perform it.
 
 `move-to-testing` is that separate explicit recovery. It takes the same
 `--mr-url`, `--project-id`, `--source-branch`, `--expected-target-branch`,
@@ -440,12 +436,12 @@ explicit consent; it is never automatic and `post-merge` does not perform it.
 same board route, unique key, card id, unchanged requirements and edit ACL, the
 authenticated GitLab user, and the merged MR with every pin, including a
 `merge_user.id` equal to `--gitlab-user-id`; a missing, invalid or foreign
-merger blocks. All of that is read-only. Only then does it send the one review → testing PATCH and one
-read-back. It never sends a GitLab write and never re-merges. A card already in
-testing is a no-op with no PATCH; drift, ACL loss, an invalid user or an
-unproven MR blocks before the PATCH. A definite PATCH rejection is reported as
-failed; a timeout, 5xx or unconfirmed read-back is reported as unknown and is
-not automatically repeated.
+merger blocks. All of that is read-only; only then does it send the one
+review → testing PATCH and one read-back. It never sends a GitLab write and
+never re-merges. A card already in testing is a no-op with no PATCH; drift, ACL
+loss, an invalid user or an unproven MR blocks before the PATCH. A definite
+PATCH rejection is reported as failed; a timeout, 5xx or unconfirmed read-back
+is reported as unknown and is not automatically repeated.
 
 The board move belongs to `review-merge` and runs only after the merge is
 confirmed. `--card-id` must match the card resolved from the key; a missing,
@@ -453,7 +449,8 @@ replaced or duplicate card blocks and is never guessed from a title or local
 `HEAD`. The current ACL is the only authority: `editProtected` permits admin,
 the current creator or the current assignee, so a reviewer's colleague is
 allowed only when that existing ACL allows it. `assignee` and `teamComments` are not
-gates here because this step only moves a card; nothing is commented or rewritten.
+gates here because this step only moves a card; nothing is commented or
+rewritten.
 
 The testing target is the exact `GANTUS_TESTING_COLUMN_ID`, otherwise the one
 board column whose observed machine status is `testing`; zero or several, or a
@@ -473,17 +470,16 @@ target ids and a passing edit ACL. Another target, a duplicate key, a changed
 description or a column that moved on all block without a PATCH. Exactly one
 card PATCH with `{columnId,orderedIds}` is sent, then one read confirms the new
 column and the same card key. An unconfirmed or ambiguous move is reported and
-never retried.
-Success is
+never retried. Success is
 `{merged:true,taskKey,mr:{iid,sha},testMove:{moved,reason?,columnId?}}`;
 `merged:true` is returned independently of `testMove`. A Gantus failure is
 separate from the successful GitLab merge: report the merge as done and the
 move as `{moved:false,reason:"failed"|"unconfirmed"}`, never re-merge and never
 send another PATCH automatically; recovery is read-only `post-merge` followed,
 only with fresh explicit consent, by `move-to-testing`. An ambiguous merge
-outcome uses
-`{moved:false,reason:"ambiguous-merge"}`, never reaches the board move and
-sends no board writes; the earlier read-only board GETs may already have run.
+outcome uses `{moved:false,reason:"ambiguous-merge"}`, never reaches the board
+move and sends no board writes; the earlier read-only board GETs may already
+have run.
 
 ## Review-ready
 

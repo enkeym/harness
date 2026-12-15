@@ -238,6 +238,31 @@ test("an ordinary should-remove flag still merges with removal disabled", async 
   })
 })
 
+test("project auto-delete of the source branch still merges without overriding the MR", async (t) => {
+  for (const forceRemove of [true, null]) {
+    const context = await setup(t, {
+      mr: ({ fixture }) =>
+        openMr(fixture, { force_remove_source_branch: forceRemove })
+    })
+
+    const result = await context.run()
+
+    assert.equal(result.status, 0, result.stderr)
+    const parsed = JSON.parse(result.stdout)
+    assert.equal(parsed.merged, true)
+    assert.deepEqual(parsed.testMove, { moved: true, columnId: "col-testing" })
+    const gitlabWrites = context.fixture.requests.filter(
+      (request) => request.method !== "GET"
+    )
+    assert.equal(gitlabWrites.length, 1)
+    assert.equal(gitlabWrites[0].method, "PUT")
+    assert.deepEqual(JSON.parse(gitlabWrites[0].body), {
+      sha: headSha,
+      should_remove_source_branch: false
+    })
+  }
+})
+
 test("merge is blocked on a changed revision, Draft, fork, conflicts, policy or checks", async (t) => {
   const variants = [
     {
@@ -268,8 +293,6 @@ test("merge is blocked on a changed revision, Draft, fork, conflicts, policy or 
     { detailed_merge_status: "ci_still_running" },
     { blocking_discussions_resolved: false },
     { has_conflicts: true },
-    { force_remove_source_branch: true },
-    { force_remove_source_branch: null },
     { diff_refs: null }
   ]
   for (const override of variants) {
