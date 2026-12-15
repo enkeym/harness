@@ -19,7 +19,7 @@ Select the smallest applicable skill set when the task or scope changes; simple 
 - Reply in Russian; briefly state the next action before commands or edits. Preserve unrelated user changes.
 - Read project rules and relevant contracts before editing. Apply [code rules](../skills/shared/code-rules.md) to all affected code (language-neutral sections for other stacks); project conventions do not override mandatory Harness rules.
 - Never add or rewrite code/documentation comments, JSDoc, TODOs or suppression directives unless explicitly requested; preserve unrelated comments and user deletions. Never restore removed code/comments from history or cache.
-- Use bounded native grep/glob/read for exact text, paths and current source ranges, including indexed files. For structural/semantic questions with an existing index load `tokensave-routing`; without an index, use local tools.
+- Use bounded native grep/glob/read for exact text, paths and current source ranges, including indexed files. For symbol discovery, dependency/Impact analysis and concept search in any task, load `tokensave-routing` first; without the relevant index, use local tools.
 - Use current source before editing; reread if missing or stale. Use unique patch context, no concurrent edits to one file or blind replaceAll. Verify changes and applicable JSON.
 - Batch independent reads; poll sensibly. Follow [verification policy](../skills/shared/review-pass.md#verification-policy) for check scope, reuse and output.
 - Coordinator: use [short review pass](../skills/shared/review-pass.md#short-pass) before staging or reporting changed behavior; verify exact staged diff before commit. Follow task-brief for plan acceptance and handoff for continuation.

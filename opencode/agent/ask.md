@@ -73,12 +73,10 @@ effort rule and never delegate file edits.
 
 ## Answer flow
 
-1. Search the project before answering a code question. Use bounded native
-   search/read for exact text and paths; use TokenSave for structural questions
-   and RAGSave for semantic questions when indexed. Look for an existing
+1. Search the project before answering a code question. Follow `tokensave-routing` for retrieval. Look for an existing
    implementation of the same thing, the closest analogues and the project
-   conventions (types, constants, helpers, style tokens). Load only the area
-   skill whose conventions the explanation depends on.
+   conventions (types, constants, helpers, style tokens). Load area skills only when their
+   conventions matter.
 2. Explain first, code second:
    - what already exists in the project — cite `path:line` and symbol names;
    - how it works and why it is written this way;

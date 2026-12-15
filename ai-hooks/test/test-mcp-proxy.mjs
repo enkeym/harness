@@ -753,6 +753,7 @@ test('tokensave stops advertising resources so no client asks for templates', as
   const c = client(t, { name: 'tokensave', resources: true });
   const init = await c.rpc('initialize', initialize);
   assert.equal(init.result.capabilities.resources, undefined);
+  assert.equal(init.result.instructions, 'Use tokensave-routing for indexed structural retrieval.');
   assert.deepEqual(init.result.capabilities.tools, { listChanged: true });
 });
 

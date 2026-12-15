@@ -1,4 +1,4 @@
-const retrieval = "Use bounded native search/read for exact text and paths; use TokenSave for structural impact and RAGSave for semantic retrieval when indexed."
+const retrieval = "Exact lookup: native. Structural (TokenSave) and semantic (RAGSave): load tokensave-routing."
 const pathGuidance = "Locate unknown file paths before reading. Resolve skill links from the skill's Base directory, not the project root."
 const logicalTools = {
   tokensave: new Set(["read", "search", "status", "context", "files", "callers", "callees", "impact", "more", "diff"]),
@@ -115,7 +115,7 @@ const guidance = {
   glob: retrieval,
   shell: `${retrieval} Prefer bounded native tools to shell reads; resolve skill links from the skill base and never scan / or the home tree. Run only a concrete needed command, never a placeholder or background shell.`,
   skill: "Load only a skill whose described scope this task actually touches. Resolve relative links against the returned Base directory.",
-  execute: `${retrieval} Discover MCP schemas with search before calling them. ${pathGuidance} Narrow paths, ranges and limits before the call; do not slice serialized MCP results.`,
+  execute: `${retrieval} Use exact MCP paths and schemas from the active catalog; discover only missing operations and reuse known schemas. ${pathGuidance} Narrow paths, ranges and limits before the call; do not slice serialized MCP results.`,
   tokensave_tokensave_read: `${pathGuidance} Read only repository-relative files in the selected graph. Temporary diffs and files outside the graph use native read.`,
   tokensave_tokensave_status: "Check an existing indexed project only; do not query temporary snapshots without an index.",
   ragsave_rag_status: "Check an existing semantic index only; ordinary files and unindexed snapshots use native read."

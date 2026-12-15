@@ -16,7 +16,7 @@ the map invokes the same workflow; use the project named in that request.
 ## Steps
 
 1. Search for an existing map under another name across AGENTS.md/docs/ADRs;
-   use native search and indexed semantic retrieval per tokensave-routing.
+   follow `tokensave-routing`.
    Found → stop and name the file: a second place for the same links is worse
    than none.
 2. `node ~/.ai-hooks/bin/init-impact-map.mjs <project>`, adding `--reseed` if
@@ -47,7 +47,7 @@ the map invokes the same workflow; use the project named in that request.
      `literal: true`, `path_include: [<file>]`, `limit: 500`, that file only.
    - Cross-boundary contracts (response keys, query params, form field names
      read on both sides outside a shared type) the script cannot see:
-     native search or `rag_search` by the field name, both trees.
+     search both trees per `tokensave-routing`.
    - Skip empty candidate groups; an unused `.env.example` name is not a link.
 4. Create the domain files with the available patch/edit tool — one per
    domain a diff would start in, both sides of the boundary in the same file,

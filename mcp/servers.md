@@ -7,10 +7,9 @@ node bin/mcp-sync.mjs регистрирует их в opencode.jsonc.
 Пути ~/ раскрываются относительно HOME; сторонние серверы не удаляются.
 
 TokenSave работает через `ai-hooks/bin/mcp-proxy.mjs --compact`: общий текст
-маршрутизации убирается из `initialize.instructions` (клиент добавляет его к каждому
-описанию инструмента) и из описаний `tools/list`, включая дополнительные инструменты.
-Схемы backend и уведомления сохраняются; правила поиска
-остаются в `rules/core.md` и skill `tokensave-routing`.
+маршрутизации заменяется краткой ссылкой в `initialize.instructions` и убирается
+из описаний `tools/list`. Схемы backend и уведомления сохраняются.
+Общие правила поиска: `skills/tokensave-routing/SKILL.md`.
 Для символьных инструментов TokenSave proxy переводит `name` в `symbol` и `id`
 в `node_id`; инструменты, где `name` — собственный параметр, не затрагиваются.
 В `tokensave_read` значение `lines` в форме `590,615` или `590 615` переводится
