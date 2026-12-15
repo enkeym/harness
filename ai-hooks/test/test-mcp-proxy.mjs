@@ -22,7 +22,7 @@ function client(t, { lazy = false, playwright = false, restartOnLegacyFallback =
   const policyFile = path.join(dir, 'policy.json');
   fs.writeFileSync(policyFile, JSON.stringify(policy));
   const tools = playwright
-    ? JSON.parse(fs.readFileSync(path.resolve(here, '../../mcp/playwright-tools.json'), 'utf8')).tools.filter(tool => ['browser_navigate', 'browser_tabs', 'browser_click', 'browser_take_screenshot', 'browser_evaluate'].includes(tool.name))
+    ? JSON.parse(fs.readFileSync(path.resolve(here, '../../mcp/playwright-tools.json'), 'utf8')).tools.filter(tool => ['browser_navigate', 'browser_tabs', 'browser_click', 'browser_take_screenshot', 'browser_evaluate', 'browser_run_code_unsafe'].includes(tool.name))
     : [{ name: 'read', description: 'Cached description', inputSchema: { type: 'object' } }];
   const backendArgs = extension ? [backend, '--extension'] : [backend];
   fs.writeFileSync(catalog, JSON.stringify({ command: process.execPath, args: backendArgs, initialize, tools }));
@@ -561,6 +561,54 @@ test('browser_tabs new with url keeps a tool error and adds recovery guidance', 
   assert.match(response.result.content[0].text, /Page URL|snapshot/);
   assert.doesNotMatch(response.result.content[0].text, /127\.0\.0\.1|5173|secret/);
   assert.equal(fs.readFileSync(c.calls, 'utf8').trim().split('\n').length, 1);
+});
+
+test('Playwright run_code_unsafe snippets clean up page listeners and turn listener errors into tool errors', async t => {
+  const { EventEmitter } = await import('node:events');
+  const c = client(t, { lazy: true, playwright: true });
+  await c.rpc('initialize', initialize);
+  const listed = (await c.rpc('tools/list')).result.tools;
+  const schema = listed.find(tool => tool.name === 'browser_run_code_unsafe').inputSchema;
+  assert.match(schema.properties.code.description, /listeners.*removed/i);
+
+  const load = async (code) => {
+    const response = await c.rpc('tools/call', { name: 'browser_run_code_unsafe', arguments: { code } });
+    assert.equal(response.error, undefined);
+    return new Function(`return (${response.result.structuredContent.arguments.code})`)();
+  };
+  const page = new EventEmitter();
+  const context = new EventEmitter();
+  page.context = () => context;
+  const clean = await load(`async (page) => {
+    page.on('requestfailed', () => {});
+    page.once('request', () => {});
+    page.context().on('page', () => {});
+    return 'ok';
+  }`);
+  assert.equal(await clean(page), 'ok');
+  assert.equal(page.listenerCount('requestfailed'), 0);
+  assert.equal(page.listenerCount('request'), 0);
+  assert.equal(context.listenerCount('page'), 0);
+  assert.equal(Object.hasOwn(page, 'on'), false);
+
+  const failing = await load(`async (page) => {
+    page.on('boom', () => { throw new Error('listener failed'); });
+    page.emit('boom');
+    return 'ok';
+  }`);
+  const failedPage = new EventEmitter();
+  failedPage.context = () => new EventEmitter();
+  await assert.rejects(failing(failedPage), /listener failed/);
+  assert.equal(failedPage.listenerCount('boom'), 0);
+
+  const snippetError = await load(`async (page) => {
+    page.on('requestfailed', () => {});
+    throw new Error('snippet failed');
+  }`);
+  const erroredPage = new EventEmitter();
+  erroredPage.context = () => new EventEmitter();
+  await assert.rejects(snippetError(erroredPage), /snippet failed/);
+  assert.equal(erroredPage.listenerCount('requestfailed'), 0);
 });
 
 test('browser_tabs recovery guidance is limited to tool errors on new with url', async t => {

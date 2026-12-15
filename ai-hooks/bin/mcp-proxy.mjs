@@ -81,6 +81,9 @@ if (playwrightCompat) {
       schema.anyOf = [{ required: ["function"] }, { required: ["expression"] }]
     } else if (tool.name === "browser_take_screenshot") {
       schema.required = (schema.required || []).filter((key) => key !== "scale")
+    } else if (tool.name === "browser_run_code_unsafe") {
+      schema.properties.code.description =
+        `${schema.properties.code.description} Event listeners added to page or its context are removed when the snippet finishes.`
     }
   }
 }
@@ -275,6 +278,70 @@ function readKey(params, indexState) {
     ])
   )
 }
+function wrapBrowserSnippet(code) {
+  return `async (page) => {
+  const __harnessListeners = []
+  const __harnessPatched = []
+  const __harnessErrors = []
+  const __harnessTrack = (target) => {
+    if (!target) return
+    for (const method of ["on", "addListener", "once"]) {
+      const original = target[method]
+      if (typeof original !== "function") continue
+      const hadOwn = Object.hasOwn(target, method)
+      __harnessPatched.push([target, method, hadOwn, original])
+      target[method] = function (event, listener, ...args) {
+        if (typeof listener !== "function")
+          return original.call(this, event, listener, ...args)
+        const wrapped = function (...listenerArgs) {
+          try {
+            const result = listener.apply(this, listenerArgs)
+            if (result && typeof result.then === "function")
+              Promise.resolve(result).catch((error) => __harnessErrors.push(error))
+            return result
+          } catch (error) {
+            __harnessErrors.push(error)
+          }
+        }
+        __harnessListeners.push([target, event, wrapped])
+        return original.call(this, event, wrapped, ...args)
+      }
+    }
+  }
+  let __harnessContext
+  try {
+    __harnessContext = page.context()
+  } catch {}
+  __harnessTrack(page)
+  if (__harnessContext && __harnessContext !== page)
+    __harnessTrack(__harnessContext)
+  let __harnessResult
+  let __harnessFailed = false
+  let __harnessFailure
+  try {
+    __harnessResult = await (${code})(page)
+  } catch (error) {
+    __harnessFailed = true
+    __harnessFailure = error
+  } finally {
+    for (const [target, event, listener] of __harnessListeners) {
+      try {
+        target.off?.(event, listener)
+      } catch {}
+    }
+    for (const [target, method, hadOwn, original] of __harnessPatched) {
+      try {
+        if (hadOwn) target[method] = original
+        else delete target[method]
+      } catch {}
+    }
+  }
+  if (__harnessFailed) throw __harnessFailure
+  if (__harnessErrors.length) throw __harnessErrors[0]
+  return __harnessResult
+}`
+}
+
 function prepareCall(message) {
   if (message.method !== "tools/call") return true
   const params = message.params || {}
@@ -345,6 +412,11 @@ function prepareCall(message) {
       input.function = `() => (${input.expression})`
     else if (params.name === "browser_take_screenshot" && input.scale === undefined)
       input.scale = "css"
+    else if (
+      params.name === "browser_run_code_unsafe" &&
+      typeof input.code === "string"
+    )
+      input.code = wrapBrowserSnippet(input.code)
     if (params.name === "browser_click") delete input.ref
     if (params.name === "browser_evaluate") delete input.expression
     params.arguments = input
