@@ -20,14 +20,23 @@ test("the native DeepSeek budget does not change models from other providers", (
   const flash = { ...deepseekModels.flash, enabled: true, limit: { output: 8192 } }
   const smaller = { ...flash, limit: { output: 1000 } }
   const other = { ...pro, providerID: "opencode-go", limit: { output: 8192 } }
-  for (const model of [pro, flash, smaller, other]) applyDeepSeekBudget(model)
+  const subscription = {
+    providerID: "opencode-go",
+    id: "deepseek-v4.1-flash",
+    enabled: true,
+    limit: { output: 8192 }
+  }
+  for (const model of [pro, flash, smaller, other, subscription]) applyDeepSeekBudget(model)
   assert.equal(pro.enabled, false)
   assert.equal(flash.limit.output, 2048)
   assert.equal(smaller.limit.output, 1000)
   assert.equal(other.enabled, true)
   assert.equal(other.limit.output, 8192)
+  assert.equal(subscription.enabled, true)
+  assert.equal(subscription.limit.output, 8192)
   assert.deepEqual(deepseekBudgetFallback(pro), deepseekModels.flash)
   assert.equal(deepseekBudgetFallback(other), null)
+  assert.equal(deepseekBudgetFallback(subscription), null)
   assert.equal(deepseekBudgetFallback(flash), null)
 })
 

@@ -317,7 +317,7 @@ export default { id: "harness", setup: async context => {
     if (agent === "build") {
       assert.match(
         system,
-        /Choose the child profile by its task, independently of the parent model and effort/
+        /Choose the child profile and effort by its task, independently of the parent model and effort/
       )
       assert.match(
         system,
@@ -1007,7 +1007,8 @@ test("OpenCode discovers ask with shell access and native edit and MCP mutation 
     "tokensave_tokensave_create_file",
     "tokensave_tokensave_delete_symbol",
     "tokensave_tokensave_rename",
-    "tokensave_tokensave_replace_lines"
+    "tokensave_tokensave_replace_lines",
+    "ragsave_rag_index"
   ]) {
     assert.equal(effect(action), "deny", action)
   }

@@ -64,7 +64,7 @@ unverified-price label. Never retrofit current prices to historical requests
 without labeling the result an estimate. Retrieval savings and source bytes
 remain separate from billable usage.
 
-## OpenCode v2.2.5 native sources
+## OpenCode v2.2.5/v2.5.1 native sources
 
 Use the validated collector in `bin/opencode-observe.mjs`
 before comparing sessions. Automatic context snapshots are incomplete history until
@@ -76,7 +76,7 @@ evaluate comparable workloads or acceptance. Apply the readiness checklist below
 retain that assessment and propose only the comparison it supports.
 
 First check the installed version and each command's help; revalidate for a
-different version. These commands were observed on v2.2.5:
+different version. These commands were observed on v2.2.5 and reused on v2.5.1:
 
 - `opencode stats --days 7 --project . --full --json`: period/model/tool totals;
   Execute totals cannot prove nested routing, order or child coverage.

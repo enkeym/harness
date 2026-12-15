@@ -156,6 +156,16 @@ function toolSummary(tool) {
     typeof code === "string"
       ? [...new Set(code.match(/(?:tokensave|rag)_[a-z_]+/g) ?? [])]
       : []
+  const routeKind =
+    typeof tool.name !== "string"
+      ? null
+      : /^(?:tokensave_|ragsave_)/.test(tool.name) || isIndexedReadTool(tool.name)
+        ? "graph"
+        : tool.name === "execute"
+          ? mentions.length ? "graph" : null
+          : ["read", "grep", "glob", "shell"].includes(tool.name)
+            ? "line"
+            : null
   return {
     id: tool.id,
     name: tool.name,
@@ -184,6 +194,7 @@ function toolSummary(tool) {
       typeof command === "string" &&
       /(?:^|[\s/])brief-output\.sh(?:\s|$)/.test(command),
     retrieval: {
+      routeKind,
       mentionedTools: mentions,
       mentionsAreExecutionProof: false,
       // Wrapper completion does not expose validated per-inner-call results.

@@ -33,7 +33,7 @@ import {
   refreshCostReport,
   localDate
 } from "./cost-report.mjs"
-import { registerRetrievalRouting } from "./retrieval-routing.mjs"
+import { applyIndexedRetrievalDirective, registerRetrievalRouting } from "./retrieval-routing.mjs"
 import { pruneHarnessState } from "./state-retention.mjs"
 import {
   sanitizeDsmlJsonStream,
@@ -141,7 +141,8 @@ export default {
             draft.limit.output > 0 ? draft.limit.output : draft.limit.context,
             contextPolicy.maxOutputTokens
           )
-          if (budgetReached()) applyDeepSeekBudget(draft)
+          if (budgetReached() && draft.providerID === deepseekModels.flash.providerID)
+            applyDeepSeekBudget(draft)
         })
       }
     })
@@ -228,10 +229,9 @@ export default {
           `Harness cost warning: ${warning.code}; ${warning.sessionID ?? "daily"}; observed=${warning.observed}; limit=${warning.limit}.\n`
         )
       if (
-        report.warnings.some(
-          (warning) =>
-            warning.code === "native-estimate-budget" ||
-            warning.code === "provider-budget"
+        report.warnings.some((warning) =>
+          warning.code === "native-estimate-budget" ||
+          warning.code === "provider-budget"
         )
       )
         await enforceBudget(sessionID, report.date)
@@ -312,6 +312,8 @@ export default {
     }
     const contextCache = await registerContextCache(context, async (event, cacheReference, history) => {
       void observe(event.sessionID)
+      if (Array.isArray(event.messages)) sanitizeMessageTexts(event.messages)
+      if (Array.isArray(event.system)) event.system = projectHarnessInstructions(event.system)
       if (event.result) return
       const checkpoint = await taskCheckpoint(context, event.sessionID, cacheReference, history)
       if (checkpoint) {
@@ -322,9 +324,7 @@ export default {
         event.result = { summary: `${checkpoint.summary}${instruction}` }
         return
       }
-      if (Array.isArray(event.messages)) sanitizeMessageTexts(event.messages)
       if (!Array.isArray(event.system)) return
-      event.system = projectHarnessInstructions(event.system)
       let planReference
       if (!cacheReference.split("\n").some(line => line.startsWith("Task plan: "))) {
         const plan = await readPlan(context, event.sessionID).catch(error => {
@@ -345,10 +345,13 @@ export default {
     const brief = await registerBrief(context, handoff)
     const autopilot = process.env.HARNESS_AUTOPILOT_SCOPE ? await (await import("./autopilot.mjs")).registerAutopilot(context) : undefined
     await context.tool.hook("execute.before", async (event) => {
-      if (event.tool === "subagent" && context.model?.list) {
-        const route = await routeSubagentLaunch(context, event, listModels, () => opencodeDefaultModel(envOptions))
-        if (route?.downgraded)
-          notify("Subagent effort", `${event.input.agent}: requested ${route.requested}, using ${route.variant ?? "default model settings"} (variant unavailable).`)
+      if (event.tool === "subagent") {
+        applyIndexedRetrievalDirective(event, context.location?.directory)
+        if (context.model?.list) {
+          const route = await routeSubagentLaunch(context, event, listModels, () => opencodeDefaultModel(envOptions))
+          if (route?.downgraded)
+            notify("Subagent effort", `${event.input.agent}: requested ${route.requested}, using ${route.variant ?? "default model settings"} (variant unavailable).`)
+        }
         return
       }
       if (event.tool !== "execute" || !isFileEdit(event.tool, event.input)) return

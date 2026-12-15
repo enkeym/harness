@@ -471,7 +471,8 @@ test("keeps delegated Ask work read only", () => {
       "browser",
       "opencode_session_move",
       "opencode_worktree_create",
-      "tokensave_tokensave_str_replace"
+      "tokensave_tokensave_str_replace",
+      "ragsave_rag_index"
     ])
       assert.equal(permissionEffect(agent, action), "deny", `${id} ${action}`)
     assert.equal(permissionEffect(agent, "context_cache", "*"), "deny", id)

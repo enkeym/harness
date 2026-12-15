@@ -220,6 +220,7 @@ test("routes subagent efforts on the default model", () => {
   for (const id of researchProfiles) {
     assert.equal(effect(state[id].permissions, "edit"), "deny")
     assert.equal(effect(state[id].permissions, "future_write"), "deny")
+    assert.equal(effect(state[id].permissions, "ragsave_rag_index"), "deny")
     assert.equal(effect(state[id].permissions, "read"), "allow")
     assert.match(state[id].description, /Effort: (low|high|max)\.$/)
   }

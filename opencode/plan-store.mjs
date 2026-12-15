@@ -621,12 +621,12 @@ const evidencePermission = (context, invocation) => context.permission?.assert
   : undefined
 
 const verificationReasons = {
-  CHECK_MISSING: "No check evidence. Run the relevant check and register it with context_cache(action=verify).",
-  CHECK_FAILED: "The last check failed. Fix the failure, rerun the check and register its result.",
-  CHECK_NOT_EXECUTABLE: "Only an inspection is recorded. Run and register an executable check.",
-  INPUT_CHANGED: "A recorded input changed or is missing. Rerun the affected check and register its result.",
+  CHECK_MISSING: "No check evidence is recorded for this criterion. Reuse matching evidence or run only the relevant check and register it with context_cache(action=verify).",
+  CHECK_FAILED: "The last check failed. Fix the failure, then rerun only the affected check and register its result.",
+  CHECK_NOT_EXECUTABLE: "Only an inspection is recorded. Add an executable check only if this criterion requires one, then register its result.",
+  INPUT_CHANGED: "A recorded input changed or is missing. Reuse evidence that covers the current inputs or rerun only the affected check and register its result.",
   INPUT_DENIED: "Read access to an evidence input was denied. Resolve access or use an authorized check whose inputs you can read.",
-  INPUT_UNAVAILABLE: "An evidence input could not be verified. Resolve the input error and rerun the affected check."
+  INPUT_UNAVAILABLE: "An evidence input could not be verified. Resolve the input error and rerun only the affected check if needed."
 }
 
 const verificationReason = (code, file) => ({
@@ -747,7 +747,7 @@ export async function verificationReference(context, sessionID) {
     stored = await context.storage.get(verificationKey(owner.id))
   } catch { return "" }
   if (stored?.root !== owner.root || !Object.keys(stored.receipts ?? {}).length) return ""
-  return "Verification evidence: use context_cache(action=status) or context_cache_restore(status=true); review relevance, recheck only invalidated inputs or named gaps."
+  return "Verification evidence: use context_cache(action=status) or context_cache_restore(status=true); review relevance and recheck only invalidated inputs or named gaps. Do not repeat checks or re-prove criteria whose evidence still matches."
 }
 
 const completedNativeTool = part => part?.type === "tool" &&
@@ -1134,7 +1134,8 @@ export async function completePlan(context, sessionID, { cancelled = false } = {
       })
       if (open.length)
         throw new Error("Unchecked acceptance criteria remain: " + open.map(({ id, reason }) =>
-          `${id}: ${reason?.message ?? verificationReasons.CHECK_MISSING}`).join(" "))
+          `${id}: ${reason?.message ?? verificationReasons.CHECK_MISSING}`).join(" ") +
+          " Recheck only the listed gaps; reuse evidence that still matches.")
     }
     const completedAt = Date.now()
     const completed = { ...latest, completedAt, updatedAt: completedAt,

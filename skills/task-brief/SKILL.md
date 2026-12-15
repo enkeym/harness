@@ -41,7 +41,8 @@ in conversation. Update the existing plan on authorized scope changes.
   after focused Green use [independent review](../review/reference/pass.md#independent-review)
   with [counterexamples](../review-standards/SKILL.md#read-only-counterexample-pass)
   against original requirements. Fix confirmed defects and revisit affected
-  evidence; final full-suite policy is in core.
+  evidence; run the full suite only when explicitly required
+  ([verification policy](../shared/review-pass.md#verification-policy)).
 - Use [shared verification](../shared/review-pass.md#verification-policy).
   Bind relevant ordinary receipts to AC IDs via shared verification; checkboxes
   are not proof. Static inspection alone cannot close tracked acceptance.

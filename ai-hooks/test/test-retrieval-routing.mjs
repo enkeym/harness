@@ -3,7 +3,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { test } from "node:test"
-import { registerRetrievalRouting } from "../../opencode/retrieval-routing.mjs"
+import { applyIndexedRetrievalDirective, registerRetrievalRouting } from "../../opencode/retrieval-routing.mjs"
 
 test("retrieval guidance reaches native tools without changing execution or schemas", async () => {
   const execute = async () => ({ content: "original result" })
@@ -67,6 +67,7 @@ test("the TokenSave namespace repair preserves regular Code Mode programs", asyn
     ["execute", "function run(...tools) { return tools.tokensave_read(); }"],
     ["execute", "return service . tools.tokensave_read();"],
     ["execute", "return tools.tokensave_read_other({});"],
+    ["execute", "return tools.rag_index({});"],
     ["shell", "return await tools.tokensave_read({});"]
   ]) {
     const input = { code }
@@ -95,7 +96,6 @@ test("the namespace repair qualifies multiline, search and RAG calls", async () 
     ['const a = tools.tokensave_status({}), b = tools.rag_status({});', 'const a = tools.tokensave.tokensave_status({}), b = tools.ragsave.rag_status({});'],
     ['return tools.tokensave_tokensave_context({task:"a"});', 'return tools.tokensave.tokensave_context({task:"a"});'],
     ['return tools.tokensave_diff({});', 'return tools.tokensave.tokensave_diff({});'],
-    ['return tools.rag_index({});', 'return tools.ragsave.rag_index({});'],
     ['return `${tools.tokensave_read({file:"a"})}`;', 'return `${tools.tokensave.tokensave_read({file:"a"})}`;'],
     ['return tools.tokensave_read ({file:"a"});', 'return tools.tokensave.tokensave_read ({file:"a"});']
   ]) {
@@ -140,7 +140,6 @@ test("retrieval routing advertises both exact and indexed routes without repeate
   }
 })
 
-const skillDirectory = new URL("../../skills/tokensave-routing/", import.meta.url).pathname.replace(/\/$/, "")
 const skillBody = () => fs.readFileSync(new URL("../../skills/tokensave-routing/SKILL.md", import.meta.url), "utf8")
   .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "")
   .trim()
@@ -187,7 +186,7 @@ const routeText = (event) => event.system
   .map(part => part.text)
   .join("\n")
 
-test("an indexed project supplies the current routing policy before and after compaction", async (t) => {
+test("an indexed project keeps one stable compact routing block independent of skill state", async (t) => {
   const { contextHook } = await routingFixture(t)
   const body = skillBody()
 
@@ -196,9 +195,18 @@ test("an indexed project supplies the current routing policy before and after co
   assert.match(route, /TokenSave \(\.tokensave\/\)/)
   assert.match(route, /RAGSave \(\.ragsave\/rag\.db\)/)
   assert.match(route, /Exact path\/text lookup stays native/)
-  assert.ok(route.includes(body), "current tokensave-routing body must be supplied")
-  assert.ok(route.includes(skillDirectory), "skill base directory must be supplied")
-  assert.equal(routeText(await contextHook()).includes(body), true)
+  assert.match(route, /tools\.tokensave\.tokensave_status/)
+  assert.match(route, /tools\.tokensave\.tokensave_search/)
+  assert.match(route, /tools\.tokensave\.tokensave_callers/)
+  assert.match(route, /tools\.tokensave\.tokensave_impact/)
+  assert.match(route, /tools\.ragsave\.rag_status/)
+  assert.match(route, /tools\.ragsave\.rag_search/)
+  assert.match(route, /load tokensave-routing once when its current instructions are missing/)
+  assert.match(route, /Do not repeat status\/discovery, re-read evidence already in context, or reload a skill whose current text is retained/)
+  assert.equal(route.includes(body), false, "full tokensave-routing body must not be injected into the system route")
+  assert.equal(route.includes("## Tool selection"), false)
+  assert.ok(route.length < 1200, `route block must stay compact: ${route.length}`)
+  assert.equal(routeText(await contextHook()), route, "route block must be stable across identical calls")
 
   const loaded = [
     { role: "assistant", content: [{ type: "tool-call", name: "skill", id: "skill-1", input: { id: "tokensave-routing" } }] },
@@ -210,20 +218,12 @@ test("an indexed project supplies the current routing policy before and after co
         id: "skill-1",
         result: {
           type: "text",
-          value: `<skill_content name="tokensave-routing">\n# Skill: tokensave-routing\n\n${body}\n\nBase directory for this skill: ${skillDirectory}\n</skill_content>`
+          value: `<skill_content name="tokensave-routing">\n# Skill: tokensave-routing\n\n${body}\n</skill_content>`
         }
       }]
     }
   ]
-  const alreadyLoaded = await contextHook({ messages: loaded })
-  const loadedRoute = routeText(alreadyLoaded)
-  assert.match(loadedRoute, /Harness indexed retrieval route:/)
-  assert.equal(loadedRoute.includes(body), false, "resident skill body must not be duplicated")
-  const messageBodies = loaded.flatMap(message => message.content)
-    .filter(part => part.type === "tool-result")
-    .map(part => part.result.value)
-    .join("\n")
-  assert.equal(messageBodies.split(body).length - 1, 1)
+  assert.equal(routeText(await contextHook({ messages: loaded })), route, "loaded skill must not change the system route")
 
   const compacted = await contextHook({
     messages: [{
@@ -231,7 +231,7 @@ test("an indexed project supplies the current routing policy before and after co
       content: [{ type: "text", text: "Harness resume after compaction:\nActive skills before compaction: tokensave-routing. Reload only a skill whose text is missing from the current context or has changed; a name alone does not prove its text is loaded." }]
     }]
   })
-  assert.ok(routeText(compacted).includes(body), "compaction must restore the current skill body")
+  assert.equal(routeText(compacted), route, "compaction must not change the system route")
 
   const stale = await contextHook({
     messages: [
@@ -246,7 +246,17 @@ test("an indexed project supplies the current routing policy before and after co
       }
     ]
   })
-  assert.ok(routeText(stale).includes(body), "a stale projection cannot count as loaded policy")
+  assert.equal(routeText(stale), route, "stale projection must not change the system route")
+
+  const duplicate = await contextHook({
+    system: [
+      { type: "text", text: route },
+      { type: "text", text: "Keep unrelated system text." }
+    ]
+  })
+  assert.equal(duplicate.system.filter(part => part.text?.startsWith("Harness indexed retrieval route:")).length, 1)
+  assert.ok(duplicate.system.some(part => part.text === "Keep unrelated system text."))
+  assert.equal(routeText(duplicate), route)
 })
 
 test("index markers decide the indexed route while exact lookup remains native", async (t) => {
@@ -255,12 +265,16 @@ test("index markers decide the indexed route while exact lookup remains native",
   assert.match(tsRoute, /TokenSave \(\.tokensave\/\) is available for structural questions/)
   assert.match(tsRoute, /no RAGSave marker/)
   assert.doesNotMatch(tsRoute, /RAGSave \(\.ragsave\/rag\.db\) is available/)
+  assert.match(tsRoute, /tools\.tokensave\.tokensave_search/)
+  assert.doesNotMatch(tsRoute, /tools\.ragsave\.rag_search/)
 
   const ragsaveOnly = await routingFixture(t, { tokensave: false, ragsave: true })
   const ragRoute = routeText(await ragsaveOnly.contextHook())
   assert.match(ragRoute, /RAGSave \(\.ragsave\/rag\.db\) is available for semantic questions/)
   assert.match(ragRoute, /no TokenSave marker/)
   assert.doesNotMatch(ragRoute, /TokenSave \(\.tokensave\/\) is available/)
+  assert.match(ragRoute, /tools\.ragsave\.rag_search/)
+  assert.doesNotMatch(ragRoute, /tools\.tokensave\.tokensave_search/)
 
   const unindexed = await routingFixture(t, { tokensave: false, ragsave: false })
   const exactTools = { read: {}, grep: {}, glob: {}, skill: {}, execute: {} }
@@ -277,4 +291,39 @@ test("index markers decide the indexed route while exact lookup remains native",
   const indexedEvent = await indexed.contextHook()
   assert.match(routeText(indexedEvent), /Exact path\/text lookup stays native/)
   assert.ok(indexedEvent.tools.read && indexedEvent.tools.grep && indexedEvent.tools.execute)
+})
+
+test("subagent prompts get the indexed retrieval directive only in indexed projects", async (t) => {
+  const indexedDirectory = await routingFixture(t, { tokensave: true, ragsave: true })
+  const indexedEvent = {
+    tool: "subagent",
+    input: { agent: "explore", prompt: "Find callers of parseSource." }
+  }
+  assert.equal(applyIndexedRetrievalDirective(indexedEvent, indexedDirectory.directory), true)
+  assert.match(indexedEvent.input.prompt, /Find callers of parseSource\./)
+  assert.match(indexedEvent.input.prompt, /Harness indexed retrieval:/)
+  assert.match(indexedEvent.input.prompt, /tools\.tokensave\.tokensave_callers/)
+  assert.match(indexedEvent.input.prompt, /tools\.ragsave\.rag_search/)
+  assert.match(indexedEvent.input.prompt, /Do not re-read evidence already in context/)
+  const applied = indexedEvent.input
+  assert.equal(applyIndexedRetrievalDirective(indexedEvent, indexedDirectory.directory), false)
+  assert.deepEqual(indexedEvent.input, applied, "directive must not be appended twice")
+
+  const resumed = {
+    tool: "subagent",
+    input: { agent: "explore", prompt: "Continue child work.", sessionID: "ses_child" }
+  }
+  assert.equal(applyIndexedRetrievalDirective(resumed, indexedDirectory.directory), false)
+  assert.equal(resumed.input.prompt, "Continue child work.")
+
+  const tokensaveOnly = await routingFixture(t, { tokensave: true, ragsave: false })
+  const tsEvent = { tool: "subagent", input: { agent: "explore", prompt: "Trace callers." } }
+  assert.equal(applyIndexedRetrievalDirective(tsEvent, tokensaveOnly.directory), true)
+  assert.match(tsEvent.input.prompt, /tools\.tokensave\.tokensave_callers/)
+  assert.doesNotMatch(tsEvent.input.prompt, /tools\.ragsave/)
+
+  const unindexed = await routingFixture(t, { tokensave: false, ragsave: false })
+  const nativeEvent = { tool: "subagent", input: { agent: "explore", prompt: "Plain task." } }
+  assert.equal(applyIndexedRetrievalDirective(nativeEvent, unindexed.directory), false)
+  assert.deepEqual(nativeEvent.input, { agent: "explore", prompt: "Plain task." })
 })

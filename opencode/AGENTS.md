@@ -12,7 +12,7 @@ For large reports, write the full report to an agreed `/tmp/opencode` file and r
 
 Include results the answer depends on before the final response. If a late result triggers a new turn, address its impact or confirm the conclusion in a visible reply.
 
-Build defaults to `#low`; use high only for explicitly requested deep analysis. Choose the child profile by its task, independently of the parent model and effort. Choose `explore` for read-only research or `general` for execution; Ask delegates only research. Honor explicit user profile or effort requests within active permissions.
+Build defaults to `#low`. Choose the child profile and effort by its task, independently of the parent model and effort. Choose `explore` for read-only research or `general` for execution; Ask delegates only research. Honor explicit user profile or effort requests within active permissions.
 
 - Start with `low` for bounded, checkable work, such as finding a definition or direct caller.
 - Use `high` when tracing several paths, testing competing explanations, or checking interacting components could change a decision or result.

@@ -1,12 +1,9 @@
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { fileURLToPath } from "node:url"
 
 const retrieval = "Exact lookup: native. Structural (TokenSave) and semantic (RAGSave): load tokensave-routing. In an indexed project keep the indexed route for structural or semantic questions instead of substituting native grep/read."
 const routePrefix = "Harness indexed retrieval route:"
-const skillFile = fileURLToPath(new URL("../skills/tokensave-routing/SKILL.md", import.meta.url))
-const skillDirectory = path.dirname(skillFile)
 const physical = directory => {
   try {
     return fs.realpathSync(directory)
@@ -55,50 +52,28 @@ export function projectIndexMarkers(directory) {
   return markers
 }
 
-const readRoutingSkill = () => {
-  try {
-    const source = fs.readFileSync(skillFile, "utf8")
-    const body = source
-      .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "")
-      .replace(/\r\n/g, "\n")
-      .trim()
-    return body ? { body, base: skillDirectory } : null
-  } catch {
-    return null
-  }
+export function indexedRetrievalDirective(directory) {
+  const markers = projectIndexMarkers(directory)
+  if (!markers.tokensave && !markers.ragsave) return ""
+  const routes = []
+  if (markers.tokensave)
+    routes.push("TokenSave (.tokensave/) for structural questions via Code Mode tools.tokensave.tokensave_status, tools.tokensave.tokensave_search, tools.tokensave.tokensave_callers, tools.tokensave.tokensave_impact and read-only tools.tokensave.*")
+  if (markers.ragsave)
+    routes.push("RAGSave (.ragsave/rag.db) for semantic questions via Code Mode tools.ragsave.rag_status and tools.ragsave.rag_search")
+  return `Harness indexed retrieval: this project has ${routes.join("; ")}. For structural or semantic questions use the indexed route before native grep/read; load tokensave-routing once when its current instructions are missing, reuse status and confirmed evidence, and refresh only affected boundaries. Exact path/text lookup stays native. Do not re-read evidence already in context or reload a skill whose current text is retained.`
 }
 
-const resultText = result => {
-  if (!result) return ""
-  if (typeof result === "string") return result
-  if (result.type === "text" && typeof result.value === "string") return result.value
-  if (result.type === "content" && Array.isArray(result.value))
-    return result.value
-      .map(item => item?.type === "text" && typeof item.text === "string" ? item.text : "")
-      .join("\n")
-  return typeof result.content === "string" ? result.content : ""
+export function applyIndexedRetrievalDirective(event, directory) {
+  if (event?.tool !== "subagent" || event.input?.sessionID ||
+      typeof event.input?.prompt !== "string" ||
+      event.input.prompt.includes("Harness indexed retrieval:")) return false
+  const directive = indexedRetrievalDirective(directory)
+  if (!directive) return false
+  event.input = { ...event.input, prompt: `${event.input.prompt}\n\n${directive}` }
+  return true
 }
 
-const messageText = messages => {
-  const chunks = []
-  for (const message of messages ?? []) {
-    if (!message) continue
-    if (typeof message.content === "string") {
-      chunks.push(message.content)
-      continue
-    }
-    if (!Array.isArray(message.content)) continue
-    for (const part of message.content) {
-      if (!part || typeof part !== "object") continue
-      if (part.type === "text" && typeof part.text === "string") chunks.push(part.text)
-      else if (part.type === "tool-result") chunks.push(resultText(part.result))
-      else if (typeof part.content === "string") chunks.push(part.content)
-    }
-  }
-  return chunks.join("\n").replace(/\r\n/g, "\n")
-}
-
-const routeText = (markers, skill, bodyPresent) => {
+const routeText = markers => {
   const indexed = markers.tokensave && markers.ragsave
     ? "TokenSave (.tokensave/) is available for structural questions and RAGSave (.ragsave/rag.db) is available for semantic questions."
     : markers.tokensave
@@ -106,10 +81,13 @@ const routeText = (markers, skill, bodyPresent) => {
       : "RAGSave (.ragsave/rag.db) is available for semantic questions; no TokenSave marker (.tokensave/) exists, so use native tools without TokenSave discovery/status for structural questions."
   const lines = [
     `${routePrefix} ${indexed}`,
-    "Exact path/text lookup stays native. For indexed structural or semantic questions do not substitute native grep/read for the indexed route; use the current tokensave-routing policy, reuse status and confirmed evidence, and refresh only affected boundaries."
+    "Exact path/text lookup stays native. For indexed structural or semantic questions do not substitute native grep/read for the indexed route; load tokensave-routing once when its current instructions are missing, reuse status and confirmed evidence, and refresh only affected boundaries."
   ]
-  if (skill && !bodyPresent)
-    lines.push("Current tokensave-routing instructions:", skill.body, `Base directory for this skill: ${skill.base}`)
+  if (markers.tokensave)
+    lines.push("Code Mode indexed calls: tools.tokensave.tokensave_status, tools.tokensave.tokensave_search, tools.tokensave.tokensave_callers, tools.tokensave.tokensave_impact and read-only tools.tokensave.*.")
+  if (markers.ragsave)
+    lines.push("Code Mode semantic calls: tools.ragsave.rag_status and tools.ragsave.rag_search.")
+  lines.push("Do not repeat status/discovery, re-read evidence already in context, or reload a skill whose current text is retained.")
   return lines.join("\n")
 }
 
@@ -122,14 +100,12 @@ export function applyRetrievalRoutingContext(event, context) {
     return
   const markers = projectIndexMarkers(context?.location?.directory)
   if (!markers.tokensave && !markers.ragsave) return
-  const skill = readRoutingSkill()
-  const bodyPresent = Boolean(skill && messageText(event.messages).includes(skill.body))
-  event.system.push({ type: "text", text: routeText(markers, skill, bodyPresent) })
+  event.system.push({ type: "text", text: routeText(markers) })
 }
 const pathGuidance = "Locate unknown file paths before reading. Resolve skill links from the skill's Base directory, not the project root."
 const logicalTools = {
   tokensave: new Set(["read", "search", "status", "context", "files", "callers", "callees", "impact", "more", "diff"]),
-  rag: new Set(["search", "status", "index"])
+  rag: new Set(["search", "status"])
 }
 const namespaces = { tokensave: "tokensave", rag: "ragsave" }
 const toolCall = /tools\.(tokensave|rag)_([a-z0-9_]+)/y

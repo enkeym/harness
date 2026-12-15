@@ -153,7 +153,7 @@ export async function registerBrief(context, handoff, policy = readBriefPolicy("
       const completion = blocked
         ? "Keep the plan open until blocked criteria are resolved."
         : plan.trackAcceptance
-          ? "Use context_cache(action=status) for uncertain progress, observations for missing native check IDs, and verify for missing or invalidated evidence. Explicitly bind relevant reuseReceipt via verify. Call context_cache(action=complete) once all criteria are verified; it revalidates them."
+          ? "Use context_cache(action=status) for uncertain progress and observations for missing native check IDs. Reuse matching evidence and verify only missing or invalidated criteria; do not rerun unchanged checks. Explicitly bind relevant reuseReceipt via verify. Call context_cache(action=complete) once all criteria are verified; it revalidates bound evidence once."
           : "Use context_cache(action=complete) when the work is finished."
       event.system.push({ type: "text", text: `Implementation is authorized.${pointer} ${noImplementationTransfer} ${resume} Record scope changes and the next step in the plan. ${verificationOrder} ${completion}` })
     }

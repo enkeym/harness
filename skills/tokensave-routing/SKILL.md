@@ -20,7 +20,7 @@ e.g. `tools.tokensave.tokensave_callers`, `tools.ragsave.rag_search`.
 Direct tools use the server prefix (e.g. `tokensave_tokensave_callers`).
 Discover a named missing operation using the catalog's search and namespace;
 reuse known schemas. Do not guess aliases or list the entire catalog.
-Namespace source: mcp/servers.json. tokensave_context uses task;
+mcp/servers.json registers servers; take exact names and schemas from the active catalog. tokensave_context uses task;
 tokensave_search uses query; path_include/path_exclude are string arrays.
 Use tokensave_more only for a named missing operation.
 
@@ -66,19 +66,19 @@ node → native search. Verify source and follow indirect consumers until the
 invariant stops propagating; include implicit links and runtime dispatch.
 Stale/empty graph is not proof of no impact.
 
-Choose available tools for named risks (also in delegated Explore):
+Choose available tools for named risks (also in delegated Explore); entries are direct `tokensave_*` names (`tools.tokensave.<name>` in Code Mode):
 
 | Risk | Tool |
 | --- | --- |
-| Multi-hop/recursive calls | call_chain, recursion |
-| Ambiguous dispatch | ambiguous_calls, callers_for |
-| API/interface changes | signature, type_hierarchy, implementations, module_api |
-| File/field changes | file_dependents, imports, field_sites |
-| Architectural boundaries | dependencies, dependency_depth, coupling, circular, dsm |
-| Test gaps | test_map, test_risk, test_coverage |
-| Removal/duplication | dead_code, unused_imports, similar, redundancy |
-| Complex logic | complexity, hotspots |
-| Security | unsafe_patterns |
+| Multi-hop/recursive calls | tokensave_call_chain, tokensave_recursion |
+| Ambiguous dispatch | tokensave_ambiguous_calls, tokensave_callers_for |
+| API/interface changes | tokensave_signature, tokensave_type_hierarchy, tokensave_implementations, tokensave_module_api |
+| File/field changes | tokensave_file_dependents, tokensave_imports, tokensave_field_sites |
+| Architectural boundaries | tokensave_dependencies, tokensave_dependency_depth, tokensave_coupling, tokensave_circular, tokensave_dsm |
+| Test gaps | tokensave_test_map, tokensave_test_risk, tokensave_test_coverage |
+| Removal/duplication | tokensave_dead_code, tokensave_unused_imports, tokensave_similar, tokensave_redundancy |
+| Complex logic | tokensave_complexity, tokensave_hotspots |
+| Security | tokensave_unsafe_patterns |
 
 Verify hits in source/tests; reuse unchanged evidence, refresh affected
 boundaries after edits or trace natively. Never call tools just to cover the catalog.

@@ -4,7 +4,7 @@ import fs from "node:fs/promises"
 import path from "node:path"
 import { cachePolicy } from "./cache-policy.mjs"
 import {
-  acceptanceBlockerNotice, continuationPrompt, planPath, planReference, readPlan, sameFileRevision, sectionContent, statOptions
+  acceptanceBlockerNotice, checkpointHeading, continuationPrompt, planPath, planReference, readPlan, remainingHeading, sameFileRevision, sectionContent, statOptions
 } from "./plan-store.mjs"
 
 const limit = (text, max) =>
@@ -42,22 +42,29 @@ function continuationBlock(text) {
   if (text.trim() && text.length <= budget) return projectionHeader + text + projectionFooter
   const continuation = sectionContent(text, "## Continuation", true)
   const acceptance = sectionContent(text, "## Acceptance", true)
-  if (!acceptance || !["Scope", "Constraints", "Checkpoint", "Next step"].every(label =>
+  if (acceptance && ["Scope", "Constraints", "Checkpoint", "Next step"].every(label =>
     continuation.split("\n").some(line => line.startsWith(`${label}: `) && line.slice(label.length + 2).trim())
-  )) return null
-  const excerpt = `## Continuation\n${continuation}\n\n## Acceptance\n${acceptance}`
-  return excerpt.length <= budget ? projectionHeader + excerpt + projectionFooter : null
+  )) {
+    const excerpt = `## Continuation\n${continuation}\n\n## Acceptance\n${acceptance}`
+    if (excerpt.length <= budget) return projectionHeader + excerpt + projectionFooter
+  }
+  let excerpt = ""
+  for (const heading of [checkpointHeading, remainingHeading, "## Acceptance"]) {
+    const body = sectionContent(text, heading, true)
+    if (!body) continue
+    const block = `${heading}\n\n${body}`
+    const candidate = excerpt ? `${excerpt}\n\n${block}` : block
+    if (candidate.length <= budget) excerpt = candidate
+  }
+  return excerpt ? projectionHeader + excerpt + projectionFooter : null
 }
 
 export function clearTaskCheckpoint(messages = []) {
   for (const message of messages) {
     if (message.role !== "user" || !Array.isArray(message.content)) continue
-    message.content = message.content.filter((part, index, parts) => {
-      if (part.type !== "text" || !part.text.startsWith(projectionHeader) ||
-          !part.text.endsWith(projectionFooter)) return true
-      return !parts[index - 1]?.text?.split("\n").some(line =>
-        line.startsWith(checkpointLabel) && /^[a-f0-9]{64}$/.test(line.slice(checkpointLabel.length)))
-    })
+    message.content = message.content.filter(part =>
+      part.type !== "text" || !part.text.startsWith(projectionHeader) ||
+      !part.text.endsWith(projectionFooter))
   }
 }
 
@@ -123,9 +130,13 @@ export async function taskCheckpoint(context, sessionID, cacheReference = "", hi
     return null
   }
   if (!plan || plan.completedAt || plan.stage !== "implementation") return null
-  const cached = String(cacheReference)
-    .split("\n")
-    .find((line) => line.startsWith("Cached context: "))
+  const cachedLines = String(cacheReference).split("\n")
+  const cached = cachedLines
+    .filter((line) =>
+      line.startsWith("Cached context: ") ||
+      line.startsWith("Cached ranges: ") ||
+      line.startsWith("Use context_cache_restore ") ||
+      line.startsWith("Verification evidence:"))
   const session = await context.session.get?.({ sessionID }).catch(() => undefined)
   const reference = planReference(plan, session?.location?.directory)
   const instruction = await currentInstruction(context, sessionID, reference, history)
@@ -135,7 +146,7 @@ export async function taskCheckpoint(context, sessionID, cacheReference = "", hi
     summary: limit(
       [reference.split("\n")[0], checkpointMarker(sessionID, plan, session?.location),
          acceptanceBlockerNotice(plan) || "Harness continuation: continue the first unfinished step of the current bound plan.",
-        cached].filter(Boolean).join("\n"),
+        ...cached].filter(Boolean).join("\n"),
       cachePolicy.taskCheckpointChars
     )
   }

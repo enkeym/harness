@@ -873,8 +873,9 @@ export default { id: "harness", setup: async context => {
   const fallbackStart = requests.length
   await prompt(native, "Continue with the larger plan.")
   const fallbackInput = JSON.stringify(requests.slice(fallbackStart).find(request => request.primary)?.input)
-  assert.match(fallbackInput, /Read the relevant section of the plan/)
-  assert.doesNotMatch(fallbackInput, /BOUND_PLAN_EDITED|OVERSIZED_PLAN_DETAIL/)
+  assert.match(fallbackInput, /Current bound plan \(verified/)
+  assert.match(fallbackInput, /BOUND_PLAN_EDITED/)
+  assert.doesNotMatch(fallbackInput, /OVERSIZED_PLAN_DETAIL|Read the relevant section of the plan/)
 
   fs.appendFileSync(planPath, "\n## Continuation\n\nScope: Verify projected plan.\nConstraints: Keep FIXTURE_LIMIT.\nCheckpoint: Bind plan.\nNext step: Run EXCERPT_NEXT.\n\n## Acceptance\n\n- [ ] EXCERPT_ACCEPTANCE\n")
   const excerptStart = requests.length

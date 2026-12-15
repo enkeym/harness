@@ -13,9 +13,24 @@ import { sanitizeMessageTexts } from "./dsml.mjs"
 import { inside } from "./local-state.mjs"
 import { acceptanceBlockerNotice, readPlan } from "./plan-store.mjs"
 import { cacheCompletion, cacheLifecycleKey, executeResearchEvidence, executeTokenSaveReadInput, isIndexedResearchTool, isUnchangedRead, nativeReadContinuation, recordedCacheCompletion, readResultBlocks, researchEvidence, tokenSaveReadRange } from "./read-results.mjs"
+import { projectIndexMarkers } from "./retrieval-routing.mjs"
 import { canonicalProfile, researchProfiles, workerProfiles } from "./subagent-profiles.mjs"
 
 const auxiliaryTools = new Set(["execute", "skill", "subagent", "context_cache", "brief_transition"])
+const nativeResearchNames = new Set(["read", "grep", "glob"])
+const retrievalReminderAfter = 3
+const indexedCallPattern = /(?:tokensave|rag)_[a-z_]+/
+const retrievalReminderText = (markers, nativeReads) => {
+  const route = markers.tokensave && markers.ragsave
+    ? "TokenSave (tools.tokensave.*) and RAGSave (tools.ragsave.*)"
+    : markers.tokensave
+      ? "TokenSave (tools.tokensave.*)"
+      : "RAGSave (tools.ragsave.*)"
+  const question = markers.tokensave && markers.ragsave
+    ? "structural or semantic"
+    : markers.tokensave ? "structural" : "semantic"
+  return `Harness retrieval: ${nativeReads} native read/grep calls used without the available ${route} index. For ${question} questions switch to the indexed route before more native reads, reusing confirmed evidence; keep exact path/text lookups native. Do not re-read evidence already in context or reload a skill whose current text is retained.`
+}
 const isArtifactReader = (name) =>
   name === artifactReaderName ||
   name === mcpArtifactReaderName ||
@@ -55,12 +70,94 @@ const hasReviewSource = (event) =>
 
 const researchTools = new Set(["read", "grep", "glob", "webfetch", "websearch", "ragsave_rag_search"])
 const shellTools = new Set(["shell", "bash"])
+const shellReadCommand = /^(?:cat|head|tail|wc|grep|rg|ls|pwd|stat|file|readlink|realpath|sed\s+-n|git(?:\s+-C\s+(?:"[^"]*"|'[^']*'|\S+))?\s+(?:diff|show|log|status|ls-files|grep))(?=\s|$)/
+const shellLoop = /^for\s+[A-Za-z_][A-Za-z0-9_]*\s+in(?:\s+[^;&|<>]*)?$/
+const shellNoOp = /^(?:true|:|exit\s+0)$/
+const hasUnquotedRedirect = text => {
+  let quote = null
+  let escaped = false
+  for (const char of text) {
+    if (escaped) { escaped = false; continue }
+    if (char === "\\" && quote !== "'") { escaped = true; continue }
+    if (quote) { if (char === quote) quote = null; continue }
+    if (char === "'" || char === '"') { quote = char; continue }
+    if (char === "<" || char === ">") return true
+  }
+  return false
+}
+const splitShellSegments = command => {
+  const segments = []
+  let current = ""
+  let quote = null
+  let escaped = false
+  const push = () => {
+    if (current.trim()) segments.push(current.trim())
+    current = ""
+  }
+  for (let index = 0; index < command.length; index++) {
+    const char = command[index]
+    if (escaped) { current += char; escaped = false; continue }
+    if (char === "\\" && quote !== "'") { current += char; escaped = true; continue }
+    if (quote) {
+      if (quote === '"' && (char === "`" || (char === "$" && command[index + 1] === "("))) return null
+      current += char
+      if (char === quote) quote = null
+      continue
+    }
+    if (char === "'" || char === '"') { quote = char; current += char; continue }
+    if (char === "`") return null
+    if (char === "$") {
+      if (command[index + 1] === "(") return null
+      if (/[A-Za-z_{]/.test(command[index + 1] ?? "")) { current += char; continue }
+      return null
+    }
+    if ((char === "<" || char === ">") && command[index + 1] === "(") return null
+    if (char === "&") {
+      if (command[index + 1] === "&") { push(); index++; continue }
+      if (current.endsWith(">") || command[index + 1] === ">") { current += char; continue }
+      return null
+    }
+    if (char === "|") {
+      if (command[index + 1] === "|") index++
+      push()
+      continue
+    }
+    if (char === ";" || char === "\n" || char === "\r") { push(); continue }
+    current += char
+  }
+  if (escaped || quote) return null
+  push()
+  return segments
+}
 const isShellResearch = call => {
   const command = call?.input?.command
-  return shellTools.has(call?.name) && typeof command === "string" &&
-    !/[\r\n;<>`$]/.test(command) &&
-    command.split(/\s*(?:\|\||\||&&)\s*/).every(segment => !segment.includes("&") &&
-      /^(?:cat|head|tail|wc|grep|rg|ls|pwd|stat|file|readlink|realpath|sed\s+-n|git\s+(?:diff|show|log|status|ls-files|grep))(?=\s|$)/.test(segment.trim()))
+  if (!shellTools.has(call?.name) || typeof command !== "string") return false
+  const segments = splitShellSegments(command)
+  if (!segments?.length) return false
+  let read = false
+  let loop = 0
+  for (let segment of segments) {
+    segment = segment
+      .replace(/(^|\s)(?:\d*&?>>?|\d*>&)\s*(?:\/dev\/null|&?\d+)(?=\s|$)/g, " ")
+      .replace(/(^|\s)\d*<\s*\/dev\/null(?=\s|$)/g, " ")
+      .trim()
+    if (!segment) continue
+    if (hasUnquotedRedirect(segment)) return false
+    if (shellLoop.test(segment)) { loop++; continue }
+    if (segment === "done") {
+      if (!loop) return false
+      loop--
+      continue
+    }
+    if (segment === "do") continue
+    const commandText = segment.replace(/^do\s+/, "")
+    if (commandText.startsWith("cd") && /^cd(?:\s|$)/.test(commandText)) continue
+    if (shellNoOp.test(commandText)) continue
+    if (loop > 0 && /^(?:echo|printf)(?=\s|$)/.test(commandText)) continue
+    if (!shellReadCommand.test(commandText)) return false
+    read = true
+  }
+  return loop === 0 && read
 }
 const isResearchResult = (part, call, executeEvidence) => {
   if (part.type !== "tool-result" || part.providerExecuted || !part.id)
@@ -305,7 +402,10 @@ export function projectResearchProgress(messages, retainedCalls = new Map(), dir
 
 async function researchActionPrompt(event, messages, retainedCalls, directory, state) {
   if (!Array.isArray(event.system)) return
-  event.system = event.system.filter(part => typeof part.text !== "string" || !part.text.startsWith("Harness research:"))
+  event.system = event.system.filter(part =>
+    typeof part.text !== "string" ||
+    (!part.text.startsWith("Harness research:") && !part.text.startsWith("Harness retrieval:"))
+  )
   if (state?.compacting) return
   const latest = messages.at(-1)?.role === "tool" ? messages.at(-1).content : null
   if (!Array.isArray(latest) && !state?.resume) return
@@ -336,6 +436,27 @@ async function researchActionPrompt(event, messages, retainedCalls, directory, s
   if (state) {
     state.progress = { rounds: progress.rounds, actionIDs: progress.actionIDs }
     if (progress.reset) state.carriedProgress = undefined
+    if (!state.retrievalReminded && researchProfiles.includes(canonicalProfile(event.agent))) {
+      const markers = projectIndexMarkers(directory)
+      if (markers.tokensave || markers.ragsave) {
+        const calls = new Map()
+        for (const message of messages) {
+          if (message.role !== "assistant" || !Array.isArray(message.content)) continue
+          for (const part of message.content)
+            if (part.type === "tool-call" && part.id) calls.set(part.id, part)
+        }
+        const nativeReads = progress.reads.filter(part => nativeResearchNames.has(part.name)).length
+        const graphCalls = progress.reads.filter(part => {
+          if (/^(?:tokensave_|ragsave_)/.test(part.name ?? "")) return true
+          if (part.name !== "execute") return false
+          return indexedCallPattern.test(calls.get(part.id)?.input?.code ?? "")
+        }).length
+        if (nativeReads >= retrievalReminderAfter && graphCalls === 0) {
+          state.retrievalReminded = true
+          event.system.push({ type: "text", text: retrievalReminderText(markers, nativeReads) })
+        }
+      }
+    }
   }
   const { rounds, reads, latest: latestReads, repeated } = progress
   const total = rounds.length
@@ -429,6 +550,7 @@ export async function registerLoopGuard(
         resume: null,
         dsmlLoopWarned: false,
         reviewReminded: false,
+        retrievalReminded: false,
         taskClosed: false
       })
     return sessions.get(sessionID)
@@ -438,6 +560,7 @@ export async function registerLoopGuard(
     s.resume = null
     s.progress = undefined
     s.carriedProgress = undefined
+    s.retrievalReminded = false
     s.taskClosed = true
   }
   const syncLifecycle = async (sessionID, s, wrapper) => {
@@ -513,11 +636,11 @@ export async function registerLoopGuard(
           "Harness resume after compaction:",
           cacheInstructions,
           skills.size
-            ? `Active skills before compaction: ${[...skills].join(", ")}. Select only skills relevant to the current step. Reload only a skill whose text is missing from the current context or has changed; a name alone does not prove its text is loaded.`
+            ? `Active skills before compaction: ${[...skills].join(", ")}. Select only skills relevant to the current step. Reload only a skill whose text is missing from the current context or has changed; do not load the same skill twice while its current text is present; a name alone does not prove its text is loaded.`
             : "",
           closed
             ? "Resume protocol: the previous plan is complete. Continue only the current user request."
-            : acceptanceBlockerNotice(plan) || "Resume protocol: continue the next unfinished step authorized by the plan or user request. Prefer named ranges; read a whole file only when you need the entire contract of a small file."
+            : acceptanceBlockerNotice(plan) || "Resume protocol: continue the next unfinished step authorized by the plan or user request. Reuse confirmed findings and cached ranges without repeating completed research or checks. Prefer named ranges; read a whole file only when you need the entire contract of a small file."
         ]
           .filter(Boolean)
           .join("\n")
@@ -570,6 +693,7 @@ export async function registerLoopGuard(
       if (!continuation) {
         s.progress = undefined
         s.carriedProgress = undefined
+        s.retrievalReminded = false
       }
       s.taskClosed = false
       s.denial = undefined
@@ -595,6 +719,7 @@ export async function registerLoopGuard(
     const s = state(sessionID)
       s.reviewReminded = false
       s.dsmlLoopWarned = false
+      s.retrievalReminded = false
     }
   }
 }
