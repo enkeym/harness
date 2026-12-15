@@ -185,6 +185,23 @@ test("TokenSave 7.19.1 unchanged responses contain no newly read source", () => 
   assert.deepEqual(readTexts(source), [source])
 })
 
+test("native research continuation marks an unannounced partial read incomplete", () => {
+  const partial = {
+    type: "text",
+    value: "Read file source.txt, lines 1-10\n1: one\n2: two"
+  }
+  const range = nativeReadContinuation(partial, true)
+  assert.equal(range?.next, 3)
+  assert.equal(range?.end, 2)
+  assert.deepEqual(range?.observed, ["one", "two"])
+
+  const complete = {
+    type: "text",
+    value: "Read file source.txt, lines 1-2\n1: one\n2: two"
+  }
+  assert.equal(nativeReadContinuation(complete, true)?.next, undefined)
+})
+
 test("native research continuation preserves a partially visible line", () => {
   const result = {
     type: "content",
@@ -449,6 +466,42 @@ test("a failed edit preserves evidence; a successful source edit resets the epoc
   assert.deepEqual((await f.contextHook({ messages })).system, [])
 })
 
+test("worker profiles and aliases receive worker next-action wording", async t => {
+  const f = await fixture(t)
+  const messages = [{ role: "user", content: "Investigate and fix." }]
+  observedCall(messages, "grep", "g1", { pattern: "one" }, "One")
+  observedCall(messages, "grep", "g2", { pattern: "two" }, "Two")
+  for (const agent of ["general", "general-high", "general-max", "harness-general-high", "harness-general-max", "build"]) {
+    const event = await f.contextHook({ agent, messages })
+    assert.match(event.system[0]?.text ?? "", /implementation or delegation/, agent)
+  }
+  for (const agent of ["explore", "explore-high", "explore-max", "harness-explore-high", "harness-explore-max", "ask"]) {
+    const event = await f.contextHook({ agent, messages })
+    assert.match(event.system[0]?.text ?? "", /answer the supported read-only question/, agent)
+    assert.doesNotMatch(event.system[0]?.text ?? "", /implementation or delegation/, agent)
+  }
+})
+
+test("execute-wrapped managed plan edits do not count as implementation progress", async (t) => {
+  const f = await fixture(t)
+  const planFile = path.join(f.directory, ".opencode", "plans", "task-1.md")
+  const edit = { path: planFile, oldString: "old", newString: "new" }
+  const code = `return await tools.edit(${JSON.stringify(edit)})`
+  const messages = [{ role: "user", content: "Investigate." }]
+  observedCall(messages, "grep", "g1", { pattern: "one" }, "One")
+  observedCall(messages, "grep", "g2", { pattern: "two" }, "Two")
+  assert.match((await f.contextHook({ messages })).system[0].text, /2 research rounds/)
+  observedCall(messages, "execute", "plan-edit", { code }, "Applied")
+  observedCall(messages, "grep", "g3", { pattern: "three" }, "Three")
+  assert.match((await f.contextHook({ messages })).system[0].text, /3 research rounds/)
+
+  const repeats = [{ role: "user", content: "Investigate." }]
+  observedCall(repeats, "grep", "r1", { pattern: "same" }, "Same")
+  observedCall(repeats, "execute", "plan-edit-2", { code }, "Applied")
+  observedCall(repeats, "grep", "r2", { pattern: "same" }, "Same")
+  assert.match((await f.contextHook({ messages: repeats })).system[0].text, /same complete evidence as r1/)
+})
+
 test("different ranges, corrected arguments and changed results are not confirmed repeats", async t => {
   const f = await fixture(t)
   const messages = [{ role: "user", content: "Research." }]
@@ -474,6 +527,34 @@ test("confirmed cross-tool source ranges count as repeats only in the same expli
   const other = [messages[0], ...messages.slice(1, 3)]
   observedCall(other, "tokensave_tokensave_read", "foreign", { ...input, graph_root: "/other" }, indexed)
   assert.doesNotMatch((await f.contextHook({ messages: other })).system[0].text, /same complete evidence/)
+})
+
+test("execute-wrapped TokenSave reads match native evidence only in the same explicit checkout", async t => {
+  const f = await fixture(t)
+  const file = path.join(f.directory, "same.mjs")
+  fs.writeFileSync(file, "const x = 1\n")
+  const messages = [{ role: "user", content: "Research." }]
+  observedCall(messages, "read", "native", { path: file }, `Read file ${file}, lines 1-1\n1: const x = 1`)
+  const input = { file: "same.mjs", graph_root: f.directory, mode: "lines", lines: "1-1" }
+  const indexed = `file: same.mjs\nmode: lines\ndigest: ${"a".repeat(64)}\n\n1\tconst x = 1`
+  observedCall(messages, "execute", "wrapped", {
+    code: `return await tools.tokensave.tokensave_read(${JSON.stringify(input)})`
+  }, indexed)
+  assert.match((await f.contextHook({ messages })).system[0].text, /same complete evidence as native/)
+
+  const other = [messages[0], ...messages.slice(1, 3)]
+  const foreignInput = { ...input, graph_root: "/other" }
+  observedCall(other, "execute", "foreign", {
+    code: `return await tools.tokensave.tokensave_read(${JSON.stringify(foreignInput)})`
+  }, indexed)
+  assert.doesNotMatch((await f.contextHook({ messages: other })).system[0].text, /same complete evidence/)
+
+  const branched = [messages[0], ...messages.slice(1, 3)]
+  const branchInput = { ...input, branch: "feature" }
+  observedCall(branched, "execute", "branch", {
+    code: `return await tools.tokensave.tokensave_read(${JSON.stringify(branchInput)})`
+  }, indexed)
+  assert.doesNotMatch((await f.contextHook({ messages: branched })).system[0].text, /same complete evidence/)
 })
 
 test("a repeated failed route triggers a change of approach, but corrected arguments are not repeats", async t => {
@@ -1130,6 +1211,26 @@ test("repeated returned MCP evidence triggers guidance despite changed execute w
   assert.deepEqual(JSON.parse(event.messages.at(-1).content[0].result.value), [graph, { file_count: 220 }])
   const repeated = await f.contextHook(event)
   assert.equal(repeated.system.filter(p=>p.text.startsWith("Harness research:")).length, 1)
+})
+
+test("repeated projection removes stale research guidance on early exits", async (t) => {
+  const makeMessages = () => {
+    const messages = [{ role: "user", content: "Investigate." }]
+    observedCall(messages, "grep", "g1", { pattern: "one" }, "One")
+    observedCall(messages, "grep", "g2", { pattern: "two" }, "Two")
+    return messages
+  }
+  const first = await fixture(t)
+  const event = await first.contextHook({ agent: "build", messages: makeMessages() })
+  assert.match(event.system[0]?.text ?? "", /Harness research:/)
+  event.messages.push({ role: "user", content: "New request" })
+  assert.deepEqual((await first.contextHook(event)).system, [])
+
+  const second = await fixture(t)
+  const compacting = await second.contextHook({ agent: "build", messages: makeMessages() })
+  assert.match(compacting.system[0]?.text ?? "", /Harness research:/)
+  await second.sessionHooks.get("compaction")({ sessionID: "session" })
+  assert.deepEqual((await second.contextHook(compacting)).system, [])
 })
 
 test("execute recognizes observed symbol and semantic search results", () => {

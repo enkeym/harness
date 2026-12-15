@@ -44,7 +44,7 @@ test("profile credentials are not inherited from the other company", t => {
 test("a Docker profile gets the host model from the env file unless the profile overrides it", t => {
   const root = tmp(t), file = profileFile("first", root)
   const profileEnvFile = file.replace(/\.json$/, ".env")
-  fs.writeFileSync(path.join(root, ".env.local"), "OPENCODE_DEFAULT_MODEL=custom/default\n")
+  fs.writeFileSync(path.join(root, ".env"), "OPENCODE_DEFAULT_MODEL=custom/default\n")
   fs.writeFileSync(profileEnvFile, "GITLAB_TOKEN=test\n", { mode: 0o600 })
   const raw = { remote: "git@gitlab.test:team/project.git" }
   const inherited = { OPENCODE_DEFAULT_MODEL: "" }
@@ -60,9 +60,9 @@ test("invalid OPENCODE_DEFAULT_MODEL values are rejected at profile and Docker b
   const profileEnvFile = file.replace(/\.json$/, ".env")
   const raw = { remote: "git@gitlab.test:team/project.git" }
   fs.writeFileSync(profileEnvFile, "GITLAB_TOKEN=test\n", { mode: 0o600 })
-  fs.writeFileSync(path.join(root, ".env.local"), "OPENCODE_DEFAULT_MODEL=custom/bad model\n")
+  fs.writeFileSync(path.join(root, ".env"), "OPENCODE_DEFAULT_MODEL=custom/bad model\n")
   assert.throws(() => profileEnvironment(raw, file, root, {}), /Invalid OPENCODE_DEFAULT_MODEL/)
-  fs.writeFileSync(path.join(root, ".env.local"), "OPENCODE_DEFAULT_MODEL=custom/default\n")
+  fs.writeFileSync(path.join(root, ".env"), "OPENCODE_DEFAULT_MODEL=custom/default\n")
   fs.writeFileSync(profileEnvFile, "GITLAB_TOKEN=test\nOPENCODE_DEFAULT_MODEL=custom/bad model\n", { mode: 0o600 })
   assert.throws(() => profileEnvironment(raw, file, root, {}), /Invalid OPENCODE_DEFAULT_MODEL/)
   fs.writeFileSync(profileEnvFile, "GITLAB_TOKEN=test\n", { mode: 0o600 })
@@ -194,7 +194,7 @@ test("ordinary branch parsing stays STR; autonomous prefix is scoped", t => {
 test("shell startup cannot reload the default company's credentials in isolated mode", t => {
   const root = tmp(t), conf = path.join(root,".config","harness","repo")
   fs.mkdirSync(conf,{ recursive:true })
-  fs.writeFileSync(path.join(conf,".env.local"),"GITLAB_TOKEN=manual\n")
+  fs.writeFileSync(path.join(conf,".env"),"GITLAB_TOKEN=manual\n")
   const shell = new URL("../../shell/harness.bash",import.meta.url).pathname
   const run = isolated => spawnSync("bash",["-c",'source "$1"; printf "%s" "$GITLAB_TOKEN"',"_",shell],{ encoding:"utf8",
     env:{ PATH:process.env.PATH,HOME:root,GITLAB_TOKEN:"worker",...(isolated?{HARNESS_AUTOPILOT_ISOLATED_ENV:"1"}:{}) } })

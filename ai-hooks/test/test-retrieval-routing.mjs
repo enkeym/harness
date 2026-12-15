@@ -1,4 +1,7 @@
 import assert from "node:assert/strict"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
 import { test } from "node:test"
 import { registerRetrievalRouting } from "../../opencode/retrieval-routing.mjs"
 
@@ -135,4 +138,143 @@ test("retrieval routing advertises both exact and indexed routes without repeate
     hook(event)
     assert.deepEqual(event.input, { code: expected, other: true })
   }
+})
+
+const skillDirectory = new URL("../../skills/tokensave-routing/", import.meta.url).pathname.replace(/\/$/, "")
+const skillBody = () => fs.readFileSync(new URL("../../skills/tokensave-routing/SKILL.md", import.meta.url), "utf8")
+  .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "")
+  .trim()
+
+async function routingFixture(t, markers = { tokensave: true, ragsave: true }) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "harness-retrieval-routing-"))
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }))
+  if (markers.tokensave) {
+    fs.mkdirSync(path.join(directory, ".tokensave"))
+    fs.writeFileSync(path.join(directory, ".tokensave/tokensave.db"), "")
+  }
+  if (markers.ragsave) {
+    fs.mkdirSync(path.join(directory, ".ragsave"))
+    fs.writeFileSync(path.join(directory, ".ragsave/rag.db"), "")
+  }
+  const sessionHooks = new Map()
+  const toolHooks = new Map()
+  await registerRetrievalRouting({
+    location: { directory },
+    session: { hook: async (name, hook) => sessionHooks.set(name, hook) },
+    tool: {
+      transform: async () => {},
+      hook: async (name, hook) => toolHooks.set(name, hook)
+    }
+  })
+  const contextHook = async (event = {}) => {
+    const handler = sessionHooks.get("context")
+    assert.equal(typeof handler, "function", "indexed routing must register a context hook")
+    const result = {
+      sessionID: "session",
+      system: [],
+      messages: [{ role: "user", content: "Explain callers of parseSource and the semantic parser design." }],
+      tools: { read: {}, grep: {}, glob: {}, skill: {}, execute: {} },
+      ...event
+    }
+    await handler(result)
+    return result
+  }
+  return { directory, contextHook, toolHooks }
+}
+
+const routeText = (event) => event.system
+  .filter(part => part.type === "text" && part.text.startsWith("Harness indexed retrieval route:"))
+  .map(part => part.text)
+  .join("\n")
+
+test("an indexed project supplies the current routing policy before and after compaction", async (t) => {
+  const { contextHook } = await routingFixture(t)
+  const body = skillBody()
+
+  const first = await contextHook()
+  const route = routeText(first)
+  assert.match(route, /TokenSave \(\.tokensave\/\)/)
+  assert.match(route, /RAGSave \(\.ragsave\/rag\.db\)/)
+  assert.match(route, /Exact path\/text lookup stays native/)
+  assert.ok(route.includes(body), "current tokensave-routing body must be supplied")
+  assert.ok(route.includes(skillDirectory), "skill base directory must be supplied")
+  assert.equal(routeText(await contextHook()).includes(body), true)
+
+  const loaded = [
+    { role: "assistant", content: [{ type: "tool-call", name: "skill", id: "skill-1", input: { id: "tokensave-routing" } }] },
+    {
+      role: "tool",
+      content: [{
+        type: "tool-result",
+        name: "skill",
+        id: "skill-1",
+        result: {
+          type: "text",
+          value: `<skill_content name="tokensave-routing">\n# Skill: tokensave-routing\n\n${body}\n\nBase directory for this skill: ${skillDirectory}\n</skill_content>`
+        }
+      }]
+    }
+  ]
+  const alreadyLoaded = await contextHook({ messages: loaded })
+  const loadedRoute = routeText(alreadyLoaded)
+  assert.match(loadedRoute, /Harness indexed retrieval route:/)
+  assert.equal(loadedRoute.includes(body), false, "resident skill body must not be duplicated")
+  const messageBodies = loaded.flatMap(message => message.content)
+    .filter(part => part.type === "tool-result")
+    .map(part => part.result.value)
+    .join("\n")
+  assert.equal(messageBodies.split(body).length - 1, 1)
+
+  const compacted = await contextHook({
+    messages: [{
+      role: "user",
+      content: [{ type: "text", text: "Harness resume after compaction:\nActive skills before compaction: tokensave-routing. Reload only a skill whose text is missing from the current context or has changed; a name alone does not prove its text is loaded." }]
+    }]
+  })
+  assert.ok(routeText(compacted).includes(body), "compaction must restore the current skill body")
+
+  const stale = await contextHook({
+    messages: [
+      {
+        role: "tool",
+        content: [{
+          type: "tool-result",
+          name: "skill",
+          id: "stale",
+          result: { type: "text", value: "[harness: current skill instructions retained in tool call compacted-skill; use that version.]" }
+        }]
+      }
+    ]
+  })
+  assert.ok(routeText(stale).includes(body), "a stale projection cannot count as loaded policy")
+})
+
+test("index markers decide the indexed route while exact lookup remains native", async (t) => {
+  const tokensaveOnly = await routingFixture(t, { tokensave: true, ragsave: false })
+  const tsRoute = routeText(await tokensaveOnly.contextHook())
+  assert.match(tsRoute, /TokenSave \(\.tokensave\/\) is available for structural questions/)
+  assert.match(tsRoute, /no RAGSave marker/)
+  assert.doesNotMatch(tsRoute, /RAGSave \(\.ragsave\/rag\.db\) is available/)
+
+  const ragsaveOnly = await routingFixture(t, { tokensave: false, ragsave: true })
+  const ragRoute = routeText(await ragsaveOnly.contextHook())
+  assert.match(ragRoute, /RAGSave \(\.ragsave\/rag\.db\) is available for semantic questions/)
+  assert.match(ragRoute, /no TokenSave marker/)
+  assert.doesNotMatch(ragRoute, /TokenSave \(\.tokensave\/\) is available/)
+
+  const unindexed = await routingFixture(t, { tokensave: false, ragsave: false })
+  const exactTools = { read: {}, grep: {}, glob: {}, skill: {}, execute: {} }
+  const event = await unindexed.contextHook({ tools: exactTools })
+  assert.equal(routeText(event), "")
+  assert.equal(event.system.length, 0)
+  assert.deepEqual(event.tools, exactTools)
+  const before = unindexed.toolHooks.get("execute.before")
+  const native = { tool: "read", input: { path: "source.mjs" } }
+  await before(native)
+  assert.deepEqual(native.input, { path: "source.mjs" })
+
+  const indexed = await routingFixture(t)
+  const indexedEvent = await indexed.contextHook()
+  assert.match(routeText(indexedEvent), /Exact path\/text lookup stays native/)
+  assert.ok(indexedEvent.tools.read && indexedEvent.tools.grep && indexedEvent.tools.execute)
 })

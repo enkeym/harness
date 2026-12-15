@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { installShell } from '../../bin/shell-install.mjs';
+import { installShell, uninstallShell } from '../../bin/shell-install.mjs';
 import { harnessLinks, installDefaults, installLink } from '../../bin/install-files.mjs';
 
 function sandbox(t) {
@@ -28,6 +28,24 @@ test('bash bootstrap moves ahead of early return without duplicates or losing us
   const names = fs.readdirSync(home);
   installShell(home, false, { SHELL: '/bin/bash' });
   assert.deepEqual(fs.readdirSync(home), names);
+});
+
+test('shell bootstrap removes legacy env sourcing so .env is not overridden', t => {
+  const home = sandbox(t);
+  const file = path.join(home, '.bashrc');
+  const bootstrap = '[ -f "$HOME/.config/harness/bashrc" ] && . "$HOME/.config/harness/bashrc"\n';
+  const legacy = '[ -f "$HOME/.config/harness/env" ] && . "$HOME/.config/harness/env"\n';
+  const user = 'export PERSONAL=value\n';
+  fs.writeFileSync(file, bootstrap + user + legacy);
+
+  assert.equal(installShell(home, true, { SHELL: '/bin/bash' }), 1);
+  installShell(home, false, { SHELL: '/bin/bash' });
+  assert.equal(fs.readFileSync(file, 'utf8'), bootstrap + user);
+  assert.equal(installShell(home, true, { SHELL: '/bin/bash' }), 0);
+
+  fs.writeFileSync(file, `${bootstrap}${user}${legacy}`);
+  uninstallShell(home, false, { SHELL: '/bin/bash' });
+  assert.equal(fs.readFileSync(file, 'utf8'), user);
 });
 
 test('zsh uses ZDOTDIR and does not create bash startup files', t => {

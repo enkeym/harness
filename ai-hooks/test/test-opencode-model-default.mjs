@@ -32,7 +32,7 @@ function offerFixture(t) {
   t.mock.method(os, "homedir", () => home)
   const previousEnvFile = process.env.HARNESS_ENV_FILE
   const previousStateHome = process.env.XDG_STATE_HOME
-  process.env.HARNESS_ENV_FILE = path.join(home, ".config/harness/env")
+  process.env.HARNESS_ENV_FILE = path.join(home, ".env")
   process.env.XDG_STATE_HOME = path.join(home, "state")
   t.after(() => {
     if (previousEnvFile === undefined) delete process.env.HARNESS_ENV_FILE
@@ -429,7 +429,7 @@ test("research sessions keep the closed policy after global rules", async () => 
   assert.equal(effect(effective, "shell", "git push origin main"), "deny")
   assert.equal(effect(effective, "execute"), "allow")
   assert.equal(effect(effective, "read"), "allow")
-  assert.equal(effect(effective, "read", ".env.local"), "ask")
+  assert.equal(effect(effective, "read", ".env"), "ask")
   assert.equal(effect(effective, "tokensave_tokensave_read"), "allow")
   assert.equal(effect(effective, "tokensave_tokensave_health"), "allow")
   assert.equal(effect(effective, "tokensave_tokensave_node"), "allow")
@@ -741,7 +741,7 @@ test("research external read permits temporary files and installed skills but pr
   )
   for (const action of ["edit", "shell", "subagent", "tokensave_tokensave_create_file", "future_write"])
     assert.equal(effect(permissions, action), "deny")
-  assert.equal(effect(permissions, "read", tmp + "/.env.local"), "ask")
+  assert.equal(effect(permissions, "read", tmp + "/.env"), "ask")
   const user = [
     { action: "external_directory", resource: tmp + "/secret/*", effect: "deny" },
     { action: "external_directory", resource: tmp + "/restricted/*", effect: "ask" },

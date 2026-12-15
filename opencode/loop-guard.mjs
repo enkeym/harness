@@ -12,8 +12,8 @@ import { boundToolResult, registerArtifactReader } from "./output-bounds.mjs"
 import { sanitizeMessageTexts } from "./dsml.mjs"
 import { inside } from "./local-state.mjs"
 import { acceptanceBlockerNotice, readPlan } from "./plan-store.mjs"
-import { cacheCompletion, cacheLifecycleKey, executeResearchEvidence, isIndexedResearchTool, isUnchangedRead, nativeReadContinuation, recordedCacheCompletion, readResultBlocks, researchEvidence, tokenSaveReadRange } from "./read-results.mjs"
-import { canonicalProfile, researchProfiles } from "./subagent-profiles.mjs"
+import { cacheCompletion, cacheLifecycleKey, executeResearchEvidence, executeTokenSaveReadInput, isIndexedResearchTool, isUnchangedRead, nativeReadContinuation, recordedCacheCompletion, readResultBlocks, researchEvidence, tokenSaveReadRange } from "./read-results.mjs"
+import { canonicalProfile, researchProfiles, workerProfiles } from "./subagent-profiles.mjs"
 
 const auxiliaryTools = new Set(["execute", "skill", "subagent", "context_cache", "brief_transition"])
 const isArtifactReader = (name) =>
@@ -97,7 +97,8 @@ const isProgressAction = (call, result) => {
   if (!text) return false
   if (edit) {
     const targets = briefEditTargets(call.name, call.input)
-    return !targets.length || targets.some(target => !/(?:^|\/)\.opencode\/plans\//.test(target.replace(/\\/g, "/")))
+    if (!targets.length) return call.name !== "execute"
+    return targets.some(target => !/(?:^|\/)\.opencode\/plans\//.test(target.replace(/\\/g, "/")))
   }
   if (shellTools.has(call.name)) return !isShellResearch(call)
   if (call.name === "subagent") {
@@ -209,10 +210,13 @@ function sourceEvidenceKey(part, call, directory) {
   let root = directory
   if (part.name === "read" && !path.isAbsolute(range.file)) return null
   if (part.name !== "read") {
-    if (part.name !== "tokensave_tokensave_read") return null
-    root = call.input.graph_root ?? call.input.project_root
+    const input = part.name === "tokensave_tokensave_read"
+      ? call.input
+      : part.name === "execute" ? executeTokenSaveReadInput(call.input?.code) : null
+    if (!input) return null
+    root = input.graph_root ?? input.project_root
     if (!path.isAbsolute(root ?? "") || path.resolve(root) !== path.resolve(directory) ||
-        Object.keys(call.input).some(key => /branch|revision|snapshot|commit|ref/i.test(key))) return null
+        Object.keys(input).some(key => /branch|revision|snapshot|commit|ref/i.test(key))) return null
   }
   return stableKey([path.resolve(root, range.file), range.start, range.end, range.observed])
 }
@@ -300,7 +304,9 @@ export function projectResearchProgress(messages, retainedCalls = new Map(), dir
 }
 
 async function researchActionPrompt(event, messages, retainedCalls, directory, state) {
-  if (!Array.isArray(event.system) || state?.compacting) return
+  if (!Array.isArray(event.system)) return
+  event.system = event.system.filter(part => typeof part.text !== "string" || !part.text.startsWith("Harness research:"))
+  if (state?.compacting) return
   const latest = messages.at(-1)?.role === "tool" ? messages.at(-1).content : null
   if (!Array.isArray(latest) && !state?.resume) return
   const hints = new Set()
@@ -339,7 +345,6 @@ async function researchActionPrompt(event, messages, retainedCalls, directory, s
     return range?.next !== undefined || range?.hasArtifact
   })
   const active = Boolean(due || repeated.length || continuation)
-  event.system = event.system.filter(part => typeof part.text !== "string" || !part.text.startsWith("Harness research:"))
   if (!active && !hints.size) return
   if (!active) {
     event.system.push({ type: "text", text: "Harness research: " + [...hints].join(" ") + " Continue the assigned task with available evidence." })
@@ -356,7 +361,7 @@ async function researchActionPrompt(event, messages, retainedCalls, directory, s
       break
     }
   }
-  const action = event.agent === "build" || canonicalProfile(event.agent) === "general"
+  const action = event.agent === "build" || workerProfiles.includes(canonicalProfile(event.agent))
     ? "Take the next authorized action now when evidence is sufficient: the current plan step, focused check, implementation or delegation."
     : "Take the next authorized action now or answer the supported read-only question."
   let instruction = evidence

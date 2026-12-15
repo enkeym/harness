@@ -172,6 +172,32 @@ test('an embedded artifact marker does not reuse another result', t => {
   assert.deepEqual(JSON.parse(fs.readFileSync(next._meta.harnessFullResult)), result);
 });
 
+test('a trailing artifact marker from another result does not reuse its artifact', t => {
+  const dir = temporary(t);
+  const original = { content: [{ type: 'text', text: 'a'.repeat(4000) }] };
+  const bounded = boundTextResult(original, 2000, dir);
+  const file = bounded._meta.harnessFullResult;
+  const marker = `[full_result=${file}; bytes=4000; read with the harness read-result tool <server>_harness_read_result(path, offset, bytes)]`;
+  const result = { content: [{ type: 'text', text: `${'new output '.repeat(300)}\n${marker}` }] };
+  const next = boundTextResult(result, 0, dir);
+  assert.notEqual(next._meta.harnessFullResult, file);
+  assert.deepEqual(JSON.parse(fs.readFileSync(next._meta.harnessFullResult)), result);
+});
+
+test('an unrelated metadata artifact reference does not reuse another result', t => {
+  const dir = temporary(t);
+  const original = { content: [{ type: 'text', text: 'a'.repeat(4000) }] };
+  const bounded = boundTextResult(original, 2000, dir);
+  const file = bounded._meta.harnessFullResult;
+  const result = {
+    content: [{ type: 'text', text: 'new output '.repeat(300) }],
+    _meta: { harnessFullResult: file, originalTextBytes: 4000 }
+  };
+  const next = boundTextResult(result, 0, dir);
+  assert.notEqual(next._meta.harnessFullResult, file);
+  assert.equal(JSON.parse(fs.readFileSync(next._meta.harnessFullResult)).content[0].text, result.content[0].text);
+});
+
 test('MCP policy merges diagnostic switches and rejects unknown or invalid settings', t => {
   const file = path.join(temporary(t), 'policy.json');
   fs.writeFileSync(file, JSON.stringify({ outputEnabled: false, retries: 0 }));

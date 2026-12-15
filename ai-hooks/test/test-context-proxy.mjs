@@ -156,7 +156,7 @@ test('a full proxy artifact within the ceiling passes the output bound', async t
   const initial = (await c.call('tokensave_read', { file: source })).result;
   const full = (await c.call('harness_read_result', { path: initial._meta.harnessFullResult, full: true })).result;
   const event = { status: 'completed', tool: 'execute', result: { content: [{ type: 'text', text: JSON.stringify(full.structuredContent) }] } };
-  assert.equal(boundToolResult(event, { dir: c.dir }), false);
+  assert.equal(boundToolResult(event, { dir: path.dirname(initial._meta.harnessFullResult) }), false);
   assert.equal(JSON.parse(event.result.content[0].text).text, full.content[0].text);
   assert.ok(Buffer.byteLength(full.content[0].text) > 6 * 1024);
 });

@@ -6,7 +6,7 @@ import { hasRawConfiguration } from "./handoff.mjs"
 import { canonicalProfile, workerProfiles } from "./subagent-profiles.mjs"
 import { projectedTextLines } from "./instructions.mjs"
 import { recordLifecycle } from "./lifecycle-metrics.mjs"
-import { briefEditTargets, isFileEdit, isPlanTarget, verificationOrder } from "./brief-edits.mjs"
+import { briefEditTargets, isFileEdit, isPlanTarget, isShellCall, verificationOrder } from "./brief-edits.mjs"
 import { clearTaskCheckpoint, projectTaskCheckpoint } from "./task-checkpoint.mjs"
 
 const registry = (name) =>
@@ -161,11 +161,12 @@ export async function registerBrief(context, handoff, policy = readBriefPolicy("
   if (typeof context.tool?.hook === "function") {
     await context.tool.hook("execute.before", async event => {
       const editing = isFileEdit(event.tool, event.input)
+      const restrictedShell = isShellCall(event.tool, event.input)
       const delegated = event.tool === "subagent" && event.input?.sessionID
         ? (await context.session.get({ sessionID: event.input.sessionID }))?.agent
         : event.input?.agent
       const worker = event.tool === "subagent" && workerProfiles.includes(canonicalProfile(delegated))
-      if (!editing && !worker) return
+      if (!editing && !worker && !restrictedShell) return
       const targets = briefEditTargets(event.tool, event.input)
       let source = await context.session.get({ sessionID: event.sessionID })
       const seen = new Set([event.sessionID])
@@ -195,7 +196,7 @@ export async function registerBrief(context, handoff, policy = readBriefPolicy("
       const { location } = await context.session.get({ sessionID: event.sessionID })
       if (targets.length && targets.every(target => isPlanTarget(target, location?.directory ?? plan.root, plan.file))) return
       throw new Error(
-        "Planning phase allows only edits to the managed plan. Use brief_transition(stage=implement) when implementation is authorized. " +
+        "Planning phase allows only edits to the managed plan. Use read, grep or glob for investigation. Use brief_transition(stage=implement) when implementation is authorized. " +
         (plan.trackAcceptance
           ? "If the user explicitly cancels, use context_cache(action=complete, cancelled=true)."
           : "Use context_cache(action=complete) to close a brief that only required analysis.")

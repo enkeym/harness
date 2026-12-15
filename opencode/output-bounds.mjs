@@ -87,16 +87,10 @@ export function boundToolResult(
   const artifact = event.tool === "execute" ? fullArtifact(content, dir, budget) : null
   if (artifact && bytes <= contextPolicy.opencode.artifactFullOutputBytes)
     return false
-  const source = typeof artifact?.path === "string" && typeof artifact.text === "string"
-    ? {
-        harnessFullResult: artifact.path,
-        originalTextBytes: Buffer.byteLength(artifact.text)
-      }
-    : {}
   let bounded
   try {
     bounded = boundTextResult(
-      { ...result, content, _meta: { ...result._meta, ...source } },
+      { ...result, content, _meta: { ...result._meta } },
       budget,
       dir,
       undefined,
@@ -104,7 +98,10 @@ export function boundToolResult(
         anyText: true,
         artifactReader: artifactReaderName,
         suggestFullRead: !artifact,
-        fullReadMaxBytes: contextPolicy.opencode.artifactFullOutputBytes
+        fullReadMaxBytes: contextPolicy.opencode.artifactFullOutputBytes,
+        validatedArtifact: artifact
+          ? { file: artifact.path, bytes: Buffer.byteLength(artifact.text) }
+          : undefined
       }
     )
   } catch (error) {

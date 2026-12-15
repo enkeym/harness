@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // JSON-lines stdio bridge: compact TokenSave catalogs; start Playwright on demand.
+import "../../bin/env-bootstrap.mjs"
 import fs from "node:fs"
 import { spawn } from "node:child_process"
 import { createInterface } from "node:readline"

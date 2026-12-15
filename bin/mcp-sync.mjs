@@ -27,10 +27,10 @@ function ensureLocalEnvPermissions() {
   if ((mode & 0o077) !== 0) {
     if (CHECK) {
       drift++;
-      warn('.env.local — требуются приватные права доступа (600)');
+      warn('.env — требуются приватные права доступа (600)');
     } else {
       fs.chmodSync(LOCAL_ENV, 0o600);
-      warn('.env.local — права доступа ограничены владельцем (600)');
+      warn('.env — права доступа ограничены владельцем (600)');
     }
   }
 }

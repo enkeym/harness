@@ -26,7 +26,7 @@ export function runInstaller(home, extraEnv = {}) {
         env: {
           ...process.env,
           HOME: home,
-          HARNESS_ENV_FILE: path.join(home, ".env.local"),
+          HARNESS_ENV_FILE: path.join(home, ".env"),
           XDG_STATE_HOME: path.join(home, ".local/state"),
           SHELL: "/bin/bash",
           OPENCODE_CONFIG_DIR: configDirectory,
@@ -73,7 +73,7 @@ export function runMcpSync(directory, extraEnv = {}) {
         env: {
           ...process.env,
           OPENCODE_CONFIG_DIR: directory,
-          HARNESS_ENV_FILE: path.join(home, ".env.local"),
+          HARNESS_ENV_FILE: path.join(home, ".env"),
           ...extraEnv
         },
         encoding: "utf8"
@@ -405,7 +405,7 @@ export default { id: "harness", setup: async context => harness.setup(context) }
   )
   const env = { ...process.env }
   delete env.NODE_TEST_CONTEXT
-  const envFile = path.join(directory, ".env.local")
+  const envFile = path.join(directory, ".env")
   if (defaultSubagentModel !== undefined)
     fs.writeFileSync(envFile, `OPENCODE_DEFAULT_MODEL=${defaultSubagentModel}\n`)
   const started = await startOpenCodeServer({

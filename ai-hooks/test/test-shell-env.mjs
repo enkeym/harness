@@ -119,6 +119,36 @@ test('bash bootstrap reports a partial harness env by setting name without secre
   assert.deepEqual(server.requests, []);
 });
 
+test('empty env placeholders do not override explicit values while non-empty env values do', async (t) => {
+  const home = sandbox(t);
+  settings(home, [
+    'EMPTY_PLACEHOLDER=',
+    'EMPTY_PARENT=from-file',
+    'EXPLICIT_OVERRIDE=from-file',
+    'UNSET_PLACEHOLDER=',
+    ''
+  ].join('\n'));
+
+  const result = await runBash(
+    home,
+    [
+      'EMPTY_PLACEHOLDER=from-process',
+      'EMPTY_PARENT=',
+      'EXPLICIT_OVERRIDE=from-process',
+      '. "$HOME/.bashrc"',
+      'printf "%s\\n" "$EMPTY_PLACEHOLDER" "$EMPTY_PARENT" "$EXPLICIT_OVERRIDE" "${UNSET_PLACEHOLDER+set}"'
+    ].join('\n')
+  );
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.split('\n').slice(0, 4), [
+    'from-process',
+    'from-file',
+    'from-file',
+    ''
+  ]);
+});
+
 test('bash bootstrap keeps the previous allexport state around the sourced env', async (t) => {
   const defaultHome = sandbox(t);
   settings(defaultHome, 'HARNESS_TEST_SETTING=value\n');

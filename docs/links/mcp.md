@@ -3,6 +3,7 @@ paths:
   - "mcp/servers.json"
   - "mcp/servers.md"
   - "bin/mcp-sync.mjs"
+  - "bin/env-bootstrap.mjs"
   - "bin/playwright-env.mjs"
   - "ai-hooks/bin/mcp-serve.sh"
   - "ai-hooks/bin/mcp-proxy.mjs"
@@ -51,14 +52,14 @@ writer. Проверка тракта до `context_cache` находится в
   используют общую retry-политику.
 - `PLAYWRIGHT_MCP_EXECUTABLE_PATH` — определяет `bin/playwright-env.mjs:playwrightEnv`,
   применяет `ai-hooks/bin/mcp-proxy.mjs:launch` при старте браузерного backend.
-- `PLAYWRIGHT_MCP_EXTENSION_TOKEN` — берётся из `~/harness/.env.local`;
+- `PLAYWRIGHT_MCP_EXTENSION_TOKEN` — берётся из `~/harness/.env`;
   `bin/mcp-sync.mjs:syncOpenCode` не записывает переменные в конфиг OpenCode,
   процесс наследует окружение. `mcp/playwright-tools.json` не должен закреплять
   путь, профиль или токен в аргументах.
-- `bin/env-migrate.mjs` переносит значения из старых env-файлов и MCP-окружения
-  OpenCode в `.env.local`, а `bin/mcp-sync.mjs:syncOpenCode` удаляет ссылки
-  `{env:...}`; `ai-hooks/test/test-opencode-mcp.mjs` проверяет отсутствие
-  переменных в opencode.jsonc.
+- `bin/env-bootstrap.mjs` подгружает `~/harness/.env` в окружение MCP-прокси,
+  а `bin/mcp-sync.mjs:syncOpenCode` удаляет ссылки `{env:...}`;
+  `ai-hooks/test/test-opencode-mcp.mjs` проверяет отсутствие переменных в
+  opencode.jsonc.
 - Дополнительные `mcp.servers` сохраняются при синхронизации штатного реестра.
   `agent/host-writer.mjs:validateWriterEnvironment` допускает явные ключи
   `WRITER_MCP_*` из приватного env файла writer; `agent/test/host-writer.test.mjs`

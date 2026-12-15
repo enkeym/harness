@@ -18,13 +18,8 @@ function installed(t) {
 
 test("uninstall removes harness links, shell bootstrap and OpenCode settings but keeps secrets", (t) => {
   const { home, directory, run } = installed(t)
-  const envFile = path.join(home, ".env.local")
+  const envFile = path.join(home, ".env")
   fs.writeFileSync(envFile, "KEEP_ME=1\n", { mode: 0o600 })
-  fs.writeFileSync(
-    path.join(home, ".config/harness/env"),
-    "LEGACY_SECRET=2\n",
-    { mode: 0o600 }
-  )
 
   const result = run(directory, "--uninstall")
 
@@ -41,8 +36,7 @@ test("uninstall removes harness links, shell bootstrap and OpenCode settings but
   assert.deepEqual(config.plugins ?? [], [])
   assert.deepEqual(Object.keys(config.mcp?.servers ?? {}), [])
   assert.doesNotMatch(fs.readFileSync(path.join(home, ".bashrc"), "utf8"), /harness\/bashrc/)
-  assert.equal(fs.readFileSync(envFile, "utf8"), "KEEP_ME=1\nLEGACY_SECRET=2\n")
-  assert.equal(fs.existsSync(path.join(home, ".config/harness/env")), false)
+  assert.equal(fs.readFileSync(envFile, "utf8"), "KEEP_ME=1\n")
 
   const again = run(directory, "--uninstall")
   assert.equal(again.status, 0, again.stderr + again.stdout)
@@ -50,37 +44,29 @@ test("uninstall removes harness links, shell bootstrap and OpenCode settings but
 
 test("uninstall --purge removes the environment file and its backups", (t) => {
   const { home, directory, run } = installed(t)
-  const envFile = path.join(home, ".env.local")
+  const envFile = path.join(home, ".env")
   fs.writeFileSync(envFile, "SECRET=1\n", { mode: 0o600 })
-  fs.mkdirSync(path.join(home, ".config/harness"), { recursive: true })
-  fs.writeFileSync(path.join(home, ".config/harness/env"), "OLD=2\n", { mode: 0o600 })
+  fs.writeFileSync(`${envFile}.bak-fixture`, "BACKUP=2\n", { mode: 0o600 })
 
   const result = run(directory, "--uninstall", "--purge")
 
   assert.equal(result.status, 0, result.stderr + result.stdout)
   assert.equal(fs.existsSync(envFile), false)
-  assert.equal(fs.existsSync(path.join(home, ".config/harness/env")), false)
-  const harnessDirectory = path.join(home, ".config/harness")
-  assert.deepEqual(
-    fs.existsSync(harnessDirectory)
-      ? fs.readdirSync(harnessDirectory).filter((name) => name.startsWith("env.bak-"))
-      : [],
-    []
-  )
+  assert.equal(fs.existsSync(`${envFile}.bak-fixture`), false)
 })
 
 test("uninstall --purge keeps a symlinked environment file and reports it", (t) => {
   const { home, directory, run } = installed(t)
   const target = path.join(home, "dotfiles-env")
   fs.writeFileSync(target, "SECRET=1\n", { mode: 0o600 })
-  fs.symlinkSync(target, path.join(home, ".env.local"))
+  fs.symlinkSync(target, path.join(home, ".env"))
 
   const result = run(directory, "--uninstall", "--purge")
 
   assert.equal(result.status, 1)
   assert.match(result.stderr, /символическая ссылка/)
   assert.equal(fs.readFileSync(target, "utf8"), "SECRET=1\n")
-  assert.equal(fs.lstatSync(path.join(home, ".env.local")).isSymbolicLink(), true)
+  assert.equal(fs.lstatSync(path.join(home, ".env")).isSymbolicLink(), true)
 })
 
 test("rejects purge without uninstall", (t) => {

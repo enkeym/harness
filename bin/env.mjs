@@ -1,5 +1,4 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 
 const ASSIGNMENT = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/;
@@ -7,13 +6,7 @@ const ASSIGNMENT = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/;
 export const harnessRoot = () => path.resolve(import.meta.dirname, '..');
 
 export const harnessEnvFile = (root = harnessRoot(), env = process.env) =>
-  env.HARNESS_ENV_FILE || path.join(root, '.env.local');
-
-export const legacyEnvFiles = (home = os.homedir()) => [
-  path.join(home, '.config/harness/env'),
-  path.join(home, '.config/opencode/.env'),
-  path.join(home, '.config/opencode/env')
-];
+  env.HARNESS_ENV_FILE || path.join(root, '.env');
 
 function scanValue(raw) {
   let quote = null;
@@ -101,7 +94,9 @@ export function loadEnv({ harnessRoot: root = harnessRoot(), env = process.env }
   if (env.HARNESS_AUTOPILOT_ISOLATED_ENV === "1") return Object.fromEntries(Object.entries(env).filter(([, value]) => typeof value === "string"));
   const merged = readEnvFile(harnessEnvFile(root, env));
   for (const [key, value] of Object.entries(env)) {
-    if (typeof value === 'string') merged[key] = value;
+    if (typeof value !== 'string') continue;
+    if (value === '' && merged[key]) continue;
+    merged[key] = value;
   }
   return merged;
 }

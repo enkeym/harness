@@ -1,4 +1,5 @@
 import { artifactMarker } from "../ai-hooks/bin/context-state.mjs"
+import { objectLiteralAfter, objectProperties, stringValueAt } from "./code-arguments.mjs"
 
 export const repeatNoticePrefix = "Harness repeat guard: this exact "
 
@@ -90,7 +91,7 @@ export function nativeReadContinuation(result, includeComplete = false) {
 
   const start = Number(header[2])
   const end = Number(header[3])
-  const truncated = Boolean(artifact || nativeLimit)
+  const declaredTruncated = Boolean(artifact || nativeLimit)
   const resume = nativeLimit ? Number(nativeLimit[1]) : end + 1
   if (![start, end, resume].every(Number.isSafeInteger) || start < 1 || end < start || resume < start) return null
   const body = preview.slice(header[0].length, nativeLimit?.index)
@@ -104,7 +105,8 @@ export function nativeReadContinuation(result, includeComplete = false) {
     observed.push(line.slice(prefix.length).replace(/^ /, ""))
     next++
   }
-  if (!observed.length && !truncated) return null
+  if (!observed.length && !declaredTruncated) return null
+  const truncated = declaredTruncated || next <= end
   return {
     file: header[1], start, end: next - 1, observed,
     ...(truncated && { next, hasArtifact: Boolean(artifact) })
@@ -137,6 +139,24 @@ export function tokenSaveReadRange(result) {
     return { file: header[1], start, end: next - 1, observed, ...(artifact && { next, hasArtifact: true }) }
   }
   return null
+}
+
+export function executeTokenSaveReadInput(code) {
+  if (typeof code !== "string") return null
+  const calls = [...code.matchAll(/\btokensave_read\s*\(/g)]
+  if (calls.length !== 1) return null
+  const object = objectLiteralAfter(code, calls[0].index + calls[0][0].length)
+  const properties = object && objectProperties(object)
+  if (!properties) return null
+  const input = {}
+  for (const key of properties.keys()) {
+    if (/branch|revision|snapshot|commit|ref/i.test(key)) return null
+    if (key !== "graph_root" && key !== "project_root") continue
+    const value = stringValueAt(properties.get(key), 0)
+    if (value === null) return null
+    input[key] = value
+  }
+  return Object.keys(input).length ? input : null
 }
 
 export function cacheCompletion(input, result) {

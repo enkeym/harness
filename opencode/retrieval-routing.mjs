@@ -1,4 +1,131 @@
-const retrieval = "Exact lookup: native. Structural (TokenSave) and semantic (RAGSave): load tokensave-routing."
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import { fileURLToPath } from "node:url"
+
+const retrieval = "Exact lookup: native. Structural (TokenSave) and semantic (RAGSave): load tokensave-routing. In an indexed project keep the indexed route for structural or semantic questions instead of substituting native grep/read."
+const routePrefix = "Harness indexed retrieval route:"
+const skillFile = fileURLToPath(new URL("../skills/tokensave-routing/SKILL.md", import.meta.url))
+const skillDirectory = path.dirname(skillFile)
+const physical = directory => {
+  try {
+    return fs.realpathSync(directory)
+  } catch {
+    return path.resolve(directory)
+  }
+}
+const home = physical(os.homedir())
+const isFile = file => {
+  try {
+    return fs.statSync(file).isFile()
+  } catch {
+    return false
+  }
+}
+const gitWorktreeRoot = start => {
+  let directory = start
+  for (;;) {
+    if (fs.existsSync(path.join(directory, ".git"))) return directory
+    const parent = path.dirname(directory)
+    if (parent === directory) return null
+    directory = parent
+  }
+}
+
+export function projectIndexMarkers(directory) {
+  const markers = { tokensave: false, ragsave: false }
+  if (!directory) return markers
+  const start = physical(directory)
+  if (start === "/" || start === home) return markers
+  const boundary = gitWorktreeRoot(start)
+  if (boundary && (boundary === "/" || boundary === home)) return markers
+  let current = start
+  for (;;) {
+    if (!boundary && (current === "/" || current === home)) break
+    if (!markers.tokensave && isFile(path.join(current, ".tokensave", "tokensave.db")))
+      markers.tokensave = true
+    if (!markers.ragsave && isFile(path.join(current, ".ragsave", "rag.db")))
+      markers.ragsave = true
+    if (markers.tokensave && markers.ragsave) break
+    if (boundary && current === boundary) break
+    const parent = path.dirname(current)
+    if (parent === current) break
+    current = parent
+  }
+  return markers
+}
+
+const readRoutingSkill = () => {
+  try {
+    const source = fs.readFileSync(skillFile, "utf8")
+    const body = source
+      .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "")
+      .replace(/\r\n/g, "\n")
+      .trim()
+    return body ? { body, base: skillDirectory } : null
+  } catch {
+    return null
+  }
+}
+
+const resultText = result => {
+  if (!result) return ""
+  if (typeof result === "string") return result
+  if (result.type === "text" && typeof result.value === "string") return result.value
+  if (result.type === "content" && Array.isArray(result.value))
+    return result.value
+      .map(item => item?.type === "text" && typeof item.text === "string" ? item.text : "")
+      .join("\n")
+  return typeof result.content === "string" ? result.content : ""
+}
+
+const messageText = messages => {
+  const chunks = []
+  for (const message of messages ?? []) {
+    if (!message) continue
+    if (typeof message.content === "string") {
+      chunks.push(message.content)
+      continue
+    }
+    if (!Array.isArray(message.content)) continue
+    for (const part of message.content) {
+      if (!part || typeof part !== "object") continue
+      if (part.type === "text" && typeof part.text === "string") chunks.push(part.text)
+      else if (part.type === "tool-result") chunks.push(resultText(part.result))
+      else if (typeof part.content === "string") chunks.push(part.content)
+    }
+  }
+  return chunks.join("\n").replace(/\r\n/g, "\n")
+}
+
+const routeText = (markers, skill, bodyPresent) => {
+  const indexed = markers.tokensave && markers.ragsave
+    ? "TokenSave (.tokensave/) is available for structural questions and RAGSave (.ragsave/rag.db) is available for semantic questions."
+    : markers.tokensave
+      ? "TokenSave (.tokensave/) is available for structural questions; no RAGSave marker (.ragsave/rag.db) exists, so use native tools without RAGSave discovery/status for semantic questions."
+      : "RAGSave (.ragsave/rag.db) is available for semantic questions; no TokenSave marker (.tokensave/) exists, so use native tools without TokenSave discovery/status for structural questions."
+  const lines = [
+    `${routePrefix} ${indexed}`,
+    "Exact path/text lookup stays native. For indexed structural or semantic questions do not substitute native grep/read for the indexed route; use the current tokensave-routing policy, reuse status and confirmed evidence, and refresh only affected boundaries."
+  ]
+  if (skill && !bodyPresent)
+    lines.push("Current tokensave-routing instructions:", skill.body, `Base directory for this skill: ${skill.base}`)
+  return lines.join("\n")
+}
+
+export function applyRetrievalRoutingContext(event, context) {
+  if (!event || !Array.isArray(event.system)) return
+  event.system = event.system.filter(part =>
+    !(part?.type === "text" && typeof part.text === "string" && part.text.startsWith(routePrefix))
+  )
+  if (event.tools && typeof event.tools === "object" && Object.keys(event.tools).length === 0)
+    return
+  const markers = projectIndexMarkers(context?.location?.directory)
+  if (!markers.tokensave && !markers.ragsave) return
+  const skill = readRoutingSkill()
+  const bodyPresent = Boolean(skill && messageText(event.messages).includes(skill.body))
+  event.system.push({ type: "text", text: routeText(markers, skill, bodyPresent) })
+}
 const pathGuidance = "Locate unknown file paths before reading. Resolve skill links from the skill's Base directory, not the project root."
 const logicalTools = {
   tokensave: new Set(["read", "search", "status", "context", "files", "callers", "callees", "impact", "more", "diff"]),
@@ -137,4 +264,8 @@ export async function registerRetrievalRouting(context) {
     const code = repairTools(event.input.code)
     if (code !== event.input.code) event.input = { ...event.input, code }
   })
+  if (context.session?.hook)
+    await context.session.hook("context", async event => {
+      applyRetrievalRoutingContext(event, context)
+    })
 }

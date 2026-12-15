@@ -19,7 +19,6 @@ import {
   harnessInstructionEntries,
   isHarnessInstruction
 } from "../opencode/instructions.mjs"
-import { migrateEnvironment, migrateOpencodeEnv } from "./env-migrate.mjs"
 
 const root = path.resolve(import.meta.dirname, "..")
 const home = os.homedir()
@@ -33,13 +32,10 @@ if (args.some((arg) => !allowed.has(arg)) || args.includes("--purge") && !args.i
 const check = args.includes("--check")
 const uninstall = args.includes("--uninstall")
 const purge = args.includes("--purge")
-const migration = migrateEnvironment({ root, home, check })
-const opencodeMigration = migrateOpencodeEnv({ root, directory, check })
-let drift = migration.drift + opencodeMigration.drift
+let drift = 0
 if (uninstall) {
   const { uninstallHarness } = await import("./opencode-uninstall.mjs")
-  const backups = [...migration.backups, ...opencodeMigration.backups]
-  process.exitCode = uninstallHarness({ root, home, check, purge, backups }) + drift
+  process.exitCode = uninstallHarness({ root, home, check, purge })
   process.exit()
 }
 const defaults = readBundledConfig()
