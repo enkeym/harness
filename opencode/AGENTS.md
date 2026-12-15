@@ -12,10 +12,10 @@ For large reports, write the full report to an agreed `/tmp/opencode` file and r
 
 Include results the answer depends on before the final response. If a late result triggers a new turn, address its impact or confirm the conclusion in a visible reply.
 
-Build defaults to `#low`; use high only for explicitly requested deep analysis. Choose the child profile by task, not the parent model or effort. Choose `explore` for read-only research or `general` for execution; Ask delegates only research. Honor explicit user profile or effort requests within active permissions.
+Build defaults to `#low`; use high only for explicitly requested deep analysis. Choose the child profile by its task, independently of the parent model and effort. Choose `explore` for read-only research or `general` for execution; Ask delegates only research. Honor explicit user profile or effort requests within active permissions.
 
-- Start with `low` for bounded, checkable work, such as a definition or caller.
-- Use `high` when several paths, competing explanations or interacting components could change a decision.
+- Start with `low` for bounded, checkable work, such as finding a definition or direct caller.
+- Use `high` when tracing several paths, testing competing explanations, or checking interacting components could change a decision or result.
 - Use `max` for consequential uncertainty (conflicting evidence, unresolved cause, complex concurrency); escalate high only for a named gap. Report downgrades.
 
 Provide request, symptom, scope and [shared evidence contract](../skills/shared/review-pass.md#verification-policy). Children read authorized snapshots/rules; parent supplies only missing redacted evidence. Independent review follows task-brief. Reuse matching completed/in-flight work; follow up only for a named gap, with a fresh child after a changed revision/assignment. Empty/failed result is a gap; retry the missing question once. Runtime selects the model; never override it.

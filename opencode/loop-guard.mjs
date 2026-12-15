@@ -64,6 +64,13 @@ const hasReviewSource = (event) =>
   )
 
 const researchTools = new Set(["read", "grep", "glob", "ragsave_rag_search"])
+const shellTools = new Set(["shell", "bash"])
+const isShellResearch = call => {
+  const command = call?.input?.command
+  return shellTools.has(call?.name) && typeof command === "string" &&
+    !/[\r\n|;&<>`$]/.test(command) &&
+    /^(?:cat|head|tail|wc|grep|rg|ls|pwd|stat|file|readlink|realpath|sed\s+-n|git\s+(?:diff|show|log|status|ls-files|grep))(?=\s|$)/.test(command.trim())
+}
 const isResearchResult = (part, call, executeEvidence) => {
   if (part.type !== "tool-result" || part.providerExecuted || !part.id)
     return false
@@ -84,12 +91,13 @@ const isResearchResult = (part, call, executeEvidence) => {
     }
     return Boolean(tokenSaveReadRange(part.result))
   }
-  return researchTools.has(part.name) || isIndexedResearchTool(part.name)
+  return researchTools.has(part.name) || isIndexedResearchTool(part.name) || isShellResearch(call)
 }
 
 const isResearchAction = (part) =>
   part.type === "tool-call" &&
-      (isFileEdit(part.name, part.input) || part.name === "shell" || part.name === "bash" || part.name === "subagent")
+      (isFileEdit(part.name, part.input) ||
+        (shellTools.has(part.name) && !isShellResearch(part)) || part.name === "subagent")
 
 function researchRange(part, includeComplete) {
   if (part.name === "read") return nativeReadContinuation(part.result, includeComplete)
@@ -220,7 +228,8 @@ async function researchActionPrompt(event, messages, retainedCalls, directory) {
   for (let index = messages.length - 1; index >= 0 && messages[index].role === "tool"; index--) {
     if (messages[index].content?.some?.(part =>
       part.type === "tool-result" && !part.providerExecuted && part.id &&
-      (researchTools.has(part.name) || isIndexedResearchTool(part.name) || part.name === "execute")
+      (researchTools.has(part.name) || isIndexedResearchTool(part.name) ||
+        part.name === "execute" || shellTools.has(part.name))
     )) {
       researchBatch = true
       break
@@ -294,8 +303,8 @@ async function researchActionPrompt(event, messages, retainedCalls, directory) {
     }
   }
   const action = event.agent === "build"
-    ? "With sufficient evidence, take the next authorized action."
-    : "With sufficient evidence, take the next authorized action or answer."
+    ? "With sufficient evidence, take the next authorized action now: the current plan step, focused check, implementation or delegation."
+    : "With sufficient evidence, take the next authorized action now or deliver the supported read-only conclusion."
   let instruction = `Use the available ${evidence.name} result (tool call ${retainedCalls.get(evidence.id) ?? evidence.id}) and prior findings.`
   if (range) {
     const root = directory ? await fs.realpath(directory).catch(() => null) : null
@@ -333,7 +342,8 @@ async function researchActionPrompt(event, messages, retainedCalls, directory) {
     const { part, previous } = repeated.at(-1)
     instruction = `Tool call ${part.id} returned the same complete evidence as ${retainedCalls.get(previous) ?? previous}. No additional text evidence was returned; reuse the result if the scope and inputs match. ${instruction}`
   }
-  const text = `Harness research: ${instruction} ${action} Otherwise retrieve only the missing decision-critical fact.`
+  const count = due ? `${total} research results since the last action. ` : ""
+  const text = `Harness research: ${count}${instruction} ${action} If a decision-critical fact is missing, retrieve only that fact, then proceed. Do not restart broad research or stop work merely because the threshold was reached.`
   if (!event.system.some(part => part.text === text)) event.system.push({ type: "text", text })
 }
 
