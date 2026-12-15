@@ -831,9 +831,17 @@ export default { id: "harness", setup: async context => {
     fs.readFileSync(path.join(directory, implementationPlan), "utf8"),
     /Answers: neutral nodata/
   )
-  assert.doesNotMatch(
-    JSON.stringify(implementationRequest),
-    /BRIEF_NATIVE_START|Answers: neutral nodata/
+  const implementationInput = implementationRequest.input
+  const checkpointPattern = /Current bound plan \(verified for this request; follow newer user instructions\):[\s\S]*?End current bound plan\./g
+  const checkpointBlocks = implementationInput.filter(item => item.role === "user" && typeof item.content === "string")
+    .flatMap(item => [...item.content.matchAll(checkpointPattern)].map(match => match[0]))
+  assert.ok(checkpointBlocks.length <= 1, "Only one verified bound plan may be projected")
+  const withoutCheckpoint = implementationInput.map(item => typeof item.content === "string"
+    ? { ...item, content: item.content.replace(checkpointPattern, "") } : item)
+  assert.doesNotMatch(JSON.stringify(withoutCheckpoint), /BRIEF_NATIVE_START|Answers: neutral nodata/)
+  if (checkpointBlocks.length) assert.ok(
+    fs.readFileSync(path.join(directory, implementationPlan), "utf8").includes(checkpointBlocks[0].split("\n\n").slice(1, -1).join("\n\n").trim()),
+    "The projected plan must be the current plan, not an earlier handoff"
   )
   assert.equal(
     (JSON.stringify(implementationRequest).match(/BRIEF_NATIVE_ANSWERS/g) ?? [])

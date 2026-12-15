@@ -49,7 +49,19 @@ function continuationBlock(text) {
   return excerpt.length <= budget ? header + excerpt + footer : null
 }
 
+const projectedPlanParts = new WeakMap()
+
 export async function projectTaskCheckpoint(context, event, plan, location, source) {
+  for (const message of event.messages ?? []) {
+    if (message.role !== "user" || !Array.isArray(message.content)) continue
+    for (const part of message.content) {
+      const previous = projectedPlanParts.get(part)
+      if (!previous) continue
+      if (typeof part.text === "string")
+        part.text = part.text.replace(previous.projection, () => previous.summary)
+      projectedPlanParts.delete(part)
+    }
+  }
   if (location?.directory !== plan.root || context.location?.directory !== plan.root ||
       location.workspaceID || context.location.workspaceID || !context.permission?.assert ||
       typeof context.session.context !== "function" || !event.agent) return false
@@ -79,8 +91,10 @@ export async function projectTaskCheckpoint(context, event, plan, location, sour
     const block = text === null ? null : continuationBlock(text)
     if (!block) return false
     const projection = `${latest.summary}\n\n${block}`
-    if (!candidate.text.includes(projection))
+    if (!candidate.text.includes(projection)) {
       candidate.text = candidate.text.replace(latest.summary, () => projection)
+      projectedPlanParts.set(candidate, { projection, summary: latest.summary })
+    }
     return true
   } catch {
     return false

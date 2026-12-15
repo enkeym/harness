@@ -337,7 +337,7 @@ test("research guidance skips empty results and preserves a worker's next action
     { role: "assistant", content: [{ type: "tool-call", name: "read", id }] },
     { role: "tool", content: [{ type: "tool-result", name: "read", id, result }] }
   )
-  for (let index = 1; index < 8; index++)
+  for (let index = 1; index < contextPolicy.opencode.researchActionAfter; index++)
     addRead(`read-${index}`, { type: "text", value: `Observed line ${index}` })
   addRead("empty-read", { type: "text", value: "  " })
   addRead("failed-read", { type: "error-text", value: "File not found" })
@@ -356,7 +356,7 @@ test("research guidance skips empty results and preserves a worker's next action
   assert.equal(system.length, 1)
   assert.match(system[0].text, /confirmed-read.*next authorized action/)
   addRead("necessary-read", { type: "text", value: "Additional evidence" })
-  assert.deepEqual((await project()).system, [])
+  assert.match((await project()).system[0].text, /End broad research/)
 })
 
 test("A1 unique reads do not trigger a budget in Build or review, including after a plan edit", async (t) => {
@@ -406,171 +406,88 @@ test("A1 unique reads do not trigger a budget in Build or review, including afte
   assert.deepEqual(unexpected, [])
 })
 
-test("a repeated verification run points at the earlier tool call", async (t) => {
-  const f = await fixture(t)
-  const input = { command: "npm test" }
-  await f.after("shell", input, {}, "session", "completed", "call-test")
+const observedCall = (messages, name, id, input, value, type = "text") => messages.push(
+  { role: "assistant", content: [{ type: "tool-call", name, id, input }] },
+  { role: "tool", content: [{ type: "tool-result", name, id, result: { type, value } }] }
+)
 
-  const repeatedTest = {}
-  await f.after("shell", input, repeatedTest)
-  assert.match(f.notice(repeatedTest), /already ran as tool call call-test/)
+test("one progress hint covers repeated checks, reads, skills and artifact ranges without altering results", async t => {
+  const f = await fixture(t)
+  for (const [name, input] of [
+    ["shell", { command: "npm test" }],
+    ["ragsave_rag_search", { query: "task checkpoint" }],
+    ["read", { file: "a.mjs" }],
+    ["skill", { id: "review" }],
+    ["harness_read_artifact", { path: "/fixture/result.json", offset: 15097, bytes: 8000 }],
+    ["tokensave_harness_read_result", { path: "/fixture/result.json", offset: 15097, bytes: 8000 }]
+  ]) {
+    const messages = [{ role: "user", content: "Investigate." }]
+    observedCall(messages, name, "first", input, "Observed result")
+    observedCall(messages, name, "second", input, "Observed result")
+    const event = await f.contextHook({ messages })
+    assert.equal(event.system.filter(part => part.text.startsWith("Harness research:")).length, 1, name)
+    assert.match(event.system[0].text, /same complete evidence as first/, name)
+    assert.equal(messages.at(-1).content[0].result.value, "Observed result")
+    assert.ok(event.tools.execute)
+  }
+  const result = { content: "Observed result" }
+  await f.after("read", { path: "a.mjs" }, result)
+  await f.after("read", { path: "a.mjs" }, result)
+  assert.equal(result.content, "Observed result")
 })
 
-test("an identical RAGSave search points at the earlier tool call", async (t) => {
+test("a failed edit preserves evidence; a successful source edit resets the epoch", async t => {
   const f = await fixture(t)
-  const input = { query: "task checkpoint" }
-  await f.after("ragsave_rag_search", input, {}, "session", "completed", "call-rag")
-
-  const repeatedSearch = {}
-  await f.after("ragsave_rag_search", input, repeatedSearch)
-  assert.match(f.notice(repeatedSearch), /already ran as tool call call-rag/)
-})
-
-test("a failed edit preserves repeat evidence and a successful edit clears it", async (t) => {
-  const f = await fixture(t)
+  const messages = [{ role: "user", content: "Fix." }]
   const input = { file: "a.mjs" }
-  await f.after("read", input, {}, "session", "completed", "call-before-edit")
-
-  await f.after(
-    "edit",
-    input,
-    { message: "oldString not found" },
-    "session",
-    "error"
-  )
-  const afterFailure = {}
-  await f.after("read", input, afterFailure)
-  assert.match(
-    f.notice(afterFailure),
-    /already ran as tool call call-before-edit/
-  )
-
-  await f.after("edit", input)
-  const afterSuccess = {}
-  await f.after("read", input, afterSuccess)
-  assert.equal(f.notice(afterSuccess), "")
+  observedCall(messages, "read", "first", input, "Original")
+  observedCall(messages, "edit", "failed", input, "oldString not found", "error-text")
+  observedCall(messages, "read", "second", input, "Original")
+  assert.match((await f.contextHook({ messages })).system[0].text, /same complete evidence as first/)
+  observedCall(messages, "edit", "changed", input, "Applied")
+  observedCall(messages, "read", "third", input, "Original")
+  assert.deepEqual((await f.contextHook({ messages })).system, [])
 })
 
-test("different ranges, corrected arguments and read batches are not repeats", async (t) => {
+test("different ranges, corrected arguments and changed results are not confirmed repeats", async t => {
   const f = await fixture(t)
-  const rangeA = {}
-  await f.after(
-    "execute",
-    { code: 'tokensave_read({ file: "a.mjs", mode: "lines", lines: "1-2" })' },
-    rangeA
-  )
-  assert.equal(f.notice(rangeA), "")
-  const rangeB = {}
-  await f.after(
-    "execute",
-    { code: 'tokensave_read({ file: "a.mjs", mode: "lines", lines: "3-4" })' },
-    rangeB
-  )
-  assert.equal(
-    f.notice(rangeB),
-    "",
-    "another range of the same file is new material"
-  )
-
-  await f.after(
-    "execute",
-    { code: 'tokensave_read({ file: "a.mjs", lines: "bad" })' },
-    {},
-    "session",
-    "error",
-    "call-bad"
-  )
-  const corrected = {}
-  await f.after(
-    "execute",
-    { code: 'tokensave_read({ file: "a.mjs", lines: "5-6" })' },
-    corrected,
-    "session",
-    "completed",
-    "call-fixed"
-  )
-  assert.equal(
-    f.notice(corrected),
-    "",
-    "a corrected argument after a failure is not a repeat"
-  )
-
-  const batch = {
-    code: 'await Promise.all([tokensave_read({ file: "x.mjs", mode: "lines", lines: "1-2" }), tokensave_read({ file: "y.mjs", mode: "lines", lines: "1-2" })])'
-  }
-  const batchFirst = {}
-  await f.after(
-    "execute",
-    batch,
-    batchFirst,
-    "session",
-    "completed",
-    "call-batch-1"
-  )
-  assert.equal(
-    f.notice(batchFirst),
-    "",
-    "a batch of independent reads is not a repeat"
-  )
-  const batchSecond = {}
-  await f.after(
-    "execute",
-    batch,
-    batchSecond,
-    "session",
-    "completed",
-    "call-batch-2"
-  )
-  assert.match(
-    f.notice(batchSecond),
-    /already ran as tool call call-batch-1/,
-    "the identical batch repeated is a proven repeat"
-  )
+  const messages = [{ role: "user", content: "Research." }]
+  observedCall(messages, "read", "a", { path: "a.mjs", offset: 1 }, "Same text")
+  observedCall(messages, "read", "b", { path: "a.mjs", offset: 3 }, "Same text")
+  assert.doesNotMatch((await f.contextHook({ messages })).system[0].text, /same complete evidence/)
+  observedCall(messages, "read", "c", { path: "a.mjs", offset: 1 }, "Changed text")
+  assert.doesNotMatch((await f.contextHook({ messages })).system[0].text, /same complete evidence/)
+  observedCall(messages, "read", "d", { path: "a.mjs", offset: 1 }, "Changed text")
+  assert.match((await f.contextHook({ messages })).system[0].text, /same complete evidence as c/)
 })
 
-test("a repeated identical call points at the earlier tool call", async (t) => {
+test("confirmed cross-tool source ranges count as repeats only in the same explicitly scoped checkout", async t => {
   const f = await fixture(t)
-  const first = {}
-  await f.after(
-    "read",
-    { file: "a.mjs" },
-    first,
-    "session",
-    "completed",
-    "call-1"
-  )
-  assert.equal(f.notice(first), "")
-  const second = {}
-  await f.after(
-    "read",
-    { file: "a.mjs" },
-    second,
-    "session",
-    "completed",
-    "call-2"
-  )
-  assert.match(f.notice(second), /already ran as tool call call-1/)
+  const file = path.join(f.directory, "same.mjs")
+  fs.writeFileSync(file, "const x = 1\n")
+  const messages = [{ role: "user", content: "Research." }]
+  observedCall(messages, "read", "native", { path: file }, `Read file ${file}, lines 1-1\n1: const x = 1`)
+  const input = { file: "same.mjs", graph_root: f.directory, mode: "lines", lines: "1-1" }
+  const indexed = `file: same.mjs\nmode: lines\ndigest: ${"a".repeat(64)}\n\n1\tconst x = 1`
+  observedCall(messages, "tokensave_tokensave_read", "indexed", input, indexed)
+  assert.match((await f.contextHook({ messages })).system[0].text, /same complete evidence as native/)
+  const other = [messages[0], ...messages.slice(1, 3)]
+  observedCall(other, "tokensave_tokensave_read", "foreign", { ...input, graph_root: "/other" }, indexed)
+  assert.doesNotMatch((await f.contextHook({ messages: other })).system[0].text, /same complete evidence/)
 })
 
-test("repeated artifact reads get a repeat notice without flagging the next range", async (t) => {
+test("a repeated failed route triggers a change of approach, but corrected arguments are not repeats", async t => {
   const f = await fixture(t)
-  for (const tool of ["harness_read_artifact", "tokensave.harness_read_result", "tokensave_harness_read_result"]) {
-    const input = { path: "/fixture/result.json", offset: 15097, bytes: 8000 }
-    const first = {}
-    await f.after(tool, input, first)
-    assert.equal(f.notice(first), "")
-
-    const repeated = {}
-    await f.after(tool, input, repeated)
-    assert.match(f.notice(repeated), /already ran as tool call/)
-
-    const nextRange = {}
-    await f.after(tool, { ...input, offset: 17097 }, nextRange)
-    assert.equal(f.notice(nextRange), "")
-  }
+  const messages = [{ role: "user", content: "Read a file." }]
+  observedCall(messages, "read", "bad", { path: "wrong" }, "File not found", "error-text")
+  assert.deepEqual((await f.contextHook({ messages })).system, [])
+  observedCall(messages, "read", "again", { path: "wrong" }, "File not found", "error-text")
+  assert.match((await f.contextHook({ messages })).system[0].text, /repeated the failure from bad/)
+  observedCall(messages, "read", "corrected", { path: "right" }, "Source")
+  assert.deepEqual((await f.contextHook({ messages })).system, [])
 })
 
-test("large repeated tool results keep a bounded prefix, an artifact and the repeat notice", async (t) => {
+test("large repeated tool results keep a bounded prefix and artifact without a second output reminder", async (t) => {
   const outputDir = fs.mkdtempSync(
     path.join(os.tmpdir(), "harness-output-bounds-")
   )
@@ -584,7 +501,7 @@ test("large repeated tool results keep a bounded prefix, an artifact and the rep
   await f.after("shell", input, result)
   const kept = result.content.map((part) => part.text).join("")
   assert.ok(Buffer.byteLength(kept) <= 20 * 1024 + 1024)
-  assert.match(kept, /already ran as tool call call-log/)
+  assert.doesNotMatch(kept, /Harness repeat guard:/)
   const marker = /full_result=([^;]+); bytes=(\d+);/.exec(kept)
   assert.ok(marker, "the bounded result must name its artifact")
   assert.equal(Number(marker[2]), Buffer.byteLength(text))
@@ -819,15 +736,18 @@ test("mixed non-text execute results are never bounded or rewritten", async (t) 
   assert.deepEqual(fs.readdirSync(outputDir), [])
 })
 
-test("a finished turn clears the earlier tool calls from repeat tracking", async (t) => {
+test("a new user turn clears research pressure and cannot refer to discarded tool calls", async t => {
   const f = await fixture(t)
   const input = { file: "a.mjs" }
-  await f.after("read", input)
-
+  const messages = [{ role: "user", content: "First task" }]
+  observedCall(messages, "read", "first", input, "Source")
+  observedCall(messages, "read", "again", input, "Source")
+  assert.match((await f.contextHook({ messages })).system[0].text, /same complete evidence/)
   f.guard.finishTurn("session")
-  const nextTurn = {}
-  await f.after("read", input, nextTurn)
-  assert.equal(f.notice(nextTurn), "")
+  f.guard.startTurn("session")
+  messages.push({ role: "user", content: "Second task" })
+  observedCall(messages, "read", "new", input, "Source")
+  assert.deepEqual((await f.contextHook({ messages })).system, [])
 })
 
 test("an unfinished or failed compaction does not emit a resume receipt", async (t) => {
@@ -1068,58 +988,83 @@ test("research guidance remains active after the first threshold without stoppin
       { role: "tool", content: [{ type: "tool-result", name: "tokensave_tokensave_call_chain", id: "c" + i, result: {type:"text",value:"Distinct graph " + i} }] }
     )
     const projected = await f.contextHook({ messages })
-    assert.equal(projected.system.filter(p => p.text.startsWith("Harness research:")).length, i % contextPolicy.opencode.researchActionAfter === 0 ? 1 : 0)
+    assert.equal(projected.system.filter(p => p.text.startsWith("Harness research:")).length, i >= contextPolicy.opencode.researchActionAfter ? 1 : 0)
+    if (i > contextPolicy.opencode.researchActionAfter) assert.match(projected.system[0].text, /End broad research/)
     assert.ok(projected.tools.execute)
   }
 })
 
-test("read-only shell commands count as research; actual checks reset the cadence", async t => {
+test("parallel reads are one round; shell reads, repeated status and checks cannot hide a loop", async t => {
   const f = await fixture(t)
   const messages = [{ role: "user", content: "Investigate and fix." }]
-  const add = (name, id, input, value) => messages.push(
-    { role: "assistant", content: [{ type: "tool-call", name, id, input }] },
-    { role: "tool", content: [{ type: "tool-result", name, id, result: { type: "text", value } }] }
+  const batch = Array.from({ length: 20 }, (_, i) => ({ type: "tool-call", name: "read", id: "r" + i, input: { path: "file" + i } }))
+  messages.push(
+    { role: "assistant", content: batch },
+    ...batch.map(part => ({ role: "tool", content: [{ type: "tool-result", name: part.name, id: part.id, result: { type: "text", value: "Source " + part.id } }] }))
   )
-  const threshold = contextPolicy.opencode.researchActionAfter
   const project = () => f.contextHook({ messages })
-  for (let i = 1; i < threshold; i++) {
-    add("read", "r" + i, { path: "f" + i }, "Observed " + i)
-    assert.deepEqual((await project()).system, [])
-  }
-  add("shell", "cat", { command: "cat source.mjs" }, "Source")
-  assert.match((await project()).system[0].text, new RegExp(threshold + " research results.*next authorized action now"))
-  for (let i = 1; i < threshold; i++) {
-    add("bash", "grep" + i, { command: "git grep symbol" + i }, "New finding " + i)
-    assert.deepEqual((await project()).system, [])
-  }
-  add("shell", "status", { command: "git status --short" }, "Working tree")
-  assert.match((await project()).system[0].text, new RegExp(2 * threshold + " research results"))
-  add("shell", "test", { command: "node --test source.test.mjs" }, "Tests passed")
   assert.deepEqual((await project()).system, [])
-  for (let i = 1; i < threshold; i++) {
-    add("read", "post" + i, { path: "after" + i }, "New source " + i)
-    assert.deepEqual((await project()).system, [])
-  }
-  add("read", "last", { path: "last" }, "Last source")
-  const event = await project()
-  assert.match(event.system[0].text, new RegExp(threshold + " research results"))
-  assert.doesNotMatch(event.system[0].text, new RegExp(2 * threshold + " research results"))
-  assert.ok(event.tools.edit)
-  assert.ok(event.tools.execute)
+  observedCall(messages, "shell", "cat", { command: "cat source.mjs" }, "Source")
+  assert.match((await project()).system[0].text, /2 research rounds.*next authorized action now/)
+  observedCall(messages, "bash", "grep", { command: "git grep symbol" }, "New finding")
+  assert.match((await project()).system[0].text, /3 research rounds.*End broad research/)
+  observedCall(messages, "context_cache", "status1", { action: "status" }, "Pending")
+  observedCall(messages, "context_cache", "status2", { action: "status" }, "Pending")
+  assert.match((await project()).system[0].text, /same complete evidence as status1/)
+  observedCall(messages, "shell", "test1", { command: "node --test source.test.mjs" }, "Tests passed")
+  assert.deepEqual((await project()).system, [])
+  observedCall(messages, "shell", "test2", { command: "node --test source.test.mjs" }, "Tests passed")
+  assert.match((await project()).system[0].text, /same complete evidence as test1/)
+  observedCall(messages, "read", "post", { path: "after" }, "New source")
+  assert.deepEqual((await project()).system, [])
+  observedCall(messages, "read", "last", { path: "last" }, "Last source")
+  assert.match((await project()).system[0].text, /2 research rounds/)
+  assert.ok((await project()).tools.execute)
 })
 
-test("research guidance preserves read-only scope and never forces a worker to edit", async t => {
+test("read-only scope stays read-only and compaction carries round identity without stale references", async t => {
   const f = await fixture(t)
   const messages = [{ role: "user", content: "Audit the source without changes." }]
-  for (let i = 0; i < contextPolicy.opencode.researchActionAfter; i++)
-    messages.push(
-      { role: "assistant", content: [{ type: "tool-call", name: "grep", id: "g" + i, input: { pattern: "symbol" + i } }] },
-      { role: "tool", content: [{ type: "tool-result", name: "grep", id: "g" + i, result: { type: "text", value: "Evidence " + i } }] }
-    )
+  observedCall(messages, "grep", "g1", { pattern: "symbol1" }, "Evidence one")
+  observedCall(messages, "grep", "g2", { pattern: "symbol2" }, "Evidence two")
   const event = await f.contextHook({ agent: "explore", messages })
-  assert.match(event.system[0].text, /next authorized action now or deliver the supported read-only conclusion/)
-  assert.match(event.system[0].text, /retrieve only that fact, then proceed/)
+  assert.match(event.system[0].text, /next authorized action now or answer/)
   assert.doesNotMatch(event.system[0].text, /implementation or delegation/)
+  await f.sessionHooks.get("compaction")({ sessionID: "session" })
+  f.guard.finishCompaction("session", true)
+  const resumed = [{ role: "user", content: "Compacted summary" }]
+  observedCall(resumed, "grep", "g3", { pattern: "symbol3" }, "Evidence three")
+  const next = await f.contextHook({ agent: "explore", messages: resumed })
+  assert.match(next.system[0].text, /3 research rounds.*End broad research/)
+  assert.doesNotMatch(next.system[0].text, /tool call g[12]/)
+  const retained = [resumed[0], ...messages.slice(3), ...resumed.slice(1)]
+  const retainedEvent = await f.contextHook({ agent: "explore", messages: retained })
+  assert.match(retainedEvent.system[0].text, /3 research rounds/)
+  assert.doesNotMatch(retainedEvent.system[0].text, /4 research rounds/)
+  const fresh = [{ role: "user", content: "New task" }]
+  f.guard.startTurn("session")
+  observedCall(fresh, "grep", "new", { pattern: "other" }, "Other evidence")
+  assert.deepEqual((await f.contextHook({ messages: fresh })).system, [])
+  assert.deepEqual((await f.contextHook({ sessionID: "other", messages: fresh })).system, [])
+})
+
+test("retained pre-compaction actions do not discard carried rounds; a new action resets them", async t => {
+  const f = await fixture(t)
+  const messages = [{ role: "user", content: "Investigate." }]
+  observedCall(messages, "shell", "check1", { command: "node --test first.mjs" }, "First check")
+  observedCall(messages, "shell", "check2", { command: "node --test second.mjs" }, "Second check")
+  observedCall(messages, "grep", "g1", { pattern: "one" }, "One")
+  observedCall(messages, "grep", "g2", { pattern: "two" }, "Two")
+  assert.match((await f.contextHook({ messages })).system[0].text, /2 research rounds/)
+  await f.sessionHooks.get("compaction")({ sessionID: "session" })
+  f.guard.finishCompaction("session", true)
+  const resumed = [{ role: "user", content: "Compacted summary" }, ...messages.slice(1, 5), ...messages.slice(7, 9)]
+  observedCall(resumed, "grep", "g3", { pattern: "three" }, "Three")
+  assert.match((await f.contextHook({ messages: resumed })).system[0].text, /3 research rounds/)
+  observedCall(resumed, "shell", "check3", { command: "node --test third.mjs" }, "Third check")
+  assert.deepEqual((await f.contextHook({ messages: resumed })).system, [])
+  observedCall(resumed, "grep", "g4", { pattern: "four" }, "Four")
+  assert.deepEqual((await f.contextHook({ messages: resumed })).system, [])
 })
 
 test("execute status metadata and unexecuted tool mentions do not count as research", async t => {
@@ -1136,7 +1081,11 @@ test("execute status metadata and unexecuted tool mentions do not count as resea
       { role: "assistant", content: [{ type: "tool-call", name: "execute", id, input: { code } }] },
       { role: "tool", content: [{ type: "tool-result", name: "execute", id, result: { type: "text", value: i < 2 ? status : `waiting ${i}` } }] }
     )
-    assert.deepEqual((await f.contextHook({ messages })).system, [])
+    const event = await f.contextHook({ messages })
+    if (i === 1) {
+      assert.match(event.system[0].text, /same complete evidence/)
+      assert.doesNotMatch(event.system[0].text, /research rounds/)
+    } else assert.deepEqual(event.system, [])
   }
 })
 
@@ -1170,17 +1119,16 @@ test("execute recognizes observed symbol and semantic search results", () => {
   assert.deepEqual(executeResearchEvidence({ type: "text", value: JSON.stringify([outsideIndex]) }), [outsideIndex])
 })
 
-test("direct indexed repeat and failed calls do not hide new evidence", async t => {
+test("direct indexed calls with changed evidence are not repeats", async t => {
   const f = await fixture(t)
+  const messages = [{ role: "user", content: "Trace coupling." }]
   const name = "tokensave_tokensave_coupling"
-  await f.after(name, {symbol:"x"}, {isError:true}, "session","completed","failed")
-  const first = {content:"chain"}
-  await f.after(name,{symbol:"x"},first,"session","completed","first")
-  assert.equal(first.content,"chain")
-  const next = {content:"new chain"}
-  await f.after(name,{symbol:"x"},next,"session","completed","next")
-  assert.match(f.notice(next), /tool call first/)
-  assert.match(f.notice(next), /new chain/)
+  observedCall(messages, name, "failed", { symbol: "x" }, "Unavailable", "error-text")
+  observedCall(messages, name, "first", { symbol: "x" }, "chain")
+  observedCall(messages, name, "next", { symbol: "x" }, "new chain")
+  const event = await f.contextHook({ messages })
+  assert.doesNotMatch(event.system[0].text, /same complete evidence/)
+  assert.equal(event.messages.at(-1).content[0].result.value, "new chain")
 })
 
 test("same text from different direct MCP inputs does not imply a repeated lookup", async t => {
@@ -1191,7 +1139,9 @@ test("same text from different direct MCP inputs does not imply a repeated looku
     messages.push({role:"assistant",content:[{type:"tool-call",name,id,input:{graph_root:"/"+id}}]},
       {role:"tool",content:[{type:"tool-result",name,id,result:{type:"text",value:"No callers"}}]})
   }
-  assert.deepEqual((await f.contextHook({messages})).system, [])
+  const event = await f.contextHook({messages})
+  assert.match(event.system[0].text, /2 research rounds/)
+  assert.doesNotMatch(event.system[0].text, /same complete evidence/)
 })
 
 
