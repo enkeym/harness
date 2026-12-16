@@ -436,7 +436,8 @@ export default {
         child: Boolean(session?.parentID),
         continuation:
           typeof event.prompt?.text === "string" &&
-          isHarnessPrompt(event.sessionID, event.prompt.text)
+          isHarnessPrompt(event.sessionID, event.prompt.text),
+        agent: event.agent ?? session?.agent
       })
       if (
         session?.parentID &&

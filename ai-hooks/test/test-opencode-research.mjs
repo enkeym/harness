@@ -308,28 +308,47 @@ test("installed OpenCode reads a webfetch preview artifact without MCP or an ind
   )
 })
 
-test("installed OpenCode necessary research remains unrestricted", async (t) => {
-  const files = Array.from({ length: 61 }, (_, index) => `finding-${index}.txt`)
+test("installed OpenCode research stops at the hard budget and returns supported findings", async (t) => {
+  const stop = contextPolicy.opencode.researchStopAfter
+  const files = Array.from(
+    { length: stop + 3 },
+    (_, index) => `finding-${index}.txt`
+  )
   const roles = ["ask", "build", "explore"]
-  const steps = new Map(roles.map((role) => [role, []]))
-  const final = "Research complete: all 61 separate findings checked."
-  const { directory, api, session } = await installedOpenCodeFixture(t, {
-    compaction: { auto: false },
-    answer(input) {
-      const marker = input.input.find(
-        (item) =>
-          item.role === "user" && /A4_RESEARCH:\w+/.test(JSON.stringify(item))
-      )
-      const role = JSON.stringify(marker)?.match(/A4_RESEARCH:(\w+)/)?.[1]
-      const calls = steps.get(role)
-      if (!calls || calls.length > files.length) return final
-      const next = files[calls.length]
-      calls.push(input.tools.map((tool) => tool.name).sort())
-      return next
-        ? { name: "read", args: { path: path.join(directory, next) } }
-        : final
-    }
-  })
+  const steps = new Map(roles.map((role) => [role, 0]))
+  const final = "Research complete: budget enforced."
+  const { directory, api, session, requests } =
+    await installedOpenCodeFixture(t, {
+      compaction: { auto: false },
+      answer(input) {
+        const marker = input.input.find(
+          (item) =>
+            item.role === "user" && /A4_RESEARCH:\w+/.test(JSON.stringify(item))
+        )
+        const role = JSON.stringify(marker)?.match(/A4_RESEARCH:(\w+)/)?.[1]
+        if (!role) return final
+        const offered = new Set(
+          input.tools.map((tool) => (tool.function ?? tool).name)
+        )
+        const step = steps.get(role)
+        if (!offered.has("read")) {
+          if (role === "build" && step === stop && offered.has("execute")) {
+            steps.set(role, step + 1)
+            return {
+              name: "execute",
+              args: { code: "return 'must not run after research budget'" }
+            }
+          }
+          return final
+        }
+        if (step > files.length) return final
+        steps.set(role, step + 1)
+        return {
+          name: "read",
+          args: { path: path.join(directory, files[step]) }
+        }
+      }
+    })
   for (const file of files)
     fs.writeFileSync(path.join(directory, file), `${file}: proof\n`)
 
@@ -342,6 +361,7 @@ test("installed OpenCode necessary research remains unrestricted", async (t) => 
             parentID
           })
         : await session(`Research in ${role}`, undefined, { agent: role })
+    steps.set(role, 0)
     await api(`/session/${id}/prompt`, { text: `A4_RESEARCH:${role}` })
     await api(`/experimental/session/${id}/wait`, {})
 
@@ -349,19 +369,46 @@ test("installed OpenCode necessary research remains unrestricted", async (t) => 
     const readParts = data
       .flatMap((message) => message.content ?? [])
       .filter((part) => part.type === "tool" && part.name === "read")
-    assert.equal(readParts.length, files.length, role)
+    assert.equal(readParts.length, stop, role)
     for (const [index, part] of readParts.entries()) {
       assert.equal(part.state.status, "completed", `${role}: ${files[index]}`)
       assert.ok(
         JSON.stringify(part.state.content).includes(`${files[index]}: proof`)
       )
     }
+    if (role === "build") {
+      const executeParts = data
+        .flatMap((message) => message.content ?? [])
+        .filter((part) => part.type === "tool" && part.name === "execute")
+      assert.equal(executeParts.length, 1)
+      assert.equal(executeParts[0].state.status, "error")
+      assert.match(
+        JSON.stringify(executeParts[0].state),
+        /research budget exhausted/i
+      )
+    }
+    const finalRequest = requests
+      .filter((request) =>
+        JSON.stringify(request.input).includes(`A4_RESEARCH:${role}`)
+      )
+      .at(-1)
+    assert.match(
+      JSON.stringify(finalRequest?.input),
+      /Harness research: Research budget exhausted after/,
+      role
+    )
+    assert.ok(
+      (finalRequest?.input?.tools ?? []).every(
+        (tool) => (tool.function ?? tool).name !== "read"
+      ),
+      role
+    )
     assert.ok(
       data.some(
         (message) =>
           message.type === "assistant" &&
           message.content?.some(
-            (part) => part.type === "text" && part.text.includes(final)
+            (part) => part.type === "text" && part.text.trim()
           )
       ),
       role
@@ -371,12 +418,6 @@ test("installed OpenCode necessary research remains unrestricted", async (t) => 
       false,
       role
     )
-    const [initialCatalog, ...laterCatalogs] = steps.get(role)
-    assert.equal(laterCatalogs.length, files.length, role)
-    assert.ok(initialCatalog.includes("read"), role)
-    assert.equal(initialCatalog.includes("shell"), role !== "explore", role)
-    for (const catalog of laterCatalogs)
-      assert.deepEqual(catalog, initialCatalog, role)
   }
 })
 
@@ -573,12 +614,12 @@ test("installed OpenCode research reuses verified results without compaction", a
         const step = input.input.filter(
           (item) => item.type === "function_call_output"
         ).length
-        if (step < 6)
+        if (step < 2)
           return {
             name: "read",
             args: { path: path.join(directory, "notes.txt") }
           }
-        if (step === 6)
+        if (step === 2)
           return {
             name: "read",
             args: {
@@ -587,12 +628,12 @@ test("installed OpenCode research reuses verified results without compaction", a
               limit: 9
             }
           }
-        if (step === 7)
+        if (step === 3)
           return {
             name: "read",
             args: { path: path.join(directory, "source.txt") }
           }
-        if (step === 8) {
+        if (step === 4) {
           const hint = input.input.find(
             (item) =>
               item.role === "developer" &&
@@ -630,14 +671,14 @@ test("installed OpenCode research reuses verified results without compaction", a
   const reads = data
     .flatMap((message) => message.content ?? [])
     .filter((part) => part.type === "tool" && part.name === "read")
-  assert.equal(reads.length, 9)
-  const preview = reads[7].state.content.map((part) => part.text).join("")
+  assert.equal(reads.length, 5)
+  const preview = reads[3].state.content.map((part) => part.text).join("")
   assert.match(preview, /full_result=.*harness_read_artifact/)
   const visible = [...preview.matchAll(/^(\d+): Entry \d+ x{100}$/gm)]
   assert.ok(visible.length > 1)
   const last = Number(visible.at(-1)[1])
   assert.ok(last >= 48 && last < 56)
-  const projection = requests.filter((request) => request.primary)[8].input
+  const projection = requests.filter((request) => request.primary)[4].input
     .input
   const outputs = projection.filter(
     (item) => item.type === "function_call_output"
@@ -655,9 +696,9 @@ test("installed OpenCode research reuses verified results without compaction", a
   assert.match(hint, /full_result/)
   assert.match(
     hint,
-    new RegExp(`tool call ${outputs[6].call_id} also shows lines 48–56`)
+    new RegExp(`tool call ${outputs[2].call_id} also shows lines 48–56`)
   )
-  assert.equal(reads[8].state.input.offset, 57)
+  assert.equal(reads[4].state.input.offset, 57)
   assert.equal(
     data.some((message) => message.type === "compaction"),
     false
@@ -712,7 +753,7 @@ test("installed OpenCode research reuses verified results without compaction thr
         (item) => item.type === "function_call_output"
       )
       const step = outputs.length
-      if (step < 6)
+      if (step < 2)
         return {
           name: "read",
           args: { path: path.join(directory, "notes.txt") }
@@ -725,17 +766,17 @@ test("installed OpenCode research reuses verified results without compaction thr
         )
         ?.content?.split("\n")
         .findLast((line) => line.startsWith("Harness research:"))
-      if (step === 8)
-        observed.set(`${role}:${scenario}`, { hint, outputs: outputs.slice(6) })
-      if (step < 8 || (step === 8 && scenario === "overlap")) {
+      if (step === 4)
+        observed.set(`${role}:${scenario}`, { hint, outputs: outputs.slice(2) })
+      if (step < 4 || (step === 4 && scenario === "overlap")) {
         const next =
           Number(
             hint?.match(/continue the same graph\/range at line (\d+)/)?.[1]
           ) || 1
         const lines =
-          step === 8
+          step === 4
             ? `${next}-5`
-            : step === 7 && scenario === "overlap"
+            : step === 3 && scenario === "overlap"
               ? "1-5"
               : "3-4"
         const args = { file: source, mode: "lines", lines }

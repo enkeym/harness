@@ -253,7 +253,8 @@ const indexedResearchSet = new Set(indexedResearchActions)
 export const indexedReadActions = Object.freeze([
   ...indexedResearchActions,
   "tokensave_tokensave_status", "tokensave_tokensave_more",
-  "tokensave_harness_read_result", "ragsave_rag_status"
+  "tokensave_harness_read_result", "ragsave_rag_status",
+  "ragsave_harness_read_result", "playwright_harness_read_result"
 ])
 export const isIndexedResearchTool = name => indexedResearchSet.has(name)
 export const isIndexedReadTool = name => indexedReadActions.includes(name)
