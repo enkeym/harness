@@ -14,7 +14,8 @@ project, GitLab or Gantus.
 Resolve links from the installed skill base returned by `skill`, including
 after continuation. Read only the needed reference section once per session
 while retained; after compaction restore only missing guidance for the next
-step. Never search `/` or the home tree. Follow `tokensave-routing` for retrieval.
+step. Never search `/` or the home tree. Follow `tokensave-routing` for
+indexed project files; otherwise use local tools.
 
 1. **Start** with `git status --short -uall` and `git branch --show-current`.
    No checkout, stash, switch, pull or remote update. The pinned MR path is

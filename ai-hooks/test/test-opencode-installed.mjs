@@ -122,7 +122,8 @@ export default { id: "harness", async setup(context) {
 })
 
 test("installed OpenCode records headless Playwright measurements under writer isolation", {
-  skip: !fs.existsSync(chromium), timeout: 90_000
+  skip: fs.existsSync(chromium) ? false : "Playwright runtime is not installed under agent/browser",
+  timeout: 90_000
 }, async t => {
   const html = width => `<style>body{margin:0}output{display:block;width:${width}}</style><output>12 m</output>`
   const page = createServer((request, response) => {
@@ -592,21 +593,21 @@ export default { id: "harness", setup: async context => {
         const step = input.input.filter(
           (item) => item.type === "function_call_output"
         ).length
-        if (step < 7)
+        if (step < 2)
           return {
             name: "read",
             args: { path: path.join(directory, "notes.txt") }
           }
-        if (step === 7)
+        if (step === 2)
           return { name: "read", args: { path: path.join(directory, file) } }
         const current = input.input.some(
           (item) =>
             item.role === "developer" &&
             item.content.includes("read the changed source again")
         )
-        if (step === 8 && current)
+        if (step === 3 && current)
           return { name: "read", args: { path: path.join(directory, file) } }
-        if (step === 9)
+        if (step === 4)
           return {
             name: "read",
             args: { path: path.join(directory, file), offset: 1, limit: 1 }
@@ -624,7 +625,7 @@ export default { id: "harness", setup: async context => {
   const id = await session("Changed source", undefined, { agent: "ask" })
   await api(`/session/${id}/prompt`, { text: "INSPECT_ORIGINAL_KEY" })
   await api(`/experimental/session/${id}/wait`, {})
-  const projection = requests.filter((request) => request.primary)[8].input
+  const projection = requests.filter((request) => request.primary)[3].input
     .input
   const results = projection.filter(
     (item) => item.type === "function_call_output"
@@ -645,9 +646,9 @@ export default { id: "harness", setup: async context => {
   const reads = data
     .flatMap((message) => message.content ?? [])
     .filter((part) => part.type === "tool" && part.name === "read")
-  assert.equal(reads.length, 10)
-  assert.deepEqual(reads[8].state.input, reads[7].state.input)
-  const reread = JSON.stringify(reads[8].state.content)
+  assert.equal(reads.length, 5)
+  assert.deepEqual(reads[3].state.input, reads[2].state.input)
+  const reread = JSON.stringify(reads[3].state.content)
   assert.match(reread, /CORRECTED_KEY/)
   assert.doesNotMatch(reread, /Reuse that result instead of repeating it/)
   assert.match(JSON.stringify(reads.at(-1).state.content), /CORRECTED_KEY/)

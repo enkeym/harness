@@ -5,30 +5,6 @@ import { instructionPath, managedSkillVersion, skillBodyDigest } from "./instruc
 import { cacheCompletion, isIndexedReadTool, isIndexedResearchTool, researchEvidence, readResultBlocks, readTexts, tokenSaveMetrics, tokenSaveReadRange } from "./read-results.mjs"
 
 const incompleteRead = /full_result=|unchanged: true|\[Output truncated\./
-const retainedSkillReference = /\[harness: current skill instructions retained in tool call ([^;\]\r\n]+); use that version\.\]/g
-const staleSkillReference = "[harness: retained skill instructions are no longer in context; reload the current skill if relevant.]"
-
-function sanitizeSkillReferences(result, callIds) {
-  if (!result || typeof result !== "object") return result
-  const replace = text => text.replace(retainedSkillReference, (match, id) =>
-    callIds.has(id) ? match : staleSkillReference)
-  if (result.type === "text" && typeof result.value === "string") {
-    const value = replace(result.value)
-    return value === result.value ? result : { ...result, value }
-  }
-  if (result.type === "content" && Array.isArray(result.value)) {
-    let changed = false
-    const value = result.value.map(item => {
-      if (item?.type !== "text" || typeof item.text !== "string") return item
-      const text = replace(item.text)
-      if (text === item.text) return item
-      changed = true
-      return { ...item, text }
-    })
-    return changed ? { ...result, value } : result
-  }
-  return result
-}
 
 function projectReadBatch(part, blocks, earlierCall) {
   const [text] = blocks
@@ -140,13 +116,6 @@ function skillProjection(messages, versions, completionCall) {
 
 export function deduplicateContext(messages, retainedCalls, versions = new Map(), completionCall) {
   const skills = skillProjection(messages, versions, completionCall)
-  const callIds = new Set()
-  for (const message of messages) {
-    if (!Array.isArray(message.content)) continue
-    for (const part of message.content) {
-      if (part.type === "tool-call" && part.id) callIds.add(part.id)
-    }
-  }
   const held = new Map()
   const edits = new Set()
   const calls = new Map()
@@ -164,8 +133,6 @@ export function deduplicateContext(messages, retainedCalls, versions = new Map()
         }
         if (part.type !== "tool-result" || part.providerExecuted || !part.id)
           return part
-        const sanitized = sanitizeSkillReferences(part.result, callIds)
-        if (sanitized !== part.result) part = { ...part, result: sanitized }
         if (skills.has(part)) {
           const selected = skills.get(part)
           if (!selected) return part
@@ -184,12 +151,10 @@ export function deduplicateContext(messages, retainedCalls, versions = new Map()
         if (incompleteRead.test(text) ||
             (part.name !== "skill" && Buffer.byteLength(text) < cachePolicy.readResultMinBytes)) return part
 
-        const call = calls.get(part.id)
         const earlierCall = (value) => {
           const epoch = part.name === "skill" ? 0 : readEpoch
-          const scope = part.name === "execute" ? call?.input : undefined
           const key = createHash("sha256")
-            .update(JSON.stringify([part.namespace, part.name, epoch, scope, value]))
+            .update(JSON.stringify([part.namespace, part.name, epoch, value]))
             .digest("hex")
           const previous = held.get(key)
           if (!previous) held.set(key, part.id)
@@ -199,6 +164,7 @@ export function deduplicateContext(messages, retainedCalls, versions = new Map()
         if (batch) return batch
 
         const indexedRead = part.name !== "read" && readTexts(text).length > 0
+        const call = calls.get(part.id)
         const indexedResearch = isIndexedResearchTool(part.name) && call?.name === part.name && call.namespace === part.namespace
         const nativeRead = part.name === "read" && /^Read file .+, lines \d+-\d+\r?\n/.test(text)
         if (!indexedRead && !indexedResearch && !nativeRead && part.name !== "skill") return part

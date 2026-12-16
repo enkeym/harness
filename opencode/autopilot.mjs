@@ -10,7 +10,6 @@ import {
   createEvidenceSnapshot,
   planBinding,
   proveIndependentReview,
-  readReadyEvidence,
   reviewArtifactVersion,
   reviewSupport,
   reviewToolName,
@@ -299,89 +298,4 @@ export async function registerAutopilot(context) {
     })
   }))
   return { reviewTool: reviewToolName }
-}
-
-export async function revalidateReadyEvidence({
-  context,
-  readyFile,
-  invocation,
-  root,
-  branch,
-  head,
-  clean,
-  turn
-} = {}) {
-  const read = await readReadyEvidence({ readyFile })
-  if (!read.ok) return read
-  const { ready, snapshot } = read
-  const actualRoot = root ?? ready.root
-  let actualHead, actualBranch, actualClean
-  try {
-    if (typeof actualRoot !== "string" || !path.isAbsolute(actualRoot))
-      return { ok: false, reason: "Readiness checkout path is invalid" }
-    actualHead = head ?? git(actualRoot, "rev-parse", "HEAD")
-    actualBranch = branch ?? git(actualRoot, "branch", "--show-current")
-    actualClean = clean ?? git(actualRoot, "status", "--porcelain", "--untracked-files=normal") === ""
-  } catch (error) {
-    return { ok: false, reason: "Current checkout is unavailable: " + error.message }
-  }
-  if (actualRoot !== ready.root) return { ok: false, reason: "Readiness checkout path changed" }
-  if (actualHead !== ready.head) return { ok: false, reason: "Readiness commit is stale; HEAD moved" }
-  if (actualBranch !== ready.branch) return { ok: false, reason: "Readiness branch changed" }
-  if (actualClean !== true) return { ok: false, reason: "Readiness checkout is no longer clean" }
-  let plan, statuses, receipts, acceptance
-  try {
-    plan = await readPlan(context, ready.sessionID)
-    statuses = await acceptanceStatus(context, ready.sessionID, invocation ?? { sessionID: ready.sessionID }, undefined, { completedPlan: Boolean(plan?.trackAcceptance) })
-    receipts = await registeredReceipts(context, ready.sessionID, actualRoot)
-    if (snapshot.acceptanceTask) {
-      const criterion = snapshot.criteria[0]?.id
-      statuses = scopedStatuses(plan, statuses, criterion)
-      const error = acceptanceEvidenceError(plan, statuses.filter(item => item.status === "VERIFIED"), criterion)
-      if (error) return { ok: false, reason: error }
-      acceptance = acceptanceReviewDigest(snapshot.acceptanceTask, plan, acceptanceReceipts(plan, receipts, criterion))
-    }
-  } catch (error) {
-    return { ok: false, reason: "Current acceptance evidence is unavailable: " + error.message }
-  }
-  let changedFiles, commitTime, reviewed
-  try {
-    if (!/^[0-9a-f]{40}$/.test(snapshot.startHead ?? ""))
-      return { ok: false, reason: "Readiness snapshot has no start commit" }
-    changedFiles = git(actualRoot, "diff", "--name-only", snapshot.startHead, ready.head)
-      .split("\n").filter(Boolean)
-    commitTime = Math.max(Number(git(actualRoot, "show", "-s", "--format=%ct", ready.head)) * 1000, plan?.autopilotReopenedAt ?? 0)
-    reviewed = await proveIndependentReview({
-      context,
-      coordinatorID: ready.sessionID,
-      root: actualRoot,
-      head: ready.head,
-      changedFiles,
-      commitTime,
-      acceptance
-    })
-  } catch (error) {
-    return { ok: false, reason: "Independent review cannot be revalidated: " + error.message }
-  }
-  if (!reviewed.ok)
-    return { ok: false, reason: "Independent review is no longer proven: " + reviewed.reason }
-  const expected = {
-    id: ready.id,
-    key: ready.key ?? snapshot.key,
-    cycle: ready.cycle,
-    sessionID: ready.sessionID,
-    root: ready.root,
-    branch: ready.branch,
-    head: ready.head,
-    startHead: snapshot.startHead,
-    noChange: ready.noChange,
-    verifiedAt: ready.verifiedAt,
-    ...(turn ? { turn } : {}),
-    plan: planBinding(plan),
-    criteria: createCriteria(statuses, receipts),
-    review: reviewed.review,
-    changedFiles
-  }
-  const verdict = verifyEvidenceSnapshot({ snapshot, expected })
-  return verdict.ok ? { ok: true, ready, snapshot } : verdict
 }

@@ -47,9 +47,9 @@ Load test-conventions for test writing, Red/Green and runs; this skill selects m
    | state (UI) | loading, empty, error, disabled while submitting |
    | side effect | event emitted, row written, cache invalidated — or not on failure |
    | regression | the bug a `fix` commit names, reproduced first |
-3. **Match.** Search existing specs for each row (native grep of the symbol,
-   route or text inside relevant test files). If related tests are uncertain,
-   use the optional test tools in structural impact routing. Covered
+3. **Match.** Search existing specs for each row (`tokensave_search` on the
+   symbol inside `*.spec.ts`/`*.test.tsx`, then grep route or text). If related
+   tests are uncertain, use the optional test tools in structural impact routing. Covered
    → mark it, don't duplicate. Partly covered → extend that `describe`.
 4. **Pick the level** — the lowest that proves the row: pure logic → unit;
    DI, guards, pipes, DB query → Nest e2e with `supertest`; component state →

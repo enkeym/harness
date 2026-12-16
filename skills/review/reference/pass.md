@@ -47,7 +47,8 @@ Each reviewer starts with the most damaging reachable failure, using
 [Standards Impact and counterexamples](../../review-standards/SKILL.md)
 and/or [Security](../../review-security/SKILL.md) as assigned. Read beyond
 the diff for consumers, alternate entries, duplicate implementations,
-guards and test evidence. Follow `tokensave-routing`; no exhaustive tool checklist. Only after
+guards and test evidence. Use indexed structural/semantic retrieval per
+tokensave-routing when applicable; no exhaustive tool checklist. Only after
 material risks are covered, check concrete lower-impact project-rule
 violations in the assignment; no repository-wide cosmetic hunt. A green test is
 not proof of the untested boundary. Every finding needs the deciding source,

@@ -165,7 +165,7 @@ function profileRows() {
       const { raw } = selectedProfile(name)
       const backend = raw.backend ?? "docker"
       return {
-        name, backend: ["docker", "native"].includes(backend) ? backend : "unsupported",
+        name, backend: backend === "docker" ? backend : "unsupported",
         enabled: raw.enabled === true, remote: displayRemote(raw.remote)
       }
     } catch (error) { return { name, enabled: false, error: error.message } }

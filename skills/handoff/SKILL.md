@@ -27,6 +27,6 @@ a plan just for handoff.
 - With `context_cache`, save only observed native Read/TokenSave ranges
   needed next; omit sources to retain selection, [] to clear ranges only.
   Restore verification IDs and selected ranges on resume, not all context.
-  Read stale ranges natively. Completion belongs to task-brief.
+  Read stale ranges via indexed MCP when indexed, else natively. Completion belongs to task-brief.
 - A separate summary, if needed, replaces the old one (max 3000 characters);
   include only remaining work, verified facts and exact next action.

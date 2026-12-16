@@ -65,19 +65,6 @@ test("reuses exact reads across different Execute batches and preserves the othe
   })))
 })
 
-test("Execute batches do not reuse reads across different graph scopes", () => {
-  const shared = numberedRead("source.mjs", 4)
-  const batch = (id, code) => [
-    { role: "assistant", content: [{ type: "tool-call", name: "execute", id, input: { code } }] },
-    result(id, JSON.stringify([shared]))
-  ]
-  const first = batch("first", "return tools.tokensave.tokensave_read({ file: 'source.mjs', graph_root: '/repoA' })")
-  const second = batch("second", "return tools.tokensave.tokensave_read({ file: 'source.mjs', graph_root: '/repoB' })")
-
-  const projected = deduplicateContext([...first, ...second])
-  assert.deepEqual(projected[3], second[1])
-})
-
 test("reuses a whole identical Execute batch even when its individual reads are small", () => {
   const shortRead = numberedRead("source.mjs", 4).split("\n").slice(0, 7).join("\n")
   const batch = JSON.stringify(Array.from({ length: 5 }, () => shortRead))
@@ -244,26 +231,6 @@ test("managed skill freshness follows the actual source, not a stored body", () 
   assert.deepEqual(deduplicateContext(current), current)
 })
 
-
-test("stale projected skill references cannot target a compacted-away tool call", () => {
-  const [call, current] = skillPair("current", "current")
-  const staleResult = [{
-    role: "tool",
-    content: [{
-      type: "tool-result",
-      id: "stale",
-      name: "skill",
-      result: { type: "text", value: "[harness: current skill instructions retained in tool call compacted-skill; use that version.]" }
-    }]
-  }]
-  const stale = deduplicateContext([call, ...staleResult])
-  assert.doesNotMatch(JSON.stringify(stale), /retained in tool call compacted-skill/)
-  assert.match(JSON.stringify(stale), /reload the current skill/i)
-
-  const live = structuredClone(staleResult)
-  live[0].content[0].result.value = "[harness: current skill instructions retained in tool call current; use that version.]"
-  assert.match(JSON.stringify(deduplicateContext([call, ...live])), /retained in tool call current/)
-})
 
 test("direct structural result projection preserves distinct scopes and incomplete evidence", () => {
   const name = "tokensave_tokensave_call_chain"

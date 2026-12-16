@@ -5,7 +5,7 @@ import { spawn, spawnSync } from "node:child_process"
 import { setTimeout as sleep } from "node:timers/promises"
 import { openState, hash, fingerprintFeedback, newFeedback, runnable } from "./state.mjs"
 import { config, boardSnapshot, exactCard, gitlabIdentity, mrHead, checkMR, folder, fail, sameRequirements, git, command, harnessRoot, checkout } from "./project.mjs"
-import { jobLock, boardLock, lockBusy, runLocked, readJSON, script, claim, build, publish, executionBusy, executionLock, clearBlock, rotateLog, openAppendLog, recoverableWriter, recoverDockerWriter, recoverNativeWriter, workspaceTurn } from "./runtime.mjs"
+import { jobLock, boardLock, lockBusy, runLocked, script, claim, build, publish, executionBusy, executionLock, clearBlock, rotateLog, openAppendLog, recoverableWriter, recoverDockerWriter, recoverNativeWriter, workspaceTurn } from "./runtime.mjs"
 
 import { activateEnvironment } from "./profiles.mjs"
 import { createAdmission } from "./admission.mjs"

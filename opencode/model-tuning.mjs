@@ -10,10 +10,6 @@ export function clampOutputCap(outputLimit, cap = DEFAULT_OUTPUT_CAP) {
   return Math.min(cap, outputLimit)
 }
 
-export function withMaxTokens(body, maxTokens) {
-  return { ...(body ?? {}), max_tokens: maxTokens }
-}
-
 export function capModelLimits(model, { cap = DEFAULT_OUTPUT_CAP, inputCap } = {}) {
   const output = clampOutputCap(model.limit?.output, cap)
   model.limit = { ...(model.limit ?? {}), output }

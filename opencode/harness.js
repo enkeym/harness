@@ -23,18 +23,16 @@ import { isFileEdit } from "./brief-edits.mjs"
 import { taskCheckpoint } from "./task-checkpoint.mjs"
 import { projectHarnessInstructions } from "./instructions.mjs"
 import { registerContextCache } from "./evidence-cache.mjs"
-import {
-  isHarnessPrompt,
-  planTarget,
-  readPlan,
-  verificationKey
-} from "./plan-store.mjs"
+import { isHarnessPrompt, planTarget, readPlan, verificationKey } from "./plan-store.mjs"
 import { registerLoopGuard } from "./loop-guard.mjs"
 import { registerQuestionGuard } from "./question-guard.mjs"
 import { registerEmptyResponseGuard } from "./empty-response.mjs"
 import { registerFirstResponse } from "./first-response.mjs"
 import { collectObservations, observationAPI } from "./observations.mjs"
-import { refreshCostReport, localDate } from "./cost-report.mjs"
+import {
+  refreshCostReport,
+  localDate
+} from "./cost-report.mjs"
 import {
   applyIndexedRetrievalDirective,
   registerRetrievalRouting
@@ -45,11 +43,7 @@ import {
   sanitizeDsmlStream,
   sanitizeMessageTexts
 } from "./dsml.mjs"
-import {
-  applyDeepSeekBudget,
-  deepseekBudgetFallback,
-  deepseekModels
-} from "./model-routing.mjs"
+import { applyDeepSeekBudget, deepseekBudgetFallback, deepseekModels } from "./model-routing.mjs"
 import {
   applyResearchPermissions,
   canonicalProfile,
@@ -82,9 +76,7 @@ export async function handleSuccessfulTurn({
   try {
     await emptyResponseGuard.check(sessionID, source, readOnce)
   } catch (error) {
-    process.stderr.write(
-      `Harness empty response guard failed: ${error.message}\n`
-    )
+    process.stderr.write(`Harness empty response guard failed: ${error.message}\n`)
   }
   await settle()
 }
@@ -153,10 +145,7 @@ export default {
             draft.limit.output > 0 ? draft.limit.output : draft.limit.context,
             contextPolicy.maxOutputTokens
           )
-          if (
-            budgetReached() &&
-            draft.providerID === deepseekModels.flash.providerID
-          )
+          if (budgetReached() && draft.providerID === deepseekModels.flash.providerID)
             applyDeepSeekBudget(draft)
         })
       }
@@ -166,17 +155,13 @@ export default {
       return Array.isArray(listed) ? listed : (listed?.data ?? [])
     }
     let refreshSubagentModels
-    const envOptions = {
-      harnessRoot: fileURLToPath(new URL("..", import.meta.url))
-    }
+    const envOptions = { harnessRoot: fileURLToPath(new URL("..", import.meta.url)) }
     if (context.agent?.transform && context.model?.list) {
       let reference
       try {
         reference = opencodeDefaultModel(envOptions)
       } catch {
-        process.stderr.write(
-          "Harness could not read the subagent model setting; launches will report the configuration error.\n"
-        )
+        process.stderr.write("Harness could not read the subagent model setting; launches will report the configuration error.\n")
       }
       let models = reference ? await listModels().catch(() => []) : []
       await context.agent.transform((editor) => {
@@ -193,9 +178,7 @@ export default {
             await context.agent.reload()
             return true
           } catch (error) {
-            process.stderr.write(
-              `Harness subagent model refresh failed: ${error.message}\n`
-            )
+            process.stderr.write(`Harness subagent model refresh failed: ${error.message}\n`)
             return false
           }
         }
@@ -262,10 +245,7 @@ export default {
     }
     const collectObservation = async (sessionID, target) => {
       const started = Date.now()
-      void recordLifecycle(
-        { sessionID, stage: "observe-start" },
-        { directory: target }
-      )
+      void recordLifecycle({ sessionID, stage: "observe-start" }, { directory: target })
       const stats = {}
       let expired = false
       try {
@@ -299,11 +279,7 @@ export default {
           observationWaitMs(),
           () => {
             void recordLifecycle(
-              {
-                sessionID,
-                stage: "budget-deferred",
-                durationMs: Date.now() - started
-              },
+              { sessionID, stage: "budget-deferred", durationMs: Date.now() - started },
               { directory: target }
             )
             return []
@@ -323,12 +299,7 @@ export default {
         return newWarnings
       } catch (error) {
         void recordLifecycle(
-          {
-            sessionID,
-            stage: "observe-end",
-            durationMs: Date.now() - started,
-            error: error.name
-          },
+          { sessionID, stage: "observe-end", durationMs: Date.now() - started, error: error.name },
           { directory: target }
         )
         process.stderr.write(
@@ -339,125 +310,72 @@ export default {
     }
     const observe = (sessionID, target = directory) => {
       if (!automaticObservations) return
-      if (pendingObservations.has(sessionID))
-        return pendingObservations.get(sessionID)
-      const pending = collectObservation(sessionID, target).finally(() =>
-        pendingObservations.delete(sessionID)
-      )
+      if (pendingObservations.has(sessionID)) return pendingObservations.get(sessionID)
+      const pending = collectObservation(sessionID, target)
+        .finally(() => pendingObservations.delete(sessionID))
       pendingObservations.set(sessionID, pending)
       return pending
     }
-    const contextCache = await registerContextCache(
-      context,
-      async (event, cacheReference, history) => {
-        void observe(event.sessionID)
-        if (Array.isArray(event.messages)) sanitizeMessageTexts(event.messages)
-        if (Array.isArray(event.system))
-          event.system = projectHarnessInstructions(event.system)
-        if (event.result) return
-        const checkpoint = await taskCheckpoint(
-          context,
-          event.sessionID,
-          cacheReference,
-          history
-        )
-        if (checkpoint) {
-          const manual =
-            activeCompaction(event.sessionID)?.planID === checkpoint.plan.id
-          const instruction =
-            checkpoint.instruction && !manual
-              ? `\nNew user instruction: ${checkpoint.instruction}`
-              : ""
-          event.result = { summary: `${checkpoint.summary}${instruction}` }
-          return
-        }
-        if (!Array.isArray(event.system)) return
-        let planReference
-        if (
-          !cacheReference
-            .split("\n")
-            .some((line) => line.startsWith("Task plan: "))
-        ) {
-          const plan = await readPlan(context, event.sessionID).catch(
-            (error) => {
-              if (error.code !== "ERR_MISSING_PLAN") throw error
-              return null
-            }
-          )
-          if (plan && !plan.completedAt) {
-            const session = await context.session
-              .get({ sessionID: event.sessionID })
-              .catch(() => undefined)
-            planReference = `Task plan: ${planTarget(plan, session?.location?.directory)}`
-          }
-        }
-        const text = planReference
-          ? `${continuationSummaryPrompt}\n\n${planReference}`
-          : continuationSummaryPrompt
-        if (!event.system.some((part) => part.text === text))
-          event.system.push({ type: "text", text })
+    const contextCache = await registerContextCache(context, async (event, cacheReference, history) => {
+      void observe(event.sessionID)
+      if (Array.isArray(event.messages)) sanitizeMessageTexts(event.messages)
+      if (Array.isArray(event.system)) event.system = projectHarnessInstructions(event.system)
+      if (event.result) return
+      const checkpoint = await taskCheckpoint(context, event.sessionID, cacheReference, history)
+      if (checkpoint) {
+        const manual = activeCompaction(event.sessionID)?.planID === checkpoint.plan.id
+        const instruction = checkpoint.instruction && !manual
+          ? `\nNew user instruction: ${checkpoint.instruction}`
+          : ""
+        event.result = { summary: `${checkpoint.summary}${instruction}` }
+        return
       }
-    )
+      if (!Array.isArray(event.system)) return
+      let planReference
+      if (!cacheReference.split("\n").some(line => line.startsWith("Task plan: "))) {
+        const plan = await readPlan(context, event.sessionID).catch(error => {
+          if (error.code !== "ERR_MISSING_PLAN") throw error
+          return null
+        })
+        if (plan && !plan.completedAt) {
+          const session = await context.session.get({ sessionID: event.sessionID }).catch(() => undefined)
+          planReference = `Task plan: ${planTarget(plan, session?.location?.directory)}`
+        }
+      }
+      const text = planReference ? `${continuationSummaryPrompt}\n\n${planReference}` : continuationSummaryPrompt
+      if (!event.system.some(part => part.text === text))
+        event.system.push({ type: "text", text })
+    })
     const loopGuard = await registerLoopGuard(context, contextCache)
     const handoff = await registerHandoff(context)
     const brief = await registerBrief(context, handoff)
-    const autopilot = process.env.HARNESS_AUTOPILOT_SCOPE
-      ? await (await import("./autopilot.mjs")).registerAutopilot(context)
-      : undefined
+    const autopilot = process.env.HARNESS_AUTOPILOT_SCOPE ? await (await import("./autopilot.mjs")).registerAutopilot(context) : undefined
     await context.tool.hook("execute.before", async (event) => {
       if (event.tool === "subagent") {
         applyIndexedRetrievalDirective(event, context.location?.directory)
         if (context.model?.list) {
-          const route = await routeSubagentLaunch(
-            context,
-            event,
-            listModels,
-            () => opencodeDefaultModel(envOptions)
-          )
+          const route = await routeSubagentLaunch(context, event, listModels, () => opencodeDefaultModel(envOptions))
           if (route?.downgraded)
-            notify(
-              "Subagent effort",
-              `${event.input.agent}: requested ${route.requested}, using ${route.variant ?? "default model settings"} (variant unavailable).`
-            )
+            notify("Subagent effort", `${event.input.agent}: requested ${route.requested}, using ${route.variant ?? "default model settings"} (variant unavailable).`)
         }
         return
       }
-      if (event.tool !== "execute" || !isFileEdit(event.tool, event.input))
-        return
+      if (event.tool !== "execute" || !isFileEdit(event.tool, event.input)) return
       const session = await context.session.get({ sessionID: event.sessionID })
-      if (session?.agent === "ask")
-        throw new Error("Ask mode does not allow file edits.")
+      if (session?.agent === "ask") throw new Error("Ask mode does not allow file edits.")
     })
     await context.session.hook("prompt", async (event) => {
-      const session = await context.session
-        .get({ sessionID: event.sessionID })
-        .catch(() => undefined)
+      const session = await context.session.get({ sessionID: event.sessionID }).catch(() => undefined)
       loopGuard.startTurn(event.sessionID, {
         child: Boolean(session?.parentID),
-        continuation:
-          typeof event.prompt?.text === "string" &&
-          isHarnessPrompt(event.sessionID, event.prompt.text),
+        continuation: typeof event.prompt?.text === "string" && isHarnessPrompt(event.sessionID, event.prompt.text),
         agent: event.agent ?? session?.agent
       })
-      if (
-        session?.parentID &&
-        !researchProfiles.includes(
-          canonicalProfile(event.agent ?? session.agent)
-        )
-      )
-        await contextCache
-          .share(session.parentID, event.sessionID)
-          .catch((error) => {
-            process.stderr.write(
-              `Harness context cache share failed: ${error.message}\n`
-            )
-          })
-      await applyResearchPermissions(
-        context,
-        event.sessionID,
-        event.agent,
-        autopilot?.reviewTool ? [autopilot.reviewTool] : []
-      )
+      if (session?.parentID && !researchProfiles.includes(canonicalProfile(event.agent ?? session.agent)))
+        await contextCache.share(session.parentID, event.sessionID).catch((error) => {
+          process.stderr.write(`Harness context cache share failed: ${error.message}\n`)
+        })
+      await applyResearchPermissions(context, event.sessionID, event.agent, autopilot?.reviewTool ? [autopilot.reviewTool] : [])
     })
     const questionGuard = await registerQuestionGuard(context)
     const emptyResponseGuard = await registerEmptyResponseGuard(context, notify)
@@ -614,19 +532,11 @@ export default {
             "Session was deleted before compaction finished"
           )
           finishCompaction(event.data.sessionID)
-          await context.storage
-            .remove(verificationKey(event.data.sessionID))
-            .catch(() => {})
-          await context.storage
-            .remove(inheritedPermissionKey(event.data.sessionID))
-            .catch(() => {})
-          await contextCache
-            .forgetEmptySelection(event.data.sessionID)
-            .catch((error) => {
-              process.stderr.write(
-                `Harness context cache cleanup failed: ${error.message}\n`
-              )
-            })
+          await context.storage.remove(verificationKey(event.data.sessionID)).catch(() => {})
+          await context.storage.remove(inheritedPermissionKey(event.data.sessionID)).catch(() => {})
+          await contextCache.forgetEmptySelection(event.data.sessionID).catch((error) => {
+            process.stderr.write(`Harness context cache cleanup failed: ${error.message}\n`)
+          })
           continue
         }
         if (event.type === "session.execution.interrupted") {
@@ -643,19 +553,12 @@ export default {
             .get({ sessionID })
             .catch(() => undefined)
           const owner = source?.location.directory
-          if (
-            !source?.parentID ||
-            !researchProfiles.includes(canonicalProfile(source.agent))
-          )
+          if (!source?.parentID || !researchProfiles.includes(canonicalProfile(source.agent)))
             scheduleSync(owner ?? directory)
           void observe(sessionID, owner ?? directory)?.then((warnings) => {
-            if (
-              warnings.some(
-                (warning) =>
-                  warning.code === "long-session" &&
-                  warning.sessionID === sessionID
-              )
-            )
+            if (warnings.some(warning =>
+              warning.code === "long-session" && warning.sessionID === sessionID
+            ))
               notify(
                 "Длинная сессия",
                 "Контекст сессии растёт; запустите /handoff вручную, когда закончите текущий шаг."
@@ -702,7 +605,7 @@ export default {
                 questionGuard,
                 emptyResponseGuard,
                 readContext: () => context.session.context({ sessionID }),
-                settle: settleTurn
+                 settle: settleTurn
               })
             else await settleTurn()
             try {

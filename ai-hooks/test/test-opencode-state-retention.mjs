@@ -44,6 +44,8 @@ test("retention removes stale state, counters and keeps active or fresh data", a
   f.write(path.join(f.state, "harness/depth-verification/old.json"), 8 * DAY)
   f.write(path.join(f.state, "harness/depth-verification/new.json"))
   f.write(path.join(f.state, "harness/impact-map-offer/old.json"), 8 * DAY)
+  f.write(path.join(f.state, "harness/offers/old"), 8 * DAY)
+  f.write(path.join(f.state, "harness/offers/subagent-model"))
   f.write(path.join(f.logs, "sync-counters/old.log"), 8 * DAY)
   f.write(path.join(f.logs, "sync-counters/new.log"))
 
@@ -61,6 +63,8 @@ test("retention removes stale state, counters and keeps active or fresh data", a
   assert.equal(fs.existsSync(path.join(f.state, "harness/depth-verification/old.json")), false)
   assert.equal(fs.existsSync(path.join(f.state, "harness/depth-verification/new.json")), true)
   assert.equal(fs.existsSync(path.join(f.state, "harness/impact-map-offer/old.json")), false)
+  assert.equal(fs.existsSync(path.join(f.state, "harness/offers/old")), false)
+  assert.equal(fs.existsSync(path.join(f.state, "harness/offers/subagent-model")), true)
   assert.equal(fs.existsSync(path.join(f.logs, "sync-counters/old.log")), false)
   assert.equal(fs.existsSync(path.join(f.logs, "sync-counters/new.log")), true)
 })
@@ -91,16 +95,19 @@ test("retention never follows symlinks outside the state and log trees", async t
   const outside = path.join(f.state, "outside")
   f.write(path.join(outside, "aaaaaaaaaaaaaaaa/lifecycle.ndjson"), 8 * DAY)
   f.write(path.join(outside, "old.json"), 8 * DAY)
+  f.write(path.join(outside, "subagent-model"), 8 * DAY)
   fs.mkdirSync(path.join(state, "optimize"), { recursive: true })
   fs.mkdirSync(f.logs, { recursive: true })
   fs.symlinkSync(outside, path.join(state, "optimize/opencode"), "dir")
   fs.symlinkSync(outside, path.join(state, "depth-verification"), "dir")
+  fs.symlinkSync(outside, path.join(state, "offers"), "dir")
   fs.symlinkSync(outside, path.join(f.logs, "sync-counters"), "dir")
 
   await pruneHarnessState({ stateDirectory: state, logsDirectory: f.logs, now: f.now, force: true })
 
   assert.equal(fs.existsSync(path.join(outside, "aaaaaaaaaaaaaaaa/lifecycle.ndjson")), true)
   assert.equal(fs.existsSync(path.join(outside, "old.json")), true)
+  assert.equal(fs.existsSync(path.join(outside, "subagent-model")), true)
 })
 
 test("retention skips symlinked state and log roots", async t => {

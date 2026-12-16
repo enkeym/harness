@@ -22,9 +22,6 @@ start="$PWD"
 case "$kind" in
   tokensave)
     root="$(find_index_root .tokensave/tokensave.db "$start")" || {
-      if [ "${HARNESS_MCP_IDLE:-}" = "1" ]; then
-        exec node "${BASH_SOURCE%/*}/mcp-idle.mjs" tokensave
-      fi
       echo "tokensave: индекса нет ни в $start, ни выше — сервер не запущен." >&2
       echo "Индексация только ручная: tokensave init <path>." >&2
       exit 1
@@ -38,9 +35,6 @@ case "$kind" in
     ;;
   ragsave)
     root="$(find_index_root .ragsave/rag.db "$start")" || {
-      if [ "${HARNESS_MCP_IDLE:-}" = "1" ]; then
-        exec node "${BASH_SOURCE%/*}/mcp-idle.mjs" ragsave
-      fi
       echo "ragsave: индекса нет ни в $start, ни выше — сервер не запущен." >&2
       echo "Индексация только ручная: ragsave init <path>." >&2
       exit 1

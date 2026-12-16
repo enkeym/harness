@@ -225,13 +225,6 @@ export function pages(c, endpoint) {
     if (data.length < 100) return list
   }
 }
-export function mrForBranch(c, branch) {
-  const matches = pages(c, "merge_requests?scope=all&state=opened&source_branch=" + encodeURIComponent(branch))
-  if (matches.length > 1) fail("Multiple open MRs for task branch")
-  const mr = matches[0]
-  if (!mr) return null
-  return gitlab(c, "merge_requests/" + mr.iid)
-}
 export function mrHead(mr) { return mr?.sha ?? mr?.diff_refs?.head_sha }
 export function isCommitHash(sha) { return typeof sha === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(sha) }
 export function publicationMR(c, job, reads = { pages, gitlab }) {

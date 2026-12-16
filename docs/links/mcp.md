@@ -25,7 +25,7 @@ paths:
   `bin/mcp-sync.mjs:syncOpenCode` переносит общий реестр в opencode.jsonc.
   `ai-hooks/test/test-opencode-mcp.mjs` и `ai-hooks/test/test-mcp-serve.mjs` проверяют
   сохранение настроек и выбор проекта.
-`mcp/servers.json` — общий источник списка серверов: `bin/mcp-sync.mjs:syncOpenCode` регистрирует его через `bin/opencode-install.mjs`; `ai-hooks/test/test-opencode-mcp.mjs` проверяет регистрацию и сохранение пользовательских настроек. `ai-hooks/bin/mcp-serve.sh` выбирает ближайший проект с нужным индексом и запускает один сервер; с `HARNESS_MCP_IDLE=1` (передаётся из `mcp/servers.json`) при отсутствии индекса запускается тихий `ai-hooks/bin/mcp-idle.mjs` с пустым `tools/list` вместо кода 1 и сообщений в stderr; `ai-hooks/test/test-mcp-serve.mjs` проверяет выбор корня, команду запуска, коды отказа и idle-режим. При смене транспорта или правил выбора обновлять документацию и соответствующие проверки.
+`mcp/servers.json` — общий источник списка серверов: `bin/mcp-sync.mjs:syncOpenCode` регистрирует его через `bin/opencode-install.mjs`; `ai-hooks/test/test-opencode-mcp.mjs` проверяет регистрацию и сохранение пользовательских настроек. `ai-hooks/bin/mcp-serve.sh` выбирает ближайший проект с нужным индексом и запускает один сервер; `ai-hooks/test/test-mcp-serve.mjs` проверяет выбор корня, команду запуска и коды отказа. При смене транспорта или правил выбора обновлять документацию и соответствующие проверки.
 
 `ai-hooks/bin/mcp-proxy.mjs` сокращает описания TokenSave и запускает Playwright при первом
 браузерном вызове. В режиме extension без `PLAYWRIGHT_MCP_EXTENSION_TOKEN`
@@ -48,8 +48,8 @@ writer. Проверка тракта до `context_cache` находится в
   `opencode/loop-guard.mjs` отмечает точные повторы чтения артефакта. Полный ответ
   обходит усечение; удаление свежего артефакта ломает восстановление результата.
 - `HARNESS_MCP_POLICY_FILE` — читает `ai-hooks/bin/mcp-policy.mjs:loadMcpPolicy`;
-  `ai-hooks/bin/context-state.mjs:safeRead` и `ai-hooks/bin/mcp-proxy.mjs:prepareCall`
-  используют общую retry-политику.
+  `ai-hooks/bin/mcp-proxy.mjs:prepareCall` использует retry-политику, а
+  `ai-hooks/bin/context-state.mjs:boundTextResult` — лимиты объёма.
 - `PLAYWRIGHT_MCP_EXECUTABLE_PATH` — определяет `bin/playwright-env.mjs:playwrightEnv`,
   применяет `ai-hooks/bin/mcp-proxy.mjs:launch` при старте браузерного backend.
 - `PLAYWRIGHT_MCP_EXTENSION_TOKEN` — берётся из `~/harness/.env`;

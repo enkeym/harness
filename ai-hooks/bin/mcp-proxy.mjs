@@ -632,9 +632,7 @@ function transform(message, method) {
       "tokensave is a code-graph MCP server."
     )
   ) {
-    if (message.result.serverInfo?.name === "tokensave") {
-      message.result.instructions = "Use tokensave-routing for indexed structural retrieval."
-    } else delete message.result.instructions
+    delete message.result.instructions
   }
   if (
     compact &&

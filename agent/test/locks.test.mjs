@@ -5,7 +5,7 @@ import os from "node:os"
 import path from "node:path"
 import { spawn } from "node:child_process"
 import { once } from "node:events"
-import { lockFiles, lockIdentity, runtimeLocks } from "../locks.mjs"
+import { lockFiles, runtimeLocks } from "../locks.mjs"
 import { lockBusy } from "../runtime.mjs"
 
 test("different profiles sharing one board or canonical repository share the same kernel lock",async t=>{

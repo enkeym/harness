@@ -231,17 +231,6 @@ function uniqueSteps(records, date, timeZone) {
   return { steps: [...seen.values()], conflictingMessages, undatedMessages }
 }
 
-function toolRoute(tool) {
-  const kind = tool.retrieval?.routeKind
-  if (kind === "graph" || kind === "line") return kind
-  const name = tool.name
-  if (typeof name !== "string") return null
-  if (/^(?:tokensave_|ragsave_)/.test(name)) return "graph"
-  if (name === "execute" && (tool.retrieval?.mentionedTools?.length ?? 0) > 0) return "graph"
-  if (["read", "grep", "glob", "shell"].includes(name)) return "line"
-  return null
-}
-
 function usage(steps, conflicts = 0) {
   const totals = {
     messages: steps.length,
@@ -265,8 +254,6 @@ function usage(steps, conflicts = 0) {
     toolOutputByTool: {},
     toolCalls: 0,
     toolErrors: 0,
-    graphCalls: 0,
-    lineCalls: 0,
     durationMs: 0,
     requestTypes: {},
     pricingWindows: {},
@@ -302,9 +289,6 @@ function usage(steps, conflicts = 0) {
       if (step.type === "compaction") totals.compactionInputTokens += step.tokens.input
     }
     for (const tool of step.tools ?? []) {
-      const route = toolRoute(tool)
-      if (route === "graph") totals.graphCalls++
-      else if (route === "line") totals.lineCalls++
       if (tool.status === "error" || tool.status === "failed" || tool.isError === true)
         totals.toolErrors++
       const toolBytes = numeric(tool.outputTextBytes)
@@ -1038,7 +1022,7 @@ export function formatCostReport(report) {
     `Кеш-промахи (input): ${value(report.usage.cacheMissTokens)}; вызовов инструментов: ${report.usage.toolCalls ?? 0}; суммарная длительность запросов: ${report.usage.durationMs ?? 0} мс.`,
     `Кэш: наблюдаемое попадание ${percent(report.usage.cacheHitRate)} по ${report.usage.cacheHitSteps ?? 0}/${report.usage.messages} запросам; покрытие ${percent(report.usage.cacheCoverage)}${report.usage.cacheComplete ? " (полное)" : " (неполное)"}; input от компактаций: ${percent(report.usage.compactionInputShare)} (${value(report.usage.compactionInputTokens ?? null)}); вывод инструментов: ${value(report.usage.toolOutputBytes ?? 0)} байт, из них >${largeToolOutputBytes / 1024} KB: ${value(report.usage.largeToolOutputBytes ?? 0)} байт в ${report.usage.largeToolOutputs ?? 0} вызовах.`,
     `Кэш по типам: ${Object.entries(report.usage.cacheByRequestType ?? {}).map(([type, cache]) => `${type}=${percent(cache.hitRate)} (${percent(cache.coverage)} покрытия)`).join(", ") || "нет данных"}.`,
-    `Наблюдаемость: кэш-попадание ${percent(report.usage.cacheHitRate)}; некэшируемый input/известный запрос ${value(report.usage.uncachedInputPerStep)}; graph/line-вызовов ${report.usage.graphCalls ?? 0}/${report.usage.lineCalls ?? 0}; компактаций ${report.usage.compactions}; повторов-кандидатов ${report.repeats.length}; ошибок инструментов ${report.usage.toolErrors ?? 0}.`,
+    `Наблюдаемость: кэш-попадание ${percent(report.usage.cacheHitRate)}; некэшируемый input/известный запрос ${value(report.usage.uncachedInputPerStep)}; компактаций ${report.usage.compactions}; повторов-кандидатов ${report.repeats.length}; ошибок инструментов ${report.usage.toolErrors ?? 0}.`,
     `Типы запросов: ${Object.entries(report.usage.requestTypes ?? {}).map(([type, count]) => `${type}=${count}`).join(", ") || "неизвестно"}; тарифные окна: ${Object.entries(report.usage.pricingWindows ?? {}).map(([window, count]) => `${window}=${count}`).join(", ") || "неизвестно"}; расхождений с тарифом: ${report.usage.pricingWindowMismatches ?? 0}.`,
     `Семейства задач: ${report.families.length}; неполных: ${report.families.filter((family) => !family.complete).length}.`,
     ""

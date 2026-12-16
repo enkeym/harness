@@ -48,18 +48,6 @@ function assertCurrentCheckpoint(request, plan, required = false) {
   )
 }
 
-test("the routing assertion accepts current user checkpoints and rejects stale text in other roles", () => {
-  const plan = "## Objective\n\nAnswers: neutral nodata"
-  const text = `Current bound plan (verified for this request; follow newer user instructions):\n\n${plan}\n\nEnd current bound plan.`
-  for (const content of [text, [{ type: "input_text", text }]]) {
-    assertCurrentCheckpoint({ input: [{ role: "user", content }] }, plan)
-    for (const role of ["assistant", "developer", "system", "tool"])
-      assert.throws(() => assertCurrentCheckpoint({ input: [{ role, content }] }, plan), /Answers: neutral nodata/)
-  }
-  assert.throws(() => assertCurrentCheckpoint({ input: [{ role: "user", content: text }] }, "# Other plan"), /earlier handoff/)
-  assert.throws(() => assertCurrentCheckpoint({ input: [], instructions: "BRIEF_NATIVE_START" }, plan), /BRIEF_NATIVE_START/)
-})
-
 test("OpenCode sends skill and search routing to custom and built-in agents", async (t) => {
   let child
   let server
@@ -407,11 +395,11 @@ export default { id: "harness", setup: async context => {
     )
     assert.match(system, /OpenCode: `\{"id":"opencode"\}`/, agent)
     assert.match(system, /repeat an unchanged invalid ID/, agent)
-    assert.match(system, /symbol discovery, dependency\/Impact analysis and concept search in any task, load `tokensave-routing` first/, agent)
-    assert.match(system, /without the relevant index, use local tools/i, agent)
+    assert.match(system, /load `tokensave-routing`/, agent)
+    assert.match(system, /without an index, use local tools/i, agent)
     assert.match(
       system,
-      /Use bounded native grep\/glob\/read for exact text, paths and current source ranges, including indexed files/,
+      /Use MCP for indexed project files, including known paths, docs and continuation/,
       agent
     )
     assert.match(
