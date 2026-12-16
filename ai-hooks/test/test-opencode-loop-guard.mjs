@@ -1361,7 +1361,7 @@ test("unidentified events cannot change another child's repeat or compaction sta
   assert.deepEqual((await f.contextHook({sessionID:"child-b"})).messages,[])
 })
 
-test("research profiles get one retrieval reminder after native reads in an indexed project", async t => {
+test("all sessions get one retrieval reminder after native reads in an indexed project", async t => {
   const index = directory => {
     fs.mkdirSync(path.join(directory, ".tokensave"))
     fs.writeFileSync(path.join(directory, ".tokensave/tokensave.db"), "")
@@ -1370,27 +1370,48 @@ test("research profiles get one retrieval reminder after native reads in an inde
   observedCall(messages, "read", "r1", { path: "a.mjs" }, "Source A")
   observedCall(messages, "grep", "g1", { pattern: "x" }, "Source B")
 
-  const research = await fixture(t)
-  index(research.directory)
-  const early = await research.contextHook({ agent: "explore", messages })
-  assert.doesNotMatch(early.system.map(part => part.text).join("\n"), /Harness retrieval:/)
+  for (const agent of ["explore", "build", "ask", "plan", "general", "general-high"]) {
+    const session = await fixture(t)
+    index(session.directory)
+    const early = await session.contextHook({ agent, messages })
+    assert.doesNotMatch(early.system.map(part => part.text).join("\n"), /Harness retrieval:/, agent)
 
-  observedCall(messages, "glob", "gl1", { pattern: "*.mjs" }, "Source C")
-  const event = await research.contextHook({ agent: "explore", messages })
-  const reminder = event.system.filter(part => part.text.startsWith("Harness retrieval:"))
-  assert.equal(reminder.length, 1)
-  assert.match(reminder[0].text, /3 native read\/grep calls used without the available TokenSave/)
-  assert.match(reminder[0].text, /Do not re-read evidence already in context or reload a skill whose current text is retained/)
-  const again = await research.contextHook({ agent: "explore", messages })
-  assert.equal(again.system.filter(part => part.text.startsWith("Harness retrieval:")).length, 0, "reminder must be one-time")
+    observedCall(messages, "glob", `gl1-${agent}`, { pattern: "*.mjs" }, "Source C")
+    const event = await session.contextHook({ agent, messages })
+    const reminder = event.system.filter(part => part.text.startsWith("Harness retrieval:"))
+    assert.equal(reminder.length, 1, agent)
+    assert.match(reminder[0].text, /3 native read\/search calls used without the available TokenSave/)
+    assert.match(reminder[0].text, /Do not read files with shell commands such as sed -n/)
+    assert.match(reminder[0].text, /keep exact path\/text lookups in native read\/grep\/glob/)
+    assert.match(reminder[0].text, /Do not re-read evidence already in context or reload a skill whose current text is retained/)
+    const again = await session.contextHook({ agent, messages })
+    assert.equal(again.system.filter(part => part.text.startsWith("Harness retrieval:")).length, 0, "reminder must be one-time")
+    messages.splice(5)
+  }
 
-  const worker = await fixture(t)
-  index(worker.directory)
-  const workerEvent = await worker.contextHook({ agent: "build", messages })
-  assert.doesNotMatch(workerEvent.system.map(part => part.text).join("\n"), /Harness retrieval:/)
+  const shell = await fixture(t)
+  index(shell.directory)
+  const shellMessages = [{ role: "user", content: "Find callers." }]
+  observedCall(shellMessages, "shell", "s1", { command: "rg -n foo src" }, "Source A")
+  observedCall(shellMessages, "shell", "s2", { command: "sed -n '1,20p' b.mjs" }, "Source B")
+  observedCall(shellMessages, "shell", "s3", { command: "git diff -- src" }, "Source C")
+  const shellEvent = await shell.contextHook({ agent: "build", messages: shellMessages })
+  const shellReminder = shellEvent.system.filter(part => part.text.startsWith("Harness retrieval:"))
+  assert.equal(shellReminder.length, 1)
+  assert.match(shellReminder[0].text, /3 native read\/search calls used without the available TokenSave/)
+
+  const sedSession = await fixture(t)
+  index(sedSession.directory)
+  const sedMessages = [{ role: "user", content: "Read a source file." }]
+  observedCall(sedMessages, "shell", "sed1", { command: "sed -n '1,40p' source.mjs" }, "Source")
+  const sedEvent = await sedSession.contextHook({ agent: "build", messages: sedMessages })
+  const sedReminder = sedEvent.system.filter(part => part.text.startsWith("Harness retrieval:"))
+  assert.equal(sedReminder.length, 1)
+  assert.match(sedReminder[0].text, /1 native read\/search calls used without the available TokenSave/)
+  assert.match(sedReminder[0].text, /Do not read files with shell commands such as sed -n/)
 
   const unindexed = await fixture(t)
-  const unindexedEvent = await unindexed.contextHook({ agent: "explore", messages })
+  const unindexedEvent = await unindexed.contextHook({ agent: "build", messages })
   assert.doesNotMatch(unindexedEvent.system.map(part => part.text).join("\n"), /Harness retrieval:/)
 
   const graph = await fixture(t)
@@ -1400,7 +1421,7 @@ test("research profiles get one retrieval reminder after native reads in an inde
   observedCall(graphMessages, "read", "r1", { path: "a.mjs" }, "Source A")
   observedCall(graphMessages, "read", "r2", { path: "b.mjs" }, "Source B")
   observedCall(graphMessages, "read", "r3", { path: "c.mjs" }, "Source C")
-  const graphEvent = await graph.contextHook({ agent: "explore", messages: graphMessages })
+  const graphEvent = await graph.contextHook({ agent: "build", messages: graphMessages })
   assert.doesNotMatch(graphEvent.system.map(part => part.text).join("\n"), /Harness retrieval:/)
 
   const resumed = await fixture(t)

@@ -29,7 +29,7 @@ const retrievalReminderText = (markers, nativeReads) => {
   const question = markers.tokensave && markers.ragsave
     ? "structural or semantic"
     : markers.tokensave ? "structural" : "semantic"
-  return `Harness retrieval: ${nativeReads} native read/grep calls used without the available ${route} index. For ${question} questions switch to the indexed route before more native reads, reusing confirmed evidence; keep exact path/text lookups native. Do not re-read evidence already in context or reload a skill whose current text is retained.`
+  return `Harness retrieval: ${nativeReads} native read/search calls used without the available ${route} index. Do not read files with shell commands such as sed -n, cat, head, tail, grep or rg; for ${question} questions switch to the indexed route before more reads, reusing confirmed evidence, and keep exact path/text lookups in native read/grep/glob. Do not re-read evidence already in context or reload a skill whose current text is retained.`
 }
 const isArtifactReader = (name) =>
   name === artifactReaderName ||
@@ -436,7 +436,7 @@ async function researchActionPrompt(event, messages, retainedCalls, directory, s
   if (state) {
     state.progress = { rounds: progress.rounds, actionIDs: progress.actionIDs }
     if (progress.reset) state.carriedProgress = undefined
-    if (!state.retrievalReminded && researchProfiles.includes(canonicalProfile(event.agent))) {
+    if (!state.retrievalReminded) {
       const markers = projectIndexMarkers(directory)
       if (markers.tokensave || markers.ragsave) {
         const calls = new Map()
@@ -445,13 +445,16 @@ async function researchActionPrompt(event, messages, retainedCalls, directory, s
           for (const part of message.content)
             if (part.type === "tool-call" && part.id) calls.set(part.id, part)
         }
-        const nativeReads = progress.reads.filter(part => nativeResearchNames.has(part.name)).length
+        const shellReads = progress.reads.filter(part =>
+          shellTools.has(part.name) && isShellResearch(calls.get(part.id))
+        ).length
+        const nativeReads = progress.reads.filter(part => nativeResearchNames.has(part.name)).length + shellReads
         const graphCalls = progress.reads.filter(part => {
           if (/^(?:tokensave_|ragsave_)/.test(part.name ?? "")) return true
           if (part.name !== "execute") return false
           return indexedCallPattern.test(calls.get(part.id)?.input?.code ?? "")
         }).length
-        if (nativeReads >= retrievalReminderAfter && graphCalls === 0) {
+        if ((nativeReads >= retrievalReminderAfter || shellReads > 0) && graphCalls === 0) {
           state.retrievalReminded = true
           event.system.push({ type: "text", text: retrievalReminderText(markers, nativeReads) })
         }
