@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { beginExecution, pendingExecution } from "../execution.mjs"
+import { beginExecution, pendingExecution, readExecutionRecord } from "../execution.mjs"
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "autopilot-execution-"))
@@ -46,6 +46,15 @@ test("an execution record remains authoritative and a cycle without a turn is in
   fs.unlinkSync(path.join(root, "execution.json"))
   fs.writeFileSync(turn, "{incomplete")
   assert.equal(pendingExecution(lockfile), true)
+})
+
+test("execution records distinguish absence from corruption", t => {
+  const { root, lockfile } = fixture(t)
+  assert.equal(readExecutionRecord(lockfile), null)
+  fs.writeFileSync(path.join(root, "execution.json"), "{incomplete")
+  assert.throws(() => readExecutionRecord(lockfile), /corrupt.*manual reconciliation/)
+  fs.writeFileSync(path.join(root, "execution.json"), "{}")
+  assert.throws(() => readExecutionRecord(lockfile), /invalid.*manual reconciliation/)
 })
 
 test("a durable confirmation for the same execution permits a new turn after a crash", t => {

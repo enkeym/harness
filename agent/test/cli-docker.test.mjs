@@ -406,6 +406,10 @@ test("projects only displays known backend names and strips credentials from HTT
   assert.match(result.stdout, /gitlab\.test\/team\/project/)
   assert.match(result.stdout, /unsupported/)
   assert.doesNotMatch(result.stdout + result.stderr, /fixture-(auth|query|hash|backend-secret)/)
+  fs.writeFileSync(path.join(profiles, name + ".json"), JSON.stringify({ backend: "native" }))
+  const legacy = run("projects")
+  assert.equal(legacy.status, 0, legacy.stderr)
+  assert.match(legacy.stdout, /unsupported/)
 })
 
 test("migration resumes matching partial copies and preserves the existing runtime and shared env", t => {

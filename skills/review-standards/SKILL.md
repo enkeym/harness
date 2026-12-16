@@ -19,15 +19,18 @@ For pre-edit or task-brief Impact use only step 4.
 2. Prioritize Critical/Important contracts before style. Seek reachable
    counterexamples, not just missing tests or changed lines.
 3. Reuse and design: for new/changed logic, search beyond the diff for the
-   same responsibility, operation and domain contract. For unresolved reuse, follow [retrieval](../tokensave-routing/SKILL.md#tool-selection).
-   Compare behavior and callers, not names alone;
+   same responsibility, operation and domain contract. Follow [routing](../tokensave-routing/SKILL.md)
+   for indexed reuse search; if needed, use structural similarity and semantic
+   retrieval. Compare behavior and callers, not names alone;
    check installed dependencies and shared types/constants/config. A second
    state owner, validation path or equivalent implementation is a finding;
    keep distinct contracts separate.
 4. Impact: rank reachable risks by consequence and uncertainty; trace changed
    behavior from real entries/events through state
    owners, transitions and side effects to direct, indirect and implicit
-   consumers; follow until the invariant stops propagating. Follow [structural impact](../tokensave-routing/SKILL.md#structural-impact). Check existing
+   consumers; follow until the invariant stops propagating. With a usable
+   TokenSave graph follow [structural impact](../tokensave-routing/SKILL.md#structural-impact);
+   otherwise use scoped native search. Check existing
    [implicit links](../shared/impact-map.md) and verify candidate edges in
    current source. For pre-edit, resolve uncertainties that could change the
    fix, record affected/unaffected paths, testable counterexamples and gaps;

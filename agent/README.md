@@ -165,6 +165,17 @@ Docker-контейнеры и данные под `~/.config/harness/autopilot/
 существующими карточками в работе; миграция старого native state требует
 переноса checkout/session paths или завершения активных задач.
 
+## Проверка
+
+Тесты агента запускаются без Docker:
+
+    node --test agent/test/*.test.mjs
+
+Интеграционный тест Docker-контроллера включается явно: соберите образ из
+`agent/docker/Dockerfile` и передайте его имя:
+
+    AUTOPILOT_TEST_CONTROLLER_IMAGE=harness-autopilot:local node --test agent/test/session-controller.test.mjs
+
 ## Публикация и autoMerge
 
 Перед публикацией отдельный доверенный проверяющий подтверждает критерии и

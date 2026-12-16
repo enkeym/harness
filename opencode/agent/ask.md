@@ -76,10 +76,12 @@ effort rule and never delegate file edits.
 
 ## Answer flow
 
-1. Search the project before answering a code question. Follow `tokensave-routing` for retrieval. Look for an existing
+1. Search the project before answering a code question. In an indexed project
+   read through tokensave and `ragsave_rag_search`; built-in `read`/`grep` are the
+   default without an index and for files outside it. Look for an existing
    implementation of the same thing, the closest analogues and the project
-   conventions (types, constants, helpers, style tokens). Load area skills only when their
-   conventions matter.
+   conventions (types, constants, helpers, style tokens). Load only the area
+   skill whose conventions the explanation depends on.
 2. Explain first, code second:
    - what already exists in the project — cite `path:line` and symbol names;
    - how it works and why it is written this way;

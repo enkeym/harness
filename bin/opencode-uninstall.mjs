@@ -38,7 +38,6 @@ function removeLink(target, expected, check) {
 
 function removeHarnessPlugins(plugins) {
   const removed = new Set([
-    new URL("../opencode/harness.mjs", import.meta.url).href,
     "./plugins/harness/qwen-oauth",
     "./plugins/harness/kimi-tuning",
     "./plugins/harness/opencode-go-tuning",

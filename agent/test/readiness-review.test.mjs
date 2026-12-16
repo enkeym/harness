@@ -43,14 +43,13 @@ const tool = (id, name, input, { at = COMMIT_MS + 100, output = "", exit = 0 } =
   time: { created: at, completed: at + 1 }
 })
 const reviewArtifact = (overrides = {}) => JSON.stringify({
-  version: 1,
+  version: 2,
   sha: HEAD,
   observedHead: HEAD,
   clean: true,
   verdict: "approved",
   reviewerSessionID: REVIEWER,
   reviewerAgent: "explore",
-  shaToolID: "call_sha",
   readToolID: "call_read",
   at: COMMIT_MS + 300,
   ...overrides
@@ -97,26 +96,26 @@ const reviewed = (overrides = {}, options = {}) => ({
 })
 
 test("a read-only child review at the final commit is accepted", async () => {
-  const fixture = reviewed()
+  const fixture = reviewed({}, { shell: false })
   const result = await proof(fixture.sessions, fixture.messages)
 
   assert.equal(result.ok, true)
   assert.equal(result.review.sessionID, REVIEWER)
   assert.equal(result.review.agent, "explore")
   assert.equal(result.review.sha, HEAD)
+  assert.equal(result.review.observedHead, HEAD)
   assert.equal(result.review.toolID, "call_review")
-  assert.equal(result.review.shaToolID, "call_sha")
+  assert.equal(result.review.shaToolID, undefined)
   assert.equal(result.review.readToolID, "call_read")
   assert.deepEqual(result.review.ancestry, [REVIEWER, COORDINATOR])
 })
 
-test("the review tool can attest the checkout HEAD without granting a shell to Explore", async () => {
-  const fixture = reviewed({ version: 2, shaToolID: undefined }, { shell: false })
+test("a legacy v1 review requires native git proof at the final commit", async () => {
+  const fixture = reviewed({ version: 1, shaToolID: "call_sha" })
   const result = await proof(fixture.sessions, fixture.messages)
 
   assert.equal(result.ok, true)
-  assert.equal(result.review.observedHead, HEAD)
-  assert.equal(result.review.toolID, "call_review")
+  assert.equal(result.review.shaToolID, "call_sha")
 })
 
 test("readiness fails closed without an independent reviewer session", async () => {
@@ -170,7 +169,7 @@ test("a review without a native read is not accepted", async () => {
 })
 
 test("an echoed SHA is not a native git proof", async () => {
-  const fixture = reviewed({}, { shaCommand: "echo " + HEAD })
+  const fixture = reviewed({ version: 1, shaToolID: "call_sha" }, { shaCommand: "echo " + HEAD })
   const result = await proof(fixture.sessions, fixture.messages)
 
   assert.equal(result.ok, false)

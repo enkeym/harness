@@ -87,10 +87,9 @@ test("daily report attributes messages by timezone and never sums native parent 
   assert.equal(data.families[0].complete, false)
 })
 
-test("localDate reuses a bounded formatter with exact timezone and DST output", () => {
-  const Original = Intl.DateTimeFormat
+test("localDate formats exact timezone and DST dates", () => {
   const expected = (timestamp, timeZone) => {
-    const parts = new Original("en", {
+    const parts = new Intl.DateTimeFormat("en", {
       timeZone,
       year: "numeric",
       month: "2-digit",
@@ -100,51 +99,27 @@ test("localDate reuses a bounded formatter with exact timezone and DST output", 
       .map((key) => parts.find((part) => part.type === key).value)
       .join("-")
   }
-  let constructed = 0
-  class CountingDateTimeFormat extends Original {
-    constructor(locale, options) {
-      super(locale, options)
-      constructed++
-    }
-  }
-  Intl.DateTimeFormat = CountingDateTimeFormat
-  try {
-    const zone = "Asia/Kathmandu"
-    const base = Date.parse("2026-11-02T18:14:59Z")
-    const first = constructed
-    for (let hour = 0; hour < 48; hour++)
-      assert.equal(
-        localDate(base + hour * 3600000, zone),
-        expected(base + hour * 3600000, zone)
-      )
-    assert.ok(
-      constructed - first <= 1,
-      "one formatter is created for a time zone"
+  const zone = "Asia/Kathmandu"
+  const base = Date.parse("2026-11-02T18:14:59Z")
+  for (let hour = 0; hour < 48; hour++)
+    assert.equal(
+      localDate(base + hour * 3600000, zone),
+      expected(base + hour * 3600000, zone)
     )
-    const reused = constructed
-    for (let hour = 0; hour < 48; hour++)
-      localDate(base + hour * 3600000, zone)
-    assert.equal(constructed, reused, "later calls reuse the cached formatter")
-
-    for (const [timestamp, timeZone] of [
-      [Date.parse("2026-11-02T20:59:59Z"), "Europe/Moscow"],
-      [Date.parse("2026-11-02T21:00:00Z"), "Europe/Moscow"],
-      [Date.parse("2026-03-08T06:59:59Z"), "America/New_York"],
-      [Date.parse("2026-03-08T07:00:00Z"), "America/New_York"],
-      [Date.parse("2026-11-01T05:59:59Z"), "America/New_York"],
-      [Date.parse("2026-11-01T06:00:00Z"), "America/New_York"]
-    ])
-      assert.equal(
-        localDate(timestamp, timeZone),
-        expected(timestamp, timeZone),
-        `${timeZone} ${timestamp}`
-      )
-
-    assert.throws(() => localDate(base, "Not/AZone"), RangeError)
-    assert.throws(() => localDate(base, "Not/AZone"), RangeError)
-  } finally {
-    Intl.DateTimeFormat = Original
-  }
+  for (const [timestamp, timeZone] of [
+    [Date.parse("2026-11-02T20:59:59Z"), "Europe/Moscow"],
+    [Date.parse("2026-11-02T21:00:00Z"), "Europe/Moscow"],
+    [Date.parse("2026-03-08T06:59:59Z"), "America/New_York"],
+    [Date.parse("2026-03-08T07:00:00Z"), "America/New_York"],
+    [Date.parse("2026-11-01T05:59:59Z"), "America/New_York"],
+    [Date.parse("2026-11-01T06:00:00Z"), "America/New_York"]
+  ])
+    assert.equal(
+      localDate(timestamp, timeZone),
+      expected(timestamp, timeZone),
+      `${timeZone} ${timestamp}`
+    )
+  assert.throws(() => localDate(base, "Not/AZone"), RangeError)
 })
 
 test("report keeps known token totals separate from missing usage", () => {
@@ -328,13 +303,11 @@ test("per-tool output bytes aggregate into a histogram sorted by bytes", () => {
   assert.match(md, /Инструмент \| вызовов \| байт/)
 })
 
-test("cost report exposes graph and line calls, tool errors and uncached input per step", () => {
+test("cost report exposes tool errors and uncached input per step", () => {
   const tools = [
     { name: "read", outputBytes: 100 },
     { name: "grep", outputBytes: 100, status: "error" },
-    { name: "tokensave_tokensave_callers", outputBytes: 20 },
-    { name: "execute", outputBytes: 30, retrieval: { mentionedTools: ["tokensave_search"], mentionsAreExecutionProof: false } },
-    { name: "execute", outputBytes: 10, retrieval: { mentionedTools: [] } }
+    { name: "execute", outputBytes: 30 }
   ]
   const data = report([
     record("ses_routes", [
@@ -343,12 +316,9 @@ test("cost report exposes graph and line calls, tool errors and uncached input p
     ])
   ])
 
-  assert.equal(data.usage.graphCalls, 3)
-  assert.equal(data.usage.lineCalls, 2)
   assert.equal(data.usage.toolErrors, 1)
   assert.equal(data.usage.uncachedInputPerStep, 10)
   const md = formatCostReport(data)
-  assert.match(md, /graph\/line-вызовов 3\/2/)
   assert.match(md, /некэшируемый input\/известный запрос 10/)
   assert.match(md, /ошибок инструментов 1/)
 

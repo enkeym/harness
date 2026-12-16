@@ -69,7 +69,6 @@ desired.compaction = {
 }
 desired.experimental = { ...current.experimental, background_compaction: false }
 const retiredHarnessPlugins = new Set([
-  new URL("../opencode/harness.mjs", import.meta.url).href,
   "./plugins/harness/qwen-oauth",
   "./plugins/harness/kimi-tuning",
   "opencode-kimi-v2"

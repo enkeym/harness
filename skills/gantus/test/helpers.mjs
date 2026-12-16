@@ -42,9 +42,9 @@ export function sendJson(res, status, body) {
   res.end(text);
 }
 
-export const identity = { id: 7, employeeId: 'emp-1', role: 'user' };
+const identity = { id: 7, employeeId: 'emp-1', role: 'user' };
 export const boardPath = '/api/kanban/boards/team-1';
-export const bootstrapPath = '/api/data/bootstrap';
+const bootstrapPath = '/api/data/bootstrap';
 export const taskPath = '/api/data/tasks';
 export const remote = 'https://git.example.invalid/group/repo.git';
 export const createArgs = [

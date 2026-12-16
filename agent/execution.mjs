@@ -43,13 +43,21 @@ export function isSettledTurn(row) {
 }
 
 export function readExecutionRecord(lockfile) {
+  let text
   try {
-    const row = JSON.parse(fs.readFileSync(executionRecord(lockfile), "utf8"))
-    return validExecution(row) ? row : null
+    text = fs.readFileSync(executionRecord(lockfile), "utf8")
   } catch (error) {
     if (error.code === "ENOENT") return null
-    return null
+    throw error
   }
+  let row
+  try {
+    row = JSON.parse(text)
+  } catch {
+    throw new Error("Pending execution record is corrupt; manual reconciliation required")
+  }
+  if (!validExecution(row)) throw new Error("Pending execution record is invalid; manual reconciliation required")
+  return row
 }
 
 export function settleNativeTurn(lockfile, identity, { now = Date.now(), outcome = "crashed" } = {}) {

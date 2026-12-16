@@ -400,7 +400,9 @@ test("an isolated build receipt rejects a replaced snapshot and a different Dock
   assert.deepEqual(events, ["push", "MR", "QA", "move", "move"])
 })
 
-test("a fresh Docker controller publishes and reconciles through the production clients", { skip: !dockerTestImage }, t => {
+test("a fresh Docker controller publishes and reconciles through the production clients", {
+  skip: dockerTestImage ? false : "set AUTOPILOT_TEST_CONTROLLER_IMAGE to a built agent/docker/Dockerfile image"
+}, t => {
   const { c, home, dir, state, job } = fixture(t)
   const bin = path.join(home, "bin")
   const remote = git(dir, "remote", "get-url", "origin")

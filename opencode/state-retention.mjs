@@ -87,13 +87,12 @@ export async function pruneHarnessState({
   lastPrune = now
   const cutoff = now - retentionMs
   const stateRoots = await Promise.all(
-    ["optimize/opencode", "depth-verification", "impact-map-offer"].map(
+    ["optimize/opencode", "depth-verification", "impact-map-offer", "offers"].map(
       (relative) => containedDirectory(path.join(stateDirectory, relative), stateDirectory)
     )
   )
   await pruneDirectories(stateRoots[0], cutoff)
-  await pruneFiles(stateRoots[1], cutoff)
-  await pruneFiles(stateRoots[2], cutoff)
+  for (const root of stateRoots.slice(1)) await pruneFiles(root, cutoff)
   const counters =
     process.env.AI_HOOKS_COUNTER_DIR ||
     (await containedDirectory(path.join(logsDirectory, "sync-counters"), logsDirectory))
