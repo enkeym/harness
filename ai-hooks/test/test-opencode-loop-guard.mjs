@@ -1053,6 +1053,7 @@ test("compaction after a completed brief resumes the new request without the fin
   const plan = await createPlan(f.context, {
     sessionID: "session", directory: f.directory, objective: "Finished work"
   })
+  await f.after("skill", { id: "react-frontend" })
   await f.context.storage.set(planKey("session"), { ...plan, completedAt: Date.now() })
   f.guard.startTurn("session")
   await f.sessionHooks.get("compaction")({ sessionID: "session" })
@@ -1060,7 +1061,7 @@ test("compaction after a completed brief resumes the new request without the fin
 
   const resumed = JSON.stringify((await f.contextHook()).messages)
   assert.match(resumed, /current user request/)
-  assert.doesNotMatch(resumed, /Cached context:|authorized by the plan|use the compaction summary and the plan file/)
+  assert.doesNotMatch(resumed, /Cached context:|Active skills before compaction:|authorized by the plan|use the compaction summary and the plan file/)
 })
 
 

@@ -734,7 +734,7 @@ export async function registerLoopGuard(
           : [
               "Harness resume after compaction:",
               cacheInstructions,
-              skills.size
+              !closed && skills.size
                 ? `Active skills before compaction: ${[...skills].join(", ")}. Select only skills relevant to the current step. Reload only a skill whose text is missing from the current context or has changed; do not load the same skill twice while its current text is present; a name alone does not prove its text is loaded.`
                 : "",
               closed
