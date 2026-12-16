@@ -89,6 +89,7 @@ const isSafeShellRead = commandText => {
 }
 const shellLoop = /^for\s+[A-Za-z_][A-Za-z0-9_]*\s+in(?:\s+[^;&|<>]*)?$/
 const shellNoOp = /^(?:true|:|exit\s+0)$/
+const shellOutputCommand = /^(?:echo|printf)(?=\s|$)/
 const hasUnquotedRedirect = text => {
   let quote = null
   let escaped = false
@@ -169,11 +170,32 @@ const isShellResearch = call => {
     const commandText = segment.replace(/^do\s+/, "")
     if (commandText.startsWith("cd") && /^cd(?:\s|$)/.test(commandText)) continue
     if (shellNoOp.test(commandText)) continue
-    if (loop > 0 && /^(?:echo|printf)(?=\s|$)/.test(commandText)) continue
+    if (shellOutputCommand.test(commandText)) continue
     if (!shellReadCommand.test(commandText) || !isSafeShellRead(commandText)) return false
     read = true
   }
   return loop === 0 && read
+}
+const isShellOutputOnly = call => {
+  const command = call?.input?.command
+  if (!shellTools.has(call?.name) || typeof command !== "string") return false
+  const segments = splitShellSegments(command)
+  if (!segments?.length) return false
+  let output = false
+  for (let segment of segments) {
+    segment = segment
+      .replace(/(^|\s)(?:\d*&?>>?|\d*>&)\s*(?:\/dev\/null|&?\d+)(?=\s|$)/g, " ")
+      .replace(/(^|\s)\d*<\s*\/dev\/null(?=\s|$)/g, " ")
+      .trim()
+    if (!segment) continue
+    if (hasUnquotedRedirect(segment)) return false
+    const commandText = segment.replace(/^do\s+/, "")
+    if (commandText.startsWith("cd") && /^cd(?:\s|$)/.test(commandText)) continue
+    if (shellNoOp.test(commandText)) continue
+    if (!shellOutputCommand.test(commandText)) return false
+    output = true
+  }
+  return output
 }
 const isResearchResult = (part, call, executeEvidence) => {
   if (part.type !== "tool-result" || part.providerExecuted || !part.id)
@@ -201,6 +223,21 @@ const isResearchResult = (part, call, executeEvidence) => {
 
 const repeatable = name => researchTools.has(name) || shellTools.has(name) ||
   auxiliaryTools.has(name) || isIndexedResearchTool(name) || isArtifactReader(name)
+const isReadOnlyAgent = agent =>
+  agent !== "build" && !workerProfiles.includes(canonicalProfile(agent))
+const isResearchToolName = name => researchTools.has(name) ||
+  isIndexedResearchTool(name) || isArtifactReader(name) ||
+  name === "context_cache_restore"
+const researchBudgetExhausted = state =>
+  (state?.progress?.rounds?.length ?? 0) >= contextPolicy.opencode.researchStopAfter
+const isBlockedAfterResearchBudget = (tool, input, agent) => {
+  if (isReadOnlyAgent(agent)) return true
+  if (isResearchToolName(tool)) return true
+  if (tool === "context_cache" && input?.action === "restore") return true
+  if (shellTools.has(tool) && isShellResearch({ name: tool, input })) return true
+  if (tool === "execute") return !isFileEdit("execute", input)
+  return false
+}
 
 const isProgressAction = (call, result) => {
   if (!call || !result || ["error", "error-text"].includes(result.type)) return false
@@ -213,7 +250,7 @@ const isProgressAction = (call, result) => {
     if (!targets.length) return call.name !== "execute"
     return targets.some(target => !/(?:^|\/)\.opencode\/plans\//.test(target.replace(/\\/g, "/")))
   }
-  if (shellTools.has(call.name)) return !isShellResearch(call)
+  if (shellTools.has(call.name)) return !isShellResearch(call) && !isShellOutputOnly(call)
   if (call.name === "subagent") {
     if (/^(?:subagent|task|session)\b[^\n]{0,100}\b(?:started|queued|running|pending|launched)\b/i.test(text)) return false
     try {
@@ -479,15 +516,36 @@ async function researchActionPrompt(event, messages, retainedCalls, directory, s
   }
   const { rounds, reads, latest: latestReads, repeated } = progress
   const total = rounds.length
-  const due = total >= threshold && (latestReads.length > 0 || state?.resume && total > 0)
+  const hardStop = total >= contextPolicy.opencode.researchStopAfter
+  const due = total >= threshold && (latestReads.length > 0 || hardStop || state?.resume && total > 0)
   const continuation = latestReads.some(part => {
     const range = researchRange(part)
     return range?.next !== undefined || range?.hasArtifact
   })
-  const active = Boolean(due || repeated.length || continuation)
+  const active = Boolean(hardStop || due || repeated.length || continuation)
+  const readOnly = isReadOnlyAgent(event.agent)
   if (!active && !hints.size) return
   if (!active) {
     event.system.push({ type: "text", text: "Harness research: " + [...hints].join(" ") + " Continue the assigned task with available evidence." })
+    return
+  }
+  if (hardStop) {
+    if (event.tools && typeof event.tools === "object") {
+      if (readOnly) event.tools = {}
+      else for (const name of Object.keys(event.tools))
+        if (isResearchToolName(name)) delete event.tools[name]
+    }
+    const action = readOnly
+      ? "Do not call more tools. Return the supported read-only answer now from the evidence already observed, with path:line anchors and unresolved gaps."
+      : "Do not call more research or read-only tools. Take the next authorized action now or return the supported answer from the evidence already observed, with path:line anchors and unresolved gaps."
+    event.system.push({
+      type: "text",
+      text: [
+        `Harness research: Research budget exhausted after ${total} research rounds. End broad research.`,
+        ...hints,
+        action
+      ].join(" ")
+    })
     return
   }
 
@@ -501,9 +559,9 @@ async function researchActionPrompt(event, messages, retainedCalls, directory, s
       break
     }
   }
-  const action = event.agent === "build" || workerProfiles.includes(canonicalProfile(event.agent))
-    ? "Take the next authorized action now when evidence is sufficient: the current plan step, focused check, implementation or delegation."
-    : "Take the next authorized action now or answer the supported read-only question."
+  const action = readOnly
+    ? "If evidence is sufficient, answer the supported read-only question now; do not continue broad research. If one decision-critical fact is missing, retrieve only that fact, then answer."
+    : "Take the next authorized action now when evidence is sufficient: the current plan step, focused check, implementation or delegation. If one decision-critical fact is missing, retrieve only that fact, then act."
   let instruction = evidence
     ? `Use the available ${evidence.name} result (tool call ${retainedCalls.get(evidence.id) ?? evidence.id}) and prior findings.`
     : "Resume from the current checkpoint."
@@ -546,8 +604,8 @@ async function researchActionPrompt(event, messages, retainedCalls, directory, s
     else instruction = `Tool call ${part.id} returned the same complete evidence as ${retainedCalls.get(previous) ?? previous}. Reuse it if scope and inputs match; change the approach instead of repeating it. ${instruction}`
   }
   const level = repeated.length ? "Repeated approach. " : due
-    ? `${total} research rounds since the last action. ${total > threshold ? "End broad research. " : ""}` : ""
-  const text = `Harness research: ${level}${[...hints, instruction].join(" ")} ${action} If a decision-critical fact is missing, retrieve only that fact, then proceed. Do not stop because of this guidance.`
+    ? `${total} research rounds since the last action. ${total >= threshold ? "End broad research. " : ""}` : ""
+  const text = `Harness research: ${level}${[...hints, instruction].join(" ")} ${action}`
   event.system.push({ type: "text", text })
 }
 
@@ -563,6 +621,7 @@ export async function registerLoopGuard(
       sessions.set(sessionID, {
         skills: new Set(),
         skillVersions: new Map(),
+        agent: undefined,
         progress: undefined,
         carriedProgress: undefined,
         compacting: false,
@@ -606,6 +665,7 @@ export async function registerLoopGuard(
 
   await context.session.hook("context", async (event) => {
     const s = event.sessionID ? state(event.sessionID) : null
+    if (s && event.agent) s.agent = event.agent
     if (s && s.denial === undefined) await syncLifecycle(event.sessionID, s)
     const denial = s?.denial
     if (denial && denial.at >= (s.startedAt ?? 0) && denial.id !== s.denialID &&
@@ -644,28 +704,57 @@ export async function registerLoopGuard(
       const projectedLines = projectedTextLines(event.messages)
       const plan = await readPlan(context, event.sessionID)
       const closed = Boolean(plan?.completedAt)
-      const reference = closed ? "" : await contextCache.reference(event.sessionID)
-      const cacheInstructions = reference
-        ? reference.split("\n").filter((line) => !projectedLines.has(line)).join("\n")
-        : closed ? "" : "No cached ranges. Do not rebuild the plan; follow the current resume instructions."
+      const exhausted = !closed && researchBudgetExhausted(s)
+      const reference = closed || exhausted ? "" : await contextCache.reference(event.sessionID)
+      const cacheInstructions = exhausted
+        ? `Research budget exhausted after ${s.progress.rounds.length} research rounds. Do not read more files. Return the supported answer now from the evidence retained in this conversation; state unresolved gaps with path:line anchors.`
+        : reference
+          ? reference.split("\n").filter((line) => !projectedLines.has(line)).join("\n")
+          : closed ? "" : "No cached ranges. Do not rebuild the plan; follow the current resume instructions."
       const resume = {
         type: "text",
-        text: [
-          "Harness resume after compaction:",
-          cacheInstructions,
-          skills.size
-            ? `Active skills before compaction: ${[...skills].join(", ")}. Select only skills relevant to the current step. Reload only a skill whose text is missing from the current context or has changed; do not load the same skill twice while its current text is present; a name alone does not prove its text is loaded.`
-            : "",
-          closed
-            ? "Resume protocol: the previous plan is complete. Continue only the current user request."
-            : acceptanceBlockerNotice(plan) || "Resume protocol: continue the next unfinished step authorized by the plan or user request. Reuse confirmed findings and cached ranges without repeating completed research or checks. Prefer named ranges; read a whole file only when you need the entire contract of a small file."
-        ]
-          .filter(Boolean)
-          .join("\n")
+        text: exhausted
+          ? [
+              "Harness resume after compaction:",
+              cacheInstructions
+            ].join("\n")
+          : [
+              "Harness resume after compaction:",
+              cacheInstructions,
+              skills.size
+                ? `Active skills before compaction: ${[...skills].join(", ")}. Select only skills relevant to the current step. Reload only a skill whose text is missing from the current context or has changed; do not load the same skill twice while its current text is present; a name alone does not prove its text is loaded.`
+                : "",
+              closed
+                ? "Resume protocol: the previous plan is complete. Continue only the current user request."
+                : acceptanceBlockerNotice(plan) || "Resume protocol: continue the next unfinished step authorized by the plan or user request. Reuse confirmed findings and cached ranges without repeating completed research or checks. Prefer named ranges; read a whole file only when you need the entire contract of a small file."
+            ]
+              .filter(Boolean)
+              .join("\n")
       }
       resumeParts.add(resume)
       event.messages.push({ role: "user", content: [resume] })
     }
+  })
+
+  await context.tool.hook("execute.before", async (event) => {
+    if (!event.sessionID) return
+    const s = state(event.sessionID)
+    if (!researchBudgetExhausted(s)) return
+    let agent = s.agent ?? event.agent
+    if (!agent) {
+      const session = await context.session.get?.({ sessionID: event.sessionID })
+        .catch(() => undefined)
+      agent = session?.agent
+    }
+    if (!isBlockedAfterResearchBudget(event.tool, event.input, agent)) return
+    const rounds = s.progress.rounds.length
+    const readOnly = isReadOnlyAgent(agent)
+    const action = readOnly
+      ? "Do not call more tools. Return the supported read-only answer now from the evidence already observed, with path:line anchors and unresolved gaps."
+      : "Do not call more research or read-only tools. Take the next authorized action now or return the supported answer from the evidence already observed, with path:line anchors and unresolved gaps."
+    throw new Error(
+      `Harness research budget exhausted after ${rounds} research rounds. ${action}`
+    )
   })
 
   await context.tool.hook("execute.after", async (event) => {
@@ -706,12 +795,13 @@ export async function registerLoopGuard(
   })
 
   return {
-    startTurn(sessionID, { child = false, continuation = false } = {}) {
+    startTurn(sessionID, { child = false, continuation = false, agent = undefined } = {}) {
       const s = state(sessionID)
       if (!continuation) {
         s.progress = undefined
         s.carriedProgress = undefined
       }
+      if (agent) s.agent = agent
       s.taskClosed = false
       s.denial = undefined
       s.startedAt = Date.now()

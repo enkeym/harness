@@ -9,7 +9,8 @@ export const contextPolicy = Object.freeze({
     indexSyncDelayMs: 1000,
     toolOutputBytes: 6 * 1024,
     artifactFullOutputBytes: 24 * 1024,
-    researchActionAfter: 2
+    researchActionAfter: 2,
+    researchStopAfter: 5
   })
 })
 export const observationWaitMs = () => {
