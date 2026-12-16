@@ -10,6 +10,24 @@ import { boundToolResult } from "../../opencode/output-bounds.mjs"
 import { contextPolicy } from "../bin/context-policy.mjs"
 import { installedOpenCodeFixture } from "./opencode-support.mjs"
 
+const itemText = (item) =>
+  typeof item.content === "string"
+    ? item.content
+    : (item.content ?? [])
+        .map((part) => (typeof part === "string" ? part : part?.text ?? ""))
+        .join("\n")
+const promptItem = (input) =>
+  input.input.findLast(
+    (item) => item.role === "user" && !itemText(item).startsWith("Harness ")
+  )
+const researchHint = (items) =>
+  items
+    .filter((item) => item.role === "user")
+    .map(itemText)
+    .find((text) =>
+      text.split("\n").some((line) => line.startsWith("Harness research:"))
+    )
+
 const directResearchPermissions = [
   ...researchSessionPermissions,
   { action: "execute", resource: "*", effect: "deny" }
@@ -457,17 +475,13 @@ test("installed OpenCode research action prompt points to an observed result and
   const { directory, api, session } = await installedOpenCodeFixture(t, {
     compaction: { auto: false },
     answer(input) {
-      const request = input.input.findLast((item) => item.role === "user")
+      const request = promptItem(input)
       const role = JSON.stringify(request)?.match(/RESEARCH_ACTION:(\w+)/)?.[1]
       if (!role) return "Simple answer."
       const requests = steps.get(role) ?? []
       steps.set(role, requests)
       const step = requests.length
-      const guidance = input.input.find(
-        (item) =>
-          item.role === "developer" &&
-          item.content.includes("Harness research:")
-      )?.content
+      const guidance = researchHint(input.input)
       requests.push(guidance)
       if (step < readsBeforePrompt)
         return {
@@ -634,11 +648,7 @@ test("installed OpenCode research reuses verified results without compaction", a
             args: { path: path.join(directory, "source.txt") }
           }
         if (step === 4) {
-          const hint = input.input.find(
-            (item) =>
-              item.role === "developer" &&
-              item.content.includes("Harness research:")
-          )?.content
+          const hint = researchHint(input.input)
           const offset =
             Number(hint?.match(/continue at line (\d+)/i)?.[1]) || 1
           return {
@@ -688,10 +698,7 @@ test("installed OpenCode research reuses verified results without compaction", a
     JSON.stringify(outputs[1]),
     /identical read result retained in tool call/
   )
-  const hint = projection.find(
-    (item) =>
-      item.role === "developer" && item.content.includes("Harness research:")
-  )?.content
+  const hint = researchHint(projection)
   assert.match(hint ?? "", new RegExp(`lines 1–${last}\\b`))
   assert.match(hint, /full_result/)
   assert.match(
@@ -745,7 +752,7 @@ test("installed OpenCode research reuses verified results without compaction thr
       }
     },
     answer(input) {
-      const request = input.input.findLast((item) => item.role === "user")
+      const request = promptItem(input)
       const [, role, scenario] =
         JSON.stringify(request)?.match(/MCP_RESEARCH:(\w+):(\w+)/) ?? []
       if (!role) return
@@ -758,13 +765,8 @@ test("installed OpenCode research reuses verified results without compaction thr
           name: "read",
           args: { path: path.join(directory, "notes.txt") }
         }
-      const hint = input.input
-        .find(
-          (item) =>
-            item.role === "developer" &&
-            item.content.includes("Harness research:")
-        )
-        ?.content?.split("\n")
+      const hint = researchHint(input.input)
+        ?.split("\n")
         .findLast((line) => line.startsWith("Harness research:"))
       if (step === 4)
         observed.set(`${role}:${scenario}`, { hint, outputs: outputs.slice(2) })

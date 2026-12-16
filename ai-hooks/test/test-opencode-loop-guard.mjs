@@ -96,6 +96,12 @@ async function fixture(
       ...options
     }
     await sessionHooks.get("context")(event)
+    event.guidance = event.messages
+      .filter((message) =>
+        message.role === "user" &&
+        (message.content?.[0]?.text?.startsWith("Harness research:") ||
+          message.content?.[0]?.text?.startsWith("Harness retrieval:")))
+      .map((message) => ({ type: "text", text: message.content[0].text }))
     return event
   }
   const before = (options = {}) =>
@@ -231,7 +237,7 @@ test("research guidance continues bounded MCP reads from the first unseen line",
     ["execute", { type: "text", value: prefix + marker.replace("harness_read_result", "harness_read_artifact") }]
   ]
   for (const [name, result] of cases) {
-    const { system } = await f.contextHook({
+    const { guidance: system } = await f.contextHook({
       messages: [
         { role: "user", content: "Research the source." },
         { role: "tool", content: setup },
@@ -247,7 +253,7 @@ test("research guidance does not claim coverage when the first MCP line is parti
   const f = await fixture(t)
   fs.writeFileSync(path.join(f.directory, "source.mjs"), "\n\npartial line\n")
   const output = `file: source.mjs\nmode: lines\ndigest: ${"a".repeat(64)}\n\n     3\tpartial\n[full_result=/fixture/result.json; bytes=8000; read with harness_read_result(path, offset, bytes)]`
-  const { system } = await f.contextHook({
+  const { guidance: system } = await f.contextHook({
     messages: [
       { role: "user", content: "Research the source." },
       { role: "tool", content: Array.from({ length: 8 }, (_, index) => ({
@@ -277,7 +283,7 @@ test("research guidance joins verified ranges and keeps changed lines unresolved
   ]
   fs.writeFileSync(file, "first\nsecond\nthird\nfourth\n")
   const current = await f.contextHook({ messages })
-  assert.match(current.system[0]?.text ?? "", /nearer.*farther.*continue at line 5/)
+  assert.match(current.guidance[0]?.text ?? "", /nearer.*farther.*continue at line 5/)
 
   const parallel = await f.contextHook({
     messages: [
@@ -285,17 +291,17 @@ test("research guidance joins verified ranges and keeps changed lines unresolved
       { role: "tool", content: [...messages[5].content, ...messages[7].content] }
     ]
   })
-  assert.match(parallel.system[0]?.text ?? "", /nearer.*farther.*continue at line 5/)
+  assert.match(parallel.guidance[0]?.text ?? "", /nearer.*farther.*continue at line 5/)
 
   fs.writeFileSync(file, "first\nsecond\nchanged\nfourth\n")
   const changed = await f.contextHook({ messages })
-  assert.match(changed.system[0]?.text ?? "", /continue at line 3/)
-  assert.doesNotMatch(changed.system[0].text, /also shows/)
+  assert.match(changed.guidance[0]?.text ?? "", /continue at line 3/)
+  assert.doesNotMatch(changed.guidance[0].text, /also shows/)
 
   fs.renameSync(file, path.join(f.directory, "renamed.txt"))
   const missing = await f.contextHook({ messages })
-  assert.match(missing.system[0]?.text ?? "", /verify the current source/)
-  assert.doesNotMatch(missing.system[0].text, /already shows|continue at line/)
+  assert.match(missing.guidance[0]?.text ?? "", /verify the current source/)
+  assert.doesNotMatch(missing.guidance[0].text, /already shows|continue at line/)
 })
 
 test("Explore receives a non-blocking alternative after a denied or unavailable tool", async (t) => {
@@ -312,19 +318,19 @@ test("Explore receives a non-blocking alternative after a denied or unavailable 
   ]
   const nonInteractiveDenial = "This non-interactive run cannot ask the user for permission, so the request was rejected. Continue without this action."
   const deniedRead = await f.contextHook({ agent: "explore", messages: messages(nonInteractiveDenial, "read") })
-  assert.match(deniedRead.system[0]?.text ?? "", /ask the coordinator for the missing authorized evidence/)
+  assert.match(deniedRead.guidance[0]?.text ?? "", /ask the coordinator for the missing authorized evidence/)
 
   for (const agent of ["explore", "explore-high", "explore-max", "harness-explore-high"]) {
     for (const error of ["Permission denied", nonInteractiveDenial, "Unknown tool 'tokensave.tokensave_callers'"]) {
       const event = await f.contextHook({ agent, messages: messages(error) })
-      assert.match(event.system[0]?.text ?? "", /Do not retry the same route/)
-      assert.match(event.system[0]?.text ?? "", /Continue the assigned task/)
+      assert.match(event.guidance[0]?.text ?? "", /Do not retry the same route/)
+      assert.match(event.guidance[0]?.text ?? "", /Continue the assigned task/)
       assert.ok(event.tools.read)
       assert.ok(event.tools.execute)
     }
   }
   const direct = await f.contextHook({ agent: "explore", messages: messages("Unknown tool", "tokensave_tokensave_call_chain") })
-  assert.match(direct.system[0]?.text ?? "", /Do not retry the same route/)
+  assert.match(direct.guidance[0]?.text ?? "", /Do not retry the same route/)
   for (const [tool, error] of [
     ["tokensave_tokensave_status", 'MCP server "tokensave" lost its connection: write EPIPE. It reconnects on the next call; try again shortly.'],
     ["ragsave_rag_status", 'MCP server "ragsave" lost its connection: MCP backend exited (1). It reconnects on the next call; try again shortly.'],
@@ -340,11 +346,11 @@ test("Explore receives a non-blocking alternative after a denied or unavailable 
     }]
   ]) {
     const disconnected = await f.contextHook({ agent: "explore", messages: messages(error, tool) })
-    assert.match(disconnected.system[0]?.text ?? "", /Do not retry the same route/)
+    assert.match(disconnected.guidance[0]?.text ?? "", /Do not retry the same route/)
     assert.ok(disconnected.tools.read)
   }
-  assert.deepEqual((await f.contextHook({ agent: "explore", messages: messages("Invalid arguments") })).system, [])
-  assert.deepEqual((await f.contextHook({ agent: "build", messages: messages("Permission denied") })).system, [])
+  assert.deepEqual((await f.contextHook({ agent: "explore", messages: messages("Invalid arguments") })).guidance, [])
+  assert.deepEqual((await f.contextHook({ agent: "build", messages: messages("Permission denied") })).guidance, [])
 })
 
 test("research guidance skips empty results and preserves a worker's next action", async (t) => {
@@ -367,13 +373,13 @@ test("research guidance skips empty results and preserves a worker's next action
   )
   const project = () => f.contextHook({ agent: "general", messages })
 
-  assert.deepEqual((await project()).system, [])
+  assert.deepEqual((await project()).guidance, [])
   addRead("confirmed-read", { type: "text", value: "Confirmed calling code" })
-  const { system } = await project()
+  const { guidance: system } = await project()
   assert.equal(system.length, 1)
   assert.match(system[0].text, /confirmed-read.*next authorized action/)
   addRead("necessary-read", { type: "text", value: "Additional evidence" })
-  assert.match((await project()).system[0].text, /End broad research/)
+  assert.match((await project()).guidance[0].text, /End broad research/)
 })
 
 test("A1 unique reads do not trigger a budget in Build or review, including after a plan edit", async (t) => {
@@ -412,8 +418,8 @@ test("A1 unique reads do not trigger a budget in Build or review, including afte
         const event = await f.contextHook()
         assert.deepEqual(event.tools, baseline.tools, `${phase}, read ${count}`)
         assert.deepEqual(
-          event.system,
-          baseline.system,
+          event.guidance,
+          baseline.guidance,
           `${phase}, read ${count}`
         )
       }
@@ -442,8 +448,8 @@ test("one progress hint covers repeated checks, reads, skills and artifact range
     observedCall(messages, name, "first", input, "Observed result")
     observedCall(messages, name, "second", input, "Observed result")
     const event = await f.contextHook({ messages })
-    assert.equal(event.system.filter(part => part.text.startsWith("Harness research:")).length, 1, name)
-    assert.match(event.system[0].text, /same complete evidence as first/, name)
+    assert.equal(event.guidance.filter(part => part.text.startsWith("Harness research:")).length, 1, name)
+    assert.match(event.guidance[0].text, /same complete evidence as first/, name)
     assert.equal(messages.at(-1).content[0].result.value, "Observed result")
     assert.ok(event.tools.execute)
   }
@@ -460,10 +466,10 @@ test("a failed edit preserves evidence; a successful source edit resets the epoc
   observedCall(messages, "read", "first", input, "Original")
   observedCall(messages, "edit", "failed", input, "oldString not found", "error-text")
   observedCall(messages, "read", "second", input, "Original")
-  assert.match((await f.contextHook({ messages })).system[0].text, /same complete evidence as first/)
+  assert.match((await f.contextHook({ messages })).guidance[0].text, /same complete evidence as first/)
   observedCall(messages, "edit", "changed", input, "Applied")
   observedCall(messages, "read", "third", input, "Original")
-  assert.deepEqual((await f.contextHook({ messages })).system, [])
+  assert.deepEqual((await f.contextHook({ messages })).guidance, [])
 })
 
 test("worker profiles and aliases receive worker next-action wording", async t => {
@@ -473,12 +479,12 @@ test("worker profiles and aliases receive worker next-action wording", async t =
   observedCall(messages, "grep", "g2", { pattern: "two" }, "Two")
   for (const agent of ["general", "general-high", "general-max", "harness-general-high", "harness-general-max", "build"]) {
     const event = await f.contextHook({ agent, messages })
-    assert.match(event.system[0]?.text ?? "", /implementation or delegation/, agent)
+    assert.match(event.guidance[0]?.text ?? "", /implementation or delegation/, agent)
   }
   for (const agent of ["explore", "explore-high", "explore-max", "harness-explore-high", "harness-explore-max", "ask"]) {
     const event = await f.contextHook({ agent, messages })
-    assert.match(event.system[0]?.text ?? "", /answer the supported read-only question/, agent)
-    assert.doesNotMatch(event.system[0]?.text ?? "", /implementation or delegation/, agent)
+    assert.match(event.guidance[0]?.text ?? "", /answer the supported read-only question/, agent)
+    assert.doesNotMatch(event.guidance[0]?.text ?? "", /implementation or delegation/, agent)
   }
 })
 
@@ -490,16 +496,16 @@ test("execute-wrapped managed plan edits do not count as implementation progress
   const messages = [{ role: "user", content: "Investigate." }]
   observedCall(messages, "grep", "g1", { pattern: "one" }, "One")
   observedCall(messages, "grep", "g2", { pattern: "two" }, "Two")
-  assert.match((await f.contextHook({ messages })).system[0].text, /2 research rounds/)
+  assert.match((await f.contextHook({ messages })).guidance[0].text, /2 research rounds/)
   observedCall(messages, "execute", "plan-edit", { code }, "Applied")
   observedCall(messages, "grep", "g3", { pattern: "three" }, "Three")
-  assert.match((await f.contextHook({ messages })).system[0].text, /3 research rounds/)
+  assert.match((await f.contextHook({ messages })).guidance[0].text, /3 research rounds/)
 
   const repeats = [{ role: "user", content: "Investigate." }]
   observedCall(repeats, "grep", "r1", { pattern: "same" }, "Same")
   observedCall(repeats, "execute", "plan-edit-2", { code }, "Applied")
   observedCall(repeats, "grep", "r2", { pattern: "same" }, "Same")
-  assert.match((await f.contextHook({ messages: repeats })).system[0].text, /same complete evidence as r1/)
+  assert.match((await f.contextHook({ messages: repeats })).guidance[0].text, /same complete evidence as r1/)
 })
 
 test("different ranges, corrected arguments and changed results are not confirmed repeats", async t => {
@@ -507,11 +513,11 @@ test("different ranges, corrected arguments and changed results are not confirme
   const messages = [{ role: "user", content: "Research." }]
   observedCall(messages, "read", "a", { path: "a.mjs", offset: 1 }, "Same text")
   observedCall(messages, "read", "b", { path: "a.mjs", offset: 3 }, "Same text")
-  assert.doesNotMatch((await f.contextHook({ messages })).system[0].text, /same complete evidence/)
+  assert.doesNotMatch((await f.contextHook({ messages })).guidance[0].text, /same complete evidence/)
   observedCall(messages, "read", "c", { path: "a.mjs", offset: 1 }, "Changed text")
-  assert.doesNotMatch((await f.contextHook({ messages })).system[0].text, /same complete evidence/)
+  assert.doesNotMatch((await f.contextHook({ messages })).guidance[0].text, /same complete evidence/)
   observedCall(messages, "read", "d", { path: "a.mjs", offset: 1 }, "Changed text")
-  assert.match((await f.contextHook({ messages })).system[0].text, /same complete evidence as c/)
+  assert.match((await f.contextHook({ messages })).guidance[0].text, /same complete evidence as c/)
 })
 
 test("confirmed cross-tool source ranges count as repeats only in the same explicitly scoped checkout", async t => {
@@ -523,10 +529,10 @@ test("confirmed cross-tool source ranges count as repeats only in the same expli
   const input = { file: "same.mjs", graph_root: f.directory, mode: "lines", lines: "1-1" }
   const indexed = `file: same.mjs\nmode: lines\ndigest: ${"a".repeat(64)}\n\n1\tconst x = 1`
   observedCall(messages, "tokensave_tokensave_read", "indexed", input, indexed)
-  assert.match((await f.contextHook({ messages })).system[0].text, /same complete evidence as native/)
+  assert.match((await f.contextHook({ messages })).guidance[0].text, /same complete evidence as native/)
   const other = [messages[0], ...messages.slice(1, 3)]
   observedCall(other, "tokensave_tokensave_read", "foreign", { ...input, graph_root: "/other" }, indexed)
-  assert.doesNotMatch((await f.contextHook({ messages: other })).system[0].text, /same complete evidence/)
+  assert.doesNotMatch((await f.contextHook({ messages: other })).guidance[0].text, /same complete evidence/)
 })
 
 test("execute-wrapped TokenSave reads match native evidence only in the same explicit checkout", async t => {
@@ -540,32 +546,32 @@ test("execute-wrapped TokenSave reads match native evidence only in the same exp
   observedCall(messages, "execute", "wrapped", {
     code: `return await tools.tokensave.tokensave_read(${JSON.stringify(input)})`
   }, indexed)
-  assert.match((await f.contextHook({ messages })).system[0].text, /same complete evidence as native/)
+  assert.match((await f.contextHook({ messages })).guidance[0].text, /same complete evidence as native/)
 
   const other = [messages[0], ...messages.slice(1, 3)]
   const foreignInput = { ...input, graph_root: "/other" }
   observedCall(other, "execute", "foreign", {
     code: `return await tools.tokensave.tokensave_read(${JSON.stringify(foreignInput)})`
   }, indexed)
-  assert.doesNotMatch((await f.contextHook({ messages: other })).system[0].text, /same complete evidence/)
+  assert.doesNotMatch((await f.contextHook({ messages: other })).guidance[0].text, /same complete evidence/)
 
   const branched = [messages[0], ...messages.slice(1, 3)]
   const branchInput = { ...input, branch: "feature" }
   observedCall(branched, "execute", "branch", {
     code: `return await tools.tokensave.tokensave_read(${JSON.stringify(branchInput)})`
   }, indexed)
-  assert.doesNotMatch((await f.contextHook({ messages: branched })).system[0].text, /same complete evidence/)
+  assert.doesNotMatch((await f.contextHook({ messages: branched })).guidance[0].text, /same complete evidence/)
 })
 
 test("a repeated failed route triggers a change of approach, but corrected arguments are not repeats", async t => {
   const f = await fixture(t)
   const messages = [{ role: "user", content: "Read a file." }]
   observedCall(messages, "read", "bad", { path: "wrong" }, "File not found", "error-text")
-  assert.deepEqual((await f.contextHook({ messages })).system, [])
+  assert.deepEqual((await f.contextHook({ messages })).guidance, [])
   observedCall(messages, "read", "again", { path: "wrong" }, "File not found", "error-text")
-  assert.match((await f.contextHook({ messages })).system[0].text, /repeated the failure from bad/)
+  assert.match((await f.contextHook({ messages })).guidance[0].text, /repeated the failure from bad/)
   observedCall(messages, "read", "corrected", { path: "right" }, "Source")
-  assert.deepEqual((await f.contextHook({ messages })).system, [])
+  assert.deepEqual((await f.contextHook({ messages })).guidance, [])
 })
 
 test("large repeated tool results keep a bounded prefix and artifact without a second output reminder", async (t) => {
@@ -649,8 +655,8 @@ test("complete native reads still detect a proven source change", async t => {
     { role: "tool", content: [{ type: "tool-result", name: "read", id: "read",
       result: { type: "text", value: `Read file ${file}, lines 1-1\n1: old source` } }] }
   ] })
-  assert.match(event.system[0].text, /read the changed source again/)
-  assert.doesNotMatch(event.system[0].text, /continue at line/)
+  assert.match(event.guidance[0].text, /read the changed source again/)
+  assert.doesNotMatch(event.guidance[0].text, /continue at line/)
 })
 
 test("a webfetch artifact can be read through the registered native tool without an index", async (t) => {
@@ -846,12 +852,12 @@ test("a new user turn clears research pressure and cannot refer to discarded too
   const messages = [{ role: "user", content: "First task" }]
   observedCall(messages, "read", "first", input, "Source")
   observedCall(messages, "read", "again", input, "Source")
-  assert.match((await f.contextHook({ messages })).system[0].text, /same complete evidence/)
+  assert.match((await f.contextHook({ messages })).guidance[0].text, /same complete evidence/)
   f.guard.finishTurn("session")
   f.guard.startTurn("session")
   messages.push({ role: "user", content: "Second task" })
   observedCall(messages, "read", "new", input, "Source")
-  assert.deepEqual((await f.contextHook({ messages })).system, [])
+  assert.deepEqual((await f.contextHook({ messages })).guidance, [])
 })
 
 test("an unfinished or failed compaction does not emit a resume receipt", async (t) => {
@@ -907,7 +913,7 @@ test("compaction resumes once with cached ranges and skills without a tool-call 
 
   const second = await f.contextHook()
   assert.deepEqual(second.messages, [])
-  assert.equal(second.system.length, 0)
+  assert.equal(second.guidance.length, 0)
   assert.equal(f.references.length, 1)
 
   const afterCompaction = {}
@@ -1092,8 +1098,8 @@ test("research guidance remains active after the first threshold without stoppin
       { role: "tool", content: [{ type: "tool-result", name: "tokensave_tokensave_call_chain", id: "c" + i, result: {type:"text",value:"Distinct graph " + i} }] }
     )
     const projected = await f.contextHook({ messages })
-    assert.equal(projected.system.filter(p => p.text.startsWith("Harness research:")).length, i >= contextPolicy.opencode.researchActionAfter ? 1 : 0)
-    if (i > contextPolicy.opencode.researchActionAfter) assert.match(projected.system[0].text, /End broad research/)
+    assert.equal(projected.guidance.filter(p => p.text.startsWith("Harness research:")).length, i >= contextPolicy.opencode.researchActionAfter ? 1 : 0)
+    if (i > contextPolicy.opencode.researchActionAfter) assert.match(projected.guidance[0].text, /End broad research/)
     assert.ok(projected.tools.execute)
   }
 })
@@ -1107,22 +1113,22 @@ test("parallel reads are one round; shell reads, repeated status and checks cann
     ...batch.map(part => ({ role: "tool", content: [{ type: "tool-result", name: part.name, id: part.id, result: { type: "text", value: "Source " + part.id } }] }))
   )
   const project = () => f.contextHook({ messages })
-  assert.deepEqual((await project()).system, [])
+  assert.deepEqual((await project()).guidance, [])
   observedCall(messages, "shell", "cat", { command: "cat source.mjs" }, "Source")
-  assert.match((await project()).system[0].text, /2 research rounds.*next authorized action now/)
+  assert.match((await project()).guidance[0].text, /2 research rounds.*next authorized action now/)
   observedCall(messages, "bash", "grep", { command: "git grep symbol" }, "New finding")
-  assert.match((await project()).system[0].text, /3 research rounds.*End broad research/)
+  assert.match((await project()).guidance[0].text, /3 research rounds.*End broad research/)
   observedCall(messages, "context_cache", "status1", { action: "status" }, "Pending")
   observedCall(messages, "context_cache", "status2", { action: "status" }, "Pending")
-  assert.match((await project()).system[0].text, /same complete evidence as status1/)
+  assert.match((await project()).guidance[0].text, /same complete evidence as status1/)
   observedCall(messages, "shell", "test1", { command: "node --test source.test.mjs" }, "Tests passed")
-  assert.deepEqual((await project()).system, [])
+  assert.deepEqual((await project()).guidance, [])
   observedCall(messages, "shell", "test2", { command: "node --test source.test.mjs" }, "Tests passed")
-  assert.match((await project()).system[0].text, /same complete evidence as test1/)
+  assert.match((await project()).guidance[0].text, /same complete evidence as test1/)
   observedCall(messages, "read", "post", { path: "after" }, "New source")
-  assert.deepEqual((await project()).system, [])
+  assert.deepEqual((await project()).guidance, [])
   observedCall(messages, "read", "last", { path: "last" }, "Last source")
-  assert.match((await project()).system[0].text, /2 research rounds/)
+  assert.match((await project()).guidance[0].text, /2 research rounds/)
   assert.ok((await project()).tools.execute)
 })
 
@@ -1147,7 +1153,7 @@ test("read-only shell wrappers remain research rounds instead of resetting evide
     observedCall(messages, "grep", `g2-${index}`, { pattern: "two" }, "Two")
     observedCall(messages, "shell", `s-${index}`, { command }, "Source")
     const event = await f.contextHook({ messages })
-    assert.match(event.system[0]?.text ?? "", /3 research rounds/, command)
+    assert.match(event.guidance[0]?.text ?? "", /3 research rounds/, command)
   }
   const actions = [
     "cat source.mjs > copy.mjs",
@@ -1173,7 +1179,7 @@ test("read-only shell wrappers remain research rounds instead of resetting evide
     observedCall(messages, "grep", `wg2-${index}`, { pattern: "two" }, "Two")
     observedCall(messages, "shell", `ws-${index}`, { command }, "Source")
     const event = await f.contextHook({ messages })
-    assert.doesNotMatch(event.system.map(part => part.text).join("\n"), /3 research rounds/, command)
+    assert.doesNotMatch(event.guidance.map(part => part.text).join("\n"), /3 research rounds/, command)
   }
   const echoed = [{ role: "user", content: "Investigate." }]
   observedCall(echoed, "grep", "eg1", { pattern: "one" }, "One")
@@ -1181,7 +1187,7 @@ test("read-only shell wrappers remain research rounds instead of resetting evide
   observedCall(echoed, "shell", "echo-sep", { command: "echo '---'" }, "---")
   observedCall(echoed, "grep", "eg3", { pattern: "three" }, "Three")
   const echoedEvent = await f.contextHook({ messages: echoed })
-  assert.match(echoedEvent.system[0]?.text ?? "", /3 research rounds/)
+  assert.match(echoedEvent.guidance[0]?.text ?? "", /3 research rounds/)
 })
 
 test("read-only scope stays read-only and compaction carries round identity without stale references", async t => {
@@ -1190,24 +1196,24 @@ test("read-only scope stays read-only and compaction carries round identity with
   observedCall(messages, "grep", "g1", { pattern: "symbol1" }, "Evidence one")
   observedCall(messages, "grep", "g2", { pattern: "symbol2" }, "Evidence two")
   const event = await f.contextHook({ agent: "explore", messages })
-  assert.match(event.system[0].text, /answer the supported read-only question now/)
-  assert.doesNotMatch(event.system[0].text, /implementation or delegation/)
+  assert.match(event.guidance[0].text, /answer the supported read-only question now/)
+  assert.doesNotMatch(event.guidance[0].text, /implementation or delegation/)
   await f.sessionHooks.get("compaction")({ sessionID: "session" })
   f.guard.finishCompaction("session", true)
   const resumed = [{ role: "user", content: "Compacted summary" }]
   observedCall(resumed, "grep", "g3", { pattern: "symbol3" }, "Evidence three")
   const next = await f.contextHook({ agent: "explore", messages: resumed })
-  assert.match(next.system[0].text, /3 research rounds.*End broad research/)
-  assert.doesNotMatch(next.system[0].text, /tool call g[12]/)
+  assert.match(next.guidance[0].text, /3 research rounds.*End broad research/)
+  assert.doesNotMatch(next.guidance[0].text, /tool call g[12]/)
   const retained = [resumed[0], ...messages.slice(3), ...resumed.slice(1)]
   const retainedEvent = await f.contextHook({ agent: "explore", messages: retained })
-  assert.match(retainedEvent.system[0].text, /3 research rounds/)
-  assert.doesNotMatch(retainedEvent.system[0].text, /4 research rounds/)
+  assert.match(retainedEvent.guidance[0].text, /3 research rounds/)
+  assert.doesNotMatch(retainedEvent.guidance[0].text, /4 research rounds/)
   const fresh = [{ role: "user", content: "New task" }]
   f.guard.startTurn("session")
   observedCall(fresh, "grep", "new", { pattern: "other" }, "Other evidence")
-  assert.deepEqual((await f.contextHook({ messages: fresh })).system, [])
-  assert.deepEqual((await f.contextHook({ sessionID: "other", messages: fresh })).system, [])
+  assert.deepEqual((await f.contextHook({ messages: fresh })).guidance, [])
+  assert.deepEqual((await f.contextHook({ sessionID: "other", messages: fresh })).guidance, [])
 })
 
 test("retained pre-compaction actions do not discard carried rounds; a new action resets them", async t => {
@@ -1217,16 +1223,16 @@ test("retained pre-compaction actions do not discard carried rounds; a new actio
   observedCall(messages, "shell", "check2", { command: "node --test second.mjs" }, "Second check")
   observedCall(messages, "grep", "g1", { pattern: "one" }, "One")
   observedCall(messages, "grep", "g2", { pattern: "two" }, "Two")
-  assert.match((await f.contextHook({ messages })).system[0].text, /2 research rounds/)
+  assert.match((await f.contextHook({ messages })).guidance[0].text, /2 research rounds/)
   await f.sessionHooks.get("compaction")({ sessionID: "session" })
   f.guard.finishCompaction("session", true)
   const resumed = [{ role: "user", content: "Compacted summary" }, ...messages.slice(1, 5), ...messages.slice(7, 9)]
   observedCall(resumed, "grep", "g3", { pattern: "three" }, "Three")
-  assert.match((await f.contextHook({ messages: resumed })).system[0].text, /3 research rounds/)
+  assert.match((await f.contextHook({ messages: resumed })).guidance[0].text, /3 research rounds/)
   observedCall(resumed, "shell", "check3", { command: "node --test third.mjs" }, "Third check")
-  assert.deepEqual((await f.contextHook({ messages: resumed })).system, [])
+  assert.deepEqual((await f.contextHook({ messages: resumed })).guidance, [])
   observedCall(resumed, "grep", "g4", { pattern: "four" }, "Four")
-  assert.deepEqual((await f.contextHook({ messages: resumed })).system, [])
+  assert.deepEqual((await f.contextHook({ messages: resumed })).guidance, [])
 })
 
 test("execute status metadata and unexecuted tool mentions do not count as research", async t => {
@@ -1245,9 +1251,9 @@ test("execute status metadata and unexecuted tool mentions do not count as resea
     )
     const event = await f.contextHook({ messages })
     if (i === 1) {
-      assert.match(event.system[0].text, /same complete evidence/)
-      assert.doesNotMatch(event.system[0].text, /research rounds/)
-    } else assert.deepEqual(event.system, [])
+      assert.match(event.guidance[0].text, /same complete evidence/)
+      assert.doesNotMatch(event.guidance[0].text, /research rounds/)
+    } else assert.deepEqual(event.guidance, [])
   }
 })
 
@@ -1264,11 +1270,11 @@ test("repeated returned MCP evidence triggers guidance despite changed execute w
       {role:"tool",content:[{type:"tool-result",name:"execute",id,result:{type:"text",value:result}}]})
   }
   const event = await f.contextHook({messages})
-  assert.match(event.system[0].text, /Tool call b returned the same complete evidence as a/)
-  assert.match(event.system[0].text, /next authorized action/)
-  assert.deepEqual(JSON.parse(event.messages.at(-1).content[0].result.value), [graph, { file_count: 220 }])
+  assert.match(event.guidance[0].text, /Tool call b returned the same complete evidence as a/)
+  assert.match(event.guidance[0].text, /next authorized action/)
+  assert.deepEqual(JSON.parse(event.messages.findLast(message => message.role === "tool").content[0].result.value), [graph, { file_count: 220 }])
   const repeated = await f.contextHook(event)
-  assert.equal(repeated.system.filter(p=>p.text.startsWith("Harness research:")).length, 1)
+  assert.equal(repeated.guidance.filter(p=>p.text.startsWith("Harness research:")).length, 1)
 })
 
 test("repeated projection removes stale research guidance on early exits", async (t) => {
@@ -1280,15 +1286,15 @@ test("repeated projection removes stale research guidance on early exits", async
   }
   const first = await fixture(t)
   const event = await first.contextHook({ agent: "build", messages: makeMessages() })
-  assert.match(event.system[0]?.text ?? "", /Harness research:/)
+  assert.match(event.guidance[0]?.text ?? "", /Harness research:/)
   event.messages.push({ role: "user", content: "New request" })
-  assert.deepEqual((await first.contextHook(event)).system, [])
+  assert.deepEqual((await first.contextHook(event)).guidance, [])
 
   const second = await fixture(t)
   const compacting = await second.contextHook({ agent: "build", messages: makeMessages() })
-  assert.match(compacting.system[0]?.text ?? "", /Harness research:/)
+  assert.match(compacting.guidance[0]?.text ?? "", /Harness research:/)
   await second.sessionHooks.get("compaction")({ sessionID: "session" })
-  assert.deepEqual((await second.contextHook(compacting)).system, [])
+  assert.deepEqual((await second.contextHook(compacting)).guidance, [])
 })
 
 test("execute recognizes observed symbol and semantic search results", () => {
@@ -1309,8 +1315,8 @@ test("direct indexed calls with changed evidence are not repeats", async t => {
   observedCall(messages, name, "first", { symbol: "x" }, "chain")
   observedCall(messages, name, "next", { symbol: "x" }, "new chain")
   const event = await f.contextHook({ messages })
-  assert.doesNotMatch(event.system[0].text, /same complete evidence/)
-  assert.equal(event.messages.at(-1).content[0].result.value, "new chain")
+  assert.doesNotMatch(event.guidance[0].text, /same complete evidence/)
+  assert.equal(event.messages.findLast(message => message.role === "tool").content[0].result.value, "new chain")
 })
 
 test("same text from different direct MCP inputs does not imply a repeated lookup", async t => {
@@ -1322,8 +1328,8 @@ test("same text from different direct MCP inputs does not imply a repeated looku
       {role:"tool",content:[{type:"tool-result",name,id,result:{type:"text",value:"No callers"}}]})
   }
   const event = await f.contextHook({messages})
-  assert.match(event.system[0].text, /2 research rounds/)
-  assert.doesNotMatch(event.system[0].text, /same complete evidence/)
+  assert.match(event.guidance[0].text, /2 research rounds/)
+  assert.doesNotMatch(event.guidance[0].text, /same complete evidence/)
 })
 
 
@@ -1335,22 +1341,22 @@ test("failed temporary-file routes switch to native reading without retry loops"
     {role:"tool", content:[{type:"tool-result", name, id, result:{type:"error-text",value}}]}
   )
   error("a", "tokensave_tokensave_read", "config error: tokensave_read: path resolves outside selected graph root")
-  assert.match((await f.contextHook({agent:"explore",messages})).system[0].text, /Use native read\/search/)
+  assert.match((await f.contextHook({agent:"explore",messages})).guidance[0].text, /Use native read\/search/)
   error("b", "harness_read_artifact", "Invalid artifact arguments")
-  assert.match((await f.contextHook({agent:"explore",messages})).system[0].text, /exact full_result marker path/)
+  assert.match((await f.contextHook({agent:"explore",messages})).guidance[0].text, /exact full_result marker path/)
   error("c", "tokensave_tokensave_module_api", "Invalid arguments: path: Missing key")
-  assert.deepEqual((await f.contextHook({agent:"explore",messages})).system, [])
+  assert.deepEqual((await f.contextHook({agent:"explore",messages})).guidance, [])
   error("d", "tokensave_tokensave_module_api", "Invalid arguments: path: Missing key")
-  assert.match((await f.contextHook({agent:"explore",messages})).system[0].text, /same schema error already occurred/)
+  assert.match((await f.contextHook({agent:"explore",messages})).guidance[0].text, /same schema error already occurred/)
   messages.push(
     {role:"assistant", content:[{type:"tool-call", name:"tokensave_tokensave_module_api", id:"d2", input:{}}]},
     {role:"tool", content:[{type:"tool-result", name:"tokensave_tokensave_module_api", id:"d2",
       result:{type:"error", value:{error:{type:"tool.execution", message:"Invalid arguments: path: Missing key"}}}}]}
   )
-  assert.match((await f.contextHook({agent:"explore",messages})).system[0].text, /same schema error already occurred/)
+  assert.match((await f.contextHook({agent:"explore",messages})).guidance[0].text, /same schema error already occurred/)
   error("e", "read", "Permission denied: external_directory")
   const event = await f.contextHook({agent:"explore",messages})
-  assert.match(event.system[0].text, /Do not retry the same route/)
+  assert.match(event.guidance[0].text, /Do not retry the same route/)
   assert.ok(event.tools.read)
 })
 
@@ -1367,9 +1373,9 @@ test("external native preview retains its continuation without rechecking an out
       result:{type:"text",value:"Read file /tmp/opencode/pinned.diff, lines 1-3\n1: first\n2: second\n[Output truncated. Continue reading with offset: 3]"}}]}
   ]
   const event = await f.contextHook({agent:"explore",messages})
-  assert.match(event.system[0].text, /authorized external read returned a preview/)
-  assert.match(event.system[0].text, /continue at line 3/)
-  assert.doesNotMatch(event.system[0].text, /verify the current source before continuing/)
+  assert.match(event.guidance[0].text, /authorized external read returned a preview/)
+  assert.match(event.guidance[0].text, /continue at line 3/)
+  assert.doesNotMatch(event.guidance[0].text, /verify the current source before continuing/)
 })
 
 test("unidentified events cannot change another child's repeat or compaction state", async t => {
@@ -1398,22 +1404,22 @@ test("all sessions get one retrieval reminder after native reads in an indexed p
     const session = await fixture(t)
     index(session.directory)
     const early = await session.contextHook({ agent, messages })
-    assert.doesNotMatch(early.system.map(part => part.text).join("\n"), /Harness retrieval:/, agent)
+    assert.doesNotMatch(early.guidance.map(part => part.text).join("\n"), /Harness retrieval:/, agent)
 
     observedCall(messages, "glob", `gl1-${agent}`, { pattern: "*.mjs" }, "Source C")
     const event = await session.contextHook({ agent, messages })
-    const reminder = event.system.filter(part => part.text.startsWith("Harness retrieval:"))
+    const reminder = event.guidance.filter(part => part.text.startsWith("Harness retrieval:"))
     assert.equal(reminder.length, 1, agent)
     assert.match(reminder[0].text, /3 native read\/search calls used without the available TokenSave/)
     assert.match(reminder[0].text, /prefer native read\/grep\/glob over shell sed -n\/cat\/head\/tail/)
     assert.match(reminder[0].text, /use shell when a pipeline, script, git command or temporary\/outside file needs it/)
     assert.match(reminder[0].text, /Do not re-read evidence already in context or reload a skill whose current text is retained/)
     const again = await session.contextHook({ agent, messages })
-    assert.equal(again.system.filter(part => part.text.startsWith("Harness retrieval:")).length, 0, "reminder must be one-time")
+    assert.equal(again.guidance.filter(part => part.text.startsWith("Harness retrieval:")).length, 0, "reminder must be one-time")
     session.guard.finishTurn("session")
     session.guard.startTurn("session")
     const acrossTurns = await session.contextHook({ agent, messages })
-    assert.equal(acrossTurns.system.filter(part => part.text.startsWith("Harness retrieval:")).length, 0, "reminder must remain one-time across turns")
+    assert.equal(acrossTurns.guidance.filter(part => part.text.startsWith("Harness retrieval:")).length, 0, "reminder must remain one-time across turns")
     messages.splice(5)
   }
 
@@ -1424,7 +1430,7 @@ test("all sessions get one retrieval reminder after native reads in an indexed p
   observedCall(shellMessages, "shell", "s2", { command: "sed -n '1,20p' b.mjs" }, "Source B")
   observedCall(shellMessages, "shell", "s3", { command: "git diff -- src" }, "Source C")
   const shellEvent = await shell.contextHook({ agent: "build", messages: shellMessages })
-  const shellReminder = shellEvent.system.filter(part => part.text.startsWith("Harness retrieval:"))
+  const shellReminder = shellEvent.guidance.filter(part => part.text.startsWith("Harness retrieval:"))
   assert.equal(shellReminder.length, 1)
   assert.match(shellReminder[0].text, /3 native read\/search calls used without the available TokenSave/)
 
@@ -1433,18 +1439,18 @@ test("all sessions get one retrieval reminder after native reads in an indexed p
   const sedMessages = [{ role: "user", content: "Read a source file." }]
   observedCall(sedMessages, "shell", "sed1", { command: "sed -n '1,40p' source.mjs" }, "Source A")
   const sedEarly = await sedSession.contextHook({ agent: "build", messages: sedMessages })
-  assert.doesNotMatch(sedEarly.system.map(part => part.text).join("\n"), /Harness retrieval:/)
+  assert.doesNotMatch(sedEarly.guidance.map(part => part.text).join("\n"), /Harness retrieval:/)
   observedCall(sedMessages, "shell", "sed2", { command: "cat source.mjs | head -5" }, "Source B")
   observedCall(sedMessages, "shell", "sed3", { command: "sed -n '41,80p' source.mjs" }, "Source C")
   const sedEvent = await sedSession.contextHook({ agent: "build", messages: sedMessages })
-  const sedReminder = sedEvent.system.filter(part => part.text.startsWith("Harness retrieval:"))
+  const sedReminder = sedEvent.guidance.filter(part => part.text.startsWith("Harness retrieval:"))
   assert.equal(sedReminder.length, 1)
   assert.match(sedReminder[0].text, /3 native read\/search calls used without the available TokenSave/)
   assert.match(sedReminder[0].text, /prefer native read\/grep\/glob over shell sed -n\/cat\/head\/tail/)
 
   const unindexed = await fixture(t)
   const unindexedEvent = await unindexed.contextHook({ agent: "build", messages })
-  assert.doesNotMatch(unindexedEvent.system.map(part => part.text).join("\n"), /Harness retrieval:/)
+  assert.doesNotMatch(unindexedEvent.guidance.map(part => part.text).join("\n"), /Harness retrieval:/)
 
   const graph = await fixture(t)
   index(graph.directory)
@@ -1454,7 +1460,7 @@ test("all sessions get one retrieval reminder after native reads in an indexed p
   observedCall(graphMessages, "read", "r2", { path: "b.mjs" }, "Source B")
   observedCall(graphMessages, "read", "r3", { path: "c.mjs" }, "Source C")
   const graphEvent = await graph.contextHook({ agent: "build", messages: graphMessages })
-  assert.doesNotMatch(graphEvent.system.map(part => part.text).join("\n"), /Harness retrieval:/)
+  assert.doesNotMatch(graphEvent.guidance.map(part => part.text).join("\n"), /Harness retrieval:/)
 
   const resumed = await fixture(t)
   await resumed.after("skill", { id: "tokensave-routing" }, {})
@@ -1475,12 +1481,12 @@ test("research guidance escalates from threshold warning to hard stop at the bud
       { role: "tool", content: [{ type: "tool-result", name: "tokensave_tokensave_call_chain", id: "c" + i, result: {type:"text",value:"Distinct graph " + i} }] }
     )
     const projected = await f.contextHook({ messages })
-    assert.equal(projected.system.filter(p => p.text.startsWith("Harness research:")).length, i >= contextPolicy.opencode.researchActionAfter ? 1 : 0)
+    assert.equal(projected.guidance.filter(p => p.text.startsWith("Harness research:")).length, i >= contextPolicy.opencode.researchActionAfter ? 1 : 0)
     if (i >= stop) {
-      assert.match(projected.system[0].text, /Research budget exhausted/)
+      assert.match(projected.guidance[0].text, /Research budget exhausted/)
       assert.equal(projected.tools.read, undefined)
     } else if (i >= contextPolicy.opencode.researchActionAfter) {
-      assert.match(projected.system[0].text, /End broad research/)
+      assert.match(projected.guidance[0].text, /End broad research/)
     }
     assert.ok(projected.tools.execute)
   }
@@ -1494,7 +1500,7 @@ test("research budget hard stop blocks further research while preserving actions
     observedCall(messages, "grep", "g" + i, { pattern: "symbol" + i }, "Finding " + i)
 
   const explore = await f.contextHook({ agent: "explore", messages })
-  const exploreHint = explore.system.find((part) =>
+  const exploreHint = explore.guidance.find((part) =>
     part.text.startsWith("Harness research:")
   )
   assert.ok(exploreHint)
@@ -1537,7 +1543,7 @@ test("research budget hard stop blocks further research while preserving actions
   )
 
   const build = await f.contextHook({ agent: "build", messages })
-  const buildHint = build.system.find((part) =>
+  const buildHint = build.guidance.find((part) =>
     part.text.startsWith("Harness research:")
   )
   assert.match(buildHint.text, /Research budget exhausted/)
@@ -1574,7 +1580,36 @@ test("research budget hard stop blocks further research while preserving actions
 
   observedCall(messages, "edit", "fix", { file: "a.mjs" }, "Applied")
   const reset = await f.contextHook({ agent: "build", messages })
-  assert.deepEqual(reset.system, [])
+  assert.deepEqual(reset.guidance, [])
   assert.ok(reset.tools.read)
   await assert.doesNotReject(f.before())
+})
+
+test("research and retrieval guidance stay in the message tail without changing the system prefix", async t => {
+  const f = await fixture(t)
+  const system = [{ type: "text", text: "Stable harness instruction prefix." }]
+  const messages = [{ role: "user", content: "Investigate." }]
+  observedCall(messages, "grep", "g1", { pattern: "one" }, "One")
+  const first = await f.contextHook({ system, messages })
+  assert.deepEqual(first.system, system)
+  assert.deepEqual(first.guidance, [])
+
+  observedCall(messages, "grep", "g2", { pattern: "two" }, "Two")
+  const second = await f.contextHook({ system, messages })
+  assert.deepEqual(second.system, system)
+  assert.match(second.guidance[0].text, /Harness research:/)
+  assert.equal(second.messages.at(-1).role, "user")
+  assert.equal(second.messages.at(-1).content[0].text, second.guidance[0].text)
+  assert.equal(second.messages.at(-2).role, "tool")
+
+  const indexed = await fixture(t)
+  fs.mkdirSync(path.join(indexed.directory, ".tokensave"))
+  fs.writeFileSync(path.join(indexed.directory, ".tokensave/tokensave.db"), "")
+  const retrievalMessages = [{ role: "user", content: "Read sources." }]
+  observedCall(retrievalMessages, "read", "r1", { path: "a.mjs" }, "A")
+  observedCall(retrievalMessages, "read", "r2", { path: "b.mjs" }, "B")
+  observedCall(retrievalMessages, "read", "r3", { path: "c.mjs" }, "C")
+  const retrieval = await indexed.contextHook({ system, messages: retrievalMessages })
+  assert.deepEqual(retrieval.system, system)
+  assert.ok(retrieval.guidance.some(({ text }) => text.startsWith("Harness retrieval:")))
 })
