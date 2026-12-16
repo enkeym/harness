@@ -488,6 +488,22 @@ test("worker profiles and aliases receive worker next-action wording", async t =
   }
 })
 
+test("execute-wrapped source edits reset progress while managed plan edits do not", async (t) => {
+  const f = await fixture(t)
+  const stop = contextPolicy.opencode.researchStopAfter
+  const messages = [{ role: "user", content: "Fix the source." }]
+  for (let i = 1; i <= stop; i++)
+    observedCall(messages, "grep", "g" + i, { pattern: `symbol${i}` }, `Finding ${i}`)
+  const sourceEdit = { code: "return await tools.edit({ path: 'hud/component.tsx', oldString: 'a', newString: 'b' })" }
+  observedCall(messages, "execute", "source-edit", sourceEdit, "Applied")
+  const reset = await f.contextHook({ agent: "build", messages })
+  assert.deepEqual(reset.guidance, [])
+  assert.ok(reset.tools.grep)
+  await assert.doesNotReject(
+    f.before({ agent: "build", tool: "grep", input: { pattern: "next" } })
+  )
+})
+
 test("execute-wrapped managed plan edits do not count as implementation progress", async (t) => {
   const f = await fixture(t)
   const planFile = path.join(f.directory, ".opencode", "plans", "task-1.md")
@@ -1090,7 +1106,7 @@ test("indexed research classification covers the entire existing read-only catal
   }
 })
 
-test("research guidance remains active after the first threshold without stopping unique work", async t => {
+test("research guidance caps broad search after the threshold while preserving direct reads and actions", async t => {
   const f = await fixture(t)
   const messages = [{ role: "user", content: "Investigate." }]
   for (let i = 1; i <= 24; i++) {
@@ -1100,9 +1116,72 @@ test("research guidance remains active after the first threshold without stoppin
     )
     const projected = await f.contextHook({ messages })
     assert.equal(projected.guidance.filter(p => p.text.startsWith("Harness research:")).length, i >= contextPolicy.opencode.researchActionAfter ? 1 : 0)
-    if (i > contextPolicy.opencode.researchActionAfter) assert.match(projected.guidance[0].text, /End broad research/)
+    if (i >= contextPolicy.opencode.researchStopAfter) {
+      assert.match(projected.guidance[0].text, /Broad search budget exhausted/)
+      assert.equal(projected.tools.grep, undefined)
+      assert.ok(projected.tools.read)
+    } else if (i > contextPolicy.opencode.researchActionAfter) {
+      assert.match(projected.guidance[0].text, /End broad research/)
+    }
     assert.ok(projected.tools.execute)
   }
+})
+
+test("broad search budget stops grep while focused direct reads remain available and actions reset it", async t => {
+  const f = await fixture(t)
+  const stop = contextPolicy.opencode.researchStopAfter
+  const messages = [{ role: "user", content: "Find and fix the issue." }]
+  for (let i = 1; i <= stop; i++)
+    observedCall(messages, "grep", "g" + i, { pattern: `symbol${i}` }, `Finding ${i}`)
+  const event = await f.contextHook({ agent: "build", messages })
+  const hint = event.guidance.find(part => part.text.startsWith("Harness research:"))
+  assert.ok(hint)
+  assert.match(hint.text, new RegExp(`Broad search budget exhausted after ${stop} search rounds`))
+  assert.match(hint.text, /End broad research/)
+  assert.equal(event.tools.grep, undefined)
+  assert.equal(event.tools.glob, undefined)
+  assert.ok(event.tools.read)
+  assert.ok(event.tools.edit)
+  await assert.rejects(
+    f.before({ agent: "build", tool: "grep", input: { pattern: "another" } }),
+    /broad search budget exhausted/i
+  )
+  await assert.doesNotReject(
+    f.before({ agent: "build", tool: "read", input: { path: "hud/component-1.tsx" } })
+  )
+  await assert.doesNotReject(
+    f.before({ agent: "build", tool: "edit", input: { path: "hud/component-1.tsx" } })
+  )
+  await assert.doesNotReject(
+    f.before({
+      agent: "build",
+      tool: "execute",
+      input: { code: "return await tools.tokensave.tokensave_read({ file: 'hud/component-1.tsx' })" }
+    })
+  )
+  await assert.rejects(
+    f.before({
+      agent: "build",
+      tool: "execute",
+      input: {
+        code: "return [await tools.tokensave.tokensave_read({ graph_root: '/tmp', file: 'a.ts' }), await tools.tokensave.tokensave_search({ query: 'x' })]"
+      }
+    }),
+    /broad search budget exhausted/i
+  )
+  const explore = await f.contextHook({ agent: "explore", messages })
+  assert.ok(explore.tools.read)
+  assert.equal(explore.tools.grep, undefined)
+  await assert.doesNotReject(
+    f.before({ agent: "explore", tool: "read", input: { path: "hud/component-1.tsx" } })
+  )
+  observedCall(messages, "edit", "fix", { file: "hud/component-1.tsx" }, "Applied")
+  const reset = await f.contextHook({ agent: "build", messages })
+  assert.deepEqual(reset.guidance, [])
+  assert.ok(reset.tools.grep)
+  await assert.doesNotReject(
+    f.before({ agent: "build", tool: "grep", input: { pattern: "another" } })
+  )
 })
 
 test("large implementation reading across unique files never exhausts the research budget", async t => {
@@ -1592,6 +1671,21 @@ test("research budget hard stop blocks further research while preserving actions
   )
   await assert.doesNotReject(
     f.before({ tool: "edit", input: { path: "a.mjs" } })
+  )
+  await assert.doesNotReject(
+    f.before({
+      tool: "execute",
+      input: { code: "return await tools.edit({ path: 'a.mjs', oldString: 'a', newString: 'b' })" }
+    })
+  )
+  await assert.rejects(
+    f.before({
+      tool: "execute",
+      input: {
+        code: "return [await tools.edit({ path: 'a.mjs' }), await tools.grep({ pattern: 'x' })]"
+      }
+    }),
+    /research budget exhausted/i
   )
 
   observedCall(messages, "edit", "fix", { file: "a.mjs" }, "Applied")

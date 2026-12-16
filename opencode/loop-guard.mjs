@@ -6,6 +6,7 @@ import { createInterface } from "node:readline"
 import { artifactReaderName, mcpArtifactReaderName } from "../ai-hooks/bin/context-artifact.mjs"
 import { contextPolicy } from "../ai-hooks/bin/context-policy.mjs"
 import { briefEditTargets, isFileEdit } from "./brief-edits.mjs"
+import { objectLiteralAfter, objectProperties, stringValueAt } from "./code-arguments.mjs"
 import { deduplicateContext } from "./context-cache.mjs"
 import { projectedTextLines } from "./instructions.mjs"
 import { boundToolResult, registerArtifactReader } from "./output-bounds.mjs"
@@ -209,7 +210,7 @@ const isResearchResult = (part, call, executeEvidence) => {
   if (!hasText) return false
   if (part.name === "tokensave_tokensave_read" && isUnchangedRead(part.result)) return false
   if (part.name === "execute") {
-    if (isFileEdit("execute", call?.input)) return false
+    if (isSingleExecuteEdit(call?.input)) return false
     const blocks = executeResearchEvidence(part.result)
     if (blocks.length) {
       executeEvidence.set(part.id, blocks)
@@ -228,24 +229,77 @@ const isReadOnlyAgent = agent =>
 const isResearchToolName = name => researchTools.has(name) ||
   isIndexedResearchTool(name) || isArtifactReader(name) ||
   name === "context_cache_restore"
-const researchBudgetExhausted = state =>
-  (state?.progress?.stalled ?? 0) >= contextPolicy.opencode.researchStopAfter
-const isBlockedAfterResearchBudget = (tool, input, agent) => {
+const researchStopReason = state => {
+  if ((state?.progress?.stalled ?? 0) >= contextPolicy.opencode.researchStopAfter) return "stalled"
+  if ((state?.progress?.broad ?? 0) >= contextPolicy.opencode.researchStopAfter) return "broad"
+  return null
+}
+const researchBudgetExhausted = state => Boolean(researchStopReason(state))
+const isDirectReadResult = part =>
+  part.name === "read" ||
+  part.name === "tokensave_tokensave_read" ||
+  isArtifactReader(part.name) ||
+  part.name === "execute" && Boolean(tokenSaveReadRange(part.result))
+const executeToolCallPattern = /\btools?\s*(?:\s*\.\s*[A-Za-z_$][\w$]*|\s*\[\s*["'][^"']+["']\s*\])+|(?<![.\w$])(?:tokensave|ragsave|rag)_[a-z_]+/g
+const executeToolCalls = code =>
+  typeof code === "string" ? [...code.matchAll(executeToolCallPattern)] : []
+const isSingleExecuteRead = input => {
+  const calls = executeToolCalls(input?.code)
+  return calls.length === 1 && /tokensave_read$/.test(calls[0][0]) &&
+    Boolean(executeTokenSaveReadInput(input?.code))
+}
+const isSingleExecuteEdit = input => {
+  if (!isFileEdit("execute", input)) return false
+  const calls = executeToolCalls(input?.code)
+  return calls.length === 1
+}
+const executeEditTarget = input => {
+  if (!isSingleExecuteEdit(input)) return null
+  const call = executeToolCalls(input.code)[0]
+  const open = input.code.indexOf("(", call.index + call[0].length)
+  if (open < 0) return null
+  const object = objectLiteralAfter(input.code, open + 1)
+  const properties = object && objectProperties(object)
+  if (!properties) return null
+  for (const key of ["path", "file"]) {
+    if (!properties.has(key)) continue
+    const value = stringValueAt(properties.get(key), 0)
+    if (value !== null) return value
+  }
+  return null
+}
+const isDirectReadTool = (tool, input) =>
+  tool === "read" ||
+  tool === "tokensave_tokensave_read" ||
+  isArtifactReader(tool) ||
+  tool === "context_cache" && input?.action === "restore" ||
+  tool === "execute" && isSingleExecuteRead(input)
+const isBlockedAfterResearchBudget = (tool, input, agent, reason) => {
+  if (reason === "broad") {
+    if (isDirectReadTool(tool, input) || isSingleExecuteEdit(input)) return false
+    if (shellTools.has(tool)) return isShellResearch({ name: tool, input })
+    return isResearchToolName(tool) || tool === "execute"
+  }
   if (isReadOnlyAgent(agent)) return true
   if (isResearchToolName(tool)) return true
   if (tool === "context_cache" && input?.action === "restore") return true
   if (shellTools.has(tool) && isShellResearch({ name: tool, input })) return true
-  if (tool === "execute") return !isFileEdit("execute", input)
+  if (tool === "execute") return !isSingleExecuteEdit(input)
   return false
 }
 
 const isProgressAction = (call, result) => {
   if (!call || !result || ["error", "error-text"].includes(result.type)) return false
-  const edit = isFileEdit(call.name, call.input)
+  const edit = call.name === "execute" ? isSingleExecuteEdit(call.input) : isFileEdit(call.name, call.input)
   if (!edit && !shellTools.has(call.name) && call.name !== "subagent" && call.name !== "context_cache") return false
   const text = readResultBlocks(result).join("\n").trim()
   if (!text) return false
   if (edit) {
+    if (call.name === "execute") {
+      const target = executeEditTarget(call.input)
+      if (target) return !/(?:^|\/)\.opencode\/plans\//.test(target.replace(/\\/g, "/"))
+      return !/(?:^|\/)\.opencode\/plans\//.test((call.input?.code ?? "").replace(/\\/g, "/"))
+    }
     const targets = briefEditTargets(call.name, call.input)
     if (!targets.length) return call.name !== "execute"
     return targets.some(target => !/(?:^|\/)\.opencode\/plans\//.test(target.replace(/\\/g, "/")))
@@ -384,7 +438,7 @@ export function projectResearchProgress(messages, retainedCalls = new Map(), dir
   const flush = () => {
     if (!batch.length) return
     const findings = [], repeats = []
-    let action = false, edit = false, productive = false
+    let action = false, edit = false, productive = false, broad = false
     for (const part of batch) {
       if (part.type !== "tool-result" || part.providerExecuted || !part.id || observed.has(part.id)) continue
       observed.add(part.id)
@@ -413,6 +467,7 @@ export function projectResearchProgress(messages, retainedCalls = new Map(), dir
       const retainedHere = retained && seen.has("id:" + retained)
       const previous = hashes.map(key => seen.get(key)).find(Boolean) || (retainedHere ? retained : undefined)
       if (research && !error && !previous) productive = true
+      if (research && !error && !previous && !isDirectReadResult(part)) broad = true
       if (previous && previous !== part.id) repeats.push({
         part, previous, kind: retainedHere ? "complete" : kind, schema: Boolean(error && schemaMissingKey(error))
       })
@@ -421,7 +476,7 @@ export function projectResearchProgress(messages, retainedCalls = new Map(), dir
       if (research) findings.push(part)
       if (!previous && isProgressAction(call, part.result)) {
         action = true
-        edit ||= isFileEdit(call.name, call.input) || cacheCompletion(call.input, part.result) !== null
+        edit ||= (call.name === "execute" ? isSingleExecuteEdit(call.input) : isFileEdit(call.name, call.input)) || cacheCompletion(call.input, part.result) !== null
         if (!actionIDs.has(part.id)) {
           prior = []
           reset = true
@@ -434,7 +489,7 @@ export function projectResearchProgress(messages, retainedCalls = new Map(), dir
       reads = []
       if (edit) seen.clear()
     } else if (findings.length) {
-      rounds.push({ ids: findings.map(part => part.id), productive })
+      rounds.push({ ids: findings.map(part => part.id), productive, broad })
       reads.push(...findings)
     }
     latest = action ? [] : findings
@@ -455,7 +510,8 @@ export function projectResearchProgress(messages, retainedCalls = new Map(), dir
   let stalled = 0
   for (let index = allRounds.length - 1; index >= 0 && allRounds[index].productive === false; index--)
     stalled++
-  return { rounds: allRounds, actionIDs, reads, latest, repeated, reset, stalled }
+  const broad = allRounds.filter(round => round.broad).length
+  return { rounds: allRounds, actionIDs, reads, latest, repeated, reset, stalled, broad }
 }
 
 const isResearchGuidance = part =>
@@ -507,7 +563,8 @@ async function researchActionPrompt(event, messages, retainedCalls, directory, s
     state.progress = {
       rounds: progress.rounds,
       actionIDs: progress.actionIDs,
-      stalled: progress.stalled
+      stalled: progress.stalled,
+      broad: progress.broad
     }
     if (progress.reset) state.carriedProgress = undefined
     if (!state.retrievalReminded) {
@@ -535,9 +592,11 @@ async function researchActionPrompt(event, messages, retainedCalls, directory, s
       }
     }
   }
-  const { rounds, reads, latest: latestReads, repeated, stalled } = progress
+  const { rounds, reads, latest: latestReads, repeated, stalled, broad } = progress
   const total = rounds.length
-  const hardStop = stalled >= contextPolicy.opencode.researchStopAfter
+  const fullStop = stalled >= contextPolicy.opencode.researchStopAfter
+  const broadStop = !fullStop && broad >= contextPolicy.opencode.researchStopAfter
+  const hardStop = fullStop || broadStop
   const due = total >= threshold && (latestReads.length > 0 || hardStop || state?.resume && total > 0)
   const continuation = latestReads.some(part => {
     const range = researchRange(part)
@@ -552,20 +611,28 @@ async function researchActionPrompt(event, messages, retainedCalls, directory, s
   }
   if (hardStop) {
     if (event.tools && typeof event.tools === "object") {
-      if (readOnly) event.tools = {}
-      else for (const name of Object.keys(event.tools))
-        if (isResearchToolName(name)) delete event.tools[name]
+      if (fullStop && readOnly) event.tools = {}
+      else if (fullStop) {
+        for (const name of Object.keys(event.tools))
+          if (isResearchToolName(name)) delete event.tools[name]
+      } else {
+        for (const name of Object.keys(event.tools))
+          if (isResearchToolName(name) && !isDirectReadTool(name, {})) delete event.tools[name]
+      }
     }
-    const action = readOnly
-      ? "Do not call more tools. Return the supported read-only answer now from the evidence already observed, with path:line anchors and unresolved gaps."
-      : "Do not call more research or read-only tools. Take the next authorized action now or return the supported answer from the evidence already observed, with path:line anchors and unresolved gaps."
+    const action = fullStop
+      ? readOnly
+        ? "Do not call more tools. Return the supported read-only answer now from the evidence already observed, with path:line anchors and unresolved gaps."
+        : "Do not call more research or read-only tools. Take the next authorized action now or return the supported answer from the evidence already observed, with path:line anchors and unresolved gaps."
+      : readOnly
+        ? "End broad research. Use only focused direct reads for a specific missing fact, or return the supported read-only answer now with path:line anchors and unresolved gaps."
+        : "End broad research. Use only focused direct reads for a specific missing fact, take the next authorized action now, or return the supported answer from the evidence already observed, with path:line anchors and unresolved gaps."
+    const detail = fullStop
+      ? `Research budget exhausted after ${stalled} research rounds without new evidence.`
+      : `Broad search budget exhausted after ${broad} search rounds.`
     appendResearchGuidance(
       event,
-      [
-        `Harness research: Research budget exhausted after ${stalled} research rounds without new evidence. End broad research.`,
-        ...hints,
-        action
-      ].join(" ")
+      [`Harness research: ${detail}`, ...hints, action].join(" ")
     )
     return
   }
@@ -726,11 +793,14 @@ export async function registerLoopGuard(
       const projectedLines = projectedTextLines(event.messages)
       const plan = await readPlan(context, event.sessionID)
       const closed = Boolean(plan?.completedAt)
-      const exhausted = !closed && researchBudgetExhausted(s)
+      const stopReason = closed ? null : researchStopReason(s)
+      const exhausted = Boolean(stopReason)
       const reference = closed || exhausted ? "" : await contextCache.reference(event.sessionID)
-      const cacheInstructions = exhausted
+      const cacheInstructions = stopReason === "stalled"
         ? `Research budget exhausted after ${s.progress.stalled ?? 0} research rounds without new evidence. Do not read more files. Return the supported answer now from the evidence retained in this conversation; state unresolved gaps with path:line anchors.`
-        : reference
+        : stopReason === "broad"
+          ? `Broad search budget exhausted after ${s.progress.broad ?? 0} search rounds. Stop broad searching; use only focused direct reads for a specific missing fact, take the next authorized action, or return the supported answer from the evidence retained in this conversation.`
+          : reference
           ? reference.split("\n").filter((line) => !projectedLines.has(line)).join("\n")
           : closed ? "" : "No cached ranges. Do not rebuild the plan; follow the current resume instructions."
       const resume = {
@@ -761,16 +831,25 @@ export async function registerLoopGuard(
   await context.tool.hook("execute.before", async (event) => {
     if (!event.sessionID) return
     const s = state(event.sessionID)
-    if (!researchBudgetExhausted(s)) return
+    const reason = researchStopReason(s)
+    if (!reason) return
     let agent = s.agent ?? event.agent
     if (!agent) {
       const session = await context.session.get?.({ sessionID: event.sessionID })
         .catch(() => undefined)
       agent = session?.agent
     }
-    if (!isBlockedAfterResearchBudget(event.tool, event.input, agent)) return
-    const rounds = s.progress.rounds.length
+    if (!isBlockedAfterResearchBudget(event.tool, event.input, agent, reason)) return
     const readOnly = isReadOnlyAgent(agent)
+    if (reason === "broad") {
+      const action = readOnly
+        ? "End broad research. Use only focused direct reads for a specific missing fact, or return the supported read-only answer now with path:line anchors and unresolved gaps."
+        : "End broad research. Use only focused direct reads for a specific missing fact, take the next authorized action now, or return the supported answer from the evidence already observed, with path:line anchors and unresolved gaps."
+      throw new Error(
+        `Harness broad search budget exhausted after ${s.progress.broad ?? 0} search rounds. ${action}`
+      )
+    }
+    const rounds = s.progress.rounds.length
     const action = readOnly
       ? "Do not call more tools. Return the supported read-only answer now from the evidence already observed, with path:line anchors and unresolved gaps."
       : "Do not call more research or read-only tools. Take the next authorized action now or return the supported answer from the evidence already observed, with path:line anchors and unresolved gaps."

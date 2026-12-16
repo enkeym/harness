@@ -156,7 +156,7 @@ export function executeTokenSaveReadInput(code) {
     if (value === null) return null
     input[key] = value
   }
-  return Object.keys(input).length ? input : null
+  return input
 }
 
 export function cacheCompletion(input, result) {
