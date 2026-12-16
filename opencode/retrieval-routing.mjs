@@ -60,7 +60,7 @@ export function indexedRetrievalDirective(directory) {
     routes.push("TokenSave (.tokensave/) for structural questions via Code Mode tools.tokensave.tokensave_status, tools.tokensave.tokensave_search, tools.tokensave.tokensave_callers, tools.tokensave.tokensave_impact and read-only tools.tokensave.*")
   if (markers.ragsave)
     routes.push("RAGSave (.ragsave/rag.db) for semantic questions via Code Mode tools.ragsave.rag_status and tools.ragsave.rag_search")
-  return `Harness indexed retrieval: this project has ${routes.join("; ")}. For structural or semantic questions use the indexed route before native grep/read; load tokensave-routing once when its current instructions are missing, reuse status and confirmed evidence, and refresh only affected boundaries. Exact path/text lookup stays native. Do not re-read evidence already in context or reload a skill whose current text is retained.`
+  return `Harness indexed retrieval: this project has ${routes.join("; ")}. For structural or semantic questions use the indexed route before native grep/read; load tokensave-routing once when its current instructions are missing, reuse status and confirmed evidence, and refresh only affected boundaries. Exact path/text lookup stays native, using native read/grep/glob rather than shell commands such as sed -n, cat, head, tail, grep or rg. Do not re-read evidence already in context or reload a skill whose current text is retained.`
 }
 
 export function applyIndexedRetrievalDirective(event, directory) {
@@ -81,7 +81,8 @@ const routeText = markers => {
       : "RAGSave (.ragsave/rag.db) is available for semantic questions; no TokenSave marker (.tokensave/) exists, so use native tools without TokenSave discovery/status for structural questions."
   const lines = [
     `${routePrefix} ${indexed}`,
-    "Exact path/text lookup stays native. For indexed structural or semantic questions do not substitute native grep/read for the indexed route; load tokensave-routing once when its current instructions are missing, reuse status and confirmed evidence, and refresh only affected boundaries."
+    "Exact path/text lookup stays native. For indexed structural or semantic questions do not substitute native grep/read for the indexed route; load tokensave-routing once when its current instructions are missing, reuse status and confirmed evidence, and refresh only affected boundaries.",
+    "Do not read files with shell commands such as sed -n, cat, head, tail, grep or rg; use native read/grep/glob for exact lookups and the indexed route for structural or semantic questions."
   ]
   if (markers.tokensave)
     lines.push("Code Mode indexed calls: tools.tokensave.tokensave_status, tools.tokensave.tokensave_search, tools.tokensave.tokensave_callers, tools.tokensave.tokensave_impact and read-only tools.tokensave.*.")
@@ -216,7 +217,7 @@ const guidance = {
   read: retrieval,
   grep: retrieval,
   glob: retrieval,
-  shell: `${retrieval} Prefer bounded native tools to shell reads; resolve skill links from the skill base and never scan / or the home tree. Run only a concrete needed command, never a placeholder or background shell.`,
+  shell: `${retrieval} Do not read files with shell commands such as sed -n, cat, head, tail, grep or rg; use native read/grep/glob for exact lookups and the indexed route for structural or semantic questions. Resolve skill links against the skill base and never scan / or the home tree. Run only a concrete needed command, never a placeholder or background shell.`,
   skill: "Load only a skill whose described scope this task actually touches. Resolve relative links against the returned Base directory.",
   execute: `${retrieval} Use exact MCP paths and schemas from the active catalog; discover only missing operations and reuse known schemas. ${pathGuidance} Narrow paths, ranges and limits before the call; do not slice serialized MCP results.`,
   tokensave_tokensave_read: `${pathGuidance} Read only repository-relative files in the selected graph. Temporary diffs and files outside the graph use native read.`,

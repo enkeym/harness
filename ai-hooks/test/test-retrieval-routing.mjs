@@ -20,7 +20,8 @@ test("retrieval guidance reaches native tools without changing execution or sche
   }
   assert.match(tools.get("shell").description, /never scan \/ or the home tree/)
   assert.match(tools.get("shell").description, /never a placeholder or background shell/)
-  assert.match(tools.get("shell").description, /Prefer bounded native tools to shell reads/)
+  assert.match(tools.get("shell").description, /Do not read files with shell commands such as sed -n, cat, head, tail, grep or rg/)
+  assert.match(tools.get("shell").description, /use native read\/grep\/glob for exact lookups/)
   assert.match(tools.get("skill").description, /Load only a skill whose described scope this task actually touches/)
   assert.equal(tools.get("skill").description.includes("before project exploration"), false)
   assert.match(tools.get("skill").description, /returned Base directory/)
@@ -195,6 +196,7 @@ test("an indexed project keeps one stable compact routing block independent of s
   assert.match(route, /TokenSave \(\.tokensave\/\)/)
   assert.match(route, /RAGSave \(\.ragsave\/rag\.db\)/)
   assert.match(route, /Exact path\/text lookup stays native/)
+  assert.match(route, /Do not read files with shell commands such as sed -n, cat, head, tail, grep or rg/)
   assert.match(route, /tools\.tokensave\.tokensave_status/)
   assert.match(route, /tools\.tokensave\.tokensave_search/)
   assert.match(route, /tools\.tokensave\.tokensave_callers/)
@@ -304,6 +306,7 @@ test("subagent prompts get the indexed retrieval directive only in indexed proje
   assert.match(indexedEvent.input.prompt, /Harness indexed retrieval:/)
   assert.match(indexedEvent.input.prompt, /tools\.tokensave\.tokensave_callers/)
   assert.match(indexedEvent.input.prompt, /tools\.ragsave\.rag_search/)
+  assert.match(indexedEvent.input.prompt, /rather than shell commands such as sed -n/)
   assert.match(indexedEvent.input.prompt, /Do not re-read evidence already in context/)
   const applied = indexedEvent.input
   assert.equal(applyIndexedRetrievalDirective(indexedEvent, indexedDirectory.directory), false)
