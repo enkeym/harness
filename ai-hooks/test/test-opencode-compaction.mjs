@@ -3,10 +3,10 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import fs from "node:fs"
 import path from "node:path"
-import { completePlan, createPlan, recordSteering } from "../../opencode/plan-store.mjs"
+import { completePlan, createPlan, recordSteering, steeringKey, verificationKey, verificationReference } from "../../opencode/plan-store.mjs"
 import { registerContextCache } from "../../opencode/evidence-cache.mjs"
 import { registerBrief } from "../../opencode/brief.mjs"
-import { clearTaskCheckpoint, taskCheckpoint } from "../../opencode/task-checkpoint.mjs"
+import { clearTaskCheckpoint, compactionContinuation, taskCheckpoint } from "../../opencode/task-checkpoint.mjs"
 import { cachePolicy } from "../../opencode/cache-policy.mjs"
 import { sandbox } from "./opencode-support.mjs"
 
@@ -158,6 +158,91 @@ test("auto compaction uses the live session directory and preserves long steerin
   const checkpoint = await taskCheckpoint(f.context, "source")
   assert.ok(checkpoint.summary.startsWith(`Task plan: ${plan.file}\n`))
   assert.equal(checkpoint.instruction, text)
+})
+
+test("compaction summary drops completed plan context and stays bounded", async (t) => {
+  const closed = checkpointFixture(t)
+  await closed.plan(["- Finished work."])
+  await completePlan(closed.context, "source")
+  closed.context.session.context = async () => [
+    { type: "user", text: "Old request." },
+    { type: "compaction", status: "completed", summary: "## Completed\nOLD-FINISHED-WORK\n## Active\nOLD-NEXT" },
+    { type: "user", text: "Next request." }
+  ]
+  const closedSummary = await compactionContinuation(
+    closed.context,
+    "source",
+    [
+      "Cached context: .opencode/context-cache/aa.json",
+      "Task plan: .opencode/plans/old.md",
+      "Cached ranges: fixture.mjs:1-3",
+      "Verification evidence: stale receipt"
+    ].join("\n")
+  )
+  assert.match(closedSummary, /Previous plan is complete\. Continue only the current user request\./)
+  assert.match(closedSummary, /New user instruction: Next request\./)
+  assert.doesNotMatch(
+    closedSummary,
+    /Task plan:|Cached context:|Cached ranges:|Verification evidence:|OLD-FINISHED-WORK|OLD-NEXT|## Completed|Next Move/
+  )
+  assert.ok(closedSummary.length <= cachePolicy.taskCheckpointChars)
+  assert.equal(await compactionContinuation(closed.context, "source", ""), closedSummary)
+
+  const open = checkpointFixture(t)
+  const reference = await open.cache()
+  const history = [{ type: "user", text: "Open request." }]
+  open.context.session.context = async () => history
+  assert.equal(
+    await compactionContinuation(
+      open.context,
+      "source",
+      `${reference}\nOld summary: OLD-COMPLETED-STATE`,
+      history
+    ),
+    null
+  )
+
+  const longInstruction = "x".repeat(cachePolicy.taskCheckpointChars * 2)
+  const bounded = await compactionContinuation(
+    closed.context,
+    "source",
+    "",
+    [{ type: "user", text: longInstruction }]
+  )
+  assert.ok(bounded.length <= cachePolicy.taskCheckpointChars)
+  assert.match(bounded, /New user instruction: x+/)
+})
+
+test("plan completion clears completed steering and hides completed verification reference", async (t) => {
+  const mixed = checkpointFixture(t)
+  const mixedPlan = await mixed.plan(["- Completed."])
+  mixed.stored.set(verificationKey("source"), {
+    version: 1,
+    root: await fs.promises.realpath(mixed.directory),
+    receipts: {
+      plan: { planID: mixedPlan.id, origin: "plan", outcome: "passed" },
+      ordinary: { planID: null, origin: "ordinary", outcome: "passed" }
+    }
+  })
+  await recordSteering(mixed.context, "source", "completed instruction", mixedPlan.id)
+  await completePlan(mixed.context, "source")
+  assert.deepEqual(
+    Object.keys(mixed.stored.get(verificationKey("source")).receipts).sort(),
+    ["ordinary", "plan"]
+  )
+  assert.equal(mixed.stored.has(steeringKey("source")), false)
+  assert.match(await verificationReference(mixed.context, "source"), /Verification evidence:/)
+
+  const onlyPlan = checkpointFixture(t)
+  const plan = await onlyPlan.plan(["- Completed."])
+  onlyPlan.stored.set(verificationKey("source"), {
+    version: 1,
+    root: await fs.promises.realpath(onlyPlan.directory),
+    receipts: { plan: { planID: plan.id, origin: "plan", outcome: "passed" } }
+  })
+  await completePlan(onlyPlan.context, "source")
+  assert.ok(onlyPlan.stored.get(verificationKey("source")).receipts.plan)
+  assert.equal(await verificationReference(onlyPlan.context, "source"), "")
 })
 
 test("brief restores only the active plan from its own completed compaction", async (t) => {

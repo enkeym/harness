@@ -20,7 +20,11 @@ import {
 } from "./session-compaction.mjs"
 import { registerBrief } from "./brief.mjs"
 import { isFileEdit } from "./brief-edits.mjs"
-import { taskCheckpoint } from "./task-checkpoint.mjs"
+import {
+  boundedCompactionSummary,
+  compactionContinuation,
+  taskCheckpoint
+} from "./task-checkpoint.mjs"
 import { projectHarnessInstructions } from "./instructions.mjs"
 import { registerContextCache } from "./evidence-cache.mjs"
 import { isHarnessPrompt, planTarget, readPlan, verificationKey } from "./plan-store.mjs"
@@ -324,24 +328,29 @@ export default {
       const checkpoint = await taskCheckpoint(context, event.sessionID, cacheReference, history)
       if (checkpoint) {
         const manual = activeCompaction(event.sessionID)?.planID === checkpoint.plan.id
-        const instruction = checkpoint.instruction && !manual
-          ? `\nNew user instruction: ${checkpoint.instruction}`
-          : ""
-        event.result = { summary: `${checkpoint.summary}${instruction}` }
+        const instruction = checkpoint.instruction && !manual ? checkpoint.instruction : ""
+        event.result = { summary: boundedCompactionSummary(checkpoint.summary, instruction) }
+        return
+      }
+      const plan = await readPlan(context, event.sessionID).catch(error => {
+        if (error.code !== "ERR_MISSING_PLAN") throw error
+        return null
+      })
+      const summary = await compactionContinuation(
+        context,
+        event.sessionID,
+        cacheReference,
+        history,
+        plan
+      )
+      if (summary) {
+        event.result = { summary }
         return
       }
       if (!Array.isArray(event.system)) return
-      let planReference
-      if (!cacheReference.split("\n").some(line => line.startsWith("Task plan: "))) {
-        const plan = await readPlan(context, event.sessionID).catch(error => {
-          if (error.code !== "ERR_MISSING_PLAN") throw error
-          return null
-        })
-        if (plan && !plan.completedAt) {
-          const session = await context.session.get({ sessionID: event.sessionID }).catch(() => undefined)
-          planReference = `Task plan: ${planTarget(plan, session?.location?.directory)}`
-        }
-      }
+      const planReference = plan && !plan.completedAt
+        ? `Task plan: ${planTarget(plan, (await context.session.get({ sessionID: event.sessionID }).catch(() => undefined))?.location?.directory)}`
+        : undefined
       const text = planReference ? `${continuationSummaryPrompt}\n\n${planReference}` : continuationSummaryPrompt
       if (!event.system.some(part => part.text === text))
         event.system.push({ type: "text", text })

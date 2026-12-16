@@ -10,6 +10,35 @@ import {
 const limit = (text, max) =>
   text.length > max ? `${text.slice(0, max)}…` : text
 
+export function boundedCompactionSummary(summary, instruction = "") {
+  const budget = cachePolicy.taskCheckpointChars
+  const clip = (text, max) => max <= 0 ? "" : text.length > max ? `${text.slice(0, max - 1)}…` : text
+  const suffix = instruction ? `\nNew user instruction: ${instruction}` : ""
+  if (!suffix) return clip(summary, budget)
+  const suffixLimit = Math.min(suffix.length, budget)
+  const base = clip(summary, Math.max(0, budget - suffixLimit))
+  const remaining = budget - base.length
+  if (!remaining) return clip(suffix.trimStart(), budget)
+  return base + clip(suffix, remaining)
+}
+
+export async function compactionContinuation(context, sessionID, cacheReference = "", history, plan) {
+  if (plan === undefined) {
+    try {
+      plan = await readPlan(context, sessionID)
+    } catch (error) {
+      if (error.code !== "ERR_MISSING_PLAN") throw error
+      plan = null
+    }
+  }
+  if (!plan?.completedAt) return null
+  const instruction = await currentInstruction(context, sessionID, "", history)
+  return boundedCompactionSummary(
+    "Previous plan is complete. Continue only the current user request.",
+    instruction
+  )
+}
+
 const checkpointLabel = "Harness plan checkpoint: "
 const projectionHeader = "Current bound plan (verified for this request; follow newer user instructions):\n\n"
 const projectionFooter = "\n\nEnd current bound plan."

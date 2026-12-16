@@ -741,12 +741,23 @@ export async function acceptanceStatus(context, sessionID, invocation = { sessio
 }
 
 export async function verificationReference(context, sessionID) {
-  let owner, stored
+  let owner, stored, bound
   try {
     owner = await verificationOwner(context, sessionID)
     stored = await context.storage.get(verificationKey(owner.id))
+    bound = await readPlan(context, owner.id).catch(error => {
+      if (error.code !== "ERR_MISSING_PLAN") throw error
+      return null
+    })
   } catch { return "" }
-  if (stored?.root !== owner.root || !Object.keys(stored.receipts ?? {}).length) return ""
+  const activePlan = bound && !bound.completedAt ? bound : null
+  const receipts = Object.values(stored?.receipts ?? {})
+  const relevant = receipts.some(proof =>
+    activePlan
+      ? !proof?.planID || proof?.planID === activePlan.id
+      : !proof?.planID || proof?.origin === "ordinary"
+  )
+  if (stored?.root !== owner.root || !relevant) return ""
   return "Verification evidence: use context_cache(action=status) or context_cache_restore(status=true); review relevance and recheck only invalidated inputs or named gaps. Do not repeat checks or re-prove criteria whose evidence still matches."
 }
 
@@ -1081,10 +1092,14 @@ export async function readPlan(context, sessionID) {
 async function finalizePlanCompletion(context, sessionID, plan) {
   const index = await context.storage.get(planIndexKey(plan.file))
   if (index?.completedAt !== plan.completedAt) await indexPlan(context, plan)
-  if (!plan.completedSteering) return
+  if (plan.completedSteering) {
+    const steering = await context.storage.get(steeringKey(sessionID))
+    if (steering?.pending && steeringIdentity(steering) === plan.completedSteering)
+      await updateSteeringDelivery(context, sessionID, steering, true)
+  }
   const steering = await context.storage.get(steeringKey(sessionID))
-  if (steering?.pending && steeringIdentity(steering) === plan.completedSteering)
-    await updateSteeringDelivery(context, sessionID, steering, true)
+  if (steering?.planID === plan.id && !steering.pending)
+    await context.storage.remove(steeringKey(sessionID))
 }
 
 export async function completePlan(context, sessionID, { cancelled = false } = {}, invocation = { sessionID }) {
