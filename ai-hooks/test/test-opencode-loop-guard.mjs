@@ -1105,10 +1105,10 @@ test("research guidance remains active after the first threshold without stoppin
   }
 })
 
-test("implementation reads follow a lazy component chain past five rounds without a hard stop", async t => {
+test("large implementation reading across unique files never exhausts the research budget", async t => {
   const f = await fixture(t)
-  const messages = [{ role: "user", content: "Fix the lazy HUD component finding." }]
-  for (let i = 1; i <= 8; i++)
+  const messages = [{ role: "user", content: "Fix the large lazy HUD component task." }]
+  for (let i = 1; i <= 20; i++)
     observedCall(messages, "read", "read-" + i, { path: `hud/component-${i}.tsx` }, `Component ${i}`)
   const event = await f.contextHook({ agent: "build", messages })
   assert.equal(event.tools.read !== undefined, true)
@@ -1117,7 +1117,7 @@ test("implementation reads follow a lazy component chain past five rounds withou
     event.guidance.map(part => part.text).join("\n"),
     /Research budget exhausted/
   )
-  await assert.doesNotReject(f.before({ tool: "read", input: { path: "hud/component-9.tsx" } }))
+  await assert.doesNotReject(f.before({ tool: "read", input: { path: "hud/component-21.tsx" } }))
 })
 
 test("parallel reads are one round; shell reads, repeated status and checks cannot hide a loop", async t => {
@@ -1493,16 +1493,16 @@ test("research guidance escalates from threshold warning to hard stop at the bud
   const stop = contextPolicy.opencode.researchStopAfter
   for (let i = 1; i <= stop + 2; i++) {
     messages.push(
-      { role: "assistant", content: [{ type: "tool-call", name: "tokensave_tokensave_call_chain", id: "c" + i, input: { symbol: i } }] },
-      { role: "tool", content: [{ type: "tool-result", name: "tokensave_tokensave_call_chain", id: "c" + i, result: {type:"text",value:"Distinct graph " + i} }] }
+      { role: "assistant", content: [{ type: "tool-call", name: "tokensave_tokensave_call_chain", id: "c" + i, input: { symbol: 1 } }] },
+      { role: "tool", content: [{ type: "tool-result", name: "tokensave_tokensave_call_chain", id: "c" + i, result: {type:"text",value:"Repeated graph"} }] }
     )
     const projected = await f.contextHook({ messages })
     assert.equal(projected.guidance.filter(p => p.text.startsWith("Harness research:")).length, i >= contextPolicy.opencode.researchActionAfter ? 1 : 0)
-    if (i >= stop) {
+    if (i - 1 >= stop) {
       assert.match(projected.guidance[0].text, /Research budget exhausted/)
       assert.equal(projected.tools.read, undefined)
     } else if (i >= contextPolicy.opencode.researchActionAfter) {
-      assert.match(projected.guidance[0].text, /End broad research/)
+      assert.match(projected.guidance[0].text, /Repeated approach/)
     }
     assert.ok(projected.tools.execute)
   }
@@ -1512,8 +1512,8 @@ test("research budget hard stop blocks further research while preserving actions
   const f = await fixture(t)
   const stop = contextPolicy.opencode.researchStopAfter
   const messages = [{ role: "user", content: "Investigate." }]
-  for (let i = 1; i <= stop; i++)
-    observedCall(messages, "grep", "g" + i, { pattern: "symbol" + i }, "Finding " + i)
+  for (let i = 1; i <= stop + 1; i++)
+    observedCall(messages, "grep", "g" + i, { pattern: "repeated" }, "Same finding")
 
   const explore = await f.contextHook({ agent: "explore", messages })
   const exploreHint = explore.guidance.find((part) =>
