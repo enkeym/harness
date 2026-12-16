@@ -229,7 +229,7 @@ const isResearchToolName = name => researchTools.has(name) ||
   isIndexedResearchTool(name) || isArtifactReader(name) ||
   name === "context_cache_restore"
 const researchBudgetExhausted = state =>
-  (state?.progress?.rounds?.length ?? 0) >= contextPolicy.opencode.researchStopAfter
+  (state?.progress?.stalled ?? 0) >= contextPolicy.opencode.researchStopAfter
 const isBlockedAfterResearchBudget = (tool, input, agent) => {
   if (isReadOnlyAgent(agent)) return true
   if (isResearchToolName(tool)) return true
@@ -375,7 +375,7 @@ export function projectResearchProgress(messages, retainedCalls = new Map(), dir
   const history = messages.slice(messages.findLastIndex(message => message.role === "user") + 1)
   const visible = carried?.rounds.length ? new Set(history.flatMap(message => message.role === "tool" && Array.isArray(message.content)
     ? message.content.map(part => part.id) : [])) : null
-  let prior = carried?.rounds.filter(ids => !ids.some(id => visible.has(id))) ?? []
+  let prior = carried?.rounds.filter(round => !round.ids.some(id => visible.has(id))) ?? []
   const actionIDs = new Set(carried?.actionIDs)
   const calls = new Map(), seen = new Map(), observed = new Set(), executeEvidence = new Map()
   let rounds = [], reads = [], latest = [], repeated = [], batch = []
@@ -384,7 +384,7 @@ export function projectResearchProgress(messages, retainedCalls = new Map(), dir
   const flush = () => {
     if (!batch.length) return
     const findings = [], repeats = []
-    let action = false, edit = false
+    let action = false, edit = false, productive = false
     for (const part of batch) {
       if (part.type !== "tool-result" || part.providerExecuted || !part.id || observed.has(part.id)) continue
       observed.add(part.id)
@@ -412,6 +412,7 @@ export function projectResearchProgress(messages, retainedCalls = new Map(), dir
       const hashes = keys.map(key => createHash("sha256").update(stableKey(key)).digest("hex"))
       const retainedHere = retained && seen.has("id:" + retained)
       const previous = hashes.map(key => seen.get(key)).find(Boolean) || (retainedHere ? retained : undefined)
+      if (research && !error && !previous) productive = true
       if (previous && previous !== part.id) repeats.push({
         part, previous, kind: retainedHere ? "complete" : kind, schema: Boolean(error && schemaMissingKey(error))
       })
@@ -433,7 +434,7 @@ export function projectResearchProgress(messages, retainedCalls = new Map(), dir
       reads = []
       if (edit) seen.clear()
     } else if (findings.length) {
-      rounds.push(findings.map(part => part.id))
+      rounds.push({ ids: findings.map(part => part.id), productive })
       reads.push(...findings)
     }
     latest = action ? [] : findings
@@ -450,7 +451,11 @@ export function projectResearchProgress(messages, retainedCalls = new Map(), dir
     } else if (message.role === "tool") batch.push(...message.content)
   }
   flush()
-  return { rounds: [...prior, ...rounds], actionIDs, reads, latest, repeated, reset }
+  const allRounds = [...prior, ...rounds]
+  let stalled = 0
+  for (let index = allRounds.length - 1; index >= 0 && allRounds[index].productive === false; index--)
+    stalled++
+  return { rounds: allRounds, actionIDs, reads, latest, repeated, reset, stalled }
 }
 
 const isResearchGuidance = part =>
@@ -499,7 +504,11 @@ async function researchActionPrompt(event, messages, retainedCalls, directory, s
   const threshold = contextPolicy.opencode.researchActionAfter
   const progress = projectResearchProgress(messages, retainedCalls, directory, state?.carriedProgress)
   if (state) {
-    state.progress = { rounds: progress.rounds, actionIDs: progress.actionIDs }
+    state.progress = {
+      rounds: progress.rounds,
+      actionIDs: progress.actionIDs,
+      stalled: progress.stalled
+    }
     if (progress.reset) state.carriedProgress = undefined
     if (!state.retrievalReminded) {
       const markers = projectIndexMarkers(directory)
@@ -526,9 +535,9 @@ async function researchActionPrompt(event, messages, retainedCalls, directory, s
       }
     }
   }
-  const { rounds, reads, latest: latestReads, repeated } = progress
+  const { rounds, reads, latest: latestReads, repeated, stalled } = progress
   const total = rounds.length
-  const hardStop = total >= contextPolicy.opencode.researchStopAfter
+  const hardStop = stalled >= contextPolicy.opencode.researchStopAfter
   const due = total >= threshold && (latestReads.length > 0 || hardStop || state?.resume && total > 0)
   const continuation = latestReads.some(part => {
     const range = researchRange(part)
@@ -553,7 +562,7 @@ async function researchActionPrompt(event, messages, retainedCalls, directory, s
     appendResearchGuidance(
       event,
       [
-        `Harness research: Research budget exhausted after ${total} research rounds. End broad research.`,
+        `Harness research: Research budget exhausted after ${stalled} research rounds without new evidence. End broad research.`,
         ...hints,
         action
       ].join(" ")
@@ -720,7 +729,7 @@ export async function registerLoopGuard(
       const exhausted = !closed && researchBudgetExhausted(s)
       const reference = closed || exhausted ? "" : await contextCache.reference(event.sessionID)
       const cacheInstructions = exhausted
-        ? `Research budget exhausted after ${s.progress.rounds.length} research rounds. Do not read more files. Return the supported answer now from the evidence retained in this conversation; state unresolved gaps with path:line anchors.`
+        ? `Research budget exhausted after ${s.progress.stalled ?? 0} research rounds without new evidence. Do not read more files. Return the supported answer now from the evidence retained in this conversation; state unresolved gaps with path:line anchors.`
         : reference
           ? reference.split("\n").filter((line) => !projectedLines.has(line)).join("\n")
           : closed ? "" : "No cached ranges. Do not rebuild the plan; follow the current resume instructions."

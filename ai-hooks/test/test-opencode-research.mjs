@@ -328,10 +328,7 @@ test("installed OpenCode reads a webfetch preview artifact without MCP or an ind
 
 test("installed OpenCode research stops at the hard budget and returns supported findings", async (t) => {
   const stop = contextPolicy.opencode.researchStopAfter
-  const files = Array.from(
-    { length: stop + 3 },
-    (_, index) => `finding-${index}.txt`
-  )
+  const file = "finding.txt"
   const roles = ["ask", "build", "explore"]
   const steps = new Map(roles.map((role) => [role, 0]))
   const final = "Research complete: budget enforced."
@@ -350,7 +347,7 @@ test("installed OpenCode research stops at the hard budget and returns supported
         )
         const step = steps.get(role)
         if (!offered.has("read")) {
-          if (role === "build" && step === stop && offered.has("execute")) {
+          if (role === "build" && step === stop + 1 && offered.has("execute")) {
             steps.set(role, step + 1)
             return {
               name: "execute",
@@ -359,16 +356,15 @@ test("installed OpenCode research stops at the hard budget and returns supported
           }
           return final
         }
-        if (step > files.length) return final
+        if (step > stop + 2) return final
         steps.set(role, step + 1)
         return {
           name: "read",
-          args: { path: path.join(directory, files[step]) }
+          args: { path: path.join(directory, file) }
         }
       }
     })
-  for (const file of files)
-    fs.writeFileSync(path.join(directory, file), `${file}: proof\n`)
+  fs.writeFileSync(path.join(directory, file), `${file}: proof\n`)
 
   const parentID = await session("Research parent")
   for (const role of roles) {
@@ -387,11 +383,11 @@ test("installed OpenCode research stops at the hard budget and returns supported
     const readParts = data
       .flatMap((message) => message.content ?? [])
       .filter((part) => part.type === "tool" && part.name === "read")
-    assert.equal(readParts.length, stop, role)
+    assert.equal(readParts.length, stop + 1, role)
     for (const [index, part] of readParts.entries()) {
-      assert.equal(part.state.status, "completed", `${role}: ${files[index]}`)
+      assert.equal(part.state.status, "completed", `${role}: read ${index + 1}`)
       assert.ok(
-        JSON.stringify(part.state.content).includes(`${files[index]}: proof`)
+        JSON.stringify(part.state.content).includes(`${file}: proof`)
       )
     }
     if (role === "build") {
