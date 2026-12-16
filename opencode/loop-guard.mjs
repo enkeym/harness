@@ -29,7 +29,7 @@ const retrievalReminderText = (markers, nativeReads) => {
   const question = markers.tokensave && markers.ragsave
     ? "structural or semantic"
     : markers.tokensave ? "structural" : "semantic"
-  return `Harness retrieval: ${nativeReads} native read/search calls used without the available ${route} index. Do not read files with shell commands such as sed -n, cat, head, tail, grep or rg; for ${question} questions switch to the indexed route before more reads, reusing confirmed evidence, and keep exact path/text lookups in native read/grep/glob. Do not re-read evidence already in context or reload a skill whose current text is retained.`
+  return `Harness retrieval: ${nativeReads} native read/search calls used without the available ${route} index. For simple file reads prefer native read/grep/glob over shell sed -n/cat/head/tail; for ${question} questions switch to the indexed route before more reads, reusing confirmed evidence, and use shell when a pipeline, script, git command or temporary/outside file needs it. Do not re-read evidence already in context or reload a skill whose current text is retained.`
 }
 const isArtifactReader = (name) =>
   name === artifactReaderName ||
@@ -454,7 +454,7 @@ async function researchActionPrompt(event, messages, retainedCalls, directory, s
           if (part.name !== "execute") return false
           return indexedCallPattern.test(calls.get(part.id)?.input?.code ?? "")
         }).length
-        if ((nativeReads >= retrievalReminderAfter || shellReads > 0) && graphCalls === 0) {
+        if (nativeReads >= retrievalReminderAfter && graphCalls === 0) {
           state.retrievalReminded = true
           event.system.push({ type: "text", text: retrievalReminderText(markers, nativeReads) })
         }
