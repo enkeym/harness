@@ -1105,6 +1105,21 @@ test("research guidance remains active after the first threshold without stoppin
   }
 })
 
+test("implementation reads follow a lazy component chain past five rounds without a hard stop", async t => {
+  const f = await fixture(t)
+  const messages = [{ role: "user", content: "Fix the lazy HUD component finding." }]
+  for (let i = 1; i <= 8; i++)
+    observedCall(messages, "read", "read-" + i, { path: `hud/component-${i}.tsx` }, `Component ${i}`)
+  const event = await f.contextHook({ agent: "build", messages })
+  assert.equal(event.tools.read !== undefined, true)
+  assert.equal(event.tools.grep !== undefined, true)
+  assert.doesNotMatch(
+    event.guidance.map(part => part.text).join("\n"),
+    /Research budget exhausted/
+  )
+  await assert.doesNotReject(f.before({ tool: "read", input: { path: "hud/component-9.tsx" } }))
+})
+
 test("parallel reads are one round; shell reads, repeated status and checks cannot hide a loop", async t => {
   const f = await fixture(t)
   const messages = [{ role: "user", content: "Investigate and fix." }]
