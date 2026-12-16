@@ -13,6 +13,12 @@ import { installedOpenCodeFixture } from "./opencode-support.mjs"
 
 const root = path.resolve(import.meta.dirname, "../..")
 const chromium = path.join(root, "agent/browser/chromium")
+const itemText = (item) =>
+  typeof item.content === "string"
+    ? item.content
+    : (item.content ?? [])
+        .map((part) => (typeof part === "string" ? part : part?.text ?? ""))
+        .join("\n")
 test("installed automatic compaction uses the model's context limit and full usage", async t => {
   const { startTokens, maxTokens, keepTokens } = contextPolicy.opencode
   const outputTokens = 20
@@ -602,8 +608,8 @@ export default { id: "harness", setup: async context => {
           return { name: "read", args: { path: path.join(directory, file) } }
         const current = input.input.some(
           (item) =>
-            item.role === "developer" &&
-            item.content.includes("read the changed source again")
+            item.role === "user" &&
+            itemText(item).includes("read the changed source again")
         )
         if (step === 3 && current)
           return { name: "read", args: { path: path.join(directory, file) } }
@@ -633,10 +639,11 @@ export default { id: "harness", setup: async context => {
   assert.match(JSON.stringify(results[0]), /UNCHANGED_NOTE/)
   assert.match(JSON.stringify(results[1]), /identical read result retained/)
   assert.match(JSON.stringify(results.at(-1)), /ORIGINAL_KEY/)
-  const guidance = projection.find(
+  const guidanceItem = projection.find(
     (item) =>
-      item.role === "developer" && item.content.includes("Harness research:")
-  )?.content
+      item.role === "user" && itemText(item).includes("Harness research:")
+  )
+  const guidance = guidanceItem ? itemText(guidanceItem) : undefined
   assert.ok(
     guidance?.includes("read the changed source again"),
     guidance?.split("\n").at(-1)
@@ -659,7 +666,7 @@ export default { id: "harness", setup: async context => {
   assert.ok(
     !steeringRequest.some(
       (item) =>
-        item.role === "developer" && item.content.includes("Harness research:")
+        item.role === "user" && itemText(item).includes("Harness research:")
     )
   )
 })

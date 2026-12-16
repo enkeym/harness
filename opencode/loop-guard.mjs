@@ -453,12 +453,24 @@ export function projectResearchProgress(messages, retainedCalls = new Map(), dir
   return { rounds: [...prior, ...rounds], actionIDs, reads, latest, repeated, reset }
 }
 
+const isResearchGuidance = part =>
+  typeof part?.text === "string" &&
+  (part.text.startsWith("Harness research:") || part.text.startsWith("Harness retrieval:"))
+
+const isResearchGuidanceMessage = message =>
+  message.role === "user" &&
+  Array.isArray(message.content) &&
+  message.content.length === 1 &&
+  isResearchGuidance(message.content[0])
+
+function appendResearchGuidance(event, text) {
+  if (!Array.isArray(event.messages)) return
+  event.messages.push({ role: "user", content: [{ type: "text", text }] })
+}
+
 async function researchActionPrompt(event, messages, retainedCalls, directory, state) {
-  if (!Array.isArray(event.system)) return
-  event.system = event.system.filter(part =>
-    typeof part.text !== "string" ||
-    (!part.text.startsWith("Harness research:") && !part.text.startsWith("Harness retrieval:"))
-  )
+  if (Array.isArray(event.system))
+    event.system = event.system.filter(part => !isResearchGuidance(part))
   if (state?.compacting) return
   const latest = messages.at(-1)?.role === "tool" ? messages.at(-1).content : null
   if (!Array.isArray(latest) && !state?.resume) return
@@ -509,7 +521,7 @@ async function researchActionPrompt(event, messages, retainedCalls, directory, s
         }).length
         if (nativeReads >= retrievalReminderAfter && graphCalls === 0) {
           state.retrievalReminded = true
-          event.system.push({ type: "text", text: retrievalReminderText(markers, nativeReads) })
+          appendResearchGuidance(event, retrievalReminderText(markers, nativeReads))
         }
       }
     }
@@ -526,7 +538,7 @@ async function researchActionPrompt(event, messages, retainedCalls, directory, s
   const readOnly = isReadOnlyAgent(event.agent)
   if (!active && !hints.size) return
   if (!active) {
-    event.system.push({ type: "text", text: "Harness research: " + [...hints].join(" ") + " Continue the assigned task with available evidence." })
+    appendResearchGuidance(event, "Harness research: " + [...hints].join(" ") + " Continue the assigned task with available evidence.")
     return
   }
   if (hardStop) {
@@ -538,14 +550,14 @@ async function researchActionPrompt(event, messages, retainedCalls, directory, s
     const action = readOnly
       ? "Do not call more tools. Return the supported read-only answer now from the evidence already observed, with path:line anchors and unresolved gaps."
       : "Do not call more research or read-only tools. Take the next authorized action now or return the supported answer from the evidence already observed, with path:line anchors and unresolved gaps."
-    event.system.push({
-      type: "text",
-      text: [
+    appendResearchGuidance(
+      event,
+      [
         `Harness research: Research budget exhausted after ${total} research rounds. End broad research.`,
         ...hints,
         action
       ].join(" ")
-    })
+    )
     return
   }
 
@@ -606,7 +618,7 @@ async function researchActionPrompt(event, messages, retainedCalls, directory, s
   const level = repeated.length ? "Repeated approach. " : due
     ? `${total} research rounds since the last action. ${total >= threshold ? "End broad research. " : ""}` : ""
   const text = `Harness research: ${level}${[...hints, instruction].join(" ")} ${action}`
-  event.system.push({ type: "text", text })
+  appendResearchGuidance(event, text)
 }
 
 export async function registerLoopGuard(
@@ -674,6 +686,7 @@ export async function registerLoopGuard(
       event.system.push({ type: "text", text: `${denial.message} Do not retry verify or complete until the conflict changes. Use status for unaffected progress.` })
     }
     if (Array.isArray(event.messages)) {
+      event.messages = event.messages.filter(message => !isResearchGuidanceMessage(message))
       const { changed, repeated } = sanitizeMessageTexts(event.messages)
       if (changed) {
         process.stderr.write(
