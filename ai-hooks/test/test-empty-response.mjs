@@ -1,4 +1,7 @@
 import assert from "node:assert/strict"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
 import { test } from "node:test"
 import {
   NOTICE,
@@ -202,6 +205,48 @@ test("unconfirmed, superseded or interrupted terminals do not resume", async () 
     assert.equal(await guard.check(session.id, session), null)
   }
   assert.equal(f.notices.length, 0)
+})
+
+for (const [name, plan] of [
+  ["completed", { version: 1, ownership: "managed", root: "/tmp", file: "/tmp/.opencode/plans/task-1.md", completedAt: Date.now() }],
+  ["cancelled", { version: 1, ownership: "managed", root: "/tmp", file: "/tmp/.opencode/plans/task-1.md", completedAt: Date.now(), cancelledAt: Date.now() }]
+]) {
+  test(`an empty stop after a ${name} task does not auto-continue`, async () => {
+    const f = fixture([user("u1", "x"), reasoning("a1"), idle])
+    f.context.storage = { get: async () => plan }
+    const failures = []
+    const guard = await registerEmptyResponseGuard(f.context, (...notice) => failures.push(notice))
+    const session = { id: "ses_1" }
+    assert.equal(await guard.check(session.id, session), null)
+    assert.equal(f.notices.length, 1)
+    assert.equal(f.notices[0].resume, false)
+    assert.equal(failures.length, 1)
+  })
+}
+
+test("an empty stop after a confirmed external blocker does not auto-continue", async (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "harness-empty-blocker-")))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const plans = path.join(root, ".opencode", "plans")
+  fs.mkdirSync(plans, { recursive: true })
+  const file = path.join(plans, "task-1.md")
+  fs.writeFileSync(file, "# Plan\n")
+  const plan = {
+    version: 1,
+    ownership: "managed",
+    root,
+    file,
+    acceptance: { criteria: [{ id: "AC-01", text: "x" }], blockers: { "AC-01": "external service unavailable" } }
+  }
+  const f = fixture([user("u1", "x"), reasoning("a1"), idle])
+  f.context.storage = { get: async () => plan }
+  const failures = []
+  const guard = await registerEmptyResponseGuard(f.context, (...notice) => failures.push(notice))
+  const session = { id: "ses_1" }
+  assert.equal(await guard.check(session.id, session), null)
+  assert.equal(f.notices.length, 1)
+  assert.equal(f.notices[0].resume, false)
+  assert.equal(failures.length, 1)
 })
 
 test("a confirmed empty stop after native compaction reports without resuming", async () => {

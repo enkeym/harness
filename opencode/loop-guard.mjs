@@ -13,7 +13,7 @@ import { boundToolResult, registerArtifactReader } from "./output-bounds.mjs"
 import { sanitizeMessageTexts } from "./dsml.mjs"
 import { inside } from "./local-state.mjs"
 import { acceptanceBlockerNotice, readPlan } from "./plan-store.mjs"
-import { cacheCompletion, cacheLifecycleKey, executeResearchEvidence, executeTokenSaveReadInput, isIndexedResearchTool, isUnchangedRead, nativeReadContinuation, recordedCacheCompletion, readResultBlocks, researchEvidence, tokenSaveReadRange } from "./read-results.mjs"
+import { cacheCompletion, cacheLifecycleKey, executeResearchEvidence, executeTokenSaveReadInput, isIndexedDirectReadTool, isIndexedResearchTool, isUnchangedRead, nativeReadContinuation, recordedCacheCompletion, readResultBlocks, researchEvidence, tokenSaveReadRange } from "./read-results.mjs"
 import { projectIndexMarkers } from "./retrieval-routing.mjs"
 import { canonicalProfile, researchProfiles, workerProfiles } from "./subagent-profiles.mjs"
 
@@ -69,8 +69,43 @@ const hasReviewSource = (event) =>
     !/(?:^|\/)\.opencode\/plans\//.test(path.normalize(target))
   )
 
-const researchTools = new Set(["read", "grep", "glob", "webfetch", "websearch", "ragsave_rag_search"])
+const researchCategories = new Set(["search", "read"])
+const researchModes = Object.freeze({ RESEARCH: "research", FOCUSED: "focused", ACTION: "action" })
+const actionInstruction = "Research is closed for this checkpoint. Execute the next required action using retained evidence. Do not finalize while required work remains."
+const focusedInstruction = "End broad research. Broad search is closed for this checkpoint. Retrieve only the specific missing fact needed for the next action, then act."
+const repeatRecoveryInstruction = "This targeted recovery was already used; change strategy or delegate the next step instead of repeating it."
+const strategyInstruction = "All targeted recoveries are used without confirmed progress; change strategy or delegate the next step using retained evidence."
+const modeMessage = (mode, total = 0) => mode === researchModes.ACTION
+  ? `Harness research: ${actionInstruction}`
+  : mode === researchModes.FOCUSED
+    ? `Harness research: ${total} research rounds since the last action. ${focusedInstruction}`
+    : ""
+const researchTools = new Set(["read", "grep", "glob", "webfetch", "websearch"])
+const nativeSearchTools = new Set(["grep", "glob", "websearch"])
 const shellTools = new Set(["shell", "bash"])
+const shellSearchCommand = /^(?:grep|rg|git(?:\s+-C\s+(?:"[^"]*"|'[^']*'|\S+))?\s+grep)(?=\s|$)/
+const shellVerifyCommand = new RegExp(
+  "^(?:" + [
+    "node\\s+--test\\b",
+    "npm\\s+(?:test|run\\s+(?:test|lint|check|typecheck|build))\\b",
+    "npx\\s+(?:tsc|vitest|jest|eslint|playwright|prettier\\s+--check)\\b",
+    "(?:pnpm|yarn|bun)\\s+(?:test|run\\s+(?:test|lint|check|typecheck|build))\\b",
+    "deno\\s+(?:test|check|lint)\\b",
+    "pytest\\b",
+    "python3?\\s+-m\\s+(?:pytest|unittest)\\b",
+    "vitest\\b",
+    "jest\\b",
+    "make\\s+(?:test|check|verify|lint|build)\\b",
+    "go\\s+test\\b",
+    "cargo\\s+test\\b",
+    "dotnet\\s+test\\b",
+    "ruff\\b",
+    "tsc\\b",
+    "eslint\\b",
+    "playwright\\b",
+    "bash\\s+\\S*(?:test|check|verify|lint|build)[\\w./-]*\\.(?:sh|bash)\\b"
+  ].join("|") + ")"
+)
 const shellReadCommand = /^(?:cat|head|tail|wc|grep|rg|ls|pwd|stat|file|readlink|realpath|sed\s+-n|git(?:\s+-C\s+(?:"[^"]*"|'[^']*'|\S+))?\s+(?:diff|show|log|status|ls-files|grep))(?=\s|$)/
 const unsafeSedScript = script => /(?:^|[;\n])\s*(?:(?:\d+|\$|\/[^/\n]*\/)(?:\s*,\s*(?:\d+|\$|\/[^/\n]*\/))?\s*!?\s*)?[eEwW](?=\s|$)/.test(script) ||
   /(?:^|[;\n])\s*[sy]([^\w\s]).*?\1.*?\1[^\s;]*[eEwW]/.test(script)
@@ -210,116 +245,279 @@ const isResearchResult = (part, call, executeEvidence) => {
   if (!hasText) return false
   if (part.name === "tokensave_tokensave_read" && isUnchangedRead(part.result)) return false
   if (part.name === "execute") {
-    if (isSingleExecuteEdit(call?.input)) return false
+    const classified = classifyExecuteCall(call?.input)
+    const edit = isFileEdit("execute", call?.input)
+    if (edit && !(classified.researchCount > 0)) return false
     const blocks = executeResearchEvidence(part.result)
     if (blocks.length) {
       executeEvidence.set(part.id, blocks)
       return true
     }
-    return Boolean(tokenSaveReadRange(part.result))
+    if (tokenSaveReadRange(part.result)) return true
+    return Boolean(classified.nonIndexedResearch || (edit && classified.researchCount > 0))
   }
-  return researchTools.has(part.name) || isIndexedResearchTool(part.name) ||
-    isArtifactReader(part.name) || isShellResearch(call)
+  return isResearchCategory(classifyCall(part.name, call?.input))
+}
+
+const executeOperationName = text => {
+  const segments = [...text.matchAll(/\.\s*([A-Za-z_$][\w$]*)|\[\s*["']([^"']+)["']\s*\]/g)]
+    .map(match => match[1] ?? match[2])
+  if (segments[0] === "tools" || segments[0] === "tool") segments.shift()
+  const name = segments.at(-1) ?? text
+  if (segments.includes("tokensave") && /^tokensave_/.test(name) && !name.startsWith("tokensave_tokensave_"))
+    return `tokensave_${name}`
+  if (segments.includes("ragsave") && /^rag_/.test(name) && !name.startsWith("ragsave_rag_"))
+    return `ragsave_${name}`
+  return name
+}
+const shellSearchText = command => Boolean(splitShellSegments(command)?.some(segment =>
+  shellSearchCommand.test(segment.trim())))
+const shellSegmentMatches = (command, pattern) => Boolean(splitShellSegments(command)?.some(segment =>
+  pattern.test(segment.replace(/^do\s+/, "").trim())))
+const shellNoOpOnly = command => {
+  const segments = splitShellSegments(command)
+  return Boolean(segments?.length) && segments.every(segment => {
+    const text = segment.replace(/^do\s+/, "").trim()
+    return !text || /^cd(?:\s|$)/.test(text) || shellNoOp.test(text)
+  })
+}
+const classifyShellCall = input => {
+  const command = input?.command
+  if (typeof command !== "string") return "action"
+  if (isShellResearch({ name: "shell", input })) return shellSearchText(command) ? "search" : "read"
+  if (shellSegmentMatches(command, shellVerifyCommand)) return "verify"
+  if (isShellOutputOnly({ name: "shell", input }) || shellNoOpOnly(command)) return "control"
+  return "action"
+}
+const executeCallInput = (code, match) => {
+  const open = code.indexOf("(", match.index + match[0].length)
+  if (open < 0) return {}
+  const object = objectLiteralAfter(code, open + 1)
+  const properties = object && objectProperties(object)
+  if (!properties) return {}
+  const input = {}
+  for (const [key, node] of properties) {
+    const value = stringValueAt(node, 0)
+    if (value !== null) input[key] = value
+  }
+  return input
+}
+const promiseAllRanges = code => {
+  const ranges = []
+  for (const match of code.matchAll(/\bPromise\s*\.\s*all(?:Settled)?\s*\(/g)) {
+    let depth = 0
+    let quote = null
+    let escaped = false
+    let regex = false
+    let inClass = false
+    let lastSignificant = "("
+    for (let index = match.index + match[0].length - 1; index < code.length; index++) {
+      const char = code[index]
+      if (escaped) { escaped = false; continue }
+      if (quote) {
+        if (char === "\\" && quote !== "'") { escaped = true; continue }
+        if (char === quote) quote = null
+        continue
+      }
+      if (regex) {
+        if (char === "\\") { escaped = true; continue }
+        if (char === "[") { inClass = true; continue }
+        if (char === "]") { inClass = false; continue }
+        if (char === "/" && !inClass) { regex = false; lastSignificant = ")" }
+        continue
+      }
+      if (char === "/" && code[index + 1] === "/") {
+        const end = code.indexOf("\n", index + 2)
+        index = end < 0 ? code.length : end - 1
+        continue
+      }
+      if (char === "/" && code[index + 1] === "*") {
+        const end = code.indexOf("*/", index + 2)
+        if (end < 0) break
+        index = end + 1
+        continue
+      }
+      if (char === "/" && !/[A-Za-z0-9_$)\]]/.test(lastSignificant)) {
+        regex = true
+        inClass = false
+        continue
+      }
+      if (char === '"' || char === "'" || char === "`") { quote = char; lastSignificant = char; continue }
+      if (char === "(") depth++
+      else if (char === ")" && --depth === 0) {
+        ranges.push([match.index, index])
+        break
+      }
+      if (!/\s/.test(char)) lastSignificant = char
+    }
+  }
+  return ranges
+}
+const classifyExecuteCall = input => {
+  if (isSingleExecuteEdit(input)) return { category: "action", nested: [] }
+  const code = input?.code ?? ""
+  const matches = executeToolCalls(code)
+  if (!matches.length) return { category: "action", nested: [] }
+  const nested = matches.map(match => executeOperationName(match[0]))
+  const categories = matches.map((match, index) =>
+    classifyCall(nested[index], executeCallInput(code, match)))
+  const researchCount = nested.filter((name, index) => isResearchCategory(categories[index])).length
+  if (!researchCount)
+    return {
+      category: categories.includes("action") ? "action" : categories.includes("verify") ? "verify" : "control",
+      nested
+    }
+  const ranges = promiseAllRanges(code)
+  const parallelGroups = new Set()
+  let researchRounds = 0
+  for (let index = 0; index < matches.length; index++) {
+    if (!isResearchCategory(categories[index])) continue
+    const group = ranges.findIndex(([start, end]) => matches[index].index > start && matches[index].index < end)
+    if (group < 0) researchRounds++
+    else if (!parallelGroups.has(group)) {
+      parallelGroups.add(group)
+      researchRounds++
+    }
+  }
+  return {
+    category: categories.includes("action") ? "action" : researchCount && categories.includes("search") ? "search" : "read",
+    nested,
+    researchCount,
+    researchRounds: Math.max(1, researchRounds),
+    hasSearch: categories.includes("search"),
+    nonIndexedResearch: nested.some((name, index) =>
+      isResearchCategory(categories[index]) && !isIndexedResearchTool(name) && name !== "ragsave_rag_search"),
+    parallel: parallelGroups.size > 0
+  }
+}
+function classifyCall(tool, input) {
+  if (tool === "execute") return classifyExecuteCall(input)
+  if (shellTools.has(tool)) return classifyShellCall(input)
+  if (researchTools.has(tool)) return nativeSearchTools.has(tool) ? "search" : "read"
+  if (isIndexedResearchTool(tool)) return isIndexedDirectReadTool(tool) ? "read" : "search"
+  if (isArtifactReader(tool)) return "read"
+  if (tool === "tokensave_tokensave_more") return "read"
+  if (tool === "tokensave_tokensave_status" || tool === "ragsave_rag_status") return "control"
+  if (tool === "context_cache") {
+    if (input?.action === "verify") return "verify"
+    return input?.action === "complete" ? "action" : "control"
+  }
+  if (tool === "subagent" || tool === "task") return "action"
+  if (auxiliaryTools.has(tool) || tool === "context_cache_restore") return "control"
+  return "action"
+}
+const isResearchCategory = category => researchCategories.has(category)
+const categoryOf = call => {
+  const result = classifyCall(call?.name, call?.input)
+  return typeof result === "string" ? result : result.category
 }
 
 const repeatable = name => researchTools.has(name) || shellTools.has(name) ||
-  auxiliaryTools.has(name) || isIndexedResearchTool(name) || isArtifactReader(name)
+  auxiliaryTools.has(name) || isIndexedResearchTool(name) || isArtifactReader(name) || name === "ragsave_rag_search"
 const isReadOnlyAgent = agent =>
   agent !== "build" && !workerProfiles.includes(canonicalProfile(agent))
-const isResearchToolName = name => researchTools.has(name) ||
-  isIndexedResearchTool(name) || isArtifactReader(name) ||
-  name === "context_cache_restore"
-const researchStopReason = state => {
-  if ((state?.progress?.stalled ?? 0) >= contextPolicy.opencode.researchStopAfter) return "stalled"
-  if ((state?.progress?.broad ?? 0) >= contextPolicy.opencode.researchStopAfter) return "broad"
-  return null
+const researchModeOf = state => {
+  const total = state?.progress?.rounds?.length ?? 0
+  if (total >= contextPolicy.opencode.researchStopAfter) return researchModes.ACTION
+  if (total >= contextPolicy.opencode.researchActionAfter) return researchModes.FOCUSED
+  return researchModes.RESEARCH
 }
-const researchBudgetExhausted = state => Boolean(researchStopReason(state))
-const isDirectReadResult = part =>
-  part.name === "read" ||
-  part.name === "tokensave_tokensave_read" ||
-  isArtifactReader(part.name) ||
-  part.name === "execute" && Boolean(tokenSaveReadRange(part.result))
 const executeToolCallPattern = /\btools?\s*(?:\s*\.\s*[A-Za-z_$][\w$]*|\s*\[\s*["'][^"']+["']\s*\])+|(?<![.\w$])(?:tokensave|ragsave|rag)_[a-z_]+/g
 const executeToolCalls = code =>
   typeof code === "string" ? [...code.matchAll(executeToolCallPattern)] : []
-const isSingleExecuteRead = input => {
-  const calls = executeToolCalls(input?.code)
-  return calls.length === 1 && /tokensave_read$/.test(calls[0][0]) &&
-    Boolean(executeTokenSaveReadInput(input?.code))
-}
 const isSingleExecuteEdit = input => {
   if (!isFileEdit("execute", input)) return false
   const calls = executeToolCalls(input?.code)
   return calls.length === 1
 }
-const executeEditTarget = input => {
-  if (!isSingleExecuteEdit(input)) return null
-  const call = executeToolCalls(input.code)[0]
-  const open = input.code.indexOf("(", call.index + call[0].length)
-  if (open < 0) return null
-  const object = objectLiteralAfter(input.code, open + 1)
-  const properties = object && objectProperties(object)
-  if (!properties) return null
-  for (const key of ["path", "file"]) {
-    if (!properties.has(key)) continue
-    const value = stringValueAt(properties.get(key), 0)
-    if (value !== null) return value
+const executeEditTargets = input => {
+  const code = input?.code
+  if (typeof code !== "string") return []
+  const targets = []
+  for (const call of executeToolCalls(code)) {
+    if (!isFileEdit(executeOperationName(call[0]), {})) continue
+    const values = executeCallInput(code, call)
+    const target = values.path ?? values.file
+    if (typeof target === "string" && target) targets.push(target)
   }
-  return null
+  return targets
 }
-const isDirectReadTool = (tool, input) =>
-  tool === "read" ||
-  tool === "tokensave_tokensave_read" ||
-  isArtifactReader(tool) ||
-  tool === "context_cache" && input?.action === "restore" ||
-  tool === "execute" && isSingleExecuteRead(input)
-const isBlockedAfterResearchBudget = (tool, input, agent, reason) => {
-  if (reason === "broad") {
-    if (isDirectReadTool(tool, input) || isSingleExecuteEdit(input)) return false
-    if (shellTools.has(tool)) return isShellResearch({ name: tool, input })
-    return isResearchToolName(tool) || tool === "execute"
+const blockedNestedResearch = (tool, input) => {
+  if (tool !== "execute") return false
+  const classified = classifyExecuteCall(input)
+  return classified.nested?.some(name => isResearchCategory(classifyCall(name, {}))) ?? false
+}
+const noOpEditText = text => {
+  const first = text.trim().split(/\r?\n/, 1)[0] ?? ""
+  return /^(?:no changes?\b|nothing to (?:change|edit)\b|0 (?:changes|files)\b|applied 0 (?:changes|files)\b|not modified\b|already (?:applied|exists|identical)\b|(?:unchanged|skipped)(?=\s|$|[:=-]))/i.test(first)
+}
+const verifyFingerprint = text => text
+  .replace(/\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b/g, "<time>")
+  .replace(/\b\d{1,2}:\d{2}:\d{2}(?:\.\d+)?\b/g, "<time>")
+  .replace(/\b\d+(?:\.\d+)?\s*(?:ms|sec|seconds|s)\b/gi, "<duration>")
+  .replace(/\b(?:pid|PID)[=:\s]+\d+/g, "<pid>")
+const editArguments = call => {
+  if (call?.name !== "execute") {
+    const input = call?.input ?? {}
+    return [{ oldString: input.oldString ?? input.old_string, newString: input.newString ?? input.new_string }]
   }
-  if (isReadOnlyAgent(agent)) return true
-  if (isResearchToolName(tool)) return true
-  if (tool === "context_cache" && input?.action === "restore") return true
-  if (shellTools.has(tool) && isShellResearch({ name: tool, input })) return true
-  if (tool === "execute") return !isSingleExecuteEdit(input)
-  return false
+  const code = call.input?.code
+  if (typeof code !== "string") return []
+  return executeToolCalls(code)
+    .filter(match => isFileEdit(executeOperationName(match[0]), {}))
+    .map(match => {
+      const input = executeCallInput(code, match)
+      return { oldString: input.oldString ?? input.old_string, newString: input.newString ?? input.new_string }
+    })
 }
-
-const isProgressAction = (call, result) => {
+const isNoOpEdit = (call, text) => {
+  if (noOpEditText(text)) return true
+  const pairs = editArguments(call).filter(pair =>
+    typeof pair.oldString === "string" && typeof pair.newString === "string")
+  return pairs.length > 0 && pairs.every(pair => pair.oldString === pair.newString)
+}
+const isProgressAction = (call, result, verifySeen = new Set()) => {
   if (!call || !result || ["error", "error-text"].includes(result.type)) return false
-  const edit = call.name === "execute" ? isSingleExecuteEdit(call.input) : isFileEdit(call.name, call.input)
-  if (!edit && !shellTools.has(call.name) && call.name !== "subagent" && call.name !== "context_cache") return false
   const text = readResultBlocks(result).join("\n").trim()
   if (!text) return false
+  const edit = isFileEdit(call.name, call.input)
   if (edit) {
-    if (call.name === "execute") {
-      const target = executeEditTarget(call.input)
-      if (target) return !/(?:^|\/)\.opencode\/plans\//.test(target.replace(/\\/g, "/"))
-      return !/(?:^|\/)\.opencode\/plans\//.test((call.input?.code ?? "").replace(/\\/g, "/"))
-    }
-    const targets = briefEditTargets(call.name, call.input)
-    if (!targets.length) return call.name !== "execute"
+    if (isNoOpEdit(call, text)) return false
+    const targets = call.name === "execute"
+      ? executeEditTargets(call.input)
+      : briefEditTargets(call.name, call.input)
+    if (!targets.length) return call.name === "execute" &&
+      !/(?:^|\/)\.opencode\/plans\//.test((call.input?.code ?? "").replace(/\\/g, "/"))
     return targets.some(target => !/(?:^|\/)\.opencode\/plans\//.test(target.replace(/\\/g, "/")))
   }
-  if (shellTools.has(call.name)) return !isShellResearch(call) && !isShellOutputOnly(call)
-  if (call.name === "subagent") {
+  const category = categoryOf(call)
+  if (category === "verify") {
+    let verified = true
+    if (call.name === "context_cache") {
+      try {
+        const value = JSON.parse(text)
+        verified = (Array.isArray(value) ? value : [value]).some(entry => entry?.status === "VERIFIED")
+      } catch { verified = false }
+    }
+    if (!verified) return false
+    const key = stableKey([call.name, call.input, verifyFingerprint(text)])
+    if (verifySeen.has(key)) return false
+    verifySeen.add(key)
+    return true
+  }
+  if (call.name === "context_cache") {
+    if (cacheCompletion(call.input, result)) return true
+    return false
+  }
+  if (call.name === "subagent" || call.name === "task") {
     if (/^(?:subagent|task|session)\b[^\n]{0,100}\b(?:started|queued|running|pending|launched)\b/i.test(text)) return false
     try {
       if (/^(?:started|queued|running|pending|launched)$/.test(JSON.parse(text)?.status ?? "")) return false
     } catch { /* Completed tool output may be plain text. */ }
     return true
   }
-  if (call.name === "context_cache") {
-    if (cacheCompletion(call.input, result)) return true
-    if (call.input?.action !== "verify") return false
-    try {
-      const value = JSON.parse(text)
-      return (Array.isArray(value) ? value : [value]).some(entry => entry?.status === "VERIFIED")
-    } catch { return false }
-  }
+  if (category === "action" && !["execute", ...shellTools].includes(call.name)) return false
+  if (shellTools.has(call.name)) return category === "action"
   return false
 }
 
@@ -431,14 +629,15 @@ export function projectResearchProgress(messages, retainedCalls = new Map(), dir
     ? message.content.map(part => part.id) : [])) : null
   let prior = carried?.rounds.filter(round => !round.ids.some(id => visible.has(id))) ?? []
   const actionIDs = new Set(carried?.actionIDs)
-  const calls = new Map(), seen = new Map(), observed = new Set(), executeEvidence = new Map()
+  const calls = new Map(), seen = new Map(carried?.seen ?? []), observed = new Set(), executeEvidence = new Map()
+  const verifySeen = new Set(carried?.verified ?? [])
   let rounds = [], reads = [], latest = [], repeated = [], batch = []
   let reset = false
 
   const flush = () => {
     if (!batch.length) return
     const findings = [], repeats = []
-    let action = false, edit = false, productive = false, broad = false
+    let action = false, edit = false, roundCount = 1
     for (const part of batch) {
       if (part.type !== "tool-result" || part.providerExecuted || !part.id || observed.has(part.id)) continue
       observed.add(part.id)
@@ -466,17 +665,22 @@ export function projectResearchProgress(messages, retainedCalls = new Map(), dir
       const hashes = keys.map(key => createHash("sha256").update(stableKey(key)).digest("hex"))
       const retainedHere = retained && seen.has("id:" + retained)
       const previous = hashes.map(key => seen.get(key)).find(Boolean) || (retainedHere ? retained : undefined)
-      if (research && !error && !previous) productive = true
-      if (research && !error && !previous && !isDirectReadResult(part)) broad = true
       if (previous && previous !== part.id) repeats.push({
         part, previous, kind: retainedHere ? "complete" : kind, schema: Boolean(error && schemaMissingKey(error))
       })
       for (const key of hashes) if (!seen.has(key)) seen.set(key, part.id)
       if (complete) seen.set("id:" + part.id, part.id)
-      if (research) findings.push(part)
-      if (!previous && isProgressAction(call, part.result)) {
+      if (research) {
+        findings.push(part)
+        if (part.name === "execute") {
+          const classified = classifyExecuteCall(call?.input)
+          if ((classified.researchRounds ?? 1) > 1)
+            roundCount = Math.max(roundCount, classified.researchRounds)
+        }
+      }
+      if (!previous && isProgressAction(call, part.result, verifySeen)) {
         action = true
-        edit ||= (call.name === "execute" ? isSingleExecuteEdit(call.input) : isFileEdit(call.name, call.input)) || cacheCompletion(call.input, part.result) !== null
+        edit ||= isFileEdit(call.name, call.input) || cacheCompletion(call.input, part.result) !== null
         if (!actionIDs.has(part.id)) {
           prior = []
           reset = true
@@ -487,9 +691,9 @@ export function projectResearchProgress(messages, retainedCalls = new Map(), dir
     if (action) {
       rounds = []
       reads = []
-      if (edit) seen.clear()
     } else if (findings.length) {
-      rounds.push({ ids: findings.map(part => part.id), productive, broad })
+      for (let index = 0; index < roundCount; index++)
+        rounds.push({ ids: findings.map(part => part.id) })
       reads.push(...findings)
     }
     latest = action ? [] : findings
@@ -507,11 +711,16 @@ export function projectResearchProgress(messages, retainedCalls = new Map(), dir
   }
   flush()
   const allRounds = [...prior, ...rounds]
-  let stalled = 0
-  for (let index = allRounds.length - 1; index >= 0 && allRounds[index].productive === false; index--)
-    stalled++
-  const broad = allRounds.filter(round => round.broad).length
-  return { rounds: allRounds, actionIDs, reads, latest, repeated, reset, stalled, broad }
+  return {
+    rounds: allRounds,
+    actionIDs,
+    reads,
+    latest,
+    repeated,
+    reset,
+    seen: [...seen],
+    verified: [...verifySeen]
+  }
 }
 
 const isResearchGuidance = part =>
@@ -563,8 +772,10 @@ async function researchActionPrompt(event, messages, retainedCalls, directory, s
     state.progress = {
       rounds: progress.rounds,
       actionIDs: progress.actionIDs,
-      stalled: progress.stalled,
-      broad: progress.broad
+      recoveries: progress.reset ? [] : (state.progress?.recoveries ?? []),
+      epoch: (state.progress?.epoch ?? 0) + (progress.reset ? 1 : 0),
+      seen: progress.seen,
+      verified: progress.verified
     }
     if (progress.reset) state.carriedProgress = undefined
     if (!state.retrievalReminded) {
@@ -592,48 +803,34 @@ async function researchActionPrompt(event, messages, retainedCalls, directory, s
       }
     }
   }
-  const { rounds, reads, latest: latestReads, repeated, stalled, broad } = progress
+  const { rounds, reads, latest: latestReads, repeated } = progress
   const total = rounds.length
-  const fullStop = stalled >= contextPolicy.opencode.researchStopAfter
-  const broadStop = !fullStop && broad >= contextPolicy.opencode.researchStopAfter
-  const hardStop = fullStop || broadStop
-  const due = total >= threshold && (latestReads.length > 0 || hardStop || state?.resume && total > 0)
+  const mode = total >= contextPolicy.opencode.researchStopAfter ? researchModes.ACTION
+    : total >= threshold ? researchModes.FOCUSED : researchModes.RESEARCH
   const continuation = latestReads.some(part => {
     const range = researchRange(part)
     return range?.next !== undefined || range?.hasArtifact
   })
-  const active = Boolean(hardStop || due || repeated.length || continuation)
   const readOnly = isReadOnlyAgent(event.agent)
+  if (event.tools && typeof event.tools === "object") for (const name of Object.keys(event.tools)) {
+    const category = classifyCall(name, {})
+    if (mode === researchModes.ACTION) {
+      const keep = !readOnly || category === "control" || name === "execute"
+      if (isResearchCategory(category) || !keep) delete event.tools[name]
+    } else if (mode === researchModes.FOCUSED && category === "search") delete event.tools[name]
+  }
+  const active = Boolean(mode !== researchModes.RESEARCH || repeated.length || continuation || state?.resume && total > 0)
   if (!active && !hints.size) return
+  if (mode === researchModes.ACTION) {
+    appendResearchGuidance(event, modeMessage(researchModes.ACTION))
+    return
+  }
   if (!active) {
     appendResearchGuidance(event, "Harness research: " + [...hints].join(" ") + " Continue the assigned task with available evidence.")
     return
   }
-  if (hardStop) {
-    if (event.tools && typeof event.tools === "object") {
-      if (fullStop && readOnly) event.tools = {}
-      else if (fullStop) {
-        for (const name of Object.keys(event.tools))
-          if (isResearchToolName(name)) delete event.tools[name]
-      } else {
-        for (const name of Object.keys(event.tools))
-          if (isResearchToolName(name) && !isDirectReadTool(name, {})) delete event.tools[name]
-      }
-    }
-    const action = fullStop
-      ? readOnly
-        ? "Do not call more tools. Return the supported read-only answer now from the evidence already observed, with path:line anchors and unresolved gaps."
-        : "Do not call more research or read-only tools. Take the next authorized action now or return the supported answer from the evidence already observed, with path:line anchors and unresolved gaps."
-      : readOnly
-        ? "End broad research. Use only focused direct reads for a specific missing fact, or return the supported read-only answer now with path:line anchors and unresolved gaps."
-        : "End broad research. Use only focused direct reads for a specific missing fact, take the next authorized action now, or return the supported answer from the evidence already observed, with path:line anchors and unresolved gaps."
-    const detail = fullStop
-      ? `Research budget exhausted after ${stalled} research rounds without new evidence.`
-      : `Broad search budget exhausted after ${broad} search rounds.`
-    appendResearchGuidance(
-      event,
-      [`Harness research: ${detail}`, ...hints, action].join(" ")
-    )
+  if (mode === researchModes.FOCUSED && !repeated.length && !hints.size && !latestReads.length) {
+    appendResearchGuidance(event, modeMessage(researchModes.FOCUSED, total))
     return
   }
 
@@ -691,9 +888,10 @@ async function researchActionPrompt(event, messages, retainedCalls, directory, s
     else if (kind === "preview") instruction = `Tool call ${part.id} repeated the route from ${previous} without additional visible evidence. Do not assume the hidden output is identical; retrieve only the missing range if needed. ${instruction}`
     else instruction = `Tool call ${part.id} returned the same complete evidence as ${retainedCalls.get(previous) ?? previous}. Reuse it if scope and inputs match; change the approach instead of repeating it. ${instruction}`
   }
-  const level = repeated.length ? "Repeated approach. " : due
-    ? `${total} research rounds since the last action. ${total >= threshold ? "End broad research. " : ""}` : ""
-  const text = `Harness research: ${level}${[...hints, instruction].join(" ")} ${action}`
+  const level = `${repeated.length ? "Repeated approach. " : ""}${mode === researchModes.FOCUSED
+    ? `${total} research rounds since the last action. ` : ""}`
+  const closing = mode === researchModes.FOCUSED ? `${focusedInstruction} ${action}` : action
+  const text = `Harness research: ${level}${[...hints, instruction].join(" ")} ${closing}`
   appendResearchGuidance(event, text)
 }
 
@@ -793,35 +991,35 @@ export async function registerLoopGuard(
       const projectedLines = projectedTextLines(event.messages)
       const plan = await readPlan(context, event.sessionID)
       const closed = Boolean(plan?.completedAt)
-      const stopReason = closed ? null : researchStopReason(s)
-      const exhausted = Boolean(stopReason)
-      const reference = closed || exhausted ? "" : await contextCache.reference(event.sessionID)
-      const cacheInstructions = stopReason === "stalled"
-        ? `Research budget exhausted after ${s.progress.stalled ?? 0} research rounds without new evidence. Do not read more files. Return the supported answer now from the evidence retained in this conversation; state unresolved gaps with path:line anchors.`
-        : stopReason === "broad"
-          ? `Broad search budget exhausted after ${s.progress.broad ?? 0} search rounds. Stop broad searching; use only focused direct reads for a specific missing fact, take the next authorized action, or return the supported answer from the evidence retained in this conversation.`
-          : reference
-          ? reference.split("\n").filter((line) => !projectedLines.has(line)).join("\n")
-          : closed ? "" : "No cached ranges. Do not rebuild the plan; follow the current resume instructions."
+      const mode = closed ? null : researchModeOf(s)
+      const reference = closed ? "" : await contextCache.reference(event.sessionID)
+      const cached = reference
+        ? reference.split("\n").filter((line) => !projectedLines.has(line)).join("\n")
+        : ""
+      const roundTotal = s.progress?.rounds?.length ?? 0
+      const modeResume = mode === researchModes.ACTION
+        ? modeMessage(researchModes.ACTION)
+        : mode === researchModes.FOCUSED
+          ? modeMessage(researchModes.FOCUSED, roundTotal)
+          : ""
+      const recoveryTotal = s.progress?.recoveries?.length ?? 0
+      const progressResume = mode && roundTotal
+        ? `Research checkpoint: ${roundTotal} research round(s) since the last confirmed action; recoveries used ${recoveryTotal}/${contextPolicy.opencode.researchRecoveryLimit}.`
+        : ""
+      const cacheInstructions = [modeResume, progressResume, cached].filter(Boolean).join("\n") ||
+        (closed ? "" : "No cached ranges. Do not rebuild the plan; follow the current resume instructions.")
       const resume = {
         type: "text",
-        text: exhausted
-          ? [
-              "Harness resume after compaction:",
-              cacheInstructions
-            ].join("\n")
-          : [
-              "Harness resume after compaction:",
-              cacheInstructions,
-              !closed && skills.size
-                ? `Active skills before compaction: ${[...skills].join(", ")}. Select only skills relevant to the current step. Reload only a skill whose text is missing from the current context or has changed; do not load the same skill twice while its current text is present; a name alone does not prove its text is loaded.`
-                : "",
-              closed
-                ? "Resume protocol: the previous plan is complete. Continue only the current user request."
-                : acceptanceBlockerNotice(plan) || "Resume protocol: continue the next unfinished step authorized by the plan or user request. Reuse confirmed findings and cached ranges without repeating completed research or checks. Prefer named ranges; read a whole file only when you need the entire contract of a small file."
-            ]
-              .filter(Boolean)
-              .join("\n")
+        text: [
+          "Harness resume after compaction:",
+          cacheInstructions,
+          !closed && skills.size
+            ? `Active skills before compaction: ${[...skills].join(", ")}. Select only skills relevant to the current step. Reload only a skill whose text is missing from the current context or has changed; do not load the same skill twice while its current text is present; a name alone does not prove its text is loaded.`
+            : "",
+          closed
+            ? "Resume protocol: the previous plan is complete. Continue only the current user request."
+            : acceptanceBlockerNotice(plan) || "Resume protocol: continue the next unfinished step authorized by the plan or user request. Reuse confirmed findings and cached ranges without repeating completed research or checks. Prefer named ranges; read a whole file only when you need the entire contract of a small file."
+        ].filter(Boolean).join("\n")
       }
       resumeParts.add(resume)
       event.messages.push({ role: "user", content: [resume] })
@@ -831,31 +1029,54 @@ export async function registerLoopGuard(
   await context.tool.hook("execute.before", async (event) => {
     if (!event.sessionID) return
     const s = state(event.sessionID)
-    const reason = researchStopReason(s)
-    if (!reason) return
+    const mode = researchModeOf(s)
+    if (mode === researchModes.RESEARCH) return
     let agent = s.agent ?? event.agent
     if (!agent) {
       const session = await context.session.get?.({ sessionID: event.sessionID })
         .catch(() => undefined)
       agent = session?.agent
     }
-    if (!isBlockedAfterResearchBudget(event.tool, event.input, agent, reason)) return
-    const readOnly = isReadOnlyAgent(agent)
-    if (reason === "broad") {
-      const action = readOnly
-        ? "End broad research. Use only focused direct reads for a specific missing fact, or return the supported read-only answer now with path:line anchors and unresolved gaps."
-        : "End broad research. Use only focused direct reads for a specific missing fact, take the next authorized action now, or return the supported answer from the evidence already observed, with path:line anchors and unresolved gaps."
-      throw new Error(
-        `Harness broad search budget exhausted after ${s.progress.broad ?? 0} search rounds. ${action}`
-      )
+    const classified = classifyCall(event.tool, event.input)
+    const category = typeof classified === "string" ? classified : classified.category
+    const nested = typeof classified === "object" ? classified : null
+    const nestedResearch = nested?.researchCount ?? (blockedNestedResearch(event.tool, event.input) ? 1 : 0)
+    const research = isResearchCategory(category) || nestedResearch > 0
+    if (mode === researchModes.FOCUSED) {
+      if (category === "search" || nested?.hasSearch)
+        throw new Error(`Harness research: ${focusedInstruction}`)
+      return
     }
-    const rounds = s.progress.rounds.length
-    const action = readOnly
-      ? "Do not call more tools. Return the supported read-only answer now from the evidence already observed, with path:line anchors and unresolved gaps."
-      : "Do not call more research or read-only tools. Take the next authorized action now or return the supported answer from the evidence already observed, with path:line anchors and unresolved gaps."
-    throw new Error(
-      `Harness research budget exhausted after ${rounds} research rounds. ${action}`
-    )
+    if (isReadOnlyAgent(agent) && category !== "control" && !research)
+      throw new Error(`Harness research: ${actionInstruction}`)
+    if (!research) {
+      if (event.tool === "execute" && !isSingleExecuteEdit(event.input) &&
+          !(nested?.nested?.length))
+        throw new Error(`Harness research: ${actionInstruction} Call a concrete action tool or one targeted recovery instead of a no-op execute.`)
+      return
+    }
+    const recoveries = s.progress.recoveries ?? []
+    const singleTarget = event.tool !== "execute" || (nestedResearch === 1 && category !== "action")
+    const opKey = stableKey([event.tool, event.input])
+    const repeated = recoveries.some(entry => entry.opKey === opKey)
+    if (singleTarget && !repeated &&
+        recoveries.length < contextPolicy.opencode.researchRecoveryLimit) {
+      const plan = await readPlan(context, event.sessionID).catch(() => null)
+      const entry = {
+        id: `recovery-${(s.progress.epoch ?? 0)}-${recoveries.length + 1}-${createHash("sha256").update(opKey).digest("hex").slice(0, 12)}`,
+        opKey,
+        operation: event.tool,
+        planID: plan?.id ?? null,
+        stage: plan?.stage ?? null
+      }
+      s.progress.recoveries = [...recoveries, entry]
+      if (s.carriedProgress) s.carriedProgress = s.progress
+      return
+    }
+    const guidance = repeated ? repeatRecoveryInstruction
+      : recoveries.length >= contextPolicy.opencode.researchRecoveryLimit ? strategyInstruction
+        : "Only one targeted recovery is allowed per call; execute the required action instead."
+    throw new Error(`Harness research: ${actionInstruction} ${guidance}`)
   })
 
   await context.tool.hook("execute.after", async (event) => {
