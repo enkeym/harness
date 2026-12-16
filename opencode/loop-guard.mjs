@@ -71,6 +71,22 @@ const hasReviewSource = (event) =>
 const researchTools = new Set(["read", "grep", "glob", "webfetch", "websearch", "ragsave_rag_search"])
 const shellTools = new Set(["shell", "bash"])
 const shellReadCommand = /^(?:cat|head|tail|wc|grep|rg|ls|pwd|stat|file|readlink|realpath|sed\s+-n|git(?:\s+-C\s+(?:"[^"]*"|'[^']*'|\S+))?\s+(?:diff|show|log|status|ls-files|grep))(?=\s|$)/
+const unsafeSedScript = script => /(?:^|[;\n])\s*(?:(?:\d+|\$|\/[^/\n]*\/)(?:\s*,\s*(?:\d+|\$|\/[^/\n]*\/))?\s*!?\s*)?[eEwW](?=\s|$)/.test(script) ||
+  /(?:^|[;\n])\s*[sy]([^\w\s]).*?\1.*?\1[^\s;]*[eEwW]/.test(script)
+const isSafeShellRead = commandText => {
+  if (/^sed(?:\s|$)/.test(commandText)) {
+    const match = /^sed\s+-n\s+(?:'([^']*)'|"([^"]*)")/.exec(commandText)
+    if (!match || /(?:^|\s)(?:-[^\s]*i[^\s]*|-[ef][^\s]*|--(?:in-place|file|expression)(?:=|\s|$))/.test(commandText)) return false
+    return !unsafeSedScript(match[1] ?? match[2] ?? "")
+  }
+  if (/^rg(?:\s|$)/.test(commandText))
+    return !/(?:^|\s)(?:--pre(?:=|\s|$)|--search-zip(?:=|\s|$)|-[A-Za-z]*z[A-Za-z]*(?=\s|$))/.test(commandText)
+  if (/^git(?:\s|$)/.test(commandText))
+    return !/(?:^|\s)--(?:output|ext-diff|textconv|open-files-in-pager)(?:=|\s|$)/.test(commandText)
+  if (/^file(?:\s|$)/.test(commandText))
+    return !/(?:^|\s)(?:--compile(?:=|\s|$)|-[A-Za-z]*C[A-Za-z]*(?=\s|$))/.test(commandText)
+  return true
+}
 const shellLoop = /^for\s+[A-Za-z_][A-Za-z0-9_]*\s+in(?:\s+[^;&|<>]*)?$/
 const shellNoOp = /^(?:true|:|exit\s+0)$/
 const hasUnquotedRedirect = text => {
@@ -154,7 +170,7 @@ const isShellResearch = call => {
     if (commandText.startsWith("cd") && /^cd(?:\s|$)/.test(commandText)) continue
     if (shellNoOp.test(commandText)) continue
     if (loop > 0 && /^(?:echo|printf)(?=\s|$)/.test(commandText)) continue
-    if (!shellReadCommand.test(commandText)) return false
+    if (!shellReadCommand.test(commandText) || !isSafeShellRead(commandText)) return false
     read = true
   }
   return loop === 0 && read
@@ -563,7 +579,6 @@ export async function registerLoopGuard(
     s.resume = null
     s.progress = undefined
     s.carriedProgress = undefined
-    s.retrievalReminded = false
     s.taskClosed = true
   }
   const syncLifecycle = async (sessionID, s, wrapper) => {
@@ -696,7 +711,6 @@ export async function registerLoopGuard(
       if (!continuation) {
         s.progress = undefined
         s.carriedProgress = undefined
-        s.retrievalReminded = false
       }
       s.taskClosed = false
       s.denial = undefined
@@ -722,7 +736,6 @@ export async function registerLoopGuard(
     const s = state(sessionID)
       s.reviewReminded = false
       s.dsmlLoopWarned = false
-      s.retrievalReminded = false
     }
   }
 }

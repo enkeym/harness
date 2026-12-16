@@ -1134,6 +1134,8 @@ test("read-only shell wrappers remain research rounds instead of resetting evide
     "for file in a.mjs b.mjs; do cat \"$file\"; done",
     "git -C /workspace diff --stat",
     "sed -n '1,20p' source.mjs | head -n 5",
+    "sed -n '/new/p' source.mjs",
+    "sed -n 's/a/b/g' source.mjs",
     "grep -n symbol source.mjs 2>&1"
   ]
   for (const [index, command] of commands.entries()) {
@@ -1148,7 +1150,19 @@ test("read-only shell wrappers remain research rounds instead of resetting evide
     "cat source.mjs > copy.mjs",
     "cat \"$(touch injected)\"",
     "cat source.mjs &",
-    "cat source.mjs | sh"
+    "cat source.mjs | sh",
+    "sed -n -i 's/a/b/' source.mjs",
+    "sed -n '1,20p' -i source.mjs",
+    "sed -n '1w out' source.mjs",
+    "sed -n '1e touch x' source.mjs",
+    "sed -n '/foo/w out' source.mjs",
+    "sed -n 's/a/b/w out' source.mjs",
+    "sed -n 's/a/b/e' source.mjs",
+    "git diff --output=copy.mjs",
+    "rg --pre 'touch x' pattern",
+    "rg --pre=touch pattern",
+    "rg -z pattern",
+    "file -C -m magic"
   ]
   for (const [index, command] of actions.entries()) {
     const messages = [{ role: "user", content: "Investigate." }]
@@ -1386,6 +1400,10 @@ test("all sessions get one retrieval reminder after native reads in an indexed p
     assert.match(reminder[0].text, /Do not re-read evidence already in context or reload a skill whose current text is retained/)
     const again = await session.contextHook({ agent, messages })
     assert.equal(again.system.filter(part => part.text.startsWith("Harness retrieval:")).length, 0, "reminder must be one-time")
+    session.guard.finishTurn("session")
+    session.guard.startTurn("session")
+    const acrossTurns = await session.contextHook({ agent, messages })
+    assert.equal(acrossTurns.system.filter(part => part.text.startsWith("Harness retrieval:")).length, 0, "reminder must remain one-time across turns")
     messages.splice(5)
   }
 
