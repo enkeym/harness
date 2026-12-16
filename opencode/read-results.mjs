@@ -245,11 +245,18 @@ const tokenSaveResearchNames = [
   "runtime", "signature", "signature_search", "similar", "simplify_scan", "test_coverage",
   "test_map", "test_risk", "todos", "type_hierarchy", "unsafe_patterns", "unused_imports",
 ]
-const indexedResearchActions = [
-  ...tokenSaveResearchNames.map(name => `tokensave_tokensave_${name}`),
+const tokenSaveReadNames = ["read", "body", "doc", "node", "signature"]
+const tokenSaveReadActions = tokenSaveReadNames.map(name => `tokensave_tokensave_${name}`)
+const indexedSearchActions = [
+  ...tokenSaveResearchNames
+    .filter(name => !tokenSaveReadNames.includes(name))
+    .map(name => `tokensave_tokensave_${name}`),
   "ragsave_rag_search"
 ]
+const indexedResearchActions = [...tokenSaveReadActions, ...indexedSearchActions]
 const indexedResearchSet = new Set(indexedResearchActions)
+const indexedReadSet = new Set(tokenSaveReadActions)
+const indexedSearchSet = new Set(indexedSearchActions)
 export const indexedReadActions = Object.freeze([
   ...indexedResearchActions,
   "tokensave_tokensave_status", "tokensave_tokensave_more",
@@ -257,4 +264,6 @@ export const indexedReadActions = Object.freeze([
   "ragsave_harness_read_result", "playwright_harness_read_result"
 ])
 export const isIndexedResearchTool = name => indexedResearchSet.has(name)
+export const isIndexedSearchTool = name => indexedSearchSet.has(name)
 export const isIndexedReadTool = name => indexedReadActions.includes(name)
+export const isIndexedDirectReadTool = name => indexedReadSet.has(name)

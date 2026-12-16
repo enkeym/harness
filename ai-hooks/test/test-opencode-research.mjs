@@ -326,11 +326,13 @@ test("installed OpenCode reads a webfetch preview artifact without MCP or an ind
   )
 })
 
-test("installed OpenCode research stops at the hard budget and returns supported findings", async (t) => {
+test("installed OpenCode closes research at the action checkpoint and preserves actions", async (t) => {
   const stop = contextPolicy.opencode.researchStopAfter
+  const actionText = "Research is closed for this checkpoint. Execute the next required action using retained evidence. Do not finalize while required work remains."
   const file = "finding.txt"
   const roles = ["ask", "build", "explore"]
   const steps = new Map(roles.map((role) => [role, 0]))
+  const attempted = new Set()
   const final = "Research complete: budget enforced."
   const { directory, api, session, requests } =
     await installedOpenCodeFixture(t, {
@@ -347,16 +349,18 @@ test("installed OpenCode research stops at the hard budget and returns supported
         )
         const step = steps.get(role)
         if (!offered.has("read")) {
-          if (role === "build" && step === stop + 1 && offered.has("execute")) {
-            steps.set(role, step + 1)
+          if (role === "build" && offered.has("execute") && !attempted.has(role)) {
+            attempted.add(role)
             return {
               name: "execute",
-              args: { code: "return 'must not run after research budget'" }
+              args: {
+                code: "return [await tools.tokensave.tokensave_read({ file: 'a.mjs' }), await tools.tokensave.tokensave_search({ query: 'b' })]"
+              }
             }
           }
           return final
         }
-        if (step > stop + 2) return final
+        if (step >= stop) return final
         steps.set(role, step + 1)
         return {
           name: "read",
@@ -383,7 +387,7 @@ test("installed OpenCode research stops at the hard budget and returns supported
     const readParts = data
       .flatMap((message) => message.content ?? [])
       .filter((part) => part.type === "tool" && part.name === "read")
-    assert.equal(readParts.length, stop + 1, role)
+    assert.equal(readParts.length, stop, role)
     for (const [index, part] of readParts.entries()) {
       assert.equal(part.state.status, "completed", `${role}: read ${index + 1}`)
       assert.ok(
@@ -398,7 +402,7 @@ test("installed OpenCode research stops at the hard budget and returns supported
       assert.equal(executeParts[0].state.status, "error")
       assert.match(
         JSON.stringify(executeParts[0].state),
-        /research budget exhausted/i
+        /Research is closed for this checkpoint/
       )
     }
     const finalRequest = requests
@@ -406,17 +410,16 @@ test("installed OpenCode research stops at the hard budget and returns supported
         JSON.stringify(request.input).includes(`A4_RESEARCH:${role}`)
       )
       .at(-1)
-    assert.match(
-      JSON.stringify(finalRequest?.input),
-      /Harness research: Research budget exhausted after/,
-      role
-    )
     assert.ok(
-      (finalRequest?.input?.tools ?? []).every(
-        (tool) => (tool.function ?? tool).name !== "read"
-      ),
+      JSON.stringify(finalRequest?.input).includes(actionText),
       role
     )
+    const offered = (finalRequest?.input?.tools ?? []).map(
+      (tool) => (tool.function ?? tool).name
+    )
+    assert.equal(offered.includes("read"), false, role)
+    assert.equal(offered.includes("grep"), false, role)
+    assert.equal(offered.includes("execute"), role !== "explore", role)
     assert.ok(
       data.some(
         (message) =>

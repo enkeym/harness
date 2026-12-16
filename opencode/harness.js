@@ -30,7 +30,7 @@ import { registerContextCache } from "./evidence-cache.mjs"
 import { isHarnessPrompt, planTarget, readPlan, verificationKey } from "./plan-store.mjs"
 import { registerLoopGuard } from "./loop-guard.mjs"
 import { registerQuestionGuard } from "./question-guard.mjs"
-import { registerEmptyResponseGuard } from "./empty-response.mjs"
+import { NOTICE as EMPTY_RESPONSE_CONTINUATION, registerEmptyResponseGuard } from "./empty-response.mjs"
 import { registerFirstResponse } from "./first-response.mjs"
 import { collectObservations, observationAPI } from "./observations.mjs"
 import {
@@ -377,7 +377,8 @@ export default {
       const session = await context.session.get({ sessionID: event.sessionID }).catch(() => undefined)
       loopGuard.startTurn(event.sessionID, {
         child: Boolean(session?.parentID),
-        continuation: typeof event.prompt?.text === "string" && isHarnessPrompt(event.sessionID, event.prompt.text),
+        continuation: typeof event.prompt?.text === "string" &&
+          (isHarnessPrompt(event.sessionID, event.prompt.text) || event.prompt.text === EMPTY_RESPONSE_CONTINUATION),
         agent: event.agent ?? session?.agent
       })
       if (session?.parentID && !researchProfiles.includes(canonicalProfile(event.agent ?? session.agent)))

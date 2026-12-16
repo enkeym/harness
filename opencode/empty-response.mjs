@@ -1,4 +1,4 @@
-import { briefKey } from "./plan-store.mjs"
+import { acceptanceBlockerNotice, briefKey, readPlan } from "./plan-store.mjs"
 
 const recoverySource = "harness-empty-response"
 const noAnswer = "OpenCode завершил ход без ответа"
@@ -55,7 +55,9 @@ export async function registerEmptyResponseGuard(context, notify = () => {}) {
       turn[previousIdle]?.outcome === "succeeded" &&
       !attempt.some(({ type }) => type === "compaction")
     const recovered = (lateSubagent ? attempt : turn).some(isRecovery)
-    const resume = !recovered && (origin.type === "user" || lateSubagent)
+    const plan = await readPlan(context, sessionID).catch(() => null)
+    const taskClosed = Boolean(plan?.completedAt || plan?.cancelledAt || acceptanceBlockerNotice(plan))
+    const resume = !taskClosed && !recovered && (origin.type === "user" || lateSubagent)
     const failure = `${noAnswer}${recovered ? " и после повторной попытки" : ""}.`
 
     handled.set(sessionID, empty)
