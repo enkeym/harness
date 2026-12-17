@@ -91,7 +91,7 @@ export function readEnvFile(file) {
 }
 
 export function loadEnv({ harnessRoot: root = harnessRoot(), env = process.env } = {}) {
-  if (env.HARNESS_AUTOPILOT_ISOLATED_ENV === "1") return Object.fromEntries(Object.entries(env).filter(([, value]) => typeof value === "string"));
+  if (env.HARNESS_TASKER_ISOLATED_ENV === "1") return Object.fromEntries(Object.entries(env).filter(([, value]) => typeof value === "string"));
   const merged = readEnvFile(harnessEnvFile(root, env));
   for (const [key, value] of Object.entries(env)) {
     if (typeof value !== 'string') continue;
@@ -110,6 +110,6 @@ export const validOpencodeModel = value =>
   typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/.test(value);
 
 export function opencodeDefaultModel({ harnessRoot: root, env = process.env } = {}) {
-  const source = env.HARNESS_AUTOPILOT_ISOLATED_ENV === '1' ? env : readEnvFile(harnessEnvFile(root, env));
+  const source = env.HARNESS_TASKER_ISOLATED_ENV === '1' ? env : readEnvFile(harnessEnvFile(root, env));
   return source[opencodeDefaultModelEnv]?.trim() || undefined;
 }

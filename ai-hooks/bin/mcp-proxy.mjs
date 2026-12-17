@@ -786,7 +786,7 @@ function launch() {
       console.error("mcp-proxy: Windows Chrome was not detected; using Playwright defaults")
     }
   }
-  const browserRoot = path.resolve(import.meta.dirname, "../../agent/browser")
+  const browserRoot = path.resolve(import.meta.dirname, "../../tasker/browser")
   const launched = spawn(playwrightHeadless ? path.join(browserRoot, "node_modules/.bin/playwright-mcp") : command,
     playwrightHeadless ? [
       "--headless", "--isolated", "--no-sandbox", "--executable-path", path.join(browserRoot, "chromium"),

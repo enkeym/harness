@@ -413,7 +413,7 @@ export async function registerContextCache(context, projectCompaction) {
   await context.tool.transform((editor) => {
     const cacheTool = {
       name: "context_cache",
-      ...(process.env.HARNESS_AUTOPILOT_SCOPE && { options: { codemode: false } }),
+      ...(process.env.HARNESS_TASKER_SCOPE && { options: { codemode: false } }),
       description:
         "Save/restore observed native Read and TokenSave ranges; observations lists recent command and measured Playwright check IDs and results from this session for verify; status shows evidence; complete closes verified plans. cancelled=true only for explicit cancellation.",
       input: {

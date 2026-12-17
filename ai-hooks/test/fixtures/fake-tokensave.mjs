@@ -16,7 +16,7 @@ if (process.env.FAKE_TOKENSAVE_FAILURE_LOG) {
 
 function* files(dir) {
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-    if ((e.name.startsWith('.') && !(process.env.FAKE_INDEX_PROFILE && e.name === '.autopilot')) || e.name === 'node_modules') continue;
+    if ((e.name.startsWith('.') && !(process.env.FAKE_INDEX_PROFILE && e.name === '.tasker')) || e.name === 'node_modules') continue;
     const full = path.join(dir, e.name);
     if (e.isDirectory()) yield* files(full);
     else yield path.relative(root, full);

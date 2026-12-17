@@ -188,7 +188,7 @@ export default {
         }
       }
     }
-    if (!process.env.HARNESS_AUTOPILOT_SCOPE && context.rpc?.register)
+    if (!process.env.HARNESS_TASKER_SCOPE && context.rpc?.register)
       await registerSetupOffers(context, {
         envOptions,
         listModels: context.model?.list ? listModels : undefined,
@@ -358,7 +358,7 @@ export default {
     const loopGuard = await registerLoopGuard(context, contextCache)
     const handoff = await registerHandoff(context)
     const brief = await registerBrief(context, handoff)
-    const autopilot = process.env.HARNESS_AUTOPILOT_SCOPE ? await (await import("./autopilot.mjs")).registerAutopilot(context) : undefined
+    const tasker = process.env.HARNESS_TASKER_SCOPE ? await (await import("./tasker.mjs")).registerTasker(context) : undefined
     await context.tool.hook("execute.before", async (event) => {
       if (event.tool === "subagent") {
         applyIndexedRetrievalDirective(event, context.location?.directory)
@@ -385,7 +385,7 @@ export default {
         await contextCache.share(session.parentID, event.sessionID).catch((error) => {
           process.stderr.write(`Harness context cache share failed: ${error.message}\n`)
         })
-      await applyResearchPermissions(context, event.sessionID, event.agent, autopilot?.reviewTool ? [autopilot.reviewTool] : [])
+      await applyResearchPermissions(context, event.sessionID, event.agent, tasker?.reviewTool ? [tasker.reviewTool] : [])
     })
     const questionGuard = await registerQuestionGuard(context)
     const emptyResponseGuard = await registerEmptyResponseGuard(context, notify)

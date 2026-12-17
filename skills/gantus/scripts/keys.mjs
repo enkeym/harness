@@ -1,7 +1,7 @@
 import { GantusError } from './config.mjs';
 
 export function taskKeyPrefix() {
-  const value = process.env.HARNESS_AUTOPILOT_ISOLATED_ENV === "1" ? process.env.GANTUS_TASK_KEY_PREFIX ?? "STR" : "STR"
+  const value = process.env.HARNESS_TASKER_ISOLATED_ENV === "1" ? process.env.GANTUS_TASK_KEY_PREFIX ?? "STR" : "STR"
   if (!/^[A-Z][A-Z0-9]{0,15}$/.test(value)) throw new GantusError("Invalid task key prefix", "config")
   return value
 }

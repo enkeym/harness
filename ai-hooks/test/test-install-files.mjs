@@ -117,12 +117,12 @@ test('link conflicts preserve active user directories, files and dangling links'
   assert.equal(installLink(target, source, true), 0);
 });
 
-test('the installer exposes agent and the compatible autopilot command through the same wrapper', t => {
+test('the installer exposes the tasker command through its wrapper', t => {
   const home = sandbox(t);
   const links = new Map(harnessLinks(home));
 
-  assert.equal(links.get(path.join(home, '.local/bin/agent')), links.get(path.join(home, '.local/bin/autopilot')));
-  assert.equal(links.get(path.join(home, '.local/bin/agent')), 'bin/autopilot');
+  assert.equal(links.get(path.join(home, '.local/bin/tasker')), 'bin/tasker');
+  assert.equal(links.has(path.join(home, '.local/bin/agent')), false);
 });
 
 test('macOS bash updates the selected login profile and preserves user shell settings', t => {

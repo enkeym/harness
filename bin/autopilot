@@ -1,3 +1,0 @@
-#!/usr/bin/env bash
-set -euo pipefail
-exec node "$HOME/.config/harness/repo/agent/cli.mjs" "$@"

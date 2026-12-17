@@ -7,7 +7,7 @@
 *.pre-harness
 .*/settings.local.json
 .env
-/.autopilot/
+/.tasker/
 .playwright-mcp/
 
 # Python

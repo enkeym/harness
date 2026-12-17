@@ -1,0 +1,67 @@
+services:
+  tasker:
+    image: ${TASKER_IMAGE:?set TASKER_IMAGE}
+    container_name: ${TASKER_CONTAINER:?set TASKER_CONTAINER}
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 45s
+    user: "${TASKER_UID}:${TASKER_GID}"
+    environment:
+      HOME: /home/tasker
+      USER: tasker
+      SHELL: /bin/bash
+      PATH: /home/tasker/.local/bin:/usr/local/bin:/usr/bin:/bin
+      HARNESS_TASKER_ISOLATED_ENV: "1"
+      OPENCODE_DEFAULT_MODEL: ${OPENCODE_DEFAULT_MODEL:-}
+      HARNESS_TASKER_DOCKER_BOARD: ${TASKER_BOARD_ID}
+      HARNESS_TASKER_DOCKER_REPOSITORY: ${TASKER_REPOSITORY_ID}
+    working_dir: /opt/harness
+    command: ["run", "/run/tasker/${TASKER_PROFILE_NAME}.json"]
+    cpus: ${TASKER_CPUS}
+    mem_limit: ${TASKER_MEMORY}m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    volumes:
+      - type: bind
+        source: ${TASKER_HOME}
+        target: /home/tasker
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${TASKER_PROFILE}
+        target: /run/tasker/${TASKER_PROFILE_NAME}.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${TASKER_ENV}
+        target: /run/tasker/${TASKER_ENV_NAME}
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${TASKER_BOARD_LOCK}
+        target: /run/tasker/locks/board.lock
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${TASKER_REPOSITORY_LOCK}
+        target: /run/tasker/locks/repository.lock
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${TASKER_WRITER_DIRECTORY:?set by the Tasker controller}
+        target: /run/tasker/writer
+        read_only: true
+        bind:
+          create_host_path: false
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+networks:
+  default:
+    driver_opts:
+      com.docker.network.driver.mtu: ${TASKER_NETWORK_MTU:-1500}

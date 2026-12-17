@@ -19,7 +19,7 @@ import {
   planPath,
   readPlan,
   recordSteering,
-  reopenAutopilotPlan,
+  reopenTaskerPlan,
   remainingHeading,
   replaceSection,
   steeringKey,
@@ -1816,7 +1816,7 @@ test("tracked receipts do not accept another plan and survive switching without 
   assert.equal(completed.evidence.toolID, "second-check")
   assert.equal(completed.evidence.receiptID, recorded[0].evidence.receiptID)
 
-  await reopenAutopilotPlan(f.context, "source", { revision: 1, directory: f.directory })
+  await reopenTaskerPlan(f.context, "source", { revision: 1, directory: f.directory })
   fs.appendFileSync(second.file, "- [ ] A new contract passes.\n")
   await updatePlan(f.context, { sessionID: "source", stage: "implementation" })
   const expanded = JSON.parse((await run({ action: "status" })).content)
@@ -2513,7 +2513,7 @@ test("parent planning blocks worker launch and child edits but not research", as
 })
 
 
-test("Autopilot revision reopens the same managed plan and extends its frozen criteria", async t => {
+test("Tasker revision reopens the same managed plan and extends its frozen criteria", async t => {
   const { context } = fixture(t)
   const sessionID = "source"
   const directory = context.location.directory
@@ -2521,13 +2521,13 @@ test("Autopilot revision reopens the same managed plan and extends its frozen cr
   fs.appendFileSync(plan.file, "\n## Acceptance\n\n- [ ] Existing payment works\n")
   const frozen = await updatePlan(context, { sessionID })
   const original = frozen.acceptance.criteria[0]
-  const expanded = await reopenAutopilotPlan(context, sessionID, { revision: 1, directory })
+  const expanded = await reopenTaskerPlan(context, sessionID, { revision: 1, directory })
   assert.equal(expanded.id, plan.id)
   assert.equal(expanded.file, plan.file)
   assert.equal(expanded.stage, "planning")
-  assert.ok(Number.isFinite(expanded.autopilotReopenedAt))
-  assert.equal((await reopenAutopilotPlan(context, sessionID, { revision: 1, directory })).autopilotReopenedAt, expanded.autopilotReopenedAt)
-  assert.equal((await reopenAutopilotPlan(context, sessionID, { revision: 1, directory })).updatedAt, expanded.updatedAt)
+  assert.ok(Number.isFinite(expanded.taskerReopenedAt))
+  assert.equal((await reopenTaskerPlan(context, sessionID, { revision: 1, directory })).taskerReopenedAt, expanded.taskerReopenedAt)
+  assert.equal((await reopenTaskerPlan(context, sessionID, { revision: 1, directory })).updatedAt, expanded.updatedAt)
   await assert.rejects(updatePlan(context, { sessionID }), /new acceptance criteria/)
   const text = fs.readFileSync(plan.file, "utf8")
   fs.writeFileSync(plan.file, text.replace("Existing payment works", "Different requirement") + "- [ ] Refund works\n")
@@ -2537,17 +2537,17 @@ test("Autopilot revision reopens the same managed plan and extends its frozen cr
   assert.equal(updated.stage, "implementation")
   assert.deepEqual(updated.acceptance.criteria[0], original)
   assert.equal(updated.acceptance.criteria[1].id, "AC-02")
-  assert.equal(updated.autopilotRevision, 1)
-  assert.equal((await reopenAutopilotPlan(context, sessionID, { revision: 1, directory })).stage, "implementation")
+  assert.equal(updated.taskerRevision, 1)
+  assert.equal((await reopenTaskerPlan(context, sessionID, { revision: 1, directory })).stage, "implementation")
 })
 
-test("Autopilot revision of ordinary work creates one tracked plan", async t => {
+test("Tasker revision of ordinary work creates one tracked plan", async t => {
   const { context } = fixture(t)
   const sessionID = "source", directory = context.location.directory
-  const first = await reopenAutopilotPlan(context, sessionID, { revision: 2, directory })
-  const second = await reopenAutopilotPlan(context, sessionID, { revision: 2, directory })
+  const first = await reopenTaskerPlan(context, sessionID, { revision: 2, directory })
+  const second = await reopenTaskerPlan(context, sessionID, { revision: 2, directory })
   assert.equal(first.id, second.id)
   assert.equal(first.trackAcceptance, true)
   assert.equal(first.stage, "planning")
-  await assert.rejects(reopenAutopilotPlan(context, sessionID, { revision: 1, directory }), /Stale/)
+  await assert.rejects(reopenTaskerPlan(context, sessionID, { revision: 1, directory }), /Stale/)
 })

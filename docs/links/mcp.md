@@ -15,8 +15,8 @@ paths:
   - "mcp/playwright-tools.json"
   - "ai-hooks/test/test-mcp-serve.mjs"
   - "ai-hooks/test/test-mcp-proxy.mjs"
-  - "agent/docker/Dockerfile"
-  - "agent/docker/writer-entrypoint.sh"
+  - "tasker/docker/Dockerfile"
+  - "tasker/docker/writer-entrypoint.sh"
   - "ai-hooks/test/test-opencode-installed.mjs"
 ---
 
@@ -30,7 +30,7 @@ paths:
 `ai-hooks/bin/mcp-proxy.mjs` сокращает описания TokenSave и запускает Playwright при первом
 браузерном вызове. В режиме extension без `PLAYWRIGHT_MCP_EXTENSION_TOKEN`
 такой вызов сразу получает ошибку, а backend не запускается. Изолированный
-Autopilot writer получает native MCP-инструменты через `bin/mcp-sync.mjs` и запускает
+Tasker writer получает native MCP-инструменты через `bin/mcp-sync.mjs` и запускает
 Chromium из образа без extension, с `--no-sandbox` внутри Docker-изоляции
 writer. Проверка тракта до `context_cache` находится в
 `ai-hooks/test/test-opencode-installed.mjs`. Версия и аргументы Playwright связаны с
@@ -61,8 +61,8 @@ writer. Проверка тракта до `context_cache` находится в
   `ai-hooks/test/test-opencode-mcp.mjs` проверяет отсутствие переменных в
   opencode.jsonc.
 - Дополнительные `mcp.servers` сохраняются при синхронизации штатного реестра.
-  `agent/host-writer.mjs:validateWriterEnvironment` допускает явные ключи
-  `WRITER_MCP_*` из приватного env файла writer; `agent/test/host-writer.test.mjs`
+  `tasker/host-writer.mjs:validateWriterEnvironment` допускает явные ключи
+  `WRITER_MCP_*` из приватного env файла writer; `tasker/test/host-writer.test.mjs`
   проверяет запуск и отсутствие значений в аргументах Docker.
 - `project` у RAG и `graph_root` у TokenSave — `ai-hooks/bin/mcp-proxy.mjs:prepareCall`
   выбирает по ним БД для снятия защиты ошибок; отслеживание cwd вместо явно
