@@ -65,9 +65,17 @@ desired.compaction = {
   ...current.compaction,
   auto: true,
   keep: { tokens: contextPolicy.opencode.keepTokens },
-  buffer: contextPolicy.opencode.maxTokens - contextPolicy.opencode.startTokens
+  buffer: contextPolicy.opencode.maxTokens - contextPolicy.opencode.startTokens,
+  background: false
 }
-desired.experimental = { ...current.experimental, background_compaction: false }
+if (
+  desired.experimental &&
+  typeof desired.experimental === "object" &&
+  !Array.isArray(desired.experimental)
+) {
+  delete desired.experimental.background_compaction
+  if (!Object.keys(desired.experimental).length) delete desired.experimental
+}
 const retiredHarnessPlugins = new Set([
   "./plugins/harness/qwen-oauth",
   "./plugins/harness/kimi-tuning",

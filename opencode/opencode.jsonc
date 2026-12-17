@@ -17,10 +17,8 @@
     "keep": {
       "tokens": 10000
     },
-    "buffer": 25000
-  },
-  "experimental": {
-    "background_compaction": false
+    "buffer": 25000,
+    "background": false
   },
   "plugins": [
     "./plugins/harness/opencode-go-tuning"
