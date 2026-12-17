@@ -186,9 +186,10 @@ test("OpenCode installer preserves both configs and reports conflicting skills",
     "./plugins/harness/opencode-go-tuning",
     "custom-plugin"
   ])
+  assert.equal(loadConfig(directory).current.compaction.background, false)
   assert.equal(
-    loadConfig(directory).current.experimental.background_compaction,
-    false
+    loadConfig(directory).current.experimental?.background_compaction,
+    undefined
   )
   assert.ok(fs.existsSync(path.join(directory, "skills/task-brief/SKILL.md")))
   assert.ok(fs.existsSync(path.join(directory, "skills/handoff/SKILL.md")))
@@ -368,6 +369,73 @@ test("installs subagent profiles idempotently", (t) => {
   assert.deepEqual(loadConfig(directory).current, first)
   const check = install(directory, "--check")
   assert.equal(check.status, 0, check.stderr + check.stdout)
+})
+
+test("installs native background compaction and migrates the legacy key", (t) => {
+  const home = sandbox(t)
+  const install = runInstaller(home)
+
+  const fresh = path.join(home, "fresh")
+  fs.mkdirSync(fresh, { recursive: true })
+  const first = install(fresh)
+  assert.equal(first.status, 0, first.stderr + first.stdout)
+  assert.equal(loadConfig(fresh).current.compaction.background, false)
+  assert.equal(
+    loadConfig(fresh).current.experimental?.background_compaction,
+    undefined
+  )
+  assert.equal(readBundledConfig().compaction.background, false)
+  assert.equal(
+    readBundledConfig().experimental?.background_compaction,
+    undefined
+  )
+
+  const migrated = path.join(home, "migrated")
+  fs.mkdirSync(migrated, { recursive: true })
+  const migratedConfig = path.join(migrated, "opencode.jsonc")
+  writeConfig(migratedConfig, {
+    compaction: { custom: "keep" },
+    experimental: { background_compaction: false, custom: true }
+  })
+  const legacy = fs.readFileSync(migratedConfig, "utf8")
+  const check = install(migrated, "--check")
+  assert.equal(check.status, 1)
+  assert.equal(fs.readFileSync(migratedConfig, "utf8"), legacy)
+
+  const result = install(migrated)
+  assert.equal(result.status, 0, result.stderr + result.stdout)
+  const config = loadConfig(migrated).current
+  assert.equal(config.compaction.background, false)
+  assert.equal(config.compaction.custom, "keep")
+  assert.equal(config.experimental.background_compaction, undefined)
+  assert.equal(config.experimental.custom, true)
+  const verified = install(migrated, "--check")
+  assert.equal(verified.status, 0, verified.stderr + verified.stdout)
+
+  const legacyJsonDirectory = path.join(home, "legacy-json")
+  fs.mkdirSync(legacyJsonDirectory, { recursive: true })
+  const legacyJson = path.join(legacyJsonDirectory, "opencode.json")
+  writeConfig(legacyJson, {
+    compaction: { custom: "keep" },
+    experimental: { background_compaction: false, custom: true }
+  })
+  const legacyJsonBefore = fs.readFileSync(legacyJson, "utf8")
+  const jsonCheck = install(legacyJsonDirectory, "--check")
+  assert.equal(jsonCheck.status, 1)
+  assert.equal(fs.readFileSync(legacyJson, "utf8"), legacyJsonBefore)
+
+  const jsonResult = install(legacyJsonDirectory)
+  assert.equal(jsonResult.status, 0, jsonResult.stderr + jsonResult.stdout)
+  const storedLegacy = readConfig(legacyJson)
+  assert.equal(storedLegacy.experimental?.background_compaction, undefined)
+  assert.equal(storedLegacy.experimental?.custom, true)
+  const jsonConfig = loadConfig(legacyJsonDirectory).current
+  assert.equal(jsonConfig.compaction.background, false)
+  assert.equal(jsonConfig.compaction.custom, "keep")
+  assert.equal(jsonConfig.experimental.background_compaction, undefined)
+  assert.equal(jsonConfig.experimental.custom, true)
+  const jsonVerified = install(legacyJsonDirectory, "--check")
+  assert.equal(jsonVerified.status, 0, jsonVerified.stderr + jsonVerified.stdout)
 })
 
 test("refreshes profiles when the default model changes", (t) => {
