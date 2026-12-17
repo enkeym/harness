@@ -607,3 +607,164 @@ test("OpenCode shares event claims without losing a plugin instance's compaction
   assert.equal(total, 2)
   assert.equal(resumed, true)
 })
+
+test("OpenCode starts the local compaction guard before the shared event claim", async (t) => {
+  const { directory, harnessRoot, project, env } = executionSandbox(t)
+  const runner = `
+    import { setTimeout } from 'node:timers/promises';
+    import plugin from ${JSON.stringify(pathToFileURL(path.join(harnessRoot, "opencode/harness.js")).href)};
+    const gate = Promise.withResolvers();
+    const subscribers = Promise.withResolvers();
+    let subscriptions = 0;
+    const hookSets = [new Map(), new Map()];
+    const stored = new Map();
+    const makeContext = (index) => ({
+      location: { directory: process.env.TEST_PROJECT },
+      app: { version: "2.2.5" },
+      command: { transform: async () => {} },
+      tool: { transform: async () => {}, hook: async () => {} },
+      rpc: { register: async () => ({}) },
+      storage: {
+        get: async key => stored.get(key),
+        set: async (key, value) => stored.set(key, value),
+        remove: async key => stored.delete(key),
+        scan: async () => ({ entries: [] })
+      },
+      model: { transform: async callback => callback({ list: () => [] }) },
+      event: { subscribe: async () => (async function* () {
+        await gate.promise;
+        yield { id: "evt_start", type: "session.compaction.started", created: 20,
+          durable: { aggregateID: "session:s", seq: 2 }, data: { sessionID: "s" } };
+        yield { id: "evt_stale", type: "session.compaction.ended", created: 10,
+          durable: { aggregateID: "session:s", seq: 1 }, data: { sessionID: "s", reason: "manual" } };
+        if (++subscriptions === 2) subscribers.resolve();
+        yield { id: "evt_shared", type: "session.execution.succeeded", data: { sessionID: "s" } };
+      })() },
+      session: {
+        hook: async (name, hook) => hookSets[index].set(name, [...(hookSets[index].get(name) ?? []), hook]),
+        context: async () => [],
+        get: async () => ({ location: { directory: process.env.TEST_PROJECT } })
+      }
+    });
+    const stopFirst = await plugin.setup(makeContext(0));
+    const stopSecond = await plugin.setup(makeContext(1));
+    for (const hooks of hookSets)
+      for (const hook of hooks.get("compaction") ?? [])
+        await hook({ sessionID: "s", messages: [], system: [], tools: {}, options: {} });
+    gate.resolve();
+    await subscribers.promise;
+    await setTimeout(200);
+    const resumed = [];
+    for (const hooks of hookSets) {
+      const projection = { sessionID: "s", agent: "build", messages: [], system: [], tools: {}, options: {} };
+      for (const hook of hooks.get("context") ?? []) await hook(projection);
+      resumed.push(JSON.stringify(projection.messages).includes("Harness resume after compaction:"));
+    }
+    process.stdout.write(JSON.stringify(resumed));
+    await stopFirst();
+    await stopSecond();
+  `
+  const result = runNodeModule(runner, {
+    cwd: directory,
+    timeout: 15000,
+    env: { ...process.env, ...env, TEST_PROJECT: project }
+  })
+  assert.equal(result.status, 0, result.stderr + result.stdout)
+  assert.deepEqual(JSON.parse(result.stdout), [false, false])
+})
+
+test("OpenCode prompt sharing copies context only to an ordinary child without plans", async (t) => {
+  const { directory, harnessRoot, project, env } = executionSandbox(t)
+  const runner = `
+    import assert from 'node:assert/strict';
+    import fs from 'node:fs';
+    import path from 'node:path';
+    import plugin from ${JSON.stringify(pathToFileURL(path.join(harnessRoot, "opencode/harness.js")).href)};
+    const project = fs.realpathSync(process.env.TEST_PROJECT);
+    fs.writeFileSync(path.join(project, 'source.mjs'), 'first\\n');
+    const cacheId = 'a'.repeat(64);
+    const cacheDir = path.join(project, '.opencode/context-cache');
+    fs.mkdirSync(cacheDir, { recursive: true });
+    fs.writeFileSync(path.join(cacheDir, cacheId + '.json'), JSON.stringify({
+      version: 2, root: project, plan: null, planID: null,
+      sources: [{ file: 'source.mjs', start: 1, end: 1, hash: '0'.repeat(64), text: '1\\tfirst', automatic: false }],
+      selection: 'explicit'
+    }));
+    const stored = new Map([['context-cache:parent', cacheId]]);
+    const hooks = new Map();
+    const tools = new Map();
+    const sessionFor = (sessionID) =>
+      sessionID === 'parent' ? { id: 'parent', agent: 'build', location: { directory: project }, permissions: [] } :
+      sessionID === 'normal' ? { id: 'normal', parentID: 'parent', agent: 'general', location: { directory: project }, permissions: [] } :
+      sessionID === 'research' ? { id: 'research', parentID: 'parent', agent: 'explore-high', location: { directory: project }, permissions: [] } :
+      { id: sessionID, location: { directory: project }, permissions: [] };
+    const context = {
+      location: { directory: project },
+      app: { version: '2.2.5' },
+      command: { transform: async () => {} },
+      tool: {
+        transform: async edit => edit({
+          get: name => tools.get(name),
+          add: tool => tools.set(tool.name, tool)
+        }),
+        hook: async () => {}
+      },
+      rpc: { register: async () => ({}) },
+      storage: {
+        get: async key => stored.get(key),
+        set: async (key, value) => stored.set(key, value),
+        remove: async key => stored.delete(key),
+        scan: async ({ prefix = '', limit = 100, after } = {}) => {
+          let entries = [...stored.entries()].filter(([key]) => key.startsWith(prefix))
+            .map(([key, value]) => ({ key, value }));
+          if (after) entries = entries.slice(entries.findIndex(entry => entry.key === after) + 1);
+          return { entries: entries.slice(0, limit), next: entries.length > limit ? entries[limit].key : null };
+        }
+      },
+      model: { transform: async callback => callback({ list: () => [] }) },
+      event: { subscribe: async () => (async function* () {})() },
+      client: { tui: { showToast: async () => {} } },
+      session: {
+        hook: async (name, hook) => hooks.set(name, [...(hooks.get(name) ?? []), hook]),
+        get: async ({ sessionID }) => sessionFor(sessionID),
+        update: async () => {},
+        context: async () => [],
+        prompt: async () => {},
+        wait: async () => {}
+      }
+    };
+    await plugin.setup(context);
+    for (const sessionID of ['normal', 'research']) {
+      for (const hook of hooks.get('prompt') ?? [])
+        await hook({ sessionID, agent: sessionFor(sessionID).agent, prompt: { text: 'start' } });
+    }
+    const restore = tools.get('context_cache_restore');
+    const normal = await restore.execute(
+      { sources: [{ file: 'source.mjs', lines: '1' }] },
+      { sessionID: 'normal' }
+    );
+    const research = await restore.execute(
+      { sources: [{ file: 'source.mjs', lines: '1' }] },
+      { sessionID: 'research' }
+    );
+    const sharedId = stored.get('context-cache:normal');
+    const shared = JSON.parse(fs.readFileSync(path.join(cacheDir, sharedId + '.json'), 'utf8'));
+    assert.match(normal.content, /1\\tfirst/);
+    assert.match(research.content, /No saved context cache/);
+    assert.equal(stored.get('context-cache:research'), undefined);
+    assert.equal(shared.plan, null);
+    assert.equal(shared.planID, null);
+    assert.equal(shared.selection, 'automatic');
+  `
+  const result = runNodeModule(runner, {
+    cwd: directory,
+    timeout: 15000,
+    env: {
+      ...process.env,
+      ...env,
+      TEST_PROJECT: project,
+      OPENCODE_DEFAULT_MODEL: ""
+    }
+  })
+  assert.equal(result.status, 0, result.stderr + result.stdout)
+})

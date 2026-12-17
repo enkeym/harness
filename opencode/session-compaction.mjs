@@ -28,6 +28,62 @@ const sequenceFor = (sessionID) => {
 
 const nextSequence = (sessionID) => ++sequenceFor(sessionID).value
 
+export const compactionOrderOf = (value) => {
+  const normalized =
+    value &&
+    typeof value === "object" &&
+    !Object.hasOwn(value, "durable") &&
+    (Object.hasOwn(value, "aggregateID") || Object.hasOwn(value, "seq"))
+  const durable = normalized ? value : value?.durable
+  return {
+    created: Number.isFinite(value?.created) ? value.created : undefined,
+    aggregateID:
+      typeof durable?.aggregateID === "string" ? durable.aggregateID : undefined,
+    seq:
+      Number.isInteger(durable?.seq) && durable.seq >= 0
+        ? durable.seq
+        : undefined
+  }
+}
+
+export const compareCompactionOrder = (terminal, started) => {
+  const left = compactionOrderOf(terminal)
+  const right = compactionOrderOf(started)
+  if (
+    left.aggregateID &&
+    right.aggregateID &&
+    left.aggregateID === right.aggregateID &&
+    left.seq !== undefined &&
+    right.seq !== undefined
+  )
+    return Math.sign(left.seq - right.seq)
+  if (left.created !== undefined && right.created !== undefined)
+    return Math.sign(left.created - right.created)
+  return 0
+}
+
+const precedesStart = (operation, data) =>
+  Boolean(operation?.started && operation.startedOrder) &&
+  compareCompactionOrder(data, operation.startedOrder) < 0
+
+const staleOrDuplicateStart = (data, operation) => {
+  if (!operation?.started || !operation.startedOrder) return false
+  const next = compactionOrderOf(data)
+  const current = operation.startedOrder
+  if (
+    next.aggregateID &&
+    next.aggregateID === current.aggregateID &&
+    next.seq !== undefined &&
+    current.seq !== undefined
+  )
+    return next.seq <= current.seq
+  return (
+    next.created !== undefined &&
+    current.created !== undefined &&
+    next.created < current.created
+  )
+}
+
 const remove = (operation) => {
   const queue = state.queues.get(operation.sessionID) ?? []
   const index = queue.indexOf(operation)
@@ -80,6 +136,7 @@ export function beginCompaction(sessionID, info = {}) {
     started: false,
     admitted: false,
     startSequence: 0,
+    startedOrder: null,
     pendingStarts: [],
     pendingEnds: [],
     inputID: undefined,
@@ -150,6 +207,7 @@ export async function compactSession(context, sessionID, operation) {
     if (matched) {
       target.started = true
       target.startSequence = matched.sequence
+      target.startedOrder = matched.order ?? target.startedOrder
       target.inputID = matched.inputID ?? target.inputID
       target.reason = matched.reason ?? target.reason
       state.tracked.set(sessionID, target)
@@ -163,7 +221,9 @@ export async function compactSession(context, sessionID, operation) {
     const ends = target.pendingEnds
     target.pendingEnds = []
     const ended = ends.find(
-      (entry) => !entry.inputID || entry.inputID === target.inputID
+      (entry) =>
+        (!entry.inputID || entry.inputID === target.inputID) &&
+        !precedesStart(target, entry.data)
     )
     if (ended && (!starts.length || matched))
       settle(target, ended.status, ended.data)
@@ -180,6 +240,7 @@ const startOperation = (operation, data, sequence) => {
   if (operation.started) return operation
   operation.started = true
   operation.startSequence = sequence
+  operation.startedOrder = compactionOrderOf(data)
   operation.inputID = data.inputID ?? operation.inputID
   operation.reason = data.reason ?? operation.reason
   state.tracked.set(operation.sessionID, operation)
@@ -189,6 +250,14 @@ const startOperation = (operation, data, sequence) => {
 
 export function compactionStarted(data = {}) {
   const queue = state.queues.get(data.sessionID) ?? []
+  if (!data.inputID) {
+    const current = [
+      state.tracked.get(data.sessionID),
+      state.owners.get(data.sessionID),
+      ...queue
+    ].find((item) => item?.started)
+    if (staleOrDuplicateStart(data, current)) return null
+  }
   const sequence = nextSequence(data.sessionID)
   let operation
   if (data.inputID) {
@@ -212,7 +281,8 @@ export function compactionStarted(data = {}) {
         candidate.pendingStarts.push({
           sequence,
           inputID: data.inputID,
-          reason: data.reason
+          reason: data.reason,
+          order: compactionOrderOf(data)
         })
       state.orphans.delete(data.sessionID)
       return candidate
@@ -258,7 +328,12 @@ const bufferTaggedTerminal = (candidate, data, sequence, status) => {
 
 const finishRetainedOwner = (data, tracked) => {
   const owner = state.owners.get(data.sessionID)
-  if (!owner || owner.status === "pending" || owner.inputID !== data.inputID)
+  if (
+    !owner ||
+    owner.status === "pending" ||
+    owner.inputID !== data.inputID ||
+    precedesStart(owner, data)
+  )
     return false
   if (tracked === owner) state.tracked.delete(data.sessionID)
   state.owners.delete(data.sessionID)
@@ -278,6 +353,7 @@ export function compactionEnded(data = {}) {
         reasonMatches(item, data)
     )
     if (operation) {
+      if (precedesStart(operation, data)) return null
       state.orphans.delete(data.sessionID)
       return settle(operation, "completed", data)
     }
@@ -295,6 +371,7 @@ export function compactionEnded(data = {}) {
   }
   if (tracked && reasonMatches(tracked, data)) {
     if (tracked.status === "pending") {
+      if (precedesStart(tracked, data)) return null
       state.orphans.delete(data.sessionID)
       return settle(tracked, "completed", data)
     }
@@ -337,6 +414,7 @@ export function compactionFailed(data = {}) {
         reasonMatches(item, data)
     )
     if (operation) {
+      if (precedesStart(operation, data)) return null
       state.orphans.delete(data.sessionID)
       return settle(operation, "failed", data)
     }
@@ -354,6 +432,7 @@ export function compactionFailed(data = {}) {
   }
   if (tracked && reasonMatches(tracked, data)) {
     if (tracked.status === "pending") {
+      if (precedesStart(tracked, data)) return null
       state.orphans.delete(data.sessionID)
       return settle(tracked, "failed", data)
     }

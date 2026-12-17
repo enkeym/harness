@@ -382,6 +382,153 @@ test("research guidance skips empty results and preserves a worker's next action
   assert.match((await project()).guidance[0].text, /End broad research/)
 })
 
+test("focused execute permits only narrow single-symbol callers and impact lookups", async (t) => {
+  const f = await fixture(t)
+  const readRound = (id) => [
+    { role: "assistant", content: [{ type: "tool-call", name: "read", id }] },
+    { role: "tool", content: [{ type: "tool-result", name: "read", id, result: { type: "text", value: `Observed ${id}` } }] }
+  ]
+  const messages = [
+    { role: "user", content: "Trace finishCompaction." },
+    ...readRound("focused-1"),
+    ...readRound("focused-2")
+  ]
+  const focused = await f.contextHook({ agent: "explore-high", messages })
+  assert.ok(focused.tools.execute)
+  const call = (code) => f.before({
+    tool: "execute",
+    agent: "explore-high",
+    sessionID: "session",
+    input: { code }
+  })
+  const callersCall = 'tools.tokensave.tokensave_callers({symbol:"finishCompaction", limit:3})'
+  const impactCall = 'tools.tokensave.tokensave_impact({symbol:"finishCompaction", limit:3, max_depth:1})'
+  await assert.doesNotReject(call(`return await ${callersCall}`))
+  await assert.doesNotReject(call(`return await ${impactCall}`))
+  await assert.doesNotReject(call(`return await Promise.all([${callersCall}, ${impactCall}])`))
+
+  for (const code of [
+    `return await Promise.all([${callersCall}, tools.tokensave.tokensave_search({query:"finishCompaction"})])`,
+    'return await tools.tokensave.tokensave_search({query:"finishCompaction"})',
+    'return await tools.tokensave.tokensave_callers({symbol:"finishCompaction", limit:4})',
+    'return await tools.tokensave.tokensave_impact({symbol:"finishCompaction", limit:3, max_depth:2})',
+    'return await tools.tokensave.tokensave_callers({symbol:"finishCompaction"})',
+    'return await tools.tokensave.tokensave_callers({symbols:["finishCompaction"], limit:3})',
+    'return await tools.tokensave.tokensave_callers({symbol:"finishCompaction", symbols:["other"], limit:3})',
+    'return await tools.tokensave.tokensave_callers({symbol:"finishCompaction", limit:3, limit:100})',
+    'return await tools.tokensave.tokensave_callers({symbol:"finishCompaction", opts:{limit:3}})',
+    'return await tools.tokensave.tokensave_callers({symbol:"finishCompaction", note:",limit:3"})',
+    'return await tools.tokensave.tokensave_callers({...{symbol:"finishCompaction", limit:3}})',
+    'return await tools.tokensave.tokensave_callers({...opts, symbol:"finishCompaction", limit:3})',
+    'return await tools.tokensave.tokensave_impact({symbol:"finishCompaction", limit:3, max_depth:depth})'
+  ]) await assert.rejects(call(code), /Harness research/)
+  await assert.doesNotReject(call(
+    'return await tools.tokensave.tokensave_callers({symbol:"finishCompaction", limit:100, limit:3})'
+  ))
+
+  const action = await fixture(t)
+  const actionMessages = [{ role: "user", content: "Trace finishCompaction." }]
+  for (let index = 1; index <= contextPolicy.opencode.researchStopAfter; index++)
+    actionMessages.push(...readRound(`action-${index}`))
+  await action.contextHook({ agent: "explore-high", messages: actionMessages })
+  const actionCall = () => action.before({
+    tool: "execute",
+    agent: "explore-high",
+    sessionID: "session",
+    input: { code: `return await ${callersCall}` }
+  })
+  await assert.doesNotReject(actionCall())
+  await assert.rejects(actionCall(), /Harness research/)
+})
+
+test("loop guard ignores duplicate and stale terminal events for a new compaction", async (t) => {
+  const f = await fixture(t)
+  await f.sessionHooks.get("compaction")({ sessionID: "session" })
+  assert.equal(
+    f.guard.finishCompaction("session", true, {
+      id: "old-end",
+      created: 10,
+      durable: { aggregateID: "session:source", seq: 1 }
+    }),
+    true
+  )
+  const resumed = await f.contextHook()
+  assert.match(JSON.stringify(resumed.messages), /Harness resume after compaction/)
+
+  f.guard.startCompaction("session", {
+    id: "new-start",
+    created: 20,
+    durable: { aggregateID: "session:source", seq: 2 }
+  })
+  for (const event of [
+    { id: "old-end", created: 10, durable: { aggregateID: "session:source", seq: 1 } },
+    { id: "stale-end", created: 15, durable: { aggregateID: "session:source", seq: 1 } }
+  ])
+    assert.equal(f.guard.finishCompaction("session", true, event), false)
+  const during = await f.contextHook()
+  assert.doesNotMatch(JSON.stringify(during.messages), /Harness resume after compaction/)
+
+  assert.equal(
+    f.guard.finishCompaction("session", false, {
+      id: "new-end",
+      created: 30,
+      durable: { aggregateID: "session:source", seq: 3 }
+    }),
+    true
+  )
+  const after = await f.contextHook()
+  assert.doesNotMatch(JSON.stringify(after.messages), /Harness resume after compaction/)
+  assert.equal(f.guard.finishCompaction("session", true, { id: "old-end" }), false)
+})
+
+test("loop guard does not create state for foreign compaction events or revive finished ones", async (t) => {
+  const f = await fixture(t)
+  assert.equal(
+    f.guard.startCompaction("foreign", {
+      id: "foreign-start",
+      created: 10,
+      durable: { aggregateID: "session:foreign", seq: 1 }
+    }),
+    false
+  )
+  await f.sessionHooks.get("compaction")({ sessionID: "session" })
+  const meta = (id, seq) => ({
+    id,
+    created: 100 + seq,
+    durable: { aggregateID: "session:source", seq }
+  })
+  assert.equal(f.guard.startCompaction("session", meta("start-2", 2)), true)
+  assert.equal(f.guard.startCompaction("session", meta("start-1", 1)), false)
+  assert.equal(f.guard.startCompaction("session", meta("start-3", 3)), true)
+  assert.equal(f.guard.finishCompaction("session", true, meta("finish-2", 2)), false)
+  assert.equal(f.guard.finishCompaction("session", true, meta("finish-4", 4)), true)
+  assert.equal(f.guard.startCompaction("session", meta("stale-2", 2)), false)
+  assert.equal(f.guard.finishCompaction("session", true, meta("revived-5", 5)), false)
+})
+
+test("focused repeated narrow execute lookups keep repeat guidance", async (t) => {
+  const f = await fixture(t)
+  const code = 'return await tools.tokensave.tokensave_callers({symbol:"finishCompaction", limit:3})'
+  const messages = [
+    { role: "user", content: "Trace finishCompaction." },
+    { role: "assistant", content: [{ type: "tool-call", name: "read", id: "read-1" }] },
+    { role: "tool", content: [{ type: "tool-result", name: "read", id: "read-1", result: { type: "text", value: "Observed one" } }] },
+    { role: "assistant", content: [{ type: "tool-call", name: "read", id: "read-2" }] },
+    { role: "tool", content: [{ type: "tool-result", name: "read", id: "read-2", result: { type: "text", value: "Observed two" } }] }
+  ]
+  for (const id of ["lookup-1", "lookup-2"]) messages.push(
+    { role: "assistant", content: [{ type: "tool-call", name: "execute", id, input: { code } }] },
+    { role: "tool", content: [{
+      type: "tool-result",
+      name: "execute",
+      id,
+      result: { type: "text", value: "finishCompaction callers unchanged" }
+    }] }
+  )
+  const { guidance } = await f.contextHook({ agent: "explore-high", messages })
+  assert.match(guidance[0]?.text ?? "", /Repeated approach|same complete evidence|repeated the failure/)
+})
+
 test("A1 unique reads do not trigger a budget in Build or review, including after a plan edit", async (t) => {
   const f = await fixture(t)
   const baseline = await f.contextHook()
@@ -2148,4 +2295,140 @@ test("research and retrieval guidance stay in the message tail without changing 
   const retrieval = await indexed.contextHook({ system, messages: retrievalMessages })
   assert.deepEqual(retrieval.system, system)
   assert.ok(retrieval.guidance.some(({ text }) => text.startsWith("Harness retrieval:")))
+})
+
+test("same successful check counts again only after a real edit and never on replay", async t => {
+  const f = await fixture(t)
+  const stop = contextPolicy.opencode.researchStopAfter
+  const actionText = "Research is closed for this checkpoint. Execute the next required action using retained evidence. Do not finalize while required work remains."
+  const messages = [{ role: "user", content: "Fix and verify." }]
+  const check = id => observedCall(messages, "shell", id, { command: "node --test a.test.mjs" }, "Tests passed")
+  const reads = prefix => {
+    for (let i = 1; i <= stop; i++)
+      observedCall(messages, "read", `${prefix}${i}`, { path: `${prefix}${i}.mjs` }, `Source ${prefix}${i}`)
+  }
+  check("test1")
+  observedCall(messages, "edit", "fix", { file: "a.mjs", oldString: "a", newString: "b" }, "Applied")
+  reads("r")
+  assert.equal((await f.contextHook({ agent: "build", messages })).guidance[0].text, `Harness research: ${actionText}`)
+
+  check("test2")
+  const accepted = await f.contextHook({ agent: "build", messages })
+  assert.deepEqual(accepted.guidance, [])
+  assert.ok(accepted.tools.read)
+
+  reads("s")
+  assert.equal((await f.contextHook({ agent: "build", messages })).guidance[0].text, `Harness research: ${actionText}`)
+  check("test3")
+  assert.equal((await f.contextHook({ agent: "build", messages })).guidance[0].text, `Harness research: ${actionText}`)
+
+  await f.sessionHooks.get("compaction")({ sessionID: "session" })
+  f.guard.finishCompaction("session", true)
+  const resumed = [{ role: "user", content: "Compacted summary" }]
+  observedCall(resumed, "shell", "test1", { command: "node --test a.test.mjs" }, "Tests passed")
+  observedCall(resumed, "shell", "test2", { command: "node --test a.test.mjs" }, "Tests passed")
+  const replay = await f.contextHook({ agent: "build", messages: resumed })
+  const replayText = replay.messages.map(message => message.content?.[0]?.text ?? "").join("\n")
+  assert.equal(replay.tools.read, undefined)
+  assert.ok(replayText.includes(`Harness research: ${actionText}`))
+})
+
+test("compaction resume emits one mode instruction and a closed plan does not stick", async t => {
+  const stop = contextPolicy.opencode.researchStopAfter
+  const actionText = "Research is closed for this checkpoint. Execute the next required action using retained evidence. Do not finalize while required work remains."
+  const f = await fixture(t)
+  const messages = [{ role: "user", content: "Investigate." }]
+  for (let i = 1; i <= stop; i++)
+    observedCall(messages, "read", "r" + i, { path: `r-${i}.mjs` }, `Source ${i}`)
+  await f.contextHook({ agent: "build", messages })
+  await f.sessionHooks.get("compaction")({ sessionID: "session" })
+  f.guard.finishCompaction("session", true)
+  const resumed = [{ role: "user", content: "Compacted summary" }]
+  const open = await f.contextHook({ agent: "build", messages: resumed })
+  const joined = open.messages.map(message => message.content?.[0]?.text ?? "").join("\n")
+  assert.equal(joined.split(`Harness research: ${actionText}`).length - 1, 1)
+
+  const closed = await fixture(t)
+  const plan = await createPlan(closed.context, {
+    sessionID: "session", directory: closed.directory, objective: "Finished work"
+  })
+  const closedMessages = [{ role: "user", content: "Investigate." }]
+  for (let i = 1; i <= stop; i++)
+    observedCall(closedMessages, "read", "c" + i, { path: `c-${i}.mjs` }, `Source ${i}`)
+  await closed.contextHook({ agent: "build", messages: closedMessages })
+  await closed.sessionHooks.get("compaction")({ sessionID: "session" })
+  closed.guard.finishCompaction("session", true)
+  await closed.context.storage.set(planKey("session"), { ...plan, completedAt: Date.now() })
+  const closedResumed = [{ role: "user", content: "Compacted summary" }]
+  const afterClose = await closed.contextHook({ agent: "build", messages: closedResumed })
+  const closedJoined = afterClose.messages.map(message => message.content?.[0]?.text ?? "").join("\n")
+  assert.doesNotMatch(closedJoined, /Research is closed/)
+  assert.ok(afterClose.tools.read)
+  assert.deepEqual((await closed.contextHook({ agent: "build", messages: closedResumed })).guidance, [])
+  await assert.doesNotReject(closed.before({ agent: "build", tool: "read", input: { path: "next.mjs" } }))
+
+  closed.guard.startTurn("session", { agent: "build" })
+  const fresh = [{ role: "user", content: "New task." }]
+  for (let i = 1; i <= stop; i++)
+    observedCall(fresh, "read", "n" + i, { path: `n-${i}.mjs` }, `Source ${i}`)
+  const freshEvent = await closed.contextHook({ agent: "build", messages: fresh })
+  assert.equal(freshEvent.guidance[0].text, `Harness research: ${actionText}`)
+  assert.equal(freshEvent.tools.read, undefined)
+})
+
+test("compaction resume keeps a new task protected after an older completed plan", async t => {
+  const stop = contextPolicy.opencode.researchStopAfter
+  const actionText = "Research is closed for this checkpoint. Execute the next required action using retained evidence. Do not finalize while required work remains."
+  const f = await fixture(t)
+  const plan = await createPlan(f.context, {
+    sessionID: "session", directory: f.directory, objective: "Finished work"
+  })
+  await f.context.storage.set(planKey("session"), { ...plan, completedAt: Date.now() - 1000 })
+  f.guard.startTurn("session", { agent: "build" })
+  const messages = [{ role: "user", content: "New ordinary task." }]
+  for (let i = 1; i <= stop; i++)
+    observedCall(messages, "read", "n" + i, { path: `n-${i}.mjs` }, `Source ${i}`)
+  await f.contextHook({ agent: "build", messages })
+  await f.sessionHooks.get("compaction")({ sessionID: "session" })
+  f.guard.finishCompaction("session", true)
+  const resumed = [{ role: "user", content: "Compacted summary" }]
+  const event = await f.contextHook({ agent: "build", messages: resumed })
+  assert.equal(event.guidance[0]?.text, `Harness research: ${actionText}`)
+  assert.equal(event.tools.read, undefined)
+})
+
+test("execute-wrapped context_cache verify counts only VERIFIED evidence", async t => {
+  const actionText = "Research is closed for this checkpoint. Execute the next required action using retained evidence. Do not finalize while required work remains."
+  const setup = async () => {
+    const f = await fixture(t)
+    const messages = [{ role: "user", content: "Investigate." }]
+    for (let i = 1; i <= contextPolicy.opencode.researchStopAfter; i++)
+      observedCall(messages, "read", "r" + i, { path: `r-${i}.mjs` }, `Source ${i}`)
+    return { f, messages, action: () => f.contextHook({ agent: "build", messages }) }
+  }
+  const base = await setup()
+  assert.equal((await base.action()).guidance[0].text, `Harness research: ${actionText}`)
+  for (const [id, value] of [
+    ["exec-control", '[{"id":"AC-01","status":"PENDING"}]'],
+    ["exec-open", '[{"id":"AC-01","status":"OPEN"}]'],
+    ["exec-arbitrary", '[{"id":"AC-01","status":"verified"}]'],
+    ["exec-unverified", '[{"id":"AC-01","status":"UNVERIFIED"}]']
+  ]) {
+    observedCall(base.messages, "execute", id,
+      { code: "return await tools.context_cache({ action: 'verify' })" }, value)
+    assert.equal((await base.action()).guidance[0].text, `Harness research: ${actionText}`, id)
+  }
+  const verifiedEntry = [{ id: "AC-01", status: "VERIFIED" }]
+  for (const [id, code, value] of [
+    ["exec-array", "return await tools.context_cache({ action: 'verify' })", JSON.stringify(verifiedEntry)],
+    ["exec-stringified", "return JSON.stringify(await tools.context_cache({ action: 'verify' }))", JSON.stringify(JSON.stringify(verifiedEntry))],
+    ["exec-nested", "return JSON.stringify(await tools.context_cache({ action: 'verify' }))", JSON.stringify({ status: JSON.stringify(verifiedEntry) })]
+  ]) {
+    const scenario = await setup()
+    assert.equal((await scenario.action()).guidance[0].text, `Harness research: ${actionText}`, id)
+    observedCall(scenario.messages, "execute", id, { code }, value)
+    const verified = await scenario.action()
+    assert.deepEqual(verified.guidance, [], id)
+    assert.ok(verified.tools.read, id)
+  }
 })

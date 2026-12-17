@@ -258,7 +258,7 @@ function reconcileAcceptance(plan, text) {
     if (!remaining.delete(criterionKey(item.text)))
       conflicts.set(item.id, "Frozen criterion is missing or changed.")
   }
-  if (remaining.size && !conflicts.size) {
+  if (remaining.size) {
     criteria.push({ id: scopeConflict, text: acceptanceHeading })
     conflicts.set(scopeConflict, "The checklist contains additional criteria.")
   }
