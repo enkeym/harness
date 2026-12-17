@@ -427,6 +427,18 @@ export default {
         "session.compaction.failed"
       ]
     })
+    const compactionMeta = (event) => ({
+      id: event.id,
+      created: Number.isFinite(event.created)
+        ? event.created
+        : event.data?.created,
+      durable: event.durable ?? event.data?.durable
+    })
+    const compactionEventData = (event) => ({
+      ...event.data,
+      ...(Number.isFinite(event.created) ? { created: event.created } : {}),
+      ...(event.durable ? { durable: event.durable } : {})
+    })
     const consume = async () => {
       for await (const event of events) {
         if (event.type === "model.updated") {
@@ -440,8 +452,11 @@ export default {
         if (compactionFinished && (event.data.reason || event.data.inputID))
           loopGuard.finishCompaction(
             event.data.sessionID,
-            event.type === "session.compaction.ended"
+            event.type === "session.compaction.ended",
+            compactionMeta(event)
           )
+        if (event.type === "session.compaction.started")
+          loopGuard.startCompaction(event.data.sessionID, compactionMeta(event))
         if (event.type === "session.execution.interrupted")
           loopGuard.finishCompaction(event.data.sessionID, false)
         if (event.type === "session.deleted")
@@ -507,7 +522,7 @@ export default {
           continue
         }
         if (event.type === "session.compaction.started") {
-          compactionStarted(event.data)
+          compactionStarted(compactionEventData(event))
           void recordLifecycle(
             {
               sessionID: event.data.sessionID,
@@ -521,8 +536,8 @@ export default {
         if (compactionFinished) {
           const result =
             event.type === "session.compaction.ended"
-              ? compactionEnded(event.data)
-              : compactionFailed(event.data)
+              ? compactionEnded(compactionEventData(event))
+              : compactionFailed(compactionEventData(event))
           finishCompaction(event.data.sessionID)
           void recordLifecycle(
             {

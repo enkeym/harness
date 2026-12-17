@@ -7,11 +7,11 @@ description: "Choose TokenSave/RAGSave search and bounded reads for indexed file
 
 Check root markers by read (`.tokensave/` graph, `.ragsave/rag.db` semantic);
 glob/grep may miss ignored paths. Never open databases. No marker → native
-search/read without discovery/status. Use TokenSave/RAGSave search and bounded
-reads for indexed files, including known paths, docs and continuation; shell
-is not an alternative. Local tools only for Git output, logs, external files
-or a demonstrated limitation. Temporary diffs and unindexed snapshots use
-native read/Git. Never duplicate an equivalent lookup.
+search/read without discovery/status. Exact lookup: native.
+Use TokenSave/RAGSave for indexed structural/semantic questions, including
+known paths, docs, continuation. Shell is not an alternative. Local tools:
+Git output, logs, external/temporary files, limitations. Temporary diffs and
+unindexed snapshots use native read/Git. Never duplicate an equivalent lookup.
 
 ## Exact callable paths
 
@@ -23,30 +23,13 @@ native read/Git. Never duplicate an equivalent lookup.
 | rag_status | tools.ragsave.rag_status | ragsave_rag_status |
 | rag_search | tools.ragsave.rag_search | ragsave_rag_search |
 
-Discover exact schemas/paths (execute: search({ namespace }); otherwise direct
-tools); no guessed aliases. Namespace: mcp/servers.json. tokensave_context uses
-task; tokensave_search uses query; path_include/path_exclude are string arrays.
-Load tokensave_more only for a named missing operation, never all; reuse schemas
-and return only needed entries.
+Discover exact schemas/paths (execute: search({ namespace }); else direct); no guessed aliases. Namespace: mcp/servers.json. `tokensave_context` uses task; `tokensave_search` uses query; path_include/path_exclude are string arrays. Load tokensave_more only for a named missing operation, never all; reuse schemas and return needed entries.
 
 ## Index and failures
 
-- Before first graph query call tokensave_status({}) and verify project_root.
-  Reuse status while server, target and relevant index inputs are unchanged.
-  Omit graph_root/graph_branch for served project; use a verified initialized
-  graph_root for another project (graph_branch requires graph_root).
-  Same-project selector error → correct once without both.
-- For RAG-only queries call rag_status, not tokensave_status. RAG is not a
-  graph. If freshness is uncertain compare last_sync_at to HEAD commit time;
-  stale_commits alone is insufficient. Verify graph represents target revision
-  and worktree. Refresh only through authorized existing mechanisms; read-only
-  reviewers report stale index, never sync/write. No automatic init.
-- Schema error → refresh affected schema once, retry corrected payload once.
-  Denied/absent tools or out-of-graph paths → authorized native route or
-  request missing evidence. No repeated route or unrelated MCP substitute.
-  Unknown tool does not prove missing index. Preserve error; use doctor for
-  repeated failures within permissions. Missing optional tool does not disable
-  others. Report limitation once, never restart the plan for diagnosis.
+- First graph query: call tokensave_status({}) and verify project_root. Reuse status while server, target and relevant inputs are unchanged. Omit graph_root/graph_branch for served project; another project requires verified initialized graph_root (graph_branch requires graph_root). Same-project selector error → correct once without both.
+- RAG-only: call rag_status, not tokensave_status; RAG is not a graph. Uncertain freshness: compare last_sync_at to HEAD commit time; stale_commits alone is insufficient. Verify graph represents target revision/worktree. Refresh only via authorized existing mechanisms; read-only reviewers report stale index, never sync/write; no auto init.
+- Schema error → refresh affected schema once, retry corrected payload once. Denied/absent tools or out-of-graph paths → authorized native route or request missing evidence; no repeated route or unrelated MCP substitute. Unknown tool ≠ missing index. Preserve error; use doctor for repeated failures within permissions. Missing optional tool doesn't disable others. Report limitation once; don't restart plan for diagnosis.
 
 ## Tool selection
 
@@ -61,15 +44,9 @@ and return only needed entries.
 
 ## Structural impact
 
-Group by changed behavior. With current graph query tokensave_callers and
-tokensave_impact for each affected symbol/shared contract; reuse overlap.
-Use tokensave_callees for changed dependencies, side effects or ordering.
-Start new/non-symbol changes at existing entries/consumers; missing graph
-node → native search. Verify source and follow indirect consumers until the
-invariant stops propagating; include implicit links and runtime dispatch.
-Stale/empty graph is not proof of no impact.
+Group by changed behavior. Current graph: tokensave_callers and tokensave_impact per affected symbol/shared contract; reuse overlap. Use tokensave_callees for changed dependencies, side effects or ordering. New/non-symbol changes start at existing entries/consumers; missing node → native search. Verify source; follow indirect consumers until invariant stops propagating; include implicit links and runtime dispatch. Stale/empty graph ≠ no impact.
 
-Choose available tools for named risks (also in delegated Explore):
+Choose available tools for named risks (also delegated Explore):
 
 | Risk | Tool |
 | --- | --- |
@@ -83,26 +60,11 @@ Choose available tools for named risks (also in delegated Explore):
 | Complex logic | complexity, hotspots |
 | Security | unsafe_patterns |
 
-For other risks discover matching read-only operations via tokensave_more.
-Verify hits in source/tests; reuse unchanged evidence, refresh affected
-boundaries after edits or trace natively. Never call tools just to cover the catalog.
+Discover remaining read-only operations via tokensave_more. Verify hits in source/tests; reuse unchanged evidence, refresh affected boundaries after edits or trace natively. Never call tools just to cover the catalog.
 
 ## Bounded retrieval
 
-- Start small: 30–80 relevant lines; expand for missing context only.
-  Whole small file only for its contract, not serial slices of large files.
-  Prefer format: "text", small limit, exact_total: false unless count needed;
-  reuse seen_node_ids as exclude_node_ids.
-- TokenSave read: file, mode: "lines", lines: "A-B"; offset/limit do not
-  bound it. Use exact project-relative paths verified in current source or
-  git ls-files/tokensave_files; historical paths belong to their revision.
-  Missing canonical path → verify base/path, not mode. Resolve skill links
-  from returned Base directory via client read.
-- Reuse complete unchanged ranges; if_digest only when their full content
-  is retained. Recover full_result with its named reader and exact marker path; never use an artifact reader for an ordinary file or directory.
-  Do not slice serialized responses or truncate evidence: narrow requests
-  and batch within limits; preserve real headers/line numbers.
-- No hits → verify spelling/path natively, broaden once if needed, RAG for
-  synonyms where relevant. Semantic proximity is not exact proof.
-  Scope RAG by path, expand for named gaps only. Verify current source before
-  editing; indexes may lag. Compact tool descriptions do not replace evidence.
+- Start small: 30–80 relevant lines; expand only for missing context. Whole small file only for its contract, never serial slices of large files. Prefer format: "text", small limit, exact_total: false unless count needed; reuse seen_node_ids as exclude_node_ids.
+- TokenSave read: file, mode "lines", lines "A-B"; offset/limit do not bound it. Use exact project-relative paths verified in current source or git ls-files/tokensave_files; historical paths belong to their revision. Missing canonical path → verify base/path, not mode. Resolve skill links from returned Base directory via client read.
+- Reuse complete unchanged ranges; if_digest only when full content is retained. Recover full_result with its named reader and exact marker path; never artifact reader for ordinary file/directory. Do not slice serialized responses or truncate evidence; narrow requests, batch within limits; preserve headers/line numbers.
+- No hits → verify spelling/path natively, broaden once if needed, RAG for synonyms where relevant; semantic proximity is not exact proof. Scope RAG by path, expand for named gaps only. Verify current source before editing; indexes may lag. Compact tool descriptions do not replace evidence.

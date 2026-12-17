@@ -399,7 +399,7 @@ export default { id: "harness", setup: async context => {
     assert.match(system, /without an index, use local tools/i, agent)
     assert.match(
       system,
-      /Use MCP for indexed project files, including known paths, docs and continuation/,
+      /Exact path\/text lookup stays native; structural or semantic questions use the indexed route/,
       agent
     )
     assert.match(

@@ -186,6 +186,72 @@ test("two simultaneous shares create only one child cache file", async t => {
   assert.deepEqual(fs.readdirSync(path.join(f.directory, ".opencode/context-cache")).sort(), bindings.sort())
 })
 
+test("sharing into a legacy child migrates it without deadlocking the binding lock", async t => {
+  const f = await fixture(t)
+  await f.save()
+  const root = fs.realpathSync(f.directory)
+  const id = "c".repeat(64)
+  const legacyDirectory = path.join(root, ".opencode/task-context")
+  fs.mkdirSync(legacyDirectory, { recursive: true })
+  fs.writeFileSync(path.join(legacyDirectory, `${id}.json`), JSON.stringify({
+    version: 1,
+    root,
+    checkpoint: "Legacy child step",
+    sources: []
+  }))
+  f.stored.set("task-context:child", id)
+
+  await Promise.race([
+    f.memory.share("source", "child"),
+    new Promise((_, reject) =>
+      setTimeout(() => reject(new Error("share deadlocked")), 500))
+  ])
+
+  assert.ok(f.stored.has(contextCacheKey("child")))
+  assert.equal(f.stored.has("task-context:child"), false)
+})
+
+test("clearing a stale saved cache after transfer keeps the recipient file", async t => {
+  const f = await fixture(t)
+  await f.save()
+  await f.memory.share("source", "child")
+  const childID = f.stored.get(contextCacheKey("child"))
+  const file = path.join(f.directory, ".opencode/context-cache", `${childID}.json`)
+
+  const clearing = f.run({ action: "save", sources: [] }, "child")
+  const moving = f.memory.transfer("child", "target")
+  await Promise.all([clearing, moving])
+
+  assert.equal(f.stored.get(contextCacheKey("target")), childID)
+  assert.equal(fs.existsSync(file), true)
+  assert.equal(f.stored.has(contextCacheKey("child")), false)
+})
+
+test("explicit clear does not delete a changed binding file it did not validate", async t => {
+  const f = await fixture(t)
+  await f.save()
+  await f.memory.share("source", "child")
+  await f.run({
+    action: "save",
+    sources: [{ file: "source.mjs", lines: "2-3" }]
+  }, "target")
+  const targetID = f.stored.get(contextCacheKey("target"))
+  const targetFile = path.join(f.directory, ".opencode/context-cache", `${targetID}.json`)
+
+  const clearing = f.run({ action: "save", sources: [] }, "child")
+  const moving = f.memory.transfer("target", "child")
+  await Promise.all([clearing, moving])
+
+  const restored = await f.run({
+    action: "restore",
+    sources: [{ file: "source.mjs", lines: "2-3" }]
+  }, "child")
+  assert.match(restored.content, /2\tsecond\n3\tthird/)
+  assert.equal(fs.existsSync(targetFile), true)
+  assert.equal(f.stored.get(contextCacheKey("child")), targetID)
+  assert.equal(f.stored.has(contextCacheKey("target")), false)
+})
+
 test("context cache restores verified file contents even if the saved text is damaged", async t => {
   const f = await fixture(t)
   await f.save()
@@ -202,6 +268,161 @@ test("context cache restores verified file contents even if the saved text is da
 
   assert.match(restored.content, /2\tsecond/)
   assert.doesNotMatch(restored.content, /unverified|3\tthird/)
+})
+
+test("one parent shares concurrently with different children without cross-binding", async t => {
+  const f = await fixture(t)
+  await f.save()
+  const parent = f.stored.get(contextCacheKey("source"))
+
+  await Promise.all([
+    f.memory.share("source", "child-a"),
+    f.memory.share("source", "child-b")
+  ])
+
+  assert.equal(f.stored.get(contextCacheKey("source")), parent)
+  const first = f.stored.get(contextCacheKey("child-a"))
+  const second = f.stored.get(contextCacheKey("child-b"))
+  assert.ok(first)
+  assert.ok(second)
+  assert.notEqual(first, second)
+  for (const child of ["child-a", "child-b"]) {
+    const restored = await f.run({ action: "restore", sources: [{ file: "source.mjs", lines: "2-3" }] }, child)
+    assert.match(restored.content, /2\tsecond\n3\tthird/)
+  }
+})
+
+test("a concurrent child save keeps its binding when parent share is in flight", async t => {
+  const f = await fixture(t)
+  await f.save()
+  fs.writeFileSync(path.join(f.directory, "child.mjs"), "childline\n")
+  const childText = `file: child.mjs\nmode: lines\ndigest: ${"b".repeat(64)}\n\n1\tchildline`
+  f.context.session.context = async () => [{
+    type: "assistant",
+    content: [{
+      type: "tool",
+      name: "execute",
+      state: {
+        status: "completed",
+        content: [{ type: "text", text: JSON.stringify({ source: childText }) }]
+      }
+    }]
+  }]
+  const sourceKey = contextCacheKey("source")
+  const targetKey = contextCacheKey("child")
+  const paused = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const originalGet = f.context.storage.get.bind(f.context.storage)
+  let armed = true
+  f.context.storage.get = async key => {
+    if (key === sourceKey && armed) {
+      armed = false
+      paused.resolve()
+      await release.promise
+    }
+    return originalGet(key)
+  }
+
+  const share = f.memory.share("source", "child")
+  await paused.promise
+  const save = f.run({
+    action: "save",
+    sources: [{ file: "child.mjs", lines: "1" }]
+  }, "child")
+  await new Promise(resolve => setTimeout(resolve, 50))
+  release.resolve()
+  await Promise.all([share, save])
+
+  const restored = await f.run({
+    action: "restore",
+    sources: [{ file: "child.mjs", lines: "1" }]
+  }, "child")
+  assert.match(restored.content, /1\tchildline/)
+  assert.notEqual(f.stored.get(targetKey), f.stored.get(contextCacheKey("source")))
+})
+
+test("a concurrent child clear keeps the cleared binding when parent share is in flight", async t => {
+  const f = await fixture(t)
+  await f.save()
+  f.context.session.get = async ({ sessionID }) =>
+    sessionID === "child" ? { id: "child", parentID: "source" } : { id: sessionID }
+  const sourceKey = contextCacheKey("source")
+  const targetKey = contextCacheKey("child")
+  const paused = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const originalGet = f.context.storage.get.bind(f.context.storage)
+  let armed = true
+  f.context.storage.get = async key => {
+    if (key === sourceKey && armed) {
+      armed = false
+      paused.resolve()
+      await release.promise
+    }
+    return originalGet(key)
+  }
+
+  const share = f.memory.share("source", "child")
+  await paused.promise
+  const clear = f.run({ action: "save", sources: [] }, "child")
+  await new Promise(resolve => setTimeout(resolve, 50))
+  release.resolve()
+  await Promise.all([share, clear])
+
+  assert.equal(f.stored.get(targetKey), "cleared")
+  const restored = await f.run({
+    action: "restore",
+    sources: [{ file: "source.mjs", lines: "2" }]
+  }, "child")
+  assert.match(restored.content, /No saved context cache/)
+})
+
+test("a shared child cache does not inherit the parent plan binding", async t => {
+  const f = await fixture(t)
+  await createPlan(f.context, {
+    sessionID: "source",
+    directory: f.directory,
+    objective: "Parent plan stays with the parent",
+    stage: "implementation"
+  })
+  await f.save()
+  await f.memory.share("source", "child")
+
+  const childId = f.stored.get(contextCacheKey("child"))
+  const child = JSON.parse(
+    fs.readFileSync(
+      path.join(f.directory, ".opencode/context-cache", `${childId}.json`),
+      "utf8"
+    )
+  )
+  assert.equal(child.plan, null)
+  assert.equal(child.planID, null)
+  assert.equal(child.selection, "automatic")
+  assert.ok(child.sources.every(source => source.automatic))
+  assert.ok(f.stored.get(contextCacheKey("source")))
+})
+
+test("a parent plan change blocks sharing its stale cached ranges", async t => {
+  const f = await fixture(t)
+  await createPlan(f.context, {
+    sessionID: "source",
+    directory: f.directory,
+    objective: "Original active plan",
+    stage: "implementation"
+  })
+  await f.save()
+  const userPlan = path.join(f.directory, ".opencode/plans", "user-owned.md")
+  fs.mkdirSync(path.dirname(userPlan), { recursive: true })
+  fs.writeFileSync(userPlan, "## Objective\n\nChanged parent plan\n")
+  await adoptPlan(f.context, { sessionID: "source", directory: f.directory, file: userPlan })
+
+  await f.memory.share("source", "child")
+
+  assert.equal(f.stored.get(contextCacheKey("child")), undefined)
+  const restored = await f.run({
+    action: "restore",
+    sources: [{ file: "source.mjs", lines: "2" }]
+  }, "child")
+  assert.match(restored.content, /No saved context cache/)
 })
 
 test("context cache written after a move references the plan by an absolute path", async t => {

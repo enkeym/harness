@@ -372,3 +372,43 @@ test("reprojecting a checkpoint replaces its own old block and rechecks authoriz
   await project(event)
   assert.deepEqual(event.messages[0].content, [{ type: "text", text: summary }])
 })
+
+test("two sequential compactions keep the open plan, items, verified state, next step and changed instruction", async (t) => {
+  const f = checkpointFixture(t)
+  const plan = await f.plan(["- [x] VERIFIED_ITEM", "- [ ] OPEN_ITEM"])
+  fs.appendFileSync(
+    plan.file,
+    "\n## Оставшиеся шаги\n\n### 1. NEXT_STEP_FROM_PLAN\n"
+  )
+  const history = [{ type: "user", text: "OLD_REQUEST", time: { created: 1 } }]
+  f.context.session.context = async () => history
+  f.context.permission = { assert: async () => {} }
+  await registerBrief(f.context, {}, { enabled: true })
+
+  const first = await taskCheckpoint(f.context, "source")
+  assert.equal(first.instruction, "OLD_REQUEST")
+  assert.match(first.summary, /Task plan: \.opencode\/plans\//)
+  history.push({ type: "compaction", status: "completed", summary: first.summary })
+  history.push({ type: "user", text: "CHANGED_REQUEST", time: { created: 2 } })
+
+  const second = await taskCheckpoint(f.context, "source")
+  assert.equal(second.instruction, "CHANGED_REQUEST")
+  assert.equal(second.plan.id, plan.id)
+  assert.equal(second.plan.completedAt, undefined)
+  history.push({ type: "compaction", status: "completed", summary: second.summary })
+
+  const event = {
+    sessionID: "source",
+    agent: "build",
+    system: [],
+    messages: [{ role: "user", content: [{ type: "text", text: second.summary }] }]
+  }
+  await f.hooks.get("context")(event)
+  const text = JSON.stringify(event.messages)
+  assert.equal((text.match(/Current bound plan/g) ?? []).length, 1)
+  assert.match(text, /Current bound plan \(verified for this request/)
+  assert.match(text, /\[x\] VERIFIED_ITEM/)
+  assert.match(text, /\[ \] OPEN_ITEM/)
+  assert.match(text, /NEXT_STEP_FROM_PLAN/)
+  assert.doesNotMatch(text, /OLD_REQUEST/)
+})

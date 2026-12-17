@@ -12,7 +12,9 @@ import {
   compactSession,
   compactionEnded,
   compactionFailed,
+  compactionOrderOf,
   compactionStarted,
+  compareCompactionOrder,
   finishCompaction,
   interruptCompaction,
   waitForCompaction
@@ -328,6 +330,56 @@ test("Handoff compacts a session without creating or resuming a plan", async (t)
   assert.equal(f.prompts.length, 0)
   assert.equal(fs.existsSync(path.join(f.directory, ".opencode/plans")), false)
   assert.equal(fs.existsSync(path.join(f.directory, ".opencode/HANDOFF.md")), false)
+})
+
+test("two sequential manual compactions without a plan stay independent on one session", async (t) => {
+  const f = fixture(t)
+  const history = [{ type: "user", text: "First task" }]
+  f.context.session.context = async () => history
+  await registerHandoff(f.context)
+
+  await f.run()
+  history.splice(0, history.length, { type: "user", text: "Second task" })
+  await f.run()
+
+  assert.equal(f.compacted.length, 2)
+  assert.equal(f.compacted[0].sessionID, "source")
+  assert.equal(f.compacted[1].sessionID, "source")
+  assert.equal(f.prompts.length, 0)
+  assert.equal(f.stored.get("plan:source"), undefined)
+  assert.equal(fs.existsSync(path.join(f.directory, ".opencode/plans")), false)
+  assert.equal(f.events.at(-1).data.status, "ready")
+})
+
+test("two sequential manual handoffs keep the active plan and its checkpoint items", async (t) => {
+  const f = fixture(t)
+  const plan = await createPlan(f.context, {
+    sessionID: "source",
+    directory: f.directory,
+    objective: "Keep the active handoff plan",
+    stage: "implementation"
+  })
+  fs.appendFileSync(
+    plan.file,
+    "\n## Checkpoint\n\n- [x] VERIFIED_HANDOFF\n- [ ] OPEN_HANDOFF\n\n## Оставшиеся шаги\n\n### 1. NEXT_HANDOFF\n"
+  )
+  await registerHandoff(f.context)
+
+  await f.run()
+  assert.equal(f.compacted.length, 1)
+  assert.equal(f.prompts.length, 1)
+  assert.equal(f.stored.get("plan:source").id, plan.id)
+  assert.equal(f.stored.get("plan:source").completedAt, undefined)
+
+  await f.run()
+  assert.equal(f.compacted.length, 2)
+  assert.equal(f.prompts.length, 2)
+  assert.equal(f.stored.get("plan:source").id, plan.id)
+  assert.equal(f.stored.get("plan:source").completedAt, undefined)
+  const text = fs.readFileSync(plan.file, "utf8")
+  assert.match(text, /\[x\] VERIFIED_HANDOFF/)
+  assert.match(text, /\[ \] OPEN_HANDOFF/)
+  assert.match(text, /NEXT_HANDOFF/)
 })
 
 test("the plan reference carries the path without the plan body", () => {
@@ -971,6 +1023,94 @@ test("B7 a tagged foreign start preserves the current owner for its untagged end
   assert.equal(operation.status, "completed")
   assert.equal((await waitForCompaction(operation, 100)).status, "completed")
 })
+
+test("compaction order accepts raw and normalized events and prefers seq for one aggregate", () => {
+  const early = {
+    created: 100,
+    durable: { aggregateID: "session:source", seq: 1 }
+  }
+  const late = {
+    created: 100,
+    durable: { aggregateID: "session:source", seq: 2 }
+  }
+  assert.equal(compareCompactionOrder(early, compactionOrderOf(late)), -1)
+  assert.equal(compareCompactionOrder(late, compactionOrderOf(early)), 1)
+  assert.equal(compareCompactionOrder(early, compactionOrderOf(early)), 0)
+  assert.equal(
+    compareCompactionOrder(
+      { ...early, created: 200 },
+      compactionOrderOf({ ...late, created: 100 })
+    ),
+    -1
+  )
+  assert.equal(compareCompactionOrder({ created: 100 }, compactionOrderOf({ created: 200 })), -1)
+  assert.equal(compareCompactionOrder({ created: 200 }, compactionOrderOf({ created: 100 })), 1)
+  assert.equal(compareCompactionOrder({ created: 100 }, compactionOrderOf({ created: 100 })), 0)
+})
+
+for (const terminal of ["ended", "failed"]) {
+  for (const [variant, startSeq] of [
+    ["stale", 10],
+    ["duplicate", 20]
+  ]) {
+    test(`an untagged ${variant} started does not clear tracking of the current compaction (${terminal})`, async (t) => {
+      const f = fixture(t)
+      const sessionID = "audit"
+      const e = (seq) => ({
+        sessionID,
+        reason: "manual",
+        created: 100,
+        durable: { aggregateID: sessionID, seq }
+      })
+      const operation = beginCompaction(sessionID)
+      await compactSession(
+        { session: { compact: () => ({ id: "new" }) } },
+        sessionID,
+        operation
+      )
+      compactionStarted({ ...e(20), inputID: "new" })
+      compactionStarted(e(startSeq))
+      if (terminal === "ended") compactionEnded(e(21))
+      else compactionFailed(e(21))
+      assert.equal(operation.status, terminal === "ended" ? "completed" : "failed")
+    })
+  }
+
+  test(`a stale ${terminal} before the retry start does not settle the retry and the actual end completes once`, async (t) => {
+    const f = fixture(t)
+    f.context.session.compact = async () => ({ id: "manual-2" })
+    const operation = beginCompaction("source")
+    await compactSession(f.context, "source", operation)
+    compactionStarted({
+      sessionID: "source",
+      inputID: "manual-2",
+      reason: "manual",
+      created: 200,
+      durable: { aggregateID: "session:source", seq: 20 }
+    })
+    const stale = {
+      sessionID: "source",
+      reason: "manual",
+      created: 100,
+      durable: { aggregateID: "session:source", seq: 10 }
+    }
+    if (terminal === "ended") compactionEnded(stale)
+    else compactionFailed(stale)
+    assert.equal(operation.status, "pending")
+
+    const actual = {
+      sessionID: "source",
+      reason: "manual",
+      created: 300,
+      durable: { aggregateID: "session:source", seq: 30 }
+    }
+    compactionEnded(actual)
+    assert.equal(operation.status, "completed")
+    const result = await waitForCompaction(operation, 100)
+    assert.equal(result.status, "completed")
+    assert.equal(operation.status, "completed")
+  })
+}
 
 test("A6 a failed compaction keeps the checkpoint and evidence without continuing", async (t) => {
   const f = fixture(t)

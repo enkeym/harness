@@ -126,8 +126,21 @@ function activeEvidenceMessages(messages, plan, completion) {
   )
 }
 
+const bindingLocks =
+  (globalThis[Symbol.for("harness.evidence-cache.bindings")] ??= new Map())
+
 export async function registerContextCache(context, projectCompaction) {
   const root = await fs.realpath(context.location.directory)
+  const withBindingLock = (sessionID, write) =>
+    serializeWrite(bindingLocks, sessionID, write)
+  const withBindingLocks = (sessionIDs, write) => {
+    const ids = [...new Set(sessionIDs.filter(Boolean))].sort()
+    const next = (index) =>
+      index === ids.length
+        ? write()
+        : withBindingLock(ids[index], () => next(index + 1))
+    return next(0)
+  }
   const directory = path.join(root, ".opencode", "context-cache")
   const legacyDirectory = path.join(root, ".opencode", "task-context")
   const lifecycleWrites = new Map()
@@ -186,13 +199,14 @@ export async function registerContextCache(context, projectCompaction) {
       selection: saved.selection ?? "automatic"
     })
   }
-  const persist = async (
+  const persistUnlocked = async (
     sessionID,
     saved,
     sources,
     selection = saved?.selection ?? "automatic"
   ) => {
-    const id = saved?.id ?? hash(randomUUID())
+    const binding = await context.storage.get(contextCacheKey(sessionID))
+    const id = saved?.id && saved.id === binding ? saved.id : hash(randomUUID())
     const plan = await optionalPlan(sessionID)
     await writeSaved(id, {
       plan: plan && !plan.completedAt ? planTarget(plan, root) : null,
@@ -203,12 +217,19 @@ export async function registerContextCache(context, projectCompaction) {
     await context.storage.set(contextCacheKey(sessionID), id)
     return id
   }
-  const migrate = async (sessionID, id, legacy) => {
-    await persist(sessionID, { id }, legacy.sources, "explicit")
+  const persist = (
+    sessionID,
+    saved,
+    sources,
+    selection = saved?.selection ?? "automatic"
+  ) => withBindingLock(sessionID, () =>
+    persistUnlocked(sessionID, saved, sources, selection))
+  const migrateUnlocked = async (sessionID, id, legacy) => {
+    await persistUnlocked(sessionID, { id }, legacy.sources, "explicit")
     await context.storage.remove(legacyContextCacheKey(sessionID))
-    return load(sessionID)
+    return loadUnlocked(sessionID)
   }
-  const load = async (sessionID, { completing = false } = {}) => {
+  const loadUnlocked = async (sessionID, { completing = false } = {}) => {
     const id = await context.storage.get(contextCacheKey(sessionID))
     if (id === clearedSelection) return null
     if (validID(id)) {
@@ -256,8 +277,10 @@ export async function registerContextCache(context, projectCompaction) {
       !Array.isArray(saved.sources)
     )
       throw new Error("Unsupported legacy task context")
-    return migrate(sessionID, legacyID, saved)
+    return migrateUnlocked(sessionID, legacyID, saved)
   }
+  const load = (sessionID, options) =>
+    withBindingLock(sessionID, () => loadUnlocked(sessionID, options))
   const sourceFile = async (file) => {
     const resolved = path.resolve(root, file)
     if (!inside(root, resolved))
@@ -273,19 +296,21 @@ export async function registerContextCache(context, projectCompaction) {
       )
     return canonical
   }
-  const clear = async (sessionID, saved, { explicit = false } = {}) => {
-    const key = contextCacheKey(sessionID)
-    const binding = await context.storage.get(key)
-    if (validID(binding) && binding !== saved?.id) return false
-    const session = explicit
-      ? await context.session.get({ sessionID }).catch(() => undefined)
-      : undefined
-    if (saved) await fs.rm(fileFor(saved.id), { force: true })
-    if (session?.parentID) await context.storage.set(key, clearedSelection)
-    else await context.storage.remove(key)
-    await context.storage.remove(legacyContextCacheKey(sessionID))
-    return Boolean(saved)
-  }
+  const clear = async (sessionID, saved, { explicit = false } = {}) =>
+    withBindingLock(sessionID, async () => {
+      const key = contextCacheKey(sessionID)
+      const binding = await context.storage.get(key)
+      if (validID(binding) && binding !== saved?.id) return false
+      const session = explicit
+        ? await context.session.get({ sessionID }).catch(() => undefined)
+        : undefined
+      const removed = Boolean(saved && validID(saved.id) && binding === saved.id)
+      if (removed) await fs.rm(fileFor(saved.id), { force: true })
+      if (session?.parentID) await context.storage.set(key, clearedSelection)
+      else await context.storage.remove(key)
+      await context.storage.remove(legacyContextCacheKey(sessionID))
+      return removed
+    })
   const pruneBase = async (base, prefix) => {
     const real = await fs.realpath(base).catch((error) => {
       if (error.code === "ENOENT") return null
@@ -631,7 +656,6 @@ export async function registerContextCache(context, projectCompaction) {
       execute: ({ sources, status }, invocation) => cacheTool.execute(status ? { action: "status" } : { action: "restore", sources }, invocation)
     })
   })
-  const pendingShares = new Map()
   const memory = {
     lifecycle,
     bindCompletionCall(sessionID, completionID, callID) {
@@ -643,9 +667,11 @@ export async function registerContextCache(context, projectCompaction) {
     reference,
     prune,
     async forgetEmptySelection(sessionID) {
-      const key = contextCacheKey(sessionID)
-      if (await context.storage.get(key) === clearedSelection)
-        await context.storage.remove(key)
+      await withBindingLock(sessionID, async () => {
+        const key = contextCacheKey(sessionID)
+        if (await context.storage.get(key) === clearedSelection)
+          await context.storage.remove(key)
+      })
     },
     async prepare(sessionID, messages) {
       await retainVerificationObservations(context, sessionID, messages)
@@ -753,19 +779,20 @@ export async function registerContextCache(context, projectCompaction) {
       return reference(sessionID)
     },
     async transfer(sourceID, targetID) {
-      const saved = await load(sourceID)
-      if (!saved) return
-      await context.storage.set(contextCacheKey(targetID), saved.id)
-      await context.storage.remove(contextCacheKey(sourceID))
-      await context.storage.remove(legacyContextCacheKey(sourceID))
+      if (!sourceID || !targetID || sourceID === targetID) return
+      await withBindingLocks([sourceID, targetID], async () => {
+        const saved = await loadUnlocked(sourceID)
+        if (!saved) return
+        await context.storage.set(contextCacheKey(targetID), saved.id)
+        await context.storage.remove(contextCacheKey(sourceID))
+        await context.storage.remove(legacyContextCacheKey(sourceID))
+      })
     },
     async share(sourceID, targetID) {
-      const pending = pendingShares.get(targetID)
-      if (pending) return pending
-      const copy = (async () => {
+      await withBindingLocks([sourceID, targetID], async () => {
         const key = contextCacheKey(targetID)
-        if (await load(targetID) || await context.storage.get(key)) return
-        const saved = await load(sourceID)
+        if (await loadUnlocked(targetID) || await context.storage.get(key)) return
+        const saved = await loadUnlocked(sourceID)
         if (!saved) return
         const id = hash(randomUUID())
         await writeSaved(id, {
@@ -775,14 +802,9 @@ export async function registerContextCache(context, projectCompaction) {
           sources: saved.sources.map(source => ({ ...source, automatic: true })),
           selection: "automatic"
         })
+        if (await context.storage.get(key)) return
         await context.storage.set(key, id)
-      })()
-      pendingShares.set(targetID, copy)
-      try {
-        await copy
-      } finally {
-        pendingShares.delete(targetID)
-      }
+      })
     }
   }
   await context.session.hook("compaction", async event => {

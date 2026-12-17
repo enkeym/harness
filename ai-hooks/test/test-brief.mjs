@@ -2,6 +2,7 @@ import "./env-isolate.mjs"
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import fs from "node:fs"
+import fsp from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { spawnSync } from "node:child_process"
@@ -2550,4 +2551,160 @@ test("Tasker revision of ordinary work creates one tracked plan", async t => {
   assert.equal(first.trackAcceptance, true)
   assert.equal(first.stage, "planning")
   await assert.rejects(reopenTaskerPlan(context, sessionID, { revision: 1, directory }), /Stale/)
+})
+
+test("acceptance status blocks a removed criterion and added scope together", async (t) => {
+  const f = fixture(t)
+  await registerContextCache(f.context)
+  const plan = await createPlan(f.context, {
+    sessionID: "source", directory: f.directory, objective: "Check frozen criteria",
+    stage: "planning", trackAcceptance: true
+  })
+  const base = fs.readFileSync(plan.file, "utf8") + "\n## Acceptance\n\n"
+  fs.writeFileSync(plan.file, base + "- [ ] First criterion\n- [ ] Second criterion\n")
+  await updatePlan(f.context, { sessionID: "source" })
+  const run = input => f.tools.get("context_cache").execute(input, { sessionID: "source" })
+  const statuses = async () => JSON.parse((await run({ action: "status" })).content)
+
+  fs.writeFileSync(plan.file, base + "- [ ] First criterion\n- [ ] Added criterion\n")
+  const changed = await statuses()
+  assert.deepEqual(changed.map(({ id }) => id), ["AC-01", "AC-02", "AC-SCOPE"])
+  assert.equal(changed[1].status, "PENDING")
+  assert.equal(changed[1].reason.code, "ACCEPTANCE_CONFLICT")
+  assert.equal(changed[2].status, "PENDING")
+  assert.equal(changed[2].reason.code, "ACCEPTANCE_CONFLICT")
+  await assert.rejects(completePlan(f.context, "source"), /AC-02[\s\S]*AC-SCOPE/)
+})
+
+test("acceptance reorder preserves frozen IDs and verified status without opening revision", async (t) => {
+  const f = fixture(t)
+  await registerContextCache(f.context)
+  await registerBrief(f.context, await registerHandoff(f.context), f.policy)
+  const plan = await createPlan(f.context, {
+    sessionID: "source", directory: f.directory, objective: "Check frozen reorder",
+    stage: "planning", trackAcceptance: true
+  })
+  const base = fs.readFileSync(plan.file, "utf8") + "\n## Acceptance\n\n"
+  const checklist = [
+    "- [ ] First criterion",
+    "- [ ] Second criterion",
+    "- [ ] Third criterion"
+  ]
+  fs.writeFileSync(plan.file, base + checklist.join("\n") + "\n")
+  await updatePlan(f.context, { sessionID: "source" })
+  fs.writeFileSync(path.join(f.directory, "contract.mjs"), "contract")
+  const time = { created: Date.now() + 10, completed: Date.now() + 20 }
+  const observation = id => ({
+    type: "tool", id, name: "shell", time,
+    state: { status: "completed", input: { command: "node --test contract.test.mjs" }, metadata: { exitCode: 0 } }
+  })
+  f.context.session.context = async () => [{
+    content: checklist.map((_, index) => observation(`order-${index + 1}`))
+  }]
+  const run = input => f.tools.get("context_cache").execute(input, { sessionID: "source" })
+  for (const [index, criterion] of ["AC-01", "AC-02", "AC-03"].entries()) {
+    const [verified] = JSON.parse((await run({
+      action: "verify", criterion, toolID: `order-${index + 1}`, files: ["contract.mjs"],
+      claim: `The contract check covers ${criterion}.`
+    })).content)
+    assert.equal(verified.status, "VERIFIED")
+  }
+
+  const reorderedChecklist = [
+    "- [ ] First criterion",
+    "- [ ] Third criterion",
+    "- [ ] Second criterion"
+  ]
+  fs.writeFileSync(plan.file, base + reorderedChecklist.join("\n") + "\n")
+  const reordered = JSON.parse((await run({ action: "status" })).content)
+  assert.deepEqual(reordered.map(({ id, text, status }) => [id, text, status]), [
+    ["AC-01", "First criterion", "VERIFIED"],
+    ["AC-02", "Second criterion", "VERIFIED"],
+    ["AC-03", "Third criterion", "VERIFIED"]
+  ])
+  const control = input => f.tools.get("acceptance_control").execute(input, { sessionID: "source" })
+  await assert.rejects(control({ action: "proposal" }), /already match the checklist/i)
+  const completed = await completePlan(f.context, "source")
+  assert.ok(completed.completedAt)
+  assert.deepEqual(completed.acceptance.criteria.map(item => item.id), ["AC-01", "AC-02", "AC-03"])
+})
+
+test("child acceptance status keeps frozen RECORDED evidence without reading the plan file", async (t) => {
+  const f = fixture(t)
+  await registerContextCache(f.context)
+  const plan = await createPlan(f.context, {
+    sessionID: "source", directory: f.directory, objective: "Check child recording",
+    stage: "planning", trackAcceptance: true
+  })
+  const base = fs.readFileSync(plan.file, "utf8") + "\n## Acceptance\n\n"
+  const checklist = "- [ ] First criterion\n"
+  fs.writeFileSync(plan.file, base + checklist)
+  await updatePlan(f.context, { sessionID: "source" })
+  fs.writeFileSync(path.join(f.directory, "contract.mjs"), "contract")
+  const time = { created: Date.now() + 10, completed: Date.now() + 20 }
+  f.context.session.context = async () => [{ content: [{
+    type: "tool", id: "child-check", name: "shell", time,
+    state: { status: "completed", input: { command: "node --test contract.test.mjs" }, metadata: { exitCode: 0 } }
+  }] }]
+  const run = (input, sessionID = "source") => f.tools.get("context_cache").execute(input, { sessionID })
+  const [verified] = JSON.parse((await run({
+    action: "verify", criterion: "AC-01", toolID: "child-check", files: ["contract.mjs"],
+    claim: "The contract check passed."
+  })).content)
+  assert.equal(verified.status, "VERIFIED")
+  f.sessions.set("child", { parentID: "source", location: { directory: f.directory }, agent: "explore" })
+  const statuses = async sessionID => JSON.parse((await run({ action: "status" }, sessionID)).content)
+  const readFile = fsp.readFile
+  const planReads = []
+  fsp.readFile = async (file, ...args) => {
+    planReads.push(path.resolve(String(file)))
+    return readFile.call(fsp, file, ...args)
+  }
+  try {
+    const initial = await statuses("child")
+    assert.deepEqual(initial.map(({ id, status }) => [id, status]), [["AC-01", "RECORDED"]])
+    assert.equal(JSON.stringify(initial).includes(plan.file), false)
+    fs.writeFileSync(plan.file, base + checklist + "- [ ] Extra criterion\n")
+    const drifted = await statuses("child")
+    assert.deepEqual(drifted.map(({ id, status }) => [id, status]), [["AC-01", "RECORDED"]])
+    assert.equal(JSON.stringify(drifted).includes(plan.file), false)
+  } finally {
+    fsp.readFile = readFile
+  }
+  assert.equal(planReads.includes(plan.file), false)
+  assert.deepEqual((await statuses()).map(({ id, status }) => [id, status]), [
+    ["AC-01", "VERIFIED"], ["AC-SCOPE", "PENDING"]
+  ])
+  fs.writeFileSync(plan.file, base + checklist)
+  fs.writeFileSync(path.join(f.directory, "contract.mjs"), "changed")
+  assert.equal((await statuses())[0].reason.code, "INPUT_CHANGED")
+  assert.equal((await statuses("child"))[0].status, "RECORDED")
+})
+
+test("cancelled completion stays distinct from success and child verify remains isolated", async (t) => {
+  const f = fixture(t)
+  await registerContextCache(f.context)
+  const plan = await createPlan(f.context, {
+    sessionID: "source", directory: f.directory, objective: "Check cancellation semantics",
+    stage: "planning", trackAcceptance: true
+  })
+  const base = fs.readFileSync(plan.file, "utf8") + "\n## Acceptance\n\n- [ ] First criterion\n"
+  fs.writeFileSync(plan.file, base)
+  await updatePlan(f.context, { sessionID: "source" })
+  f.sessions.set("child", { parentID: "source", location: { directory: f.directory }, agent: "explore" })
+  await assert.rejects(
+    f.tools.get("context_cache").execute({ action: "verify", criterion: "AC-01", toolID: "x", files: ["a.mjs"], claim: "x" }, { sessionID: "child" }),
+    /coordinator/
+  )
+  const run = input => f.tools.get("context_cache").execute(input, { sessionID: "source" })
+  await assert.rejects(run({ action: "complete" }), /AC-01/)
+  const cancelled = await run({ action: "complete", cancelled: true })
+  assert.match(cancelled.content, /Plan marked cancelled/)
+  assert.doesNotMatch(cancelled.content, /Plan marked complete/)
+  const closed = await readPlan(f.context, "source")
+  assert.equal(closed.cancelledAt, closed.completedAt)
+  assert.equal(closed.acceptance.criteria[0].id, "AC-01")
+  assert.equal(closed.acceptance.criteria[0].text, "First criterion")
+  const status = JSON.parse((await run({ action: "status" })).content)
+  assert.equal(status.some(item => item.status === "VERIFIED"), false)
 })

@@ -13,6 +13,7 @@ import { boundToolResult, registerArtifactReader } from "./output-bounds.mjs"
 import { sanitizeMessageTexts } from "./dsml.mjs"
 import { inside } from "./local-state.mjs"
 import { acceptanceBlockerNotice, readPlan } from "./plan-store.mjs"
+import { compareCompactionOrder, compactionOrderOf } from "./session-compaction.mjs"
 import { cacheCompletion, cacheLifecycleKey, executeResearchEvidence, executeTokenSaveReadInput, isIndexedDirectReadTool, isIndexedResearchTool, isUnchangedRead, nativeReadContinuation, recordedCacheCompletion, readResultBlocks, researchEvidence, tokenSaveReadRange } from "./read-results.mjs"
 import { projectIndexMarkers } from "./retrieval-routing.mjs"
 import { canonicalProfile, researchProfiles, workerProfiles } from "./subagent-profiles.mjs"
@@ -289,6 +290,12 @@ const classifyShellCall = input => {
   if (isShellOutputOnly({ name: "shell", input }) || shellNoOpOnly(command)) return "control"
   return "action"
 }
+const integerValueAt = (node) => {
+  const text = node.trim()
+  if (!/^(?:0|[1-9]\d*)$/.test(text)) return undefined
+  const value = Number(text)
+  return Number.isSafeInteger(value) ? value : undefined
+}
 const executeCallInput = (code, match) => {
   const open = code.indexOf("(", match.index + match[0].length)
   if (open < 0) return {}
@@ -299,8 +306,29 @@ const executeCallInput = (code, match) => {
   for (const [key, node] of properties) {
     const value = stringValueAt(node, 0)
     if (value !== null) input[key] = value
+    else if (key === "symbols") input.symbols = true
+    else if (key === "limit" || key === "max_depth") {
+      const integer = integerValueAt(node)
+      if (integer === undefined) input[key] = null
+      else input[key] = integer
+    }
   }
   return input
+}
+const narrowLookupTools = new Set([
+  "tokensave_tokensave_callers",
+  "tokensave_tokensave_impact",
+  "tokensave_callers",
+  "tokensave_impact"
+])
+const isNarrowLookupCall = (tool, input) => {
+  if (!narrowLookupTools.has(tool)) return false
+  if (typeof input?.symbol !== "string" || !input.symbol.trim() || input.symbols !== undefined) return false
+  if (!Number.isInteger(input.limit) || input.limit <= 0 || input.limit > 3) return false
+  if (/impact$/.test(tool))
+    return Number.isInteger(input.max_depth) && input.max_depth >= 0 && input.max_depth <= 1
+  return input.max_depth === undefined ||
+    (Number.isInteger(input.max_depth) && input.max_depth >= 0 && input.max_depth <= 1)
 }
 const promiseAllRanges = code => {
   const ranges = []
@@ -394,7 +422,8 @@ function classifyCall(tool, input) {
   if (tool === "execute") return classifyExecuteCall(input)
   if (shellTools.has(tool)) return classifyShellCall(input)
   if (researchTools.has(tool)) return nativeSearchTools.has(tool) ? "search" : "read"
-  if (isIndexedResearchTool(tool)) return isIndexedDirectReadTool(tool) ? "read" : "search"
+  if (isIndexedResearchTool(tool))
+    return isIndexedDirectReadTool(tool) || isNarrowLookupCall(tool, input) ? "read" : "search"
   if (isArtifactReader(tool)) return "read"
   if (tool === "tokensave_tokensave_more") return "read"
   if (tool === "tokensave_tokensave_status" || tool === "ragsave_rag_status") return "control"
@@ -476,7 +505,34 @@ const isNoOpEdit = (call, text) => {
     typeof pair.oldString === "string" && typeof pair.newString === "string")
   return pairs.length > 0 && pairs.every(pair => pair.oldString === pair.newString)
 }
-const isProgressAction = (call, result, verifySeen = new Set()) => {
+const hasVerifiedStatus = (value, depth = 0) => {
+  if (depth > 8 || value == null) return false
+  if (typeof value === "string") {
+    const body = value.trim()
+    if (!body || !/^(?:\[|\{|")/.test(body)) return false
+    try {
+      return hasVerifiedStatus(JSON.parse(body), depth + 1)
+    } catch {
+      return false
+    }
+  }
+  if (Array.isArray(value))
+    return value.some(item => hasVerifiedStatus(item, depth + 1))
+  if (typeof value !== "object") return false
+  if (value.status === "VERIFIED") return true
+  return Object.values(value).some(item => hasVerifiedStatus(item, depth + 1))
+}
+const verifyActionKey = (call, text, category = categoryOf(call)) => {
+  if (category !== "verify") return null
+  const code = call.input?.code ?? ""
+  const cachedVerify = call.name === "context_cache" ||
+    (call.name === "execute" && executeToolCalls(code).some(match =>
+      executeOperationName(match[0]) === "context_cache" &&
+      executeCallInput(code, match).action === "verify"))
+  if (cachedVerify && !hasVerifiedStatus(text)) return null
+  return stableKey([call.name, call.input, verifyFingerprint(text)])
+}
+const isProgressAction = (call, result, verifySeen = new Set(), editEpoch = 0, classified) => {
   if (!call || !result || ["error", "error-text"].includes(result.type)) return false
   const text = readResultBlocks(result).join("\n").trim()
   if (!text) return false
@@ -490,19 +546,15 @@ const isProgressAction = (call, result, verifySeen = new Set()) => {
       !/(?:^|\/)\.opencode\/plans\//.test((call.input?.code ?? "").replace(/\\/g, "/"))
     return targets.some(target => !/(?:^|\/)\.opencode\/plans\//.test(target.replace(/\\/g, "/")))
   }
-  const category = categoryOf(call)
+  const category = classified?.category ?? categoryOf(call)
   if (category === "verify") {
-    let verified = true
-    if (call.name === "context_cache") {
-      try {
-        const value = JSON.parse(text)
-        verified = (Array.isArray(value) ? value : [value]).some(entry => entry?.status === "VERIFIED")
-      } catch { verified = false }
-    }
-    if (!verified) return false
-    const key = stableKey([call.name, call.input, verifyFingerprint(text)])
-    if (verifySeen.has(key)) return false
-    verifySeen.add(key)
+    const key = classified && "verifyKey" in classified
+      ? classified.verifyKey
+      : verifyActionKey(call, text, category)
+    if (!key) return false
+    const stamped = `${key}@${editEpoch}`
+    if (verifySeen.has(stamped)) return false
+    verifySeen.add(stamped)
     return true
   }
   if (call.name === "context_cache") {
@@ -632,7 +684,7 @@ export function projectResearchProgress(messages, retainedCalls = new Map(), dir
   const calls = new Map(), seen = new Map(carried?.seen ?? []), observed = new Set(), executeEvidence = new Map()
   const verifySeen = new Set(carried?.verified ?? [])
   let rounds = [], reads = [], latest = [], repeated = [], batch = []
-  let reset = false
+  let reset = false, edits = carried?.edits ?? 0
 
   const flush = () => {
     if (!batch.length) return
@@ -678,10 +730,23 @@ export function projectResearchProgress(messages, retainedCalls = new Map(), dir
             roundCount = Math.max(roundCount, classified.researchRounds)
         }
       }
-      if (!previous && isProgressAction(call, part.result, verifySeen)) {
+      const category = call ? categoryOf(call) : null
+      const verifyKey = category === "verify"
+        ? verifyActionKey(call, readResultBlocks(part.result).join("\n").trim(), category)
+        : null
+      const classified = { category, verifyKey }
+      const replay = previous === part.id
+      const retryVerify = Boolean(previous) && !replay && !actionIDs.has(part.id) &&
+        Boolean(verifyKey)
+      const progressAction = !previous
+        ? isProgressAction(call, part.result, verifySeen, edits, classified)
+        : retryVerify && isProgressAction(call, part.result, verifySeen, edits, classified)
+      if (progressAction) {
         action = true
+        const fresh = !actionIDs.has(part.id)
+        if (fresh && isFileEdit(call.name, call.input)) edits++
         edit ||= isFileEdit(call.name, call.input) || cacheCompletion(call.input, part.result) !== null
-        if (!actionIDs.has(part.id)) {
+        if (fresh) {
           prior = []
           reset = true
         }
@@ -718,6 +783,7 @@ export function projectResearchProgress(messages, retainedCalls = new Map(), dir
     latest,
     repeated,
     reset,
+    edits,
     seen: [...seen],
     verified: [...verifySeen]
   }
@@ -774,6 +840,7 @@ async function researchActionPrompt(event, messages, retainedCalls, directory, s
       actionIDs: progress.actionIDs,
       recoveries: progress.reset ? [] : (state.progress?.recoveries ?? []),
       epoch: (state.progress?.epoch ?? 0) + (progress.reset ? 1 : 0),
+      edits: progress.edits,
       seen: progress.seen,
       verified: progress.verified
     }
@@ -911,6 +978,9 @@ export async function registerLoopGuard(
         progress: undefined,
         carriedProgress: undefined,
         compacting: false,
+        compactionStart: null,
+        compactionFinishedOrder: null,
+        finishedCompactionEvents: new Set(),
         resume: null,
         dsmlLoopWarned: false,
         reviewReminded: false,
@@ -970,7 +1040,17 @@ export async function registerLoopGuard(
       const { messages } = event
       const retainedCalls = new Map()
       event.messages = deduplicateContext(messages, retainedCalls, s?.skillVersions, s?.completionCall)
-      await researchActionPrompt(event, messages, retainedCalls, context.location?.directory, s)
+      let resumeClosed = false
+      if (s?.resume) {
+        const resumePlan = await readPlan(context, event.sessionID)
+        if (resumePlan?.completedAt && resumePlan.completedAt >= (s.startedAt ?? 0)) {
+          s.progress = undefined
+          s.carriedProgress = undefined
+          resumeClosed = true
+        }
+      }
+      if (!resumeClosed)
+        await researchActionPrompt(event, messages, retainedCalls, context.location?.directory, s)
       if (s && repeated.length && !s.dsmlLoopWarned) {
         s.dsmlLoopWarned = true
         event.messages.push({
@@ -997,11 +1077,17 @@ export async function registerLoopGuard(
         ? reference.split("\n").filter((line) => !projectedLines.has(line)).join("\n")
         : ""
       const roundTotal = s.progress?.rounds?.length ?? 0
-      const modeResume = mode === researchModes.ACTION
-        ? modeMessage(researchModes.ACTION)
-        : mode === researchModes.FOCUSED
-          ? modeMessage(researchModes.FOCUSED, roundTotal)
-          : ""
+      const researchGuidanceEmitted = event.messages.some(message =>
+        message.role === "user" &&
+        (Array.isArray(message.content) ? message.content : []).some(part =>
+          typeof part?.text === "string" && part.text.startsWith("Harness research:")))
+      const modeResume = closed || researchGuidanceEmitted
+        ? ""
+        : mode === researchModes.ACTION
+          ? modeMessage(researchModes.ACTION)
+          : mode === researchModes.FOCUSED
+            ? modeMessage(researchModes.FOCUSED, roundTotal)
+            : ""
       const recoveryTotal = s.progress?.recoveries?.length ?? 0
       const progressResume = mode && roundTotal
         ? `Research checkpoint: ${roundTotal} research round(s) since the last confirmed action; recoveries used ${recoveryTotal}/${contextPolicy.opencode.researchRecoveryLimit}.`
@@ -1130,15 +1216,53 @@ export async function registerLoopGuard(
       if (child) s.skills.clear()
       s.skillVersions.clear()
     },
-    finishCompaction(sessionID, completed) {
+    startCompaction(sessionID, meta = {}) {
+      if (!sessionID) return false
       const s = sessions.get(sessionID)
-      if (!s?.compacting) return
+      if (!s) return false
+      const order = compactionOrderOf(meta)
+      if (
+        s.compactionFinishedOrder &&
+        compareCompactionOrder(order, s.compactionFinishedOrder) < 0
+      )
+        return false
+      if (
+        s.compacting &&
+        s.compactionStart &&
+        compareCompactionOrder(order, s.compactionStart) <= 0
+      )
+        return false
+      s.compacting = true
+      s.compactionStart = order
+      return true
+    },
+    finishCompaction(sessionID, completed, meta = {}) {
+      if (!sessionID) return false
+      const s = sessions.get(sessionID)
+      if (!s) return false
+      if (meta?.id) {
+        if (s.finishedCompactionEvents.has(meta.id)) return false
+        s.finishedCompactionEvents.add(meta.id)
+        if (s.finishedCompactionEvents.size > 100)
+          s.finishedCompactionEvents.delete(
+            s.finishedCompactionEvents.values().next().value
+          )
+      }
+      if (!s.compacting) return false
+      if (
+        s.compactionStart &&
+        compareCompactionOrder(meta, s.compactionStart) < 0
+      )
+        return false
       s.compacting = false
-      if (!completed) return
+      s.compactionStart = null
+      s.compactionFinishedOrder = compactionOrderOf(meta)
+      if (!completed) return true
       s.resume = s.taskClosed ? null : new Set([...(s.resume ?? []), ...s.skills])
       s.skills.clear()
       s.skillVersions.clear()
       s.carriedProgress = s.taskClosed ? undefined : s.progress
+      return true
     },
     forgetSession(sessionID) {
       sessions.delete(sessionID)
