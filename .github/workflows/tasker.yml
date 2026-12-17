@@ -1,0 +1,46 @@
+name: Tasker branch tests
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci --prefix opencode
+      - run: find tasker -type f -name '*.mjs' -print0 | xargs -0 -n1 node --check
+      - run: node --check opencode/tasker.mjs && node --check opencode/harness.js && node --check opencode/question-guard.mjs
+      - run: node --test tasker/test/*.test.mjs
+      - run: node --test skills/gantus/test/*.test.mjs
+      - run: node ai-hooks/test/test-question-guard.mjs
+      - run: node --test ai-hooks/test/test-install-files.mjs ai-hooks/test/test-shell-env.mjs
+      - run: bash -n shell/harness.bash bin/tasker tasker/docker/entrypoint.sh
+      - name: Validate Docker Compose template
+        run: |
+          export TASKER_IMAGE=harness-tasker:test TASKER_CONTAINER=harness-tasker-test TASKER_UID="$(id -u)" TASKER_GID="$(id -g)"
+          export TASKER_CPUS=2 TASKER_MEMORY=4096 TASKER_HOME="$RUNNER_TEMP"
+          export TASKER_PROFILE="$RUNNER_TEMP/test.json" TASKER_PROFILE_NAME=test TASKER_ENV="$RUNNER_TEMP/test.env" TASKER_ENV_NAME=test.env
+          export TASKER_BOARD_ID=board TASKER_REPOSITORY_ID=repo TASKER_BOARD_LOCK="$RUNNER_TEMP/board.lock" TASKER_REPOSITORY_LOCK="$RUNNER_TEMP/repo.lock"
+          compose=(docker compose --env-file /dev/null -f tasker/docker/compose.yml config)
+          if output=$(env -u TASKER_WRITER_DIRECTORY "${compose[@]}" --quiet 2>&1); then
+            echo "Compose accepted a missing TASKER_WRITER_DIRECTORY"
+            exit 1
+          fi
+          grep -F 'TASKER_WRITER_DIRECTORY' <<< "$output"
+          export TASKER_WRITER_DIRECTORY="$RUNNER_TEMP/writer"
+          env -u OPENCODE_DEFAULT_MODEL "${compose[@]}" --format json | jq -e --arg source "$TASKER_WRITER_DIRECTORY" '
+            ([.services.tasker.volumes[] | select(.target == "/run/tasker/writer")] |
+             length == 1 and (.[0] | .type == "bind" and .source == $source and .read_only == true and .bind.create_host_path != true))
+            and .services.tasker.environment.HARNESS_TASKER_ISOLATED_ENV == "1"
+            and .services.tasker.environment.OPENCODE_DEFAULT_MODEL == ""
+          '
+          env OPENCODE_DEFAULT_MODEL=fixture/model "${compose[@]}" --format json | jq -e '
+            .services.tasker.environment.OPENCODE_DEFAULT_MODEL == "fixture/model"
+          '

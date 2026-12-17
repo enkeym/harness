@@ -102,9 +102,9 @@ test("only an isolated Docker writer configures lazy headless Playwright", t => 
   const sync = env => runMcpSync(directory, env)()
   const browser = () => loadConfig(directory).current.mcp.servers.playwright.command
 
-  assert.equal(sync({ HARNESS_AUTOPILOT_ISOLATED_ENV: "1" }).status, 0)
+  assert.equal(sync({ HARNESS_TASKER_ISOLATED_ENV: "1" }).status, 0)
   assert.ok(!browser().includes("--playwright-headless"))
-  assert.equal(sync({ HARNESS_AUTOPILOT_ISOLATED_ENV: "1", HARNESS_AUTOPILOT_WRITER: "turn" }).status, 0)
+  assert.equal(sync({ HARNESS_TASKER_ISOLATED_ENV: "1", HARNESS_TASKER_WRITER: "turn" }).status, 0)
   assert.ok(browser().includes("--playwright-headless"))
   assert.equal(loadConfig(directory).current.mcp.servers.playwright.codemode, false)
   assert.equal(sync({}).status, 0)

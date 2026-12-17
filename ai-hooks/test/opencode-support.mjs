@@ -414,7 +414,7 @@ export default { id: "harness", setup: async context => harness.setup(context) }
     env: {
       ...env,
       HARNESS_ENV_FILE: envFile,
-      HARNESS_AUTOPILOT_ISOLATED_ENV: "",
+      HARNESS_TASKER_ISOLATED_ENV: "",
       OPENCODE_DEFAULT_MODEL: inheritedDefaultModel
     }
   })

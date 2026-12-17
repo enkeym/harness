@@ -6,7 +6,7 @@ import { once } from "node:events"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { registerAutopilot } from "../../opencode/autopilot.mjs"
+import { registerTasker } from "../../opencode/tasker.mjs"
 import { lastTurn, pendingQuestion, registerQuestionGuard } from "../../opencode/question-guard.mjs"
 
 const user = (id, text) => ({ id, type: "user", text })
@@ -184,8 +184,8 @@ test("a one-line question after a tool in the first turn is reported", async () 
   assert.equal(notices.length, 0)
 })
 
-test("Autopilot records explicit blockers without inferring one from final text", async t => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "autopilot-question-"))
+test("Tasker records explicit blockers without inferring one from final text", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "tasker-question-"))
   const directory = path.join(root, "workers", "one", "publish")
   fs.mkdirSync(directory, { recursive: true })
   const remote = path.join(root, "origin.git")
@@ -201,8 +201,8 @@ test("Autopilot records explicit blockers without inferring one from final text"
   }), { mode: 0o600 })
   const restore = { ...process.env }
   const workerEnv = {
-    HARNESS_AUTOPILOT_SCOPE: file,
-    HARNESS_AUTOPILOT_ISOLATED_ENV: "1",
+    HARNESS_TASKER_SCOPE: file,
+    HARNESS_TASKER_ISOLATED_ENV: "1",
     GANTUS_TASK_KEY_PREFIX: "STR"
   }
   Object.assign(process.env, workerEnv)
@@ -225,11 +225,11 @@ test("Autopilot records explicit blockers without inferring one from final text"
     tool: { transform: async transform => transform({ add: tool => tools.set(tool.name, tool) }), hook: async () => {} }
   })
 
-  const autopilot = await registerAutopilot(context)
-  assert.equal(autopilot?.onQuestion, undefined)
+  const tasker = await registerTasker(context)
+  assert.equal(tasker?.onQuestion, undefined)
   const guard = await registerQuestionGuard(context)
   assert.equal(await guard.check("ses_auto"), "Нужен ещё отчёт?")
   assert.equal(fs.existsSync(blockFile), false)
-  await tools.get("autopilot_block").execute({ reason: "Не задан контракт выгрузки" }, { sessionID: "ses_auto" })
+  await tools.get("tasker_block").execute({ reason: "Не задан контракт выгрузки" }, { sessionID: "ses_auto" })
   assert.equal(JSON.parse(fs.readFileSync(blockFile, "utf8")).reason, "Не задан контракт выгрузки")
 })

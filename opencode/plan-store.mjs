@@ -140,7 +140,7 @@ const indexPlan = (context, plan) =>
     ...(plan.acceptance ? { acceptance: plan.acceptance } : {}),
     ...(plan.completedAt ? { completedAt: plan.completedAt } : {}),
     ...(plan.cancelledAt ? { cancelledAt: plan.cancelledAt } : {}),
-    ...(plan.autopilotRevision ? { autopilotRevision: plan.autopilotRevision, autopilotReopenedAt: plan.autopilotReopenedAt } : {}),
+    ...(plan.taskerRevision ? { taskerRevision: plan.taskerRevision, taskerReopenedAt: plan.taskerReopenedAt } : {}),
     updatedAt: plan.updatedAt
   })
 
@@ -293,8 +293,8 @@ async function acceptanceControlPlan(context, sessionID) {
 }
 
 async function acceptanceProposal(plan) {
-  if (plan.autopilotRevision)
-    throw new Error("Autopilot revisions must use the authorized requirements revision.")
+  if (plan.taskerRevision)
+    throw new Error("Tasker revisions must use the authorized requirements revision.")
   const entries = acceptanceCriteria(await fs.readFile(plan.file, "utf8"))
   const { criteria, history = [], blockers = {} } = plan.acceptance
   const known = new Map(criteria.map(item => [criterionKey(item.text), item]))
@@ -1255,14 +1255,14 @@ async function adoptBoundPlan(
   return plan
 }
 
-// Only the trusted Autopilot prompt hook calls this after a new controller
+// Only the trusted Tasker prompt hook calls this after a new controller
 // requirements revision. Ordinary plan edits cannot reopen a frozen baseline.
-export async function reopenAutopilotPlan(context, sessionID, { revision, directory }) {
-  if (!Number.isSafeInteger(revision) || revision < 1) throw new Error("Invalid Autopilot requirements revision")
+export async function reopenTaskerPlan(context, sessionID, { revision, directory }) {
+  if (!Number.isSafeInteger(revision) || revision < 1) throw new Error("Invalid Tasker requirements revision")
   return serializeWrite(planWrites, sessionID, async () => {
     let plan = await readPlan(context, sessionID)
-    if (plan?.autopilotRevision === revision) return plan
-    if ((plan?.autopilotRevision ?? 0) > revision) throw new Error("Stale Autopilot requirements revision")
+    if (plan?.taskerRevision === revision) return plan
+    if ((plan?.taskerRevision ?? 0) > revision) throw new Error("Stale Tasker requirements revision")
     const root = await fs.realpath(directory)
     if (!plan) {
       plan = await createBoundPlan(context, {
@@ -1271,16 +1271,16 @@ export async function reopenAutopilotPlan(context, sessionID, { revision, direct
       })
     }
     if (plan.root !== root || plan.ownership !== "managed" || plan.cancelledAt)
-      throw new Error("Autopilot cannot reopen this plan; reconcile its ownership or cancellation")
+      throw new Error("Tasker cannot reopen this plan; reconcile its ownership or cancellation")
     if ((await fs.realpath(path.dirname(plan.file))) !== path.dirname(plan.file) ||
         !(await fs.lstat(plan.file)).isFile())
-      throw new Error("Existing Autopilot plan must be a regular file")
+      throw new Error("Existing Tasker plan must be a regular file")
     const original = await fs.readFile(plan.file, "utf8")
     if (plan.stage !== "planning" && plan.acceptance?.criteria?.length) acceptanceEntries(plan, original)
     const { completedAt, cancelledAt, ...previous } = plan
     const updated = {
-      ...previous, stage: "planning", trackAcceptance: true, autopilotRevision: revision,
-      autopilotReopenedAt: Date.now(), updatedAt: Date.now()
+      ...previous, stage: "planning", trackAcceptance: true, taskerRevision: revision,
+      taskerReopenedAt: Date.now(), updatedAt: Date.now()
     }
     const document = replaceSection(original, stageHeading, "planning")
     if (document !== original) await writePrivateText(plan.file, document)
@@ -1306,14 +1306,14 @@ async function updateBoundPlan(
     const original = await fs.readFile(plan.file, "utf8")
     if (plan.trackAcceptance && plan.stage === "planning" && stage === "implementation") {
       const entries = acceptanceCriteria(original)
-      const prior = plan.autopilotRevision ? plan.acceptance?.criteria ?? [] : []
+      const prior = plan.taskerRevision ? plan.acceptance?.criteria ?? [] : []
       const priorKeys = new Set(prior.map(item => criterionKey(item.text)))
       const entryKeys = new Set(entries.map(entry => entry.key))
       if ([...priorKeys].some(key => !entryKeys.has(key)))
-        throw new Error("Autopilot scope expansion cannot remove or change frozen acceptance criteria; reconcile conflicting requirements explicitly.")
+        throw new Error("Tasker scope expansion cannot remove or change frozen acceptance criteria; reconcile conflicting requirements explicitly.")
       const additions = entries.filter(entry => !priorKeys.has(entry.key))
       if (prior.length && !additions.length)
-        throw new Error("Record new acceptance criteria for the changed Autopilot requirements before implementation.")
+        throw new Error("Record new acceptance criteria for the changed Tasker requirements before implementation.")
       acceptance = { criteria: [...prior, ...additions.map(({ text, key }, index) => ({
         id: "AC-" + String(prior.length + index + 1).padStart(2, "0"), text, key
       }))] }

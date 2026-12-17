@@ -710,7 +710,7 @@ test("loadEnv reads the env file named by its supplied environment", (t) => {
 test("an isolated worker cannot claim or save the default model offer", async t => {
   const f = offerFixture(t)
   const file = path.join(f.home, "isolated.env")
-  const envOptions = { env: { HARNESS_ENV_FILE: file, HARNESS_AUTOPILOT_ISOLATED_ENV: "1" } }
+  const envOptions = { env: { HARNESS_ENV_FILE: file, HARNESS_TASKER_ISOLATED_ENV: "1" } }
   f.setCatalog([model(["low"])])
   const methods = await f.register(f.home, { envOptions })
 
@@ -747,7 +747,7 @@ test("an isolated worker never reads the model reference from the host env file"
   const file = harnessEnvFile()
   fs.mkdirSync(path.dirname(file), { recursive: true })
   fs.writeFileSync(file, "invalid env file\n")
-  const env = { HARNESS_AUTOPILOT_ISOLATED_ENV: "1" }
+  const env = { HARNESS_TASKER_ISOLATED_ENV: "1" }
 
   assert.equal(opencodeDefaultModel({ env }), undefined)
   assert.equal(opencodeDefaultModel({ env: { ...env, OPENCODE_DEFAULT_MODEL: "" } }), undefined)
@@ -810,14 +810,14 @@ test("research external read permits temporary files and installed skills but pr
 })
 
 test("a scoped reviewer tool does not enable shell or override explicit restrictions", () => {
-  const action = "autopilot_review"
+  const action = "tasker_review"
   const scoped = mergeResearchPermissions([], [action])
   assert.equal(effect(mergeResearchPermissions(), action), "deny")
   assert.equal(effect(scoped, action), "allow")
   assert.equal(effect(scoped, "shell"), "deny")
   assert.deepEqual(mergeResearchPermissions(scoped, [action]), scoped)
   for (const restricted of ["ask", "deny"]) {
-    const user = [{ action: "autopilot_*", resource: "*", effect: restricted }]
+    const user = [{ action: "tasker_*", resource: "*", effect: restricted }]
     assert.equal(effect(mergeResearchPermissions(user, [action]), action), restricted)
   }
 })

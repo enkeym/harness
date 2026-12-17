@@ -219,7 +219,7 @@ const PATHS = '---\npaths:\n  - "src/orders*"\n  - "src/mail.ts"\n---\n\n';
   const dir = mapProject({
     'README.md': '# Проект\n',
     'package.json': '{}\n',
-    'bin/autopilot': '#!/usr/bin/env node\n',
+    'bin/tasker': '#!/usr/bin/env node\n',
     'bin/mcp-catalog.mjs': 'export {};\n',
     'src/@scope/lib.ts': 'export function scoped() {}\n',
     'src/app/[id]/page.tsx': 'export function Page() {}\n',
@@ -229,7 +229,7 @@ const PATHS = '---\npaths:\n  - "src/orders*"\n  - "src/mail.ts"\n---\n\n';
     'docs/links/refs.md': [
       '## Ссылки',
       '- `README.md` и `package.json`.',
-      '- `bin/autopilot` и `bin/mcp-catalog.mjs playwright`.',
+      '- `bin/tasker` и `bin/mcp-catalog.mjs playwright`.',
       '- `src/@scope/lib.ts:scoped`',
       '- `src/app/[id]/page.tsx:Page`',
       '- `src/my file.ts:spaced`',

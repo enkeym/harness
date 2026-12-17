@@ -39,8 +39,8 @@ ensureLocalEnvPermissions();
 
 const servers = {};
 const unresolved = new Set();
-const dockerWriter = process.env.HARNESS_AUTOPILOT_ISOLATED_ENV === "1" &&
-  Boolean(process.env.HARNESS_AUTOPILOT_WRITER);
+const dockerWriter = process.env.HARNESS_TASKER_ISOLATED_ENV === "1" &&
+  Boolean(process.env.HARNESS_TASKER_WRITER);
 for (const [name, s] of Object.entries(readJson(SERVERS))) {
   const command = resolveCommand(s.command);
   if (!command) {

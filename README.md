@@ -54,4 +54,4 @@ node bin/mcp-sync.mjs --check
 
 История проверок и прогонов — в Git.
 
-[Autopilot (опциональный автономный режим Gantus → OpenCode → GitLab)](agent/README.md).
+[Tasker (опциональный автономный режим Gantus → OpenCode → GitLab)](tasker/README.md).

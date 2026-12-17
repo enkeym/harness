@@ -12,7 +12,7 @@ import { contextPolicy } from "../bin/context-policy.mjs"
 import { installedOpenCodeFixture } from "./opencode-support.mjs"
 
 const root = path.resolve(import.meta.dirname, "../..")
-const chromium = path.join(root, "agent/browser/chromium")
+const chromium = path.join(root, "tasker/browser/chromium")
 const itemText = (item) =>
   typeof item.content === "string"
     ? item.content
@@ -128,7 +128,7 @@ export default { id: "harness", async setup(context) {
 })
 
 test("installed OpenCode records headless Playwright measurements under writer isolation", {
-  skip: fs.existsSync(chromium) ? false : "Playwright runtime is not installed under agent/browser",
+  skip: fs.existsSync(chromium) ? false : "Playwright runtime is not installed under tasker/browser",
   timeout: 90_000
 }, async t => {
   const html = width => `<style>body{margin:0}output{display:block;width:${width}}</style><output>12 m</output>`

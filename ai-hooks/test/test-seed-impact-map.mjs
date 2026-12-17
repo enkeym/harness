@@ -101,8 +101,8 @@ function run(dir, env = {}) {
       fs.writeFileSync(path.join(dir, name), 'DATABASE_URL=synthetic-private-output\n');
     }
     fs.writeFileSync(path.join(dir, '.env.dist'), 'DATABASE_URL=\n');
-    fs.mkdirSync(path.join(dir, '.autopilot'));
-    fs.writeFileSync(path.join(dir, '.autopilot', 'company.env'), 'DATABASE_URL=synthetic-private-output\n');
+    fs.mkdirSync(path.join(dir, '.tasker'));
+    fs.writeFileSync(path.join(dir, '.tasker', 'company.env'), 'DATABASE_URL=synthetic-private-output\n');
     fs.mkdirSync(path.join(dir, 'src/builders'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'src/builders/config.js'), 'export const url = process.env.DATABASE_URL;\n');
     const { code, out } = run(dir, {
@@ -124,13 +124,13 @@ function run(dir, env = {}) {
     const dir = project({ rag });
     fs.writeFileSync(path.join(dir, 'credentials.json'), 'DATABASE_URL=synthetic-private-output\n');
     fs.writeFileSync(path.join(dir, '.env.local'), 'DATABASE_URL=synthetic-private-output\n');
-    fs.mkdirSync(path.join(dir, '.autopilot'));
-    fs.writeFileSync(path.join(dir, '.autopilot', 'company.env'), 'DATABASE_URL=synthetic-private-output\n');
-    fs.writeFileSync(path.join(dir, '.autopilot', 'company.json'), '{"DATABASE_URL":"synthetic-private-output"}\n');
+    fs.mkdirSync(path.join(dir, '.tasker'));
+    fs.writeFileSync(path.join(dir, '.tasker', 'company.env'), 'DATABASE_URL=synthetic-private-output\n');
+    fs.writeFileSync(path.join(dir, '.tasker', 'company.json'), '{"DATABASE_URL":"synthetic-private-output"}\n');
     const { code, out } = run(dir, { FAKE_INDEX_PROFILE: '1' });
     check(`indexed search (RAG=${rag}): sensitive matches excluded`,
       code === 0 && out.includes('DATABASE_URL') && !out.includes('synthetic-private-output')
-      && !out.includes('credentials.json') && !out.includes('.env.local') && !out.includes('.autopilot/'));
+      && !out.includes('credentials.json') && !out.includes('.env.local') && !out.includes('.tasker/'));
   }
 }
 

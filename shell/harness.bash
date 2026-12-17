@@ -63,7 +63,7 @@ harness_load_env() {
   unset _harness_env_file _harness_env_line _harness_env_key_name _harness_env_had_a _harness_env_current _harness_env_was_set _harness_env_prev
 }
 
-if [ "${HARNESS_AUTOPILOT_ISOLATED_ENV:-}" != 1 ] && [ -f "$harness_env" ]; then
+if [ "${HARNESS_TASKER_ISOLATED_ENV:-}" != 1 ] && [ -f "$harness_env" ]; then
   harness_load_env "$harness_env"
 fi
 unset -f harness_env_key harness_load_env

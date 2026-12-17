@@ -30,7 +30,7 @@ export async function registerSetupOffers(context, { envOptions, listModels = as
     }
   }
   const canSetModel = () => {
-    if ((envOptions?.env ?? process.env).HARNESS_AUTOPILOT_ISOLATED_ENV === "1") return false
+    if ((envOptions?.env ?? process.env).HARNESS_TASKER_ISOLATED_ENV === "1") return false
     try {
       return !opencodeDefaultModel(envOptions)
     } catch {
