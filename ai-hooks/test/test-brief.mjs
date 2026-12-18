@@ -291,6 +291,67 @@ test("brief ignores a retained reference in an old summary without compaction", 
   assert.doesNotMatch(f.prompts[0].text, /^Harness continuation: continue the active task plan/)
 })
 
+test("brief keeps an instruction already present after an earlier compaction", async (t) => {
+  const f = fixture(t)
+  const brief = await registerBrief(f.context, await registerHandoff(f.context), f.policy)
+  await f.call("source", "plan")
+  const plan = await readPlan(f.context, "source")
+  const instruction = "Continue implementation with the current constraints"
+  await recordSteering(f.context, "source", instruction, plan.id)
+  f.context.session.context = async () => [
+    { type: "compaction", status: "completed", summary: "Older compacted context" },
+    { type: "user", text: instruction }
+  ]
+
+  assert.equal(await brief.settle("source", true), true)
+
+  assert.equal(f.compacted.length, 0)
+  assert.equal(f.prompts.length, 1)
+  assert.doesNotMatch(f.prompts[0].text, /New user instruction:/)
+})
+
+test("a failed manual handoff after compaction keeps pending brief instruction for retry", async (t) => {
+  const f = fixture(t)
+  const handoff = await registerHandoff(f.context)
+  const brief = await registerBrief(f.context, handoff, f.policy)
+  const waiting = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  f.context.session.wait = async () => {
+    waiting.resolve()
+    await release.promise
+  }
+  const manual = handoff({ sessionID: "source" })
+  const manualResult = assert.rejects(manual, /continuation unavailable/)
+  await waiting.promise
+  await f.call("source", "plan")
+  const plan = await readPlan(f.context, "source")
+  const instruction = "Implement the approved plan within scope"
+  await recordSteering(f.context, "source", instruction, plan.id)
+  f.context.session.context = async () => [{
+    type: "compaction",
+    status: "completed",
+    summary: "Compacted objective without the user instruction"
+  }]
+  const prompt = f.context.session.prompt
+  let fail = true
+  f.context.session.prompt = async (value) => {
+    if (fail) {
+      fail = false
+      throw new Error("continuation unavailable")
+    }
+    return prompt(value)
+  }
+  const automatic = brief.settle("source", true)
+
+  release.resolve()
+  await manualResult
+  assert.equal(await automatic, true)
+
+  assert.equal(f.compacted.length, 1)
+  assert.equal(f.prompts.length, 1)
+  assert.ok(f.prompts[0].text.includes(`New user instruction: ${instruction}`))
+})
+
 test("replacing a plan section ignores heading examples in fenced code", () => {
   const example = [
     "~~~~markdown",

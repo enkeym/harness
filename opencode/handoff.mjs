@@ -40,6 +40,15 @@ const samePlan = (before, after, beforeText, afterText) =>
       !after.completedAt
   )
 
+const retainsInstruction = (summary, recent, instruction) =>
+  Boolean(instruction) && (
+    (typeof summary === "string" &&
+      summary.endsWith("\nNew user instruction: " + instruction)) ||
+    (typeof recent === "string" && recent
+      .split(/\n\n(?=\[(?:User|Assistant|Tool)\]: )/)
+      .includes(`[User]: ${instruction}`))
+  )
+
 export async function registerHandoff(context, onTransfer, options = {}) {
   const waitMs = options.waitMs ?? cachePolicy.compactionWaitMs
   const rpc = await context.rpc.register(handoffRpc, {})
@@ -177,24 +186,30 @@ export async function registerHandoff(context, onTransfer, options = {}) {
       const instruction = transfer || newSteering || (savedInstruction && steering.retryDelivery)
         ? savedInstruction
         : instructionBefore
-      let retained = false
+      let retained = !shouldCompact
       let referenceRetained = false
+      const history = (shouldCompact
+        ? activePlan && (instruction || !result.text?.includes?.(reference.split("\n")[0]))
+        : Boolean(instruction))
+        ? await context.session.context?.({ sessionID }).catch(() => undefined)
+        : undefined
       if (shouldCompact) {
-        const history = activePlan && (instruction || !result.text?.includes?.(reference.split("\n")[0]))
-          ? await context.session.context?.({ sessionID }).catch(() => undefined)
-          : undefined
         const compacted = history?.findLast((message) =>
           message.type === "compaction" && message.status === "completed"
         )
         const summary = compacted?.summary ?? (typeof result.text === "string" ? result.text : "")
         const recent = compacted?.metadata?.recent
-        retained = instruction && (
-          summary.endsWith("\nNew user instruction: " + instruction) ||
-          (typeof recent === "string" && recent
-            .split(/\n\n(?=\[(?:User|Assistant|Tool)\]: )/)
-            .includes(`[User]: ${instruction}`))
-        )
+        retained = retainsInstruction(summary, recent, instruction)
         referenceRetained = reference && summary.split("\n").includes(reference.split("\n")[0])
+      } else if (instruction) {
+        const compactedIndex = history?.findLastIndex((message) =>
+          message.type === "compaction" && message.status === "completed"
+        ) ?? -1
+        const compacted = history?.[compactedIndex]
+        if (compacted && !history.slice(compactedIndex + 1).some((message) =>
+          message.type === "user" && message.text?.trim() === instruction
+        ))
+          retained = retainsInstruction(compacted.summary, compacted.metadata?.recent, instruction)
       }
       const continuation = activePlan
         ? [

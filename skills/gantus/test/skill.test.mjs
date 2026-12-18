@@ -314,12 +314,12 @@ test('task requirements are checked before quality and security, with evidence p
   assert.match(review, /A local file or passing test absent from\n`head_sha` is not evidence/);
 
   assert.match(report, /## Task compliance/);
-  assert.match(report, /this block precedes severities and the\nstandards\/security findings/);
+  assert.match(report, /this block precedes severities and\s+standards\/security findings/);
   assert.match(report, /\| Требование \| Доказательство на pinned diff\/тесте \| Статус \|/);
-  assert.match(report, /A missing mandatory result is ❌ even when the current tests are green/);
-  assert.match(report, /A\s+confirmed extra is listed separately and never replaces a missed\s+criterion/);
-  assert.match(report, /A manual criterion not actually run stays `не проверено`/);
-  assert.match(report, /never print a task-level ✅/);
+  assert.match(report, /Missing mandatory result → ❌ even with green tests/);
+  assert.match(report, /A\s+confirmed extra is\s+listed separately and never replaces a missed\s+criterion/);
+  assert.match(report, /An unrun manual criterion stays `не проверено`/);
+  assert.match(report, /never print task-level ✅/);
 });
 
 test('start, review-merge and post-merge transitions keep their order and safety gates documented', () => {
@@ -397,7 +397,7 @@ test('a clean MR merge is consented, pinned and rechecked before one conditional
   assert.match(scope, /`nameSha256`\/`descSha256`/);
   assert.match(report, /Merge \(Recommended\)/);
   assert.match(report, /Оставить без действий/);
-  assert.match(report, /A later\s+card `name`\/`desc` edit invalidates that ✅/);
+  assert.match(report, /Editing card `name`\/`desc`\s+invalidates that ✅/);
 });
 
 test('selected MR review stays read-only even after a separate draft authorization', () => {

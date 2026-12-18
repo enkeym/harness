@@ -102,7 +102,10 @@ test('CLI warns about exact legacy links without drift, writes or touching forei
   const home = installerSandbox(t);
   const directory = path.join(home, 'opencode');
   fs.mkdirSync(directory, { recursive: true });
-  const run = runInstaller(home);
+  const bin = path.join(home, 'bin');
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, 'opencode'), '#!/bin/sh\n[ "$#" -eq 1 ] && [ "$1" = "--version" ]\n', { mode: 0o755 });
+  const run = runInstaller(home, { PATH: bin + path.delimiter + process.env.PATH });
   const installed = run(directory);
   assert.equal(installed.status, 0, installed.stderr + installed.stdout);
 
