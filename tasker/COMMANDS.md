@@ -27,7 +27,7 @@ OpenCode V2, Python >= 3.12, git/curl/bash/flock.
 | `tasker init NAME` | Создаёт `.tasker/NAME.json` и `.tasker/NAME.env`. После заполнения полей выполните `tasker auth NAME` и поставьте `"enabled": true` в JSON. |
 | `tasker init NAME --docker` | То же для Docker-профиля (совместимый вариант вызова). |
 | `tasker auth NAME` | Интерактивно проверяет GitLab (пользователь и базовая ветка) и Gantus (пользователь и доска), сохраняя токен и session cookie в приватный `NAME.env` с правами `600`. Ввод скрыт. |
-| `tasker migrate NAME` | Переносит существующий Docker-профиль из `~/.config/harness/tasker/` в `.tasker/`. Требует остановленного профиля. |
+| `tasker migrate NAME` | Переносит существующий Docker-профиль из `~/.config/harness/tasker/` или legacy `~/.config/harness/autopilot/` в `.tasker/`: JSON/env, SQLite state и job-папки с `repo`/`cycle-*`, без расширения `taskKeys`. Требует остановки обеих версий, writer и `writer-broker`; проверяет локальный совместимый образ (`--pull=never`). При сбое оставляет маркер, блокирующий запуск; повтор под блокировками проверяет остановку, сохраняет неизменённые собственные артефакты в приватном карантине и безопасно завершает архив до/после `complete`, при конфликте сохраняет данные. |
 | `tasker doctor NAME` | Preflight без публикации: проверяет Gantus, GitLab и Docker readiness. Если у профиля нет собственных учётных данных, отдельно проверяет хост и явно пишет `Docker readiness: NOT CHECKED`. |
 
 Минимальные поля `NAME.json`: `remote`, `baseBranch`, `branchPrefix`,

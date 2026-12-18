@@ -3,11 +3,20 @@ import { spawn } from "node:child_process"
 import { createInterface } from "node:readline"
 
 fs.appendFileSync(process.env.FAKE_MCP_STARTS, "start\n")
+if (process.env.FAKE_MCP_PID_FILE)
+  fs.appendFileSync(process.env.FAKE_MCP_PID_FILE, `${process.pid}\n`)
 const breakOnce = process.env.FAKE_MCP_BREAK_ONCE && fs.readFileSync(process.env.FAKE_MCP_STARTS, "utf8").trim().split("\n").length === 1
 const handshakeDelayMs = Number(process.env.FAKE_MCP_HANDSHAKE_DELAY_MS || 0)
-const delayId = process.env.FAKE_MCP_DELAY_ID
+const delayIds = new Set((process.env.FAKE_MCP_DELAY_ID || "").split(",").filter(Boolean))
+const delayTool = process.env.FAKE_MCP_DELAY_TOOL
 const delayMs = Number(process.env.FAKE_MCP_DELAY_MS || 0)
+const delayToolMs = Number(process.env.FAKE_MCP_DELAY_TOOL_MS || delayMs)
+const duplicateReplyId = process.env.FAKE_MCP_DUPLICATE_REPLY_ID
+const duplicateReplyMs = Number(process.env.FAKE_MCP_DUPLICATE_REPLY_MS || 0)
+const emptyTabs = process.env.FAKE_MCP_EMPTY_TABS === "1"
+const tabs = []
 const hangNames = new Set((process.env.FAKE_MCP_HANG_NAMES || "").split(",").filter(Boolean))
+const exitNames = new Set((process.env.FAKE_MCP_EXIT_NAMES || "").split(",").filter(Boolean))
 const sourceReads = JSON.parse(process.env.FAKE_MCP_SOURCE_READS ?? "null")
 const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`)
 const clientRequests = new Map()
@@ -103,6 +112,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       send({ jsonrpc: "2.0", id, method: "roots/list" })
       return
     }
+    if (exitNames.has(request.params.name)) process.exit(7)
     if (breakOnce && request.params.name === "break") {
       send({ jsonrpc: "2.0", method: "test/pipe_closed" })
       process.stdin.destroy()
@@ -141,11 +151,24 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     }
     if (request.params.name === "more")
       send({ jsonrpc: "2.0", method: "notifications/tools/list_changed" })
+    if (emptyTabs && request.params.name === "browser_tabs") {
+      const action = request.params.arguments?.action ?? "list"
+      if (action === "list") {
+        if (!tabs.length) tabs.push({ index: 0, url: "about:blank", current: true })
+      } else if (action === "new") {
+        const url = request.params.arguments?.url || "about:blank"
+        tabs.push({ index: tabs.length, url, current: true })
+      }
+    }
+    const tabLines = emptyTabs && request.params.name === "browser_tabs"
+      ? tabs.map(tab => `- ${tab.index}: ${tab.current ? "(current) " : ""}${tab.url}`).join("\n")
+      : undefined
     const sourceRead = sourceReads?.[request.params.arguments?.lines]
     result = {
-      content: [{ type: "text", text: sourceReads ? sourceRead ?? "Unexpected source range" : "file content once" }],
+      content: [{ type: "text", text: tabLines ?? (sourceReads ? sourceRead ?? "Unexpected source range" : "file content once") }],
       structuredContent: sourceReads ? undefined : {
         distinctMetadata: 42,
+        ...(emptyTabs && request.params.name === "browser_tabs" ? { tabs: tabs.map(tab => ({ ...tab })) } : {}),
         ...(request.params.name.startsWith("browser_") || request.params.name.startsWith("tokensave_")
           ? { arguments: request.params.arguments }
           : {}),
@@ -159,8 +182,17 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       isError: Boolean(sourceReads && !sourceRead)
     }
   }
-  const reply = () => send({ jsonrpc: "2.0", id: request.id, result })
-  if (delayMs && String(request.id) === delayId) setTimeout(reply, delayMs)
+  const reply = () => {
+    send({ jsonrpc: "2.0", id: request.id, result })
+    if (duplicateReplyId && String(request.id) === duplicateReplyId)
+      setTimeout(() => send({ jsonrpc: "2.0", id: request.id, result }), duplicateReplyMs)
+  }
+  const requestDelayMs = delayIds.has(String(request.id))
+    ? delayMs
+    : request.params?.name === delayTool
+      ? delayToolMs
+      : 0
+  if (requestDelayMs) setTimeout(reply, requestDelayMs)
   else if (request.method === "initialize" && handshakeDelayMs) setTimeout(reply, handshakeDelayMs)
   else reply()
 })

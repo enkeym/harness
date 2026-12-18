@@ -70,10 +70,14 @@ if (operation === "inspect") {
   const filter = args[args.indexOf("--filter") + 1]
   const owner = filter?.split("=").at(-1)
   const matchingWriterLabel = filter?.startsWith("label=org.harness.tasker.profile=") && args.includes("--no-trunc")
+  const legacyName = "harness-autopilot-" + require("node:crypto").createHash("sha256").update(${JSON.stringify(name)}).digest("hex").slice(0, 20)
+  const matchingLegacyName = filter === "name=^/?" + legacyName + "$" && args.includes("--no-trunc")
+  const matchingLegacyWriter = filter?.startsWith("label=org.harness.autopilot.profile=") && args.includes("--no-trunc")
   if (writer?.lock && filter === "id=" + writer.id && fs.existsSync(${JSON.stringify(writerRemoved)})) process.exit(0)
-  if (!matchingWriterLabel && args.join(" ") !== ${JSON.stringify(`--all --filter name=^/?${dockerName(name)}$ --quiet`)}) process.exit(99)
+  if (!matchingWriterLabel && !matchingLegacyName && !matchingLegacyWriter &&
+      args.join(" ") !== ${JSON.stringify(`--all --filter name=^/?${dockerName(name)}$ --quiet`)}) process.exit(99)
   const writerVisible = writer && !fs.existsSync(${JSON.stringify(writerHidden)}) && !fs.existsSync(${JSON.stringify(writerRemoved)})
-  const response = matchingWriterLabel
+  const response = matchingLegacyName || matchingLegacyWriter ? { status: 0 } : matchingWriterLabel
     ? owner === ${JSON.stringify(dockerName(name))} && writerVisible ? writer.list : { status: 0 }
     : renamed ? { status: 0 } : ${JSON.stringify(list)}
   if (response.output) process.stdout.write(response.output)
@@ -85,6 +89,10 @@ if (operation === "inspect") {
   const lock = require("node:path").join(${JSON.stringify(profiles)}, writer.lock)
   if (args.length !== 1 || args[0] !== writer.id || spawnSync("flock", ["-n", "-E", "75", lock, "true"]).status !== 75) process.exit(99)
   fs.writeFileSync(${JSON.stringify(writerRemoved)}, args[0])
+} else if (operation === "run") {
+  if (!args.includes("--pull=never")) process.exit(97)
+  const image = args[args.indexOf("--entrypoint") + 2]
+  process.exitCode = image === "harness:test" ? 0 : 1
 } else if (operation === "compose") {
   fs.writeFileSync(${JSON.stringify(composed)}, JSON.stringify(args))
   fs.writeFileSync(${JSON.stringify(composed)} + ".env", JSON.stringify(
@@ -124,6 +132,158 @@ function enableProfile({ name, profiles }, dockerImage, envFile = name + ".env")
     "GANTUS_REVIEW_FROM_COLUMN_IDS=work"
   ].join("\n"), { mode: 0o600 })
 }
+
+test("legacy autopilot profiles show migration required, are excluded from start --all and leak no secrets", { timeout: 15000 }, t => {
+  const f = fixture(t, { status: 99 })
+  enableProfile(f, "harness:test")
+  const legacy = path.join(path.dirname(f.profiles), "autopilot")
+  fs.mkdirSync(legacy, { recursive: true, mode: 0o700 })
+  for (const file of [f.name + ".json", f.name + ".env"])
+    fs.renameSync(path.join(f.profiles, file), path.join(legacy, file))
+  fs.appendFileSync(path.join(legacy, f.name + ".env"), "\nGITLAB_TOKEN=super-secret-fixture\n")
+
+  const projects = f.run("projects")
+  assert.equal(projects.status, 0, projects.stderr)
+  assert.match(projects.stdout, /migration_required/)
+  assert.doesNotMatch(projects.stdout, /super-secret-fixture|session=fixture/)
+  const status = f.run("status", "--json")
+  assert.match(status.stdout, /migration_required/)
+  assert.doesNotMatch(status.stdout, /super-secret-fixture|session=fixture/)
+
+  const started = f.run("start", "--all")
+  assert.equal(started.status, 0, started.stderr)
+  assert.equal(fs.existsSync(f.composed), false, "start --all must not start a legacy-autopilot profile")
+  const explicit = f.run("start", f.name)
+  assert.equal(explicit.status, 1)
+  assert.match(explicit.stderr, /migration required/i)
+  assert.equal(fs.existsSync(f.composed), false)
+})
+
+test("CLI migrate moves a real legacy Docker profile with WAL state and checkout without root overrides", { timeout: 20000 }, async t => {
+  const f = fixture(t, inspectState("exited"))
+  const home = f.env.HOME
+  const remote = "git@gitlab.test:team/acceptance.git"
+  const legacy = path.join(home, ".config", "harness", "autopilot")
+  fs.rmSync(path.join(f.profiles, f.name + ".json"), { force: true })
+  fs.mkdirSync(legacy, { recursive: true, mode: 0o700 })
+  const legacyJson = path.join(legacy, f.name + ".json")
+  fs.writeFileSync(legacyJson, JSON.stringify({
+    enabled: true, backend: "docker", remote, baseBranch: "main", branchPrefix: "feature", dockerImage: "old:autopilot"
+  }), { mode: 0o600 })
+  fs.writeFileSync(path.join(legacy, f.name + ".env"), [
+    "GITLAB_TOKEN=fixture", "GANTUS_GIT_REMOTE=" + remote, "GANTUS_BASE_URL=https://gantus.test",
+    "GANTUS_TEAM_ID=team", "GANTUS_USER_ID=42", "GANTUS_SESSION_COOKIE=session=fixture",
+    "GANTUS_REVIEW_COLUMN_ID=review", "GANTUS_REVIEW_FROM_COLUMN_IDS=work"
+  ].join("\n"), { mode: 0o600 })
+  const key = hash(["https://gantus.test", "team", remote])
+  const legacyState = path.join(legacy, "containers", f.name, "home", ".local", "state", "harness", "autopilot", key)
+  const targetState = path.join(runtimeRoot(home), "containers", f.name, "home", ".local", "state", "harness", "tasker", key)
+  fs.mkdirSync(legacyState, { recursive: true, mode: 0o700 })
+  const jobFolder = path.join(legacyState, "jobs", hash("job-1"))
+  const checkout = path.join(jobFolder, "repo")
+  fs.mkdirSync(checkout, { recursive: true, mode: 0o700 })
+  fs.writeFileSync(path.join(checkout, "keep.txt"), "checkout-data\n")
+  const legacyPrefix = "/home/autopilot/.local/state/harness/autopilot/" + key
+  for (const cycle of [1, 2]) {
+    const cycleDir = path.join(jobFolder, "cycle-" + cycle)
+    const writerDir = path.join(cycleDir, "writer-output")
+    fs.mkdirSync(writerDir, { recursive: true, mode: 0o700 })
+    fs.writeFileSync(path.join(writerDir, "session.json"), JSON.stringify({
+      sessionID: "ses_" + cycle, cycle, root: legacyPrefix + "/jobs/" + hash("job-1") + "/repo"
+    }))
+    fs.writeFileSync(path.join(cycleDir, "turn.json"), JSON.stringify({
+      root: legacyPrefix, id: "job-1", cycle, phase: "build", outcome: "completed", marker: "cycle-" + cycle
+    }))
+  }
+  const { DatabaseSync } = await import("node:sqlite")
+  const db = new DatabaseSync(path.join(legacyState, "jobs.sqlite"))
+  db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE jobs (id TEXT PRIMARY KEY, task_key TEXT NOT NULL UNIQUE, phase TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL); CREATE TABLE meta (key TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE ownership (task_key TEXT PRIMARY KEY, mode TEXT NOT NULL, card_id TEXT, updated_at INTEGER NOT NULL)")
+  const job = { id: "job-1", key: "STR-1", phase: "queued", cycle: 2 }
+  db.prepare("INSERT INTO jobs VALUES(?,?,?,?,?)").run("job-1", "STR-1", "queued", 0, JSON.stringify(job))
+  db.prepare("INSERT INTO ownership VALUES(?,?,?,?)").run("STR-1", "manual", null, 1)
+  db.prepare("INSERT INTO meta VALUES(?,?)").run("lastPoll", JSON.stringify({ at: 1 }))
+  t.after(() => db.close())
+
+  const incompatible = f.run("migrate", f.name)
+  assert.notEqual(incompatible.status, 0)
+  assert.match(incompatible.stderr, /not compatible with Tasker/)
+  assert.equal(fs.existsSync(path.join(home, "harness", ".tasker", f.name + ".json")), false)
+  assert.equal(fs.existsSync(path.join(targetState, "jobs.sqlite")), false)
+  fs.writeFileSync(legacyJson, JSON.stringify({
+    enabled: true, backend: "docker", remote, baseBranch: "main", branchPrefix: "feature", dockerImage: "harness:test"
+  }), { mode: 0o600 })
+  const moved = f.run("migrate", f.name)
+  assert.equal(moved.status, 0, moved.stderr)
+  const targetProfile = path.join(home, "harness", ".tasker", f.name + ".json")
+  assert.ok(fs.existsSync(targetProfile))
+  assert.equal(fs.statSync(targetProfile).mode & 0o777, 0o600)
+  assert.equal(fs.readFileSync(path.join(targetState, "jobs", hash("job-1"), "repo", "keep.txt"), "utf8"), "checkout-data\n")
+  const target = new DatabaseSync(path.join(targetState, "jobs.sqlite"), { readOnly: true })
+  let migratedJob
+  try {
+    const data = JSON.parse(target.prepare("SELECT data FROM jobs").get().data)
+    migratedJob = data
+    assert.equal(data.checkout, undefined)
+    assert.equal(data.sessions, undefined)
+    assert.equal(target.prepare("SELECT mode FROM ownership").get().mode, "manual")
+    assert.equal(target.prepare("SELECT data FROM meta WHERE key='lastPoll'").get().data, JSON.stringify({ at: 1 }))
+  } finally { target.close() }
+  const targetPrefix = "/home/tasker/.local/state/harness/tasker/" + key
+  assert.equal(fs.readFileSync(path.join(targetState, "jobs", hash("job-1"), "repo", "keep.txt"), "utf8"), "checkout-data\n")
+  for (const cycle of [1, 2]) {
+    const cycleDir = path.join(targetState, "jobs", hash("job-1"), "cycle-" + cycle)
+    const session = JSON.parse(fs.readFileSync(path.join(cycleDir, "writer-output", "session.json"), "utf8"))
+    assert.equal(session.root, targetPrefix + "/jobs/" + hash("job-1") + "/repo")
+    const turn = JSON.parse(fs.readFileSync(path.join(cycleDir, "turn.json"), "utf8"))
+    assert.equal(turn.root, targetPrefix)
+    assert.equal(turn.marker, "cycle-" + cycle)
+  }
+  assert.deepEqual(migratedJob, { id: "job-1", key: "STR-1", phase: "queued", cycle: 2 })
+  assert.ok(fs.existsSync(path.join(legacyState, "jobs.sqlite")))
+  assert.ok(fs.existsSync(path.join(legacy, f.name + ".env")))
+  assert.ok(fs.existsSync(path.join(legacy, f.name + ".json.bak-tasker-migrate", "complete")))
+})
+
+test("CLI rejects a symlinked runtime profile JSON", { timeout: 10000 }, t => {
+  const f = fixture(t, { status: 99 })
+  enableProfile(f, "harness:test")
+  const real = path.join(f.env.HOME, "real-profile.json")
+  const linked = path.join(f.profiles, f.name + ".json")
+  fs.renameSync(linked, real)
+  fs.symlinkSync(real, linked)
+  const result = f.run("doctor", f.name)
+  assert.notEqual(result.status, 0)
+  assert.match(result.stderr + result.stdout, /regular owner-controlled|owner-only/i)
+})
+
+test("projects shows task scope and doctor distinguishes migration_required and conflict", { timeout: 15000 }, t => {
+  const f = fixture(t, { status: 99 })
+  enableProfile(f, "harness:test")
+  const scoped = path.join(f.profiles, f.name + ".json")
+  const raw = JSON.parse(fs.readFileSync(scoped, "utf8"))
+  fs.writeFileSync(scoped, JSON.stringify({ ...raw, taskKeys: [] }), { mode: 0o600 })
+  const projects = f.run("projects")
+  assert.equal(projects.status, 0, projects.stderr)
+  assert.match(projects.stdout, /scope/)
+  assert.match(projects.stdout, /empty/)
+
+  const legacy = path.join(path.dirname(f.profiles), "autopilot")
+  fs.mkdirSync(legacy, { recursive: true, mode: 0o700 })
+  fs.renameSync(scoped, path.join(legacy, f.name + ".json"))
+  fs.renameSync(path.join(f.profiles, f.name + ".env"), path.join(legacy, f.name + ".env"))
+  for (const command of [["doctor", f.name], ["auth", f.name], ["start", f.name], ["restart", f.name]]) {
+    const denied = f.run(...command)
+    assert.notEqual(denied.status, 0, command.join(" "))
+    assert.match(denied.stderr + denied.stdout, /migration required|migration_required/i)
+  }
+
+  fs.writeFileSync(path.join(legacy, f.name + ".json"), JSON.stringify({ backend: "docker" }), { mode: 0o600 })
+  fs.mkdirSync(path.join(path.dirname(f.profiles), "repo"), { recursive: true })
+  fs.writeFileSync(scoped, JSON.stringify({ backend: "docker", enabled: false }), { mode: 0o600 })
+  const doctor = f.run("doctor", f.name)
+  assert.equal(doctor.status, 1)
+  assert.match(doctor.stderr, /doctor: conflict/i)
+})
 
 test("auth verifies both services before replacing credentials and keeps the cookie out of terminal output", { timeout: 15000 }, async t => {
   const f = fixture(t, { status: 99 })
@@ -594,6 +754,48 @@ fs.renameSync = (file, target) => { edit(file); return rename(file, target) }
   assert.equal(fs.readFileSync(path.join(backup, file), "utf8"), '{"enabled":false}')
   fs.unlinkSync(source)
   assert.match(run("migrate", name).stderr, /Profile archive conflict/)
+})
+
+test("pending migration after archive blocks start and restart --all with diagnostics", { timeout: 20000 }, t => {
+  const f = fixture(t, inspectState("exited"))
+  enableProfile(f, "harness:test")
+  const source = path.join(f.profiles, f.name + ".json")
+  const marker = path.join(f.profiles, "." + f.name + ".migration.json")
+  const backup = source + ".bak-tasker-migrate"
+  const preload = path.join(f.env.HOME, "fail-marker.mjs")
+  fs.writeFileSync(preload, `
+import fs from "node:fs"
+const marker = ${JSON.stringify(marker)}
+const rm = fs.rmSync
+fs.rmSync = (file, options) => {
+  if (file === marker) throw new Error("Injected marker failure")
+  return rm(file, options)
+}
+`)
+  const failed = f.runNode(["--import", preload], ["migrate", f.name])
+  assert.equal(failed.status, 1)
+  assert.match(failed.stderr, /Injected marker failure/)
+  assert.ok(fs.existsSync(marker))
+  assert.equal(fs.existsSync(source), false)
+  assert.ok(fs.existsSync(path.join(backup, "complete")))
+  const target = path.join(f.local, f.name + ".json")
+  assert.equal(JSON.parse(fs.readFileSync(target, "utf8")).enabled, true)
+
+  const projects = f.run("projects")
+  assert.equal(projects.status, 0, projects.stderr)
+  assert.match(projects.stdout, /Incomplete profile migration/)
+  const status = f.run("status", "--json")
+  assert.equal(status.status, 1)
+  const rows = JSON.parse(status.stdout)
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].state, "error")
+  assert.match(rows[0].error, /Incomplete profile migration/)
+  for (const operation of ["start", "restart"]) {
+    const result = f.run(operation, "--all")
+    assert.equal(result.status, 1)
+    assert.match(result.stderr, /Incomplete profile migration/)
+    assert.equal(fs.existsSync(f.composed), false, operation + " --all must not call docker up")
+  }
 })
 
 test("Docker inspect failures cannot be reported as successful stop, status or sessions", t => {

@@ -50,6 +50,10 @@ writer. Проверка тракта до `context_cache` находится в
 - `HARNESS_MCP_POLICY_FILE` — читает `ai-hooks/bin/mcp-policy.mjs:loadMcpPolicy`;
   `ai-hooks/bin/mcp-proxy.mjs:prepareCall` использует retry-политику, а
   `ai-hooks/bin/context-state.mjs:boundTextResult` — лимиты объёма.
+- `HARNESS_MCP_TRACE_FILE` — необязательный путь JSON-lines диагностики
+  `ai-hooks/bin/mcp-proxy.mjs:trace`: поколение, seq, категория
+  discovery/extension/command, метод/инструмент/action, стадии и исход без
+  payload, URL, токенов и текстов ошибок.
 - `PLAYWRIGHT_MCP_EXECUTABLE_PATH` — определяет `bin/playwright-env.mjs:playwrightEnv`,
   применяет `ai-hooks/bin/mcp-proxy.mjs:launch` при старте браузерного backend.
 - `PLAYWRIGHT_MCP_EXTENSION_TOKEN` — берётся из `~/harness/.env`;

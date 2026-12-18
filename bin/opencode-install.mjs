@@ -4,7 +4,7 @@ import path from "node:path"
 import { execFileSync } from "node:child_process"
 import { isDeepStrictEqual } from "node:util"
 import { installShell } from "./shell-install.mjs"
-import { harnessLinks, skillLinks, installDefaults, installLink } from "./install-files.mjs"
+import { harnessLinks, skillLinks, installDefaults, installLink, warnLegacyLinks } from "./install-files.mjs"
 import {
   configDirectory,
   loadConfig,
@@ -19,6 +19,63 @@ import {
   harnessInstructionEntries,
   isHarnessInstruction
 } from "../opencode/instructions.mjs"
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value)
+}
+
+const managedConfigPaths = [
+  ["$schema"],
+  ["permissions"],
+  ["instructions"],
+  ["commands"],
+  ["tools", "subagent"],
+  ["compaction", "auto"],
+  ["compaction", "keep", "tokens"],
+  ["compaction", "buffer"],
+  ["compaction", "background"],
+  ["experimental", "background_compaction"],
+  ["plugins"],
+  ["agents", "plan", "disabled"]
+]
+
+function readPath(value, keys) {
+  let current = value
+  for (const key of keys) {
+    if (!isPlainObject(current) || !Object.hasOwn(current, key))
+      return { present: false }
+    current = current[key]
+  }
+  return { present: true, value: current }
+}
+
+function managedPathChange(current, desired, keys) {
+  const before = readPath(current, keys)
+  const after = readPath(desired, keys)
+  if (!before.present && !after.present) return null
+  if (!before.present) return { path: keys.join("."), type: "добавление" }
+  if (!after.present) return { path: keys.join("."), type: "удаление" }
+  if (isDeepStrictEqual(before.value, after.value)) return null
+  return { path: keys.join("."), type: "изменение" }
+}
+
+function hasAgentDisable(agents) {
+  if (!isPlainObject(agents)) return false
+  return Object.values(agents).some(
+    (agent) => isPlainObject(agent) && Object.hasOwn(agent, "disable")
+  )
+}
+
+function managedKeyChanges(current, desired) {
+  const changes = []
+  for (const keys of managedConfigPaths) {
+    const change = managedPathChange(current, desired, keys)
+    if (change) changes.push(change)
+  }
+  if (hasAgentDisable(current.agents))
+    changes.push({ path: "agents.*.disable", type: "удаление" })
+  return changes
+}
 
 const root = path.resolve(import.meta.dirname, "..")
 const home = os.homedir()
@@ -107,11 +164,20 @@ try {
   if (error.code !== "ENOENT") throw error
 }
 if (!isDeepStrictEqual(current, desired) || !fs.existsSync(settings)) {
+  const changes = managedKeyChanges(current, desired)
   if (check) {
-    console.error("✗ OpenCode instructions/plugins")
-    drift++
+    if (!changes.length) {
+      console.error("✗ OpenCode — требуется обновление настроек")
+      drift++
+    }
+    for (const change of changes) {
+      console.error(`✗ OpenCode ${change.path} — требуется ${change.type}`)
+      drift++
+    }
   } else {
     writeConfig(settings, desired)
+    for (const change of changes)
+      console.log(`✓ OpenCode ${change.path} — ${change.type}`)
   }
 }
 const links = [
@@ -125,6 +191,7 @@ const links = [
 for (const [target, relative] of links) {
   drift += installLink(target, path.resolve(root, relative), check)
 }
+warnLegacyLinks(home, root)
 drift += installDefaults(
   path.join(home, ".tokensave/config.toml"),
   path.join(root, "tokensave/config.toml"),

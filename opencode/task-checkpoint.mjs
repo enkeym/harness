@@ -88,12 +88,18 @@ function continuationBlock(text) {
   return excerpt ? projectionHeader + excerpt + projectionFooter : null
 }
 
+const isProjectionPart = part =>
+  part?.type === "text" && typeof part.text === "string" &&
+  part.text.startsWith(projectionHeader) && part.text.endsWith(projectionFooter)
+
 export function clearTaskCheckpoint(messages = []) {
-  for (const message of messages) {
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index]
     if (message.role !== "user" || !Array.isArray(message.content)) continue
-    message.content = message.content.filter(part =>
-      part.type !== "text" || !part.text.startsWith(projectionHeader) ||
-      !part.text.endsWith(projectionFooter))
+    const content = message.content.filter(part => !isProjectionPart(part))
+    if (content.length === message.content.length) continue
+    if (!content.length) messages.splice(index, 1)
+    else message.content = content
   }
 }
 
@@ -103,12 +109,17 @@ export async function projectTaskCheckpoint(context, event, plan, location, sour
       typeof context.session.context !== "function" || !event.agent) return false
   const resource = planPath(plan).split(path.sep).join("/")
   if (resource.includes("\\") || process.platform !== "win32" && plan.file.includes("\\")) return false
+  const messages = event.messages
+  const targetIndex = messages?.length ? messages.length - 1 : -1
+  const target = messages?.[targetIndex]
+  if (target?.role !== "user" || !Array.isArray(target.content)) return false
   const marker = checkpointMarker(event.sessionID, plan, location)
-  const candidates = event.messages?.flatMap(message => message.role === "user" && Array.isArray(message.content)
-    ? message.content.flatMap((part, index) => part.type === "text" && part.text?.split("\n").includes(marker)
-      ? [{ part, content: message.content, index }]
-      : []) : [])
-  if (!candidates?.length) return false
+  const candidates = messages.slice(0, targetIndex).flatMap((message, messageIndex) =>
+    message.role === "user" && Array.isArray(message.content)
+      ? message.content.flatMap((part, index) => part.type === "text" && part.text?.split("\n").includes(marker)
+        ? [{ part, content: message.content, index, messageIndex }]
+        : []) : [])
+  if (!candidates.length) return false
   try {
     const history = await context.session.context({ sessionID: event.sessionID })
     const latest = history.findLast(message => message.type === "compaction")
@@ -118,7 +129,11 @@ export async function projectTaskCheckpoint(context, event, plan, location, sour
     const initial = source ?? await context.session.get({ sessionID: event.sessionID })
     if ((initial.subpath && initial.subpath !== ".") ||
         checkpointMarker(event.sessionID, plan, initial.location) !== marker) return false
-    await context.permission.assert({ sessionID: event.sessionID, agent: event.agent, action: "read", resources: [resource], save: [resource] })
+    try {
+      await context.permission.assert({ sessionID: event.sessionID, agent: event.agent, action: "read", resources: [resource], save: [resource] })
+    } catch {
+      return false
+    }
     const [current, session] = await Promise.all([
       readPlan(context, event.sessionID),
       context.session.get({ sessionID: event.sessionID })
@@ -128,7 +143,9 @@ export async function projectTaskCheckpoint(context, event, plan, location, sour
     const text = await boundedPlanText(current.file)
     const block = text === null ? null : continuationBlock(text)
     if (!block || candidate.content[candidate.index] !== candidate.part) return false
-    candidate.content.splice(candidate.index + 1, 0, { type: "text", text: block })
+    if (event.messages !== messages || messages.length !== targetIndex + 1 ||
+        messages[targetIndex] !== target || target.role !== "user" || !Array.isArray(target.content)) return false
+    target.content.unshift({ type: "text", text: block })
     return true
   } catch {
     return false

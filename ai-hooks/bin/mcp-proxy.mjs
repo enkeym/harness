@@ -44,7 +44,11 @@ const playwrightCompat = options.includes("--playwright-compat")
 const playwrightHeadless = playwrightCompat && options.includes("--playwright-headless")
 let legacyFallback = !catalog && options.includes("--restart-on-legacy-fallback")
 let discoveryId
-let playwrightContentTab = false
+const traceFile = process.env.HARNESS_MCP_TRACE_FILE
+let traceSequence = 0
+let localRequestSequence = 0
+let backendGeneration = 0
+let backendRequestSequence = 0
 const backendArgs = args.slice(split + 2)
 const extensionTokenRequired =
   playwrightCompat && !playwrightHeadless && backendArgs.includes("--extension")
@@ -68,9 +72,9 @@ if (playwrightCompat) {
       schema.required = (schema.required || []).filter((key) => key !== "action")
       schema.properties.action.default = "list"
       schema.properties.action.description =
-        "Operation to perform. Defaults to list when omitted; prefer browser_navigate when the target address is known."
+        "Operation to perform. Defaults to list when omitted. Upstream list is not passive: when the backend has no current tab it creates an about:blank tab, so use list only when the actual browser task needs to inspect or continue its target tab, never as a backend health check; use the tool catalog for health checks. Never select, close or reuse a tab unless you can prove ownership of this task's tab, including Welcome or unrelated about:blank tabs; prefer browser_navigate only for the current confirmed tab or action new with a known HTTP(S) url for a separate tab."
       schema.properties.url.description =
-        "URL for a new tab. Use new with url only for an additional tab. For the first HTTP(S) target, call browser_navigate so the extension bootstrap tab is reused, then verify the Page URL and snapshot."
+        "HTTP(S) URL for action \"new\". Create a separate owned tab with action new and this url; do not assume an existing tabs or bootstrap tab belongs to this task. Verify the fresh Page URL and snapshot after opening, and do not select, reuse or clean up another session's about:blank tab."
     } else if (tool.name === "browser_click") {
       schema.properties.ref = { type: "string", description: "Alias for target" }
       schema.required = (schema.required || []).filter((key) => key !== "target")
@@ -96,14 +100,244 @@ const retryTimers = new Set()
 const calls = new Map()
 const failures = new Map()
 const reads = new Map()
+const trackedRequests = new Map()
+const aliasedBackendIds = new Map()
+const retiredBackendIds = new Set()
+const retiredBackendIdLimit = 1024
+const cancelledRequests = new Map()
+let aliasAllBackendIds = false
 
-function dropPending(id) {
-  if (!pending.has(id)) return false
+function trace(event, fields = {}) {
+  if (!traceFile) return
+  const entry = {
+    time: Date.now(),
+    seq: ++traceSequence,
+    generation: fields.generation ?? backendGeneration,
+    event,
+    ...fields
+  }
+  try {
+    fs.appendFileSync(traceFile, `${JSON.stringify(entry)}\n`)
+  } catch {}
+}
+
+function actionOf(message) {
+  if (playwrightCompat && message?.params?.name === "browser_tabs")
+    return typeof message.params.arguments?.action === "string"
+      ? message.params.arguments.action
+      : "list"
+  return undefined
+}
+
+const traceMethods = new Set([
+  "server/discover",
+  "initialize",
+  "notifications/initialized",
+  "notifications/cancelled",
+  "notifications/tools/list_changed",
+  "tools/list",
+  "tools/call",
+  "ping"
+])
+const traceTools = new Set([
+  "read",
+  "more",
+  "hang",
+  "break",
+  "browser_close",
+  "browser_resize",
+  "browser_console_messages",
+  "browser_handle_dialog",
+  "browser_emulate_media",
+  "browser_evaluate",
+  "browser_file_upload",
+  "browser_drop",
+  "browser_find",
+  "browser_fill_form",
+  "browser_press_key",
+  "browser_type",
+  "browser_navigate",
+  "browser_navigate_back",
+  "browser_network_requests",
+  "browser_network_request",
+  "browser_run_code_unsafe",
+  "browser_take_screenshot",
+  "browser_snapshot",
+  "browser_click",
+  "browser_drag",
+  "browser_hover",
+  "browser_select_option",
+  "browser_tabs",
+  "browser_wait_for",
+  "tokensave_read",
+  "tokensave_search",
+  "tokensave_status",
+  "tokensave_callers",
+  "tokensave_callees",
+  "tokensave_impact",
+  "tokensave_body",
+  "tokensave_node",
+  "tokensave_signature",
+  "tokensave_derives",
+  "tokensave_similar",
+  "tokensave_type_hierarchy"
+])
+const traceActions = new Set(["list", "new", "select", "close"])
+const traceExtraKeys = new Set([
+  "generation",
+  "category",
+  "callSeq",
+  "method",
+  "tool",
+  "action",
+  "outcome",
+  "sent",
+  "stage"
+])
+
+function safeTraceLabel(kind, value) {
+  if (typeof value !== "string" || value.length > 64) return undefined
+  if (kind === "method") return traceMethods.has(value) ? value : undefined
+  if (kind === "tool") return traceTools.has(value) ? value : undefined
+  if (kind === "action") return traceActions.has(value) ? value : undefined
+  return undefined
+}
+
+function traceRequest(event, request, extra = {}) {
+  const fields = {
+    generation: request?.generation ?? backendGeneration,
+    ...(request ? { callSeq: request.seq } : {}),
+    category: extra.category ?? request?.category ?? "command"
+  }
+  const method = safeTraceLabel("method", request?.method)
+  if (method) fields.method = method
+  const tool = safeTraceLabel("tool", request?.tool)
+  if (tool) fields.tool = tool
+  const action = safeTraceLabel("action", request?.action)
+  if (action) fields.action = action
+  for (const [key, value] of Object.entries(extra)) {
+    if (!traceExtraKeys.has(key) || key === "method" || key === "tool" || key === "action")
+      continue
+    if (key === "category") continue
+    fields[key] = value
+  }
+  trace(event, fields)
+}
+
+function traceDiscovery(method, outcome, callSeq = ++localRequestSequence) {
+  const label = safeTraceLabel("method", method)
+  trace("discovery", {
+    category: "discovery",
+    method: label,
+    callSeq,
+    stage: "received"
+  })
+  trace("outcome", {
+    category: "discovery",
+    method: label,
+    callSeq,
+    stage: "replied",
+    outcome
+  })
+}
+
+function retireBackendId(id) {
+  if (id === undefined || id === null) return
+  retiredBackendIds.delete(id)
+  retiredBackendIds.add(id)
+  while (retiredBackendIds.size > retiredBackendIdLimit) {
+    retiredBackendIds.delete(retiredBackendIds.values().next().value)
+    aliasAllBackendIds = true
+  }
+}
+
+function retireSentRequest(request) {
+  if (!request?.sent) return
+  retireBackendId(request.backendId)
+  if (aliasedBackendIds.get(request.backendId) === request.clientId)
+    aliasedBackendIds.delete(request.backendId)
+}
+
+function finishTrackedRequest(id, { retire = false } = {}) {
+  const request = trackedRequests.get(id)
+  if (retire) retireSentRequest(request)
   pending.delete(id)
   clearTimeout(requestTimers.get(id))
   requestTimers.delete(id)
   calls.delete(id)
+  trackedRequests.delete(id)
+  if (request) {
+    if (aliasedBackendIds.get(request.backendId) === request.clientId)
+      aliasedBackendIds.delete(request.backendId)
+    if (request.backendId !== undefined && request.backendId !== request.clientId && request.sent)
+      retireBackendId(request.backendId)
+  }
+  return request
+}
+
+function dropPending(id) {
+  if (!pending.has(id) && !trackedRequests.has(id)) return false
+  finishTrackedRequest(id)
   return true
+}
+
+function settleCancelledRequest(backendId, outcome, { restart = false } = {}) {
+  const entry = cancelledRequests.get(backendId)
+  if (!entry) return
+  clearTimeout(entry.timer)
+  cancelledRequests.delete(backendId)
+  traceRequest("settle", entry.request, { outcome })
+  if (!restart || !catalog || closing) return
+  if (entry.request.generation !== backendGeneration) return
+  if (!child || !backendAlive(child)) return
+  restartBackend(
+    new Error(
+      "MCP backend request was cancelled and the backend ignored cancellation until the deadline; restarting the unresponsive backend generation; completion unknown"
+    )
+  )
+}
+
+function clearCancelledRequests(outcome) {
+  for (const backendId of [...cancelledRequests.keys()])
+    settleCancelledRequest(backendId, outcome)
+}
+
+function requestTimeoutFor(message) {
+  if (playwrightCompat && message.method === "tools/call") {
+    const name = message.params?.name
+    if (name === "browser_tabs" && (message.params?.arguments?.action ?? "list") === "list")
+      return policy.browserListTimeoutMs
+    if (name === "browser_run_code_unsafe") return policy.browserRunTimeoutMs
+    if (typeof name === "string" && name.startsWith("browser_"))
+      return policy.browserRequestTimeoutMs
+  }
+  return policy.requestTimeoutMs
+}
+
+function requestCategory(message) {
+  if (
+    message.method === "server/discover" ||
+    message.method === "initialize" ||
+    message.method === "tools/list" ||
+    message.method === "ping"
+  )
+    return "discovery"
+  return "command"
+}
+
+function reserveBackendId(clientId) {
+  const occupied = (id) =>
+    retiredBackendIds.has(id) ||
+    aliasedBackendIds.has(id) ||
+    [...trackedRequests.values()].some((request) => request.backendId === id) ||
+    [...cancelledRequests.values()].some((entry) => entry.request.backendId === id)
+  let backendId = clientId
+  if (aliasAllBackendIds || occupied(backendId)) {
+    do backendId = `${String(clientId)}~harness~${++backendRequestSequence}`
+    while (occupied(backendId))
+  }
+  if (backendId !== clientId) aliasedBackendIds.set(backendId, clientId)
+  return backendId
 }
 const generationFile = process.env.HARNESS_CONTEXT_GENERATION_FILE
 const artifactDir = contextOutputDir()
@@ -345,7 +579,6 @@ function wrapBrowserSnippet(code) {
 function prepareCall(message) {
   if (message.method !== "tools/call") return true
   const params = message.params || {}
-  let armsContentTab = false
   if (playwrightCompat) {
     const input = params.arguments || {}
     if (
@@ -364,18 +597,6 @@ function prepareCall(message) {
       })
       return false
     }
-    if (extensionTokenRequired && !playwrightContentTab) {
-      const target =
-        typeof input.url === "string" && /^https?:\/\//i.test(input.url.trim())
-      if (params.name === "browser_tabs" && input.action === "new" && target) {
-        params.name = "browser_navigate"
-        delete input.action
-      }
-      armsContentTab =
-        params.name === "browser_navigate" ||
-        (params.name === "browser_tabs" &&
-          (input.action === "new" || input.action === "select"))
-    }
     if (params.name === "browser_tabs") {
       if (input.action === undefined) input.action = "list"
       if (Object.hasOwn(input, "url") && input.action !== "new") {
@@ -385,7 +606,7 @@ function prepareCall(message) {
           error: {
             code: -32602,
             message:
-              'browser_tabs only accepts url with action "new". Use action "new" with this url, or call browser_navigate on the selected tab.'
+              'browser_tabs only accepts url with action "new". Use action "new" with this url, or, only on a tab this task provably owns, verify the fresh Page URL and call browser_navigate on that tab.'
           }
         })
         return false
@@ -550,7 +771,6 @@ function prepareCall(message) {
     autoDigest,
     generation: heldGeneration,
     retries: 0,
-    armsContentTab,
     tabsHint:
       playwrightCompat &&
       params.name === "browser_tabs" &&
@@ -652,6 +872,15 @@ function transform(message, method) {
   return message
 }
 
+function sendRaw(message) {
+  try {
+    child.stdin.write(`${JSON.stringify(message)}\n`)
+  } catch (error) {
+    if (catalog && ["EPIPE", "ECONNRESET"].includes(error.code)) restartBackend(error)
+    else fail(error)
+  }
+}
+
 function write(message) {
   const call = calls.get(message.id)
   if (
@@ -663,12 +892,27 @@ function write(message) {
     call.autoDigest = false
     call.generation = currentGeneration()
   }
-  try {
-    child.stdin.write(`${JSON.stringify(message)}\n`)
-  } catch (error) {
-    if (catalog && ["EPIPE", "ECONNRESET"].includes(error.code)) restartBackend(error)
-    else fail(error)
+  const request = trackedRequests.get(message.id)
+  if (request && Date.now() >= request.deadlineAt) {
+    if (!request.sent) expireUnsentRequest(request)
+    else onRequestTimeout(request)
+    return
   }
+  let outgoing = message
+  if (Object.hasOwn(message, "id") && message.method && request) {
+    if (request.backendId !== message.id) {
+      outgoing = { ...message, id: request.backendId }
+      if (!aliasedBackendIds.has(request.backendId))
+        aliasedBackendIds.set(request.backendId, message.id)
+    }
+    if (!request.sent) {
+      request.sent = true
+      request.sentAt = Date.now()
+      request.generation = backendGeneration
+      traceRequest("sent", request)
+    } else traceRequest("resend", request)
+  }
+  sendRaw(outgoing)
 }
 
 function backendAlive(target = child) {
@@ -706,8 +950,13 @@ function stop() {
   requestTimers.clear()
   for (const timer of retryTimers) clearTimeout(timer)
   retryTimers.clear()
+  clearCancelledRequests("stopped")
   pending.clear()
   calls.clear()
+  trackedRequests.clear()
+  aliasedBackendIds.clear()
+  retiredBackendIds.clear()
+  aliasAllBackendIds = false
   process.stdin.destroy()
   if (child?.pid) {
     if (process.platform === "win32") {
@@ -726,37 +975,57 @@ function stop() {
   }
 }
 
+function browserRestartGuidance() {
+  return 'Harness: the Playwright backend was restarted after an unknown outcome; the previous browser action may already have completed. Do not replay the previous action blindly, and do not call browser_tabs action "list" just to check backend health; use that list only when the actual task needs to find or continue its target tab. A tab that is about:blank, merely selected, or listed under the same old index does not prove that this task created it; if you cannot prove ownership, do not select, close or reuse that tab. Open your own tab with a known HTTP(S) URL, then verify the fresh Page URL and snapshot. Old tab indices and refs may be stale: check the Page URL and a fresh snapshot before interacting again. Do not target Welcome or another session\'s tab.'
+}
+
 function restartBackend(error) {
   if (closing) return
   console.error(`mcp-proxy: ${redactDiagnostic(error.message)}`)
+  trace("restart", { category: "extension", outcome: "unknown" })
   const previous = child
   const previousStarting = starting
   child = undefined
   starting = undefined
-  playwrightContentTab = false
   clearTimeout(handshakeTimer)
-  for (const id of pending.keys()) {
+  for (const id of [...pending.keys()]) {
+    const request = trackedRequests.get(id)
     const call = calls.get(id)
     const browser =
       playwrightCompat &&
-      call?.message?.params?.name?.startsWith("browser_")
+      (request?.tool?.startsWith("browser_") ||
+        call?.message?.params?.name?.startsWith("browser_"))
+    if (request) {
+      traceRequest("outcome", request, {
+        outcome: request.sent ? "unknown-outcome" : "not-sent"
+      })
+    }
+    const base = request?.sent && !error.message.includes("completion unknown")
+      ? `${error.message}; completion unknown`
+      : error.message
+    const message = request?.sent
+      ? browser
+        ? `${base}\n\n${browserRestartGuidance()}`
+        : base
+      : browser
+        ? `${base}\n\nHarness: this request was not sent before the backend restarted; it was not dispatched and not replayed. Do not select, close or reuse a tab you cannot prove this task owns; open your own tab with a known HTTP(S) URL if needed.`
+        : `${base}\n\nHarness: this request was not sent before the backend restarted; it was not dispatched and not replayed.`
     send({
       jsonrpc: "2.0",
       id,
-      error: {
-        code: -32603,
-        message: browser
-          ? `${error.message}\n\nHarness: the Playwright backend was restarted after an unknown outcome; the previous browser action may already have completed. Call browser_tabs with action "list" first. A tab that is about:blank, merely selected, or listed under the same old index does not prove that this task created it; if you cannot prove ownership, do not select, close or reuse that tab. Open your own tab with a known HTTP(S) URL, then verify the fresh Page URL and snapshot. Old tab indices and refs may be stale: check the Page URL and a fresh snapshot before interacting again, and do not replay the previous action blindly. Do not target Welcome or another session's tab.`
-          : error.message
-      }
+      error: { code: -32603, message }
     })
+    finishTrackedRequest(id, { retire: Boolean(request?.sent) })
+    pending.delete(id)
   }
+  for (const timer of retryTimers) clearTimeout(timer)
+  retryTimers.clear()
+  clearCancelledRequests("backend-restarted")
+  calls.clear()
+  trackedRequests.clear()
   pending.clear()
   for (const timer of requestTimers.values()) clearTimeout(timer)
   requestTimers.clear()
-  for (const timer of retryTimers) clearTimeout(timer)
-  retryTimers.clear()
-  calls.clear()
   previousStarting?.resolve()
   if (previous?.pid) terminateBackend(previous, "SIGKILL")
 }
@@ -764,12 +1033,15 @@ function restartBackend(error) {
 function fail(error) {
   if (closing) return
   console.error(`mcp-proxy: ${redactDiagnostic(error.message)}`)
-  for (const id of pending.keys()) {
+  for (const id of [...pending.keys()]) {
+    const request = trackedRequests.get(id)
+    if (request) traceRequest("outcome", request, { outcome: "failed" })
     send({
       jsonrpc: "2.0",
       id,
       error: { code: -32603, message: error.message }
     })
+    finishTrackedRequest(id)
   }
   pending.clear()
   process.exitCode = 1
@@ -778,6 +1050,7 @@ function fail(error) {
 }
 
 function launch() {
+  backendGeneration += 1
   let env = process.env
   if (extensionTokenRequired) {
     try {
@@ -797,6 +1070,7 @@ function launch() {
     stdio: ["pipe", "pipe", "inherit"]
   })
   child = launched
+  trace("launch", { category: "extension", generation: backendGeneration })
   launched.on("error", (error) => {
     if (child === launched) fail(error)
   })
@@ -808,7 +1082,14 @@ function launch() {
   launched.on("exit", (code, signal) => {
     if (child !== launched) return
     clearTimeout(handshakeTimer)
-    if (!closing) fail(new Error(`MCP backend exited (${signal || code})`))
+    if (!closing) {
+      const error = new Error(`MCP backend exited (${signal || code})`)
+      if (catalog) {
+        restartBackend(error)
+        return
+      }
+      fail(error)
+    }
     if (!backendAlive(launched)) clearTimeout(shutdownTimer)
     process.exitCode = code || process.exitCode || (signal ? 1 : 0)
     process.stdin.destroy()
@@ -821,6 +1102,26 @@ function launch() {
     } catch {
       fail(new Error("MCP backend emitted invalid JSON"))
       return
+    }
+    if (!message.method && Object.hasOwn(message, "id")) {
+      const rawId = message.id
+      if (cancelledRequests.has(rawId)) {
+        settleCancelledRequest(rawId, "cancelled-late-reply")
+        trace("reply", { category: "command", outcome: "ignored" })
+        return
+      }
+      if (retiredBackendIds.has(rawId)) {
+        trace("reply", { category: "command", outcome: "ignored" })
+        return
+      }
+      if (aliasedBackendIds.has(rawId)) message.id = aliasedBackendIds.get(rawId)
+      else if (pending.has(rawId)) {
+        const active = trackedRequests.get(rawId)
+        if (active && active.backendId !== rawId) {
+          trace("reply", { category: "command", outcome: "ignored" })
+          return
+        }
+      }
     }
     if (
       catalog &&
@@ -839,9 +1140,11 @@ function launch() {
         fail(new Error("MCP protocol changed; refresh the pinned tool catalog"))
         return
       }
+      trace("handshake", { category: "extension" })
       write({ jsonrpc: "2.0", method: "notifications/initialized" })
       starting.ready = true
       starting.resolve()
+      trace("ready", { category: "extension", outcome: "ok" })
       return
     }
     const method = !message.method ? pending.get(message.id) : undefined
@@ -859,6 +1162,11 @@ function launch() {
       write(call.message)
       return
     }
+    const request = !message.method ? trackedRequests.get(message.id) : undefined
+    if (request)
+      traceRequest("reply", request, {
+        outcome: message.error || message.result?.isError ? "error" : "ok"
+      })
     try {
       message = transform(message, method)
     } catch (error) {
@@ -907,7 +1215,7 @@ function launch() {
         } else failures.delete(call.key)
         if (call.tabsErrorHint && message.result?.isError) {
           const hint =
-            'Harness: the new tab may have been created before this tool error. Run browser_tabs action "list" first, identify the new or selected tab against the previous tabs, then continue on that confirmed tab. For a known HTTP(S) target, call browser_navigate explicitly and verify the fresh Page URL and snapshot. Do not auto-retry the rejected URL; use the real HTTP(S) address or a local HTTP fixture.'
+            'Harness: the new tab may have been created before this tool error. Use browser_tabs action "list" only if the actual task needs to locate that tab, not as a backend health check; then confirm ownership against the previous tabs before continuing on it. A tab that is about:blank, merely selected, or listed under the same old index does not prove this task created it. Do not select, close or reuse a tab you cannot prove this task owns. For a known HTTP(S) target, call browser_navigate explicitly on your own tab and verify the fresh Page URL and snapshot. Do not auto-retry the rejected URL; use the real HTTP(S) address or a local HTTP fixture.'
           const content = Array.isArray(message.result.content)
             ? message.result.content
             : []
@@ -926,13 +1234,12 @@ function launch() {
         }
       } else {
         failures.delete(call.key)
-        if (call.armsContentTab) playwrightContentTab = true
         if (call.tabsHint && message.result) {
           message.result.content = [
             ...(Array.isArray(message.result.content) ? message.result.content : []),
             {
               type: "text",
-              text: "Harness: browser_tabs created a new tab without a url. If you know the target address, call browser_navigate with that url on this tab, then verify the Page URL and snapshot."
+              text: "Harness: browser_tabs created a new tab without a url. Use browser_tabs action \"list\" only if the actual task needs to identify this new tab among others; do not use list as a backend health check. A tab that is about:blank, merely selected, or listed under the same old index does not prove ownership, so keep to a tab this task owns. If you know the target address, call browser_navigate with that url on your tab, then verify the fresh Page URL and snapshot."
             }
           ]
         }
@@ -953,12 +1260,13 @@ function launch() {
             reads.delete(reads.keys().next().value)
         }
       }
-      calls.delete(message.id)
     }
     if (Object.hasOwn(message, "id") && !message.method) {
-      pending.delete(message.id)
-      clearTimeout(requestTimers.get(message.id))
-      requestTimers.delete(message.id)
+      if (request)
+        traceRequest("outcome", request, {
+          outcome: message.error || message.result?.isError ? "error" : "ok"
+        })
+      finishTrackedRequest(message.id)
     }
     send(message)
   })
@@ -989,13 +1297,44 @@ async function ready() {
         protocolVersion: catalog.initialize.protocolVersion
       }
     })
+    trace("handshake", { category: "extension" })
     handshakeTimer = setTimeout(
-      () => fail(new Error("MCP backend initialization timed out")),
-      Math.max(10000, policy.requestTimeoutMs)
+      () => restartBackend(new Error("MCP backend initialization timed out")),
+      policy.launchTimeoutMs
     )
     handshakeTimer.unref()
   }
   await starting.promise
+}
+
+function expireUnsentRequest(request) {
+  if (!request || request.sent) return false
+  if (trackedRequests.get(request.clientId) !== request) return false
+  traceRequest("outcome", request, { outcome: "timeout-unsent" })
+  finishTrackedRequest(request.clientId)
+  send({
+    jsonrpc: "2.0",
+    id: request.clientId,
+    error: {
+      code: -32603,
+      message:
+        "MCP backend request timed out before it was sent; it was not dispatched and not replayed"
+    }
+  })
+  return true
+}
+
+function onRequestTimeout(request) {
+  if (trackedRequests.get(request.clientId) !== request) return
+  if (!request.sent) {
+    expireUnsentRequest(request)
+    return
+  }
+  const error = new Error(
+    "MCP backend request timed out; completion unknown"
+  )
+  if (catalog) restartBackend(error)
+  else fail(error)
 }
 
 if (!catalog) launch()
@@ -1012,63 +1351,144 @@ input.on("line", (line) => {
     })
     return
   }
+  const tracked = Object.hasOwn(message, "id") && message.method
+  if (
+    tracked &&
+    pending.has(message.id) &&
+    !(
+      legacyFallback &&
+      message.method === "initialize" &&
+      message.id === discoveryId
+    )
+  ) {
+    trace("outcome", {
+      category: requestCategory(message),
+      method: safeTraceLabel("method", message.method),
+      callSeq: ++localRequestSequence,
+      outcome: "duplicate-id"
+    })
+    send({
+      jsonrpc: "2.0",
+      id: message.id,
+      error: {
+        code: -32600,
+        message:
+          "Duplicate active request id; wait for the previous request to finish or cancel it before reusing this id."
+      }
+    })
+    return
+  }
   if (artifactCall(message)) return
   if (message.method === "notifications/cancelled") {
-    if (!dropPending(message.params?.requestId)) return
-    if (catalog ? starting?.ready : backendAlive()) write(message)
+    const requestId = message.params?.requestId
+    const request = trackedRequests.get(requestId)
+    if (!request) return
+    traceRequest("cancel", request, { sent: Boolean(request.sent) })
+    traceRequest("outcome", request, { outcome: "cancelled" })
+    if (request.sent) {
+      if (catalog ? Boolean(starting?.ready && backendAlive()) : backendAlive())
+        sendRaw({
+          ...message,
+          params: { ...(message.params || {}), requestId: request.backendId }
+        })
+      retireSentRequest(request)
+      const backendId = request.backendId
+      finishTrackedRequest(requestId)
+      const remaining = Math.max(0, request.deadlineAt - Date.now())
+      const timer = setTimeout(
+        () => settleCancelledRequest(backendId, "cancel-timeout", { restart: true }),
+        remaining
+      )
+      timer.unref?.()
+      cancelledRequests.set(backendId, { request, timer })
+    } else finishTrackedRequest(requestId)
+    return
+  }
+  if (catalog && message.method === "server/discover") {
+    traceDiscovery("server/discover", "incompatible")
+    if (Object.hasOwn(message, "id")) {
+      send({
+        jsonrpc: "2.0",
+        id: message.id,
+        error: {
+          code: -32601,
+          message:
+            "server/discover is not supported by this pinned legacy MCP catalog; use initialize and tools/list instead."
+        }
+      })
+    }
     return
   }
   if (catalog && message.method === "initialize") {
     initialization = message
+    traceDiscovery("initialize", "ok")
     reply(message, catalog.initialize)
     return
   }
   if (catalog && message.method === "notifications/initialized") return
   if (catalog && message.method === "ping") {
+    traceDiscovery("ping", "ok")
     reply(message, {})
     return
   }
   if (catalog && message.method === "tools/list") {
+    traceDiscovery("tools/list", "ok")
     reply(message, { tools: [...catalog.tools, artifactTool] })
     return
   }
   if (catalog && !starting && message.method?.startsWith("notifications/")) return
-  if (!prepareCall(message)) return
-  const tracked = Object.hasOwn(message, "id") && message.method
   if (legacyFallback && message.method) {
-    if (tracked === "server/discover" && discoveryId === undefined) {
+    if (message.method === "server/discover" && discoveryId === undefined) {
       discoveryId = message.id
     } else {
       legacyFallback = false
-      if (tracked === "initialize" && discoveryId !== undefined) {
+      if (message.method === "initialize" && discoveryId !== undefined) {
         dropPending(discoveryId)
         if (child?.pid) terminateBackend(child, "SIGKILL")
         launch()
       }
     }
   }
-  if (tracked) pending.set(message.id, message.method)
+  if (!prepareCall(message)) return
+  let request
+  if (tracked) {
+    const queuedAt = Date.now()
+    const limit = requestTimeoutFor(message)
+    request = {
+      seq: ++localRequestSequence,
+      clientId: message.id,
+      backendId: reserveBackendId(message.id),
+      method: message.method,
+      tool:
+        message.method === "tools/call" ? message.params?.name : undefined,
+      action: actionOf(message),
+      category: requestCategory(message),
+      queuedAt,
+      deadlineAt: queuedAt + limit,
+      sent: false,
+      generation: backendGeneration
+    }
+    pending.set(message.id, message.method)
+    trackedRequests.set(message.id, request)
+    requestTimers.set(
+      message.id,
+      setTimeout(() => onRequestTimeout(request), limit)
+    )
+    traceRequest("queued", request)
+  }
   const backendReady = ready()
   const target = child
   backendReady
     .then(() => {
       if (closing || (!catalog && child !== target)) return
-      if (tracked && !pending.has(message.id)) return
       if (tracked) {
-        const browser =
-          playwrightCompat && message.params?.name?.startsWith("browser_")
-        requestTimers.set(
-          message.id,
-          setTimeout(() => {
-            const error = new Error(
-              "MCP backend request timed out; completion unknown"
-            )
-            if (catalog) restartBackend(error)
-            else fail(error)
-          }, browser ? policy.browserRequestTimeoutMs : policy.requestTimeoutMs)
+        if (
+          !pending.has(message.id) ||
+          trackedRequests.get(message.id) !== request
         )
-      }
-      write(message)
+          return
+        write(message)
+      } else write(message)
     })
     .catch(fail)
 })

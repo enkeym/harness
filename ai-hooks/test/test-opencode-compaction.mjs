@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import fs from "node:fs"
 import path from "node:path"
-import { completePlan, createPlan, recordSteering, steeringKey, verificationKey, verificationReference } from "../../opencode/plan-store.mjs"
+import { completePlan, createPlan, planKey, recordSteering, steeringKey, verificationKey, verificationReference } from "../../opencode/plan-store.mjs"
 import { registerContextCache } from "../../opencode/evidence-cache.mjs"
 import { registerBrief } from "../../opencode/brief.mjs"
 import { clearTaskCheckpoint, compactionContinuation, taskCheckpoint } from "../../opencode/task-checkpoint.mjs"
@@ -258,7 +258,10 @@ test("brief restores only the active plan from its own completed compaction", as
   const project = async (sessionID = "source") => {
     const event = {
       sessionID, agent: "build", system: [],
-      messages: [{ role: "user", content: [{ type: "text", text: summary }] }]
+      messages: [
+        { role: "user", content: [{ type: "text", text: summary }] },
+        { role: "user", content: [{ type: "text", text: "Resume the active plan." }] }
+      ]
     }
     await f.hooks.get("context")(event)
     return JSON.stringify(event)
@@ -286,7 +289,10 @@ test("brief restores only the active plan from its own completed compaction", as
 
   let reused = {
     sessionID: "source", agent: "build", system: [],
-    messages: [{ role: "user", content: [{ type: "text", text: summary }] }]
+    messages: [
+      { role: "user", content: [{ type: "text", text: summary }] },
+      { role: "user", content: [{ type: "text", text: "Resume the active plan." }] }
+    ]
   }
   await f.hooks.get("context")(reused)
   assert.match(JSON.stringify(reused.messages), /ONLY_THE_BOUND_CHECKPOINT/)
@@ -294,6 +300,7 @@ test("brief restores only the active plan from its own completed compaction", as
   await completePlan(f.context, "source", { cancelled: true })
   await f.hooks.get("context")(reused)
   assert.deepEqual(reused.messages[0].content, [{ type: "text", text: summary }])
+  assert.deepEqual(reused.messages[1].content, [{ type: "text", text: "Resume the active plan." }])
   assert.doesNotMatch(await project(), /ONLY_THE_BOUND_CHECKPOINT/)
   const next = await f.plan(["- A_NEW_CHECKPOINT"], { stage: "planning" })
   assert.notEqual(next.id, plan.id)
@@ -317,7 +324,10 @@ test("oversized plan without Continuation projects bounded checkpoint and remain
   await registerBrief(f.context, {}, { enabled: true })
   const event = {
     sessionID: "source", agent: "build", system: [],
-    messages: [{ role: "user", content: [{ type: "text", text: summary }] }]
+    messages: [
+      { role: "user", content: [{ type: "text", text: summary }] },
+      { role: "user", content: [{ type: "text", text: "Continue with the larger plan." }] }
+    ]
   }
   await f.hooks.get("context")(event)
   const text = JSON.stringify(event.messages)
@@ -347,6 +357,211 @@ test("clearing projections removes managed stale plan blocks without an adjacent
   ])
 })
 
+const projectionCount = messages =>
+  (JSON.stringify(messages).match(/Current bound plan/g) ?? []).length
+const roleSequence = messages => messages.map(message => message.role)
+
+test("compaction checkpoint projects before the new instruction in an existing user without adding roles", async t => {
+  const f = checkpointFixture(t)
+  const plan = await f.plan(["- INITIAL_PLAN_TEXT"])
+  const { summary } = await taskCheckpoint(f.context, "source")
+  f.context.session.context = async () => [{ type: "compaction", status: "completed", summary }]
+  f.context.permission = { assert: async () => {} }
+  await registerBrief(f.context, {}, { enabled: true })
+  const instruction = { type: "text", text: "New instruction: keep this request." }
+  const history = [
+    { role: "user", content: [{ type: "text", text: summary }] },
+    { role: "assistant", content: [{ type: "tool-call", id: "one", name: "execute", input: {} }] },
+    { role: "tool", content: [{ type: "tool-result", id: "one", name: "execute", result: { type: "text", value: "first" } }] },
+    { role: "user", content: [instruction] }
+  ]
+  const projectEvent = f.hooks.get("context")
+  const first = { sessionID: "source", agent: "build", system: [], messages: structuredClone(history) }
+  await projectEvent(first)
+
+  assert.equal(first.messages.length, history.length)
+  assert.deepEqual(roleSequence(first.messages), roleSequence(history))
+  assert.deepEqual(first.messages.slice(0, history.length - 1), history.slice(0, history.length - 1))
+  assert.equal(projectionCount(first.messages), 1)
+  assert.equal(first.messages.at(-1).content.length, 2)
+  assert.match(first.messages.at(-1).content[0].text, /^Current bound plan/)
+  assert.deepEqual(first.messages.at(-1).content[1], instruction)
+  const repeated = structuredClone(first)
+  await projectEvent(repeated)
+  assert.deepEqual(repeated.messages, first.messages)
+
+  fs.writeFileSync(plan.file, fs.readFileSync(plan.file, "utf8").replaceAll("INITIAL_PLAN_TEXT", "REVISED_PLAN_TEXT"))
+  const revised = { sessionID: "source", agent: "build", system: [], messages: structuredClone(history) }
+  await projectEvent(revised)
+  const revisedText = JSON.stringify(revised.messages)
+  assert.match(revisedText, /REVISED_PLAN_TEXT/)
+  assert.doesNotMatch(revisedText, /INITIAL_PLAN_TEXT/)
+  assert.equal(projectionCount(revised.messages), 1)
+  assert.deepEqual(roleSequence(revised.messages), roleSequence(history))
+  assert.deepEqual(revised.messages.slice(0, history.length - 1), history.slice(0, history.length - 1))
+  assert.deepEqual(revised.messages.at(-1).content[1], instruction)
+  const before = JSON.stringify(first.messages)
+  const after = JSON.stringify(revised.messages)
+  let common = 0
+  while (common < before.length && before[common] === after[common]) common++
+  assert.ok(common > JSON.stringify(history.slice(0, -1)).length - 2)
+})
+
+test("compaction checkpoint avoids reprojecting into an earlier user before a long tool tail", async t => {
+  const f = checkpointFixture(t)
+  const plan = await f.plan(["- TAIL_PLAN_A"])
+  const { summary } = await taskCheckpoint(f.context, "source")
+  let historyReads = 0
+  f.context.session.context = async () => {
+    historyReads++
+    return [{ type: "compaction", status: "completed", summary }]
+  }
+  let permissionChecks = 0
+  f.context.permission = { assert: async () => { permissionChecks++ } }
+  await registerBrief(f.context, {}, { enabled: true })
+  const instruction = { type: "text", text: "Keep the latest instruction." }
+  const tail = Array.from({ length: 8 }, (_, index) => [
+    { role: "assistant", content: [{ type: "tool-call", id: `call-${index}`, name: "execute", input: {} }] },
+    { role: "tool", content: [{ type: "tool-result", id: `call-${index}`, name: "execute", result: { type: "text", value: `tail ${index}` } }] }
+  ]).flat()
+  const history = [
+    { role: "user", content: [{ type: "text", text: summary }] },
+    { role: "user", content: [instruction] },
+    ...tail
+  ]
+  const projectEvent = f.hooks.get("context")
+  const first = { sessionID: "source", agent: "build", system: [], messages: structuredClone(history) }
+  await projectEvent(first)
+
+  assert.deepEqual(first.messages, history)
+  assert.equal(projectionCount(first.messages), 0)
+  assert.deepEqual(roleSequence(first.messages), roleSequence(history))
+  assert.equal(historyReads, 0)
+  assert.equal(permissionChecks, 0)
+
+  fs.writeFileSync(plan.file, fs.readFileSync(plan.file, "utf8").replaceAll("TAIL_PLAN_A", "TAIL_PLAN_B"))
+  const revised = { sessionID: "source", agent: "build", system: [], messages: structuredClone(history) }
+  await projectEvent(revised)
+  assert.deepEqual(revised.messages, history)
+  assert.equal(projectionCount(revised.messages), 0)
+  assert.deepEqual(revised.system, first.system)
+  assert.equal(historyReads, 0)
+  assert.equal(permissionChecks, 0)
+
+  const nextHistory = [
+    ...structuredClone(history),
+    { role: "user", content: [{ type: "text", text: "New instruction after the tail." }] }
+  ]
+  const next = { sessionID: "source", agent: "build", system: [], messages: structuredClone(nextHistory) }
+  await projectEvent(next)
+  assert.equal(next.messages.length, nextHistory.length)
+  assert.deepEqual(roleSequence(next.messages), roleSequence(nextHistory))
+  assert.deepEqual(next.messages.slice(0, -1), history)
+  assert.equal(projectionCount(next.messages), 1)
+  assert.match(JSON.stringify(next.messages.at(-1)), /TAIL_PLAN_B/)
+  assert.deepEqual(next.system, revised.system)
+  assert.deepEqual(next.messages.at(-1).content.slice(1), nextHistory.at(-1).content)
+
+  const repeated = { sessionID: "source", agent: "build", system: [], messages: structuredClone(next.messages) }
+  await projectEvent(repeated)
+  assert.deepEqual(repeated.messages, next.messages)
+  assert.deepEqual(repeated.system, next.system)
+
+  const cleared = structuredClone(next.messages)
+  clearTaskCheckpoint(cleared)
+  assert.deepEqual(cleared, nextHistory)
+  assert.equal(projectionCount(cleared), 0)
+})
+
+test("compaction checkpoint keeps system stable across the limit and changes outside the excerpt", async t => {
+  const f = checkpointFixture(t)
+  const plan = await f.plan(["- [ ] SMALL_STEP"])
+  const { summary } = await taskCheckpoint(f.context, "source")
+  f.context.session.context = async () => [{ type: "compaction", status: "completed", summary }]
+  f.context.permission = { assert: async () => {} }
+  await registerBrief(f.context, {}, { enabled: true })
+  const history = [
+    { role: "user", content: [{ type: "text", text: summary }] },
+    { role: "user", content: [{ type: "text", text: "Continue within budget." }] }
+  ]
+  const projectEvent = f.hooks.get("context")
+  const beforeLimit = { sessionID: "source", agent: "build", system: [], messages: structuredClone(history) }
+  await projectEvent(beforeLimit)
+  assert.equal(projectionCount(beforeLimit.messages), 1)
+  assert.doesNotMatch(JSON.stringify(beforeLimit.messages), /NEXT_FROM_EXCERPT/)
+
+  fs.appendFileSync(
+    plan.file,
+    `\n## Оставшиеся шаги\n\n- NEXT_FROM_EXCERPT\n\n## Background\n\n${"OUTSIDE_DETAIL\n".repeat(300)}`
+  )
+  const afterLimit = { sessionID: "source", agent: "build", system: [], messages: structuredClone(history) }
+  await projectEvent(afterLimit)
+  assert.equal(afterLimit.messages.length, history.length)
+  assert.deepEqual(roleSequence(afterLimit.messages), roleSequence(history))
+  assert.deepEqual(afterLimit.system, beforeLimit.system)
+  assert.equal(projectionCount(afterLimit.messages), 1)
+  assert.match(JSON.stringify(afterLimit.messages), /NEXT_FROM_EXCERPT/)
+  assert.doesNotMatch(JSON.stringify(afterLimit.messages), /OUTSIDE_DETAIL/)
+
+  const text = fs.readFileSync(plan.file, "utf8").replaceAll("OUTSIDE_DETAIL", "OUTSIDE_REVISED")
+  fs.writeFileSync(plan.file, text)
+  const outsideEdit = { sessionID: "source", agent: "build", system: [], messages: structuredClone(history) }
+  await projectEvent(outsideEdit)
+  assert.deepEqual(outsideEdit.messages, afterLimit.messages)
+  assert.deepEqual(outsideEdit.system, afterLimit.system)
+})
+
+test("compaction checkpoint stays out of context in planning and projects only in implementation", async t => {
+  const f = checkpointFixture(t)
+  const plan = await f.plan(["- PHASE_STEP"])
+  const { summary } = await taskCheckpoint(f.context, "source")
+  f.context.session.context = async () => [{ type: "compaction", status: "completed", summary }]
+  f.context.permission = { assert: async () => {} }
+  await registerBrief(f.context, {}, { enabled: true })
+  const history = [
+    { role: "user", content: [{ type: "text", text: summary }] },
+    { role: "user", content: [{ type: "text", text: "Proceed according to the bound stage." }] }
+  ]
+  const projectEvent = f.hooks.get("context")
+  const implementation = { sessionID: "source", agent: "build", system: [], messages: structuredClone(history) }
+  await projectEvent(implementation)
+  assert.equal(projectionCount(implementation.messages), 1)
+  assert.deepEqual(roleSequence(implementation.messages), roleSequence(history))
+  assert.match(JSON.stringify(implementation.system), /Implementation is authorized/)
+
+  f.stored.set(planKey("source"), { ...f.stored.get(planKey("source")), stage: "planning" })
+  const planning = { sessionID: "source", agent: "build", system: [], messages: structuredClone(history) }
+  await projectEvent(planning)
+  assert.equal(projectionCount(planning.messages), 0)
+  assert.deepEqual(planning.messages, history)
+  assert.deepEqual(roleSequence(planning.messages), roleSequence(history))
+  assert.match(JSON.stringify(planning.system), /Planning phase/)
+})
+
+test("compaction checkpoint leaves summary-only history unchanged without a safe user target", async t => {
+  const f = checkpointFixture(t)
+  await f.plan(["- UNSAFE_TARGET_STEP"])
+  const { summary } = await taskCheckpoint(f.context, "source")
+  let historyReads = 0
+  f.context.session.context = async () => {
+    historyReads++
+    return [{ type: "compaction", status: "completed", summary }]
+  }
+  let permissionChecks = 0
+  f.context.permission = { assert: async () => { permissionChecks++ } }
+  await registerBrief(f.context, {}, { enabled: true })
+  const messages = [{ role: "user", content: [{ type: "text", text: summary }] }]
+  const event = { sessionID: "source", agent: "build", system: [], messages: structuredClone(messages) }
+  await f.hooks.get("context")(event)
+
+  assert.deepEqual(event.messages, messages)
+  assert.equal(projectionCount(event.messages), 0)
+  assert.equal(event.messages.length, 1)
+  assert.equal(historyReads, 0)
+  assert.equal(permissionChecks, 0)
+  assert.match(JSON.stringify(event.system), /current bound plan when it is shown in this request/)
+})
+
 test("reprojecting a checkpoint replaces its own old block and rechecks authorization", async t => {
   const f = checkpointFixture(t)
   const plan = await f.plan(["- ONLY_OLD_PLAN"])
@@ -356,21 +571,28 @@ test("reprojecting a checkpoint replaces its own old block and rechecks authoriz
   await registerBrief(f.context, {}, { enabled: true })
   const project = f.hooks.get("context")
   let event = { sessionID: "source", agent: "build", system: [], messages: [
-    { role: "user", content: [{ type: "text", text: summary }] }
+    { role: "user", content: [{ type: "text", text: summary }] },
+    { role: "user", content: [{ type: "text", text: "Continue the old plan." }] }
   ] }
   await project(event)
   assert.match(JSON.stringify(event.messages), /ONLY_OLD_PLAN/)
-  event = structuredClone(event)
+  event = { sessionID: "source", agent: "build", system: [], messages: structuredClone(event.messages) }
   fs.writeFileSync(plan.file, fs.readFileSync(plan.file, "utf8").replaceAll("ONLY_OLD_PLAN", "ONLY_NEW_PLAN"))
   await project(event)
   const text = JSON.stringify(event.messages)
   assert.match(text, /ONLY_NEW_PLAN/)
   assert.doesNotMatch(text, /ONLY_OLD_PLAN/)
   assert.equal((text.match(/Current bound plan/g) ?? []).length, 1)
+  const allowedSystem = structuredClone(event.system)
   f.context.permission.assert = async () => { throw new Error("Denied") }
-  event = structuredClone(event)
+  event = { sessionID: "source", agent: "build", system: [], messages: structuredClone(event.messages) }
   await project(event)
-  assert.deepEqual(event.messages[0].content, [{ type: "text", text: summary }])
+  assert.deepEqual(event.messages, [
+    { role: "user", content: [{ type: "text", text: summary }] },
+    { role: "user", content: [{ type: "text", text: "Continue the old plan." }] }
+  ])
+  assert.deepEqual(event.system, allowedSystem)
+  assert.doesNotMatch(JSON.stringify(event.system), /ONLY_NEW_PLAN|Current bound plan/)
 })
 
 test("two sequential compactions keep the open plan, items, verified state, next step and changed instruction", async (t) => {
@@ -401,7 +623,10 @@ test("two sequential compactions keep the open plan, items, verified state, next
     sessionID: "source",
     agent: "build",
     system: [],
-    messages: [{ role: "user", content: [{ type: "text", text: second.summary }] }]
+    messages: [
+      { role: "user", content: [{ type: "text", text: second.summary }] },
+      { role: "user", content: [{ type: "text", text: "Continue from the second compaction." }] }
+    ]
   }
   await f.hooks.get("context")(event)
   const text = JSON.stringify(event.messages)

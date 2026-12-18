@@ -499,6 +499,157 @@ test("preserves non-subagent model routing", () => {
   assert.deepEqual(state["custom-agent"].model, customModel)
 })
 
+test("clean install reports managed keys, then --check 1 to 0 without writes", (t) => {
+  const home = sandbox(t)
+  const directory = path.join(home, "opencode")
+  fs.mkdirSync(directory, { recursive: true })
+  const settings = path.join(directory, "opencode.jsonc")
+  const run = runInstaller(home)
+
+  const drift = run(directory, "--check")
+  assert.equal(drift.status, 1)
+  assert.equal(fs.existsSync(settings), false)
+  assert.match(drift.stderr, /instructions/)
+  assert.match(drift.stderr, /compaction/)
+  assert.match(drift.stderr, /добавление/)
+
+  const installed = run(directory)
+  assert.equal(installed.status, 0, installed.stderr + installed.stdout)
+  const content = fs.readFileSync(settings, "utf8")
+  const mtime = fs.statSync(settings, { bigint: true }).mtimeNs
+
+  const firstCheck = run(directory, "--check")
+  assert.equal(firstCheck.status, 0, firstCheck.stderr + firstCheck.stdout)
+  const secondCheck = run(directory, "--check")
+  assert.equal(secondCheck.status, 0, secondCheck.stderr + secondCheck.stdout)
+  assert.equal(fs.readFileSync(settings, "utf8"), content)
+  assert.equal(fs.statSync(settings, { bigint: true }).mtimeNs, mtime)
+})
+
+test("outdated install diagnoses key paths and types without values or writes", (t) => {
+  const home = sandbox(t)
+  const directory = path.join(home, "opencode")
+  fs.mkdirSync(directory, { recursive: true })
+  const settings = path.join(directory, "opencode.jsonc")
+  const original = `{ // keep user comment
+  "model": "user/model-secret-value",
+  "experimental": { "background_compaction": false },
+  "compaction": { "auto": false },
+  "providers": {
+    "custom": { "models": { "secret-model": { "name": "user" } } }
+  }
+}
+`
+  fs.writeFileSync(settings, original)
+  const mtime = fs.statSync(settings, { bigint: true }).mtimeNs
+  const run = runInstaller(home)
+
+  const drift = run(directory, "--check")
+  assert.equal(drift.status, 1)
+  assert.match(drift.stderr, /experimental\.background_compaction — требуется удаление/)
+  assert.doesNotMatch(drift.stderr, /OpenCode experimental —/)
+  assert.match(drift.stderr, /compaction\.background/)
+  assert.match(drift.stderr, /compaction\.auto/)
+  assert.match(drift.stderr, /добавление|изменение/)
+  assert.doesNotMatch(drift.stderr, /user\/model-secret-value/)
+  assert.doesNotMatch(drift.stderr, /secret-model/)
+  assert.equal(fs.readFileSync(settings, "utf8"), original)
+  assert.equal(fs.statSync(settings, { bigint: true }).mtimeNs, mtime)
+
+  const installed = run(directory)
+  assert.equal(installed.status, 0, installed.stderr + installed.stdout)
+  const configured = readConfig(settings)
+  assert.equal(configured.model, "user/model-secret-value")
+  assert.equal(configured.experimental, undefined)
+  assert.equal(configured.compaction.auto, true)
+  assert.equal(configured.compaction.background, false)
+  assert.deepEqual(configured.providers, {
+    custom: { models: { "secret-model": { name: "user" } } }
+  })
+  assert.match(fs.readFileSync(settings, "utf8"), /keep user comment/)
+
+  const content = fs.readFileSync(settings, "utf8")
+  const installedMtime = fs.statSync(settings, { bigint: true }).mtimeNs
+  assert.notEqual(installedMtime, mtime)
+  const firstCheck = run(directory, "--check")
+  assert.equal(firstCheck.status, 0, firstCheck.stderr + firstCheck.stdout)
+  const secondCheck = run(directory, "--check")
+  assert.equal(secondCheck.status, 0, secondCheck.stderr + secondCheck.stdout)
+  assert.equal(fs.readFileSync(settings, "utf8"), content)
+  assert.equal(fs.statSync(settings, { bigint: true }).mtimeNs, installedMtime)
+})
+
+test("outdated JSON install diagnoses exact stale key and keeps --check read-only", (t) => {
+  const home = sandbox(t)
+  const directory = path.join(home, "opencode")
+  fs.mkdirSync(directory, { recursive: true })
+  const settings = path.join(directory, "opencode.json")
+  const original = `${JSON.stringify({
+    model: "user/json-model",
+    experimental: { background_compaction: false },
+    providers: { custom: { models: { "json-model": { name: "user" } } } }
+  }, null, 2)}\n`
+  fs.writeFileSync(settings, original)
+  const originalMtime = fs.statSync(settings, { bigint: true }).mtimeNs
+  const run = runInstaller(home)
+
+  const drift = run(directory, "--check")
+  assert.equal(drift.status, 1)
+  assert.match(drift.stderr, /experimental\.background_compaction — требуется удаление/)
+  assert.doesNotMatch(drift.stderr, /OpenCode experimental —/)
+  assert.doesNotMatch(drift.stderr, /user\/json-model/)
+  assert.equal(fs.readFileSync(settings, "utf8"), original)
+  assert.equal(fs.statSync(settings, { bigint: true }).mtimeNs, originalMtime)
+
+  const installed = run(directory)
+  assert.equal(installed.status, 0, installed.stderr + installed.stdout)
+  const configured = readConfig(settings)
+  assert.equal(configured.model, "user/json-model")
+  assert.equal(configured.experimental, undefined)
+  assert.deepEqual(configured.providers, {
+    custom: { models: { "json-model": { name: "user" } } }
+  })
+  const content = fs.readFileSync(settings, "utf8")
+  const installedMtime = fs.statSync(settings, { bigint: true }).mtimeNs
+  assert.notEqual(installedMtime, originalMtime)
+  const checked = run(directory, "--check")
+  assert.equal(checked.status, 0, checked.stderr + checked.stdout)
+  assert.equal(fs.readFileSync(settings, "utf8"), content)
+  assert.equal(fs.statSync(settings, { bigint: true }).mtimeNs, installedMtime)
+})
+
+test("installer prints only managed paths and masks on check and install", (t) => {
+  const home = sandbox(t)
+  const directory = path.join(home, "opencode")
+  fs.mkdirSync(directory, { recursive: true })
+  const settings = path.join(directory, "opencode.jsonc")
+  const secretAgent = "private-agent-name-7f3"
+  const secretExperimental = "private-experimental-key-9a2"
+  const original = `{
+  "agents": { "${secretAgent}": { "disable": true } },
+  "experimental": { "background_compaction": { "${secretExperimental}": { "enabled": true } } },
+  "compaction": { "auto": false }
+}
+`
+  fs.writeFileSync(settings, original)
+  const run = runInstaller(home)
+
+  const drift = run(directory, "--check")
+  assert.equal(drift.status, 1)
+  assert.match(drift.stderr, /OpenCode experimental\.background_compaction — требуется удаление/)
+  assert.match(drift.stderr, /OpenCode compaction\.auto — требуется изменение/)
+  assert.match(drift.stderr, /OpenCode agents\.\*\.disable — требуется удаление/)
+  assert.doesNotMatch(drift.stderr + drift.stdout, /private-agent-name-7f3|private-experimental-key-9a2/)
+  assert.equal(fs.readFileSync(settings, "utf8"), original)
+
+  const installed = run(directory)
+  assert.equal(installed.status, 0, installed.stderr + installed.stdout)
+  assert.match(installed.stdout, /OpenCode experimental\.background_compaction — удаление/)
+  assert.match(installed.stdout, /OpenCode compaction\.auto — изменение/)
+  assert.match(installed.stdout, /OpenCode agents\.\*\.disable — удаление/)
+  assert.doesNotMatch(installed.stderr + installed.stdout, /private-agent-name-7f3|private-experimental-key-9a2/)
+})
+
 test("limits subagent roles by parent agent", () => {
   const state = subagentState()
   configureSubagentAgents(agentEditor(state), {

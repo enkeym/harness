@@ -13,6 +13,9 @@
   "failureEntries": 64,
   "readEntries": 512,
   "requestTimeoutMs": 120000,
+  "launchTimeoutMs": 120000,
+  "browserListTimeoutMs": 45000,
+  "browserRunTimeoutMs": 600000,
   "browserRequestTimeoutMs": 600000,
   "shutdownGraceMs": 1000
 }

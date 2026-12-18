@@ -4,6 +4,7 @@ import path from "node:path"
 import { harnessEnvFile, harnessRoot, loadEnv, opencodeDefaultModel, opencodeDefaultModelEnv, readEnvFile, validOpencodeModel } from "../bin/env.mjs"
 
 export const runtimeRoot = (home = os.homedir()) => path.join(home, ".config", "harness", "tasker")
+export const legacyRoot = (home = os.homedir()) => path.join(home, ".config", "harness", "autopilot")
 export const profileRoot = () => path.join(harnessRoot(), ".tasker")
 export const ownedProfileEntry = stat => !process.getuid || stat.uid === process.getuid()
 export function checkProfileDirectory(directory, stat, privateMode = true) {
@@ -17,19 +18,29 @@ export function profileFile(name, root = profileRoot()) {
   return path.join(root, name + ".json")
 }
 export function profileNames(root) {
-  const roots = root === undefined ? [profileRoot(), runtimeRoot()] : [root]
+  const roots = root === undefined ? [profileRoot(), runtimeRoot(), legacyRoot()] : [root]
   return [...new Set(roots.flatMap(directory => {
     if (!fs.existsSync(directory)) return []
     return fs.readdirSync(directory).filter(name => name.endsWith(".json") && validProfile(name.slice(0, -5))).map(name => name.slice(0, -5))
   }))].sort()
 }
 
-export function profileLocation(name) {
-  const file = profileFile(name)
-  const legacy = profileFile(name, runtimeRoot())
-  const localExists = fs.lstatSync(file, { throwIfNoEntry: false }) !== undefined
-  const legacyExists = file !== legacy && fs.lstatSync(legacy, { throwIfNoEntry: false }) !== undefined
-  return { file: !localExists && legacyExists ? legacy : file, conflict: localExists && legacyExists }
+export function profileSources(name, { root = profileRoot(), runtime = runtimeRoot(), legacy = legacyRoot() } = {}) {
+  const candidates = [
+    ["checkout", profileFile(name, root)],
+    ["runtime", profileFile(name, runtime)],
+    ["legacy-autopilot", profileFile(name, legacy)]
+  ]
+  return candidates.filter(([, file]) => fs.lstatSync(file, { throwIfNoEntry: false }) !== undefined)
+    .map(([source, file]) => ({ source, file }))
+}
+
+export function profileLocation(name, roots) {
+  const sources = profileSources(name, roots)
+  if (sources.length > 1) return { file: sources[0].file, conflict: true, migrationRequired: false, sources }
+  if (!sources.length) return { file: profileFile(name), conflict: false, migrationRequired: false, sources }
+  const [{ source, file }] = sources
+  return { file, conflict: false, migrationRequired: source === "legacy-autopilot", source, sources }
 }
 
 export function parseProfile(contents) {
@@ -44,13 +55,21 @@ export function parseProfile(contents) {
 
 export function readProfile(file) {
   const directory = path.dirname(file)
-  if (directory === profileRoot()) {
-    checkProfileDirectory(directory, fs.lstatSync(directory))
-    const stat = fs.lstatSync(file)
-    if (!stat.isFile() || !ownedProfileEntry(stat) || (stat.mode & 0o077))
-      throw new Error("Checkout profile JSON must be an owner-only regular file")
-  }
-  return parseProfile(fs.readFileSync(file, "utf8"))
+  const strict = directory === profileRoot()
+  checkProfileDirectory(directory, fs.lstatSync(directory), strict)
+  const before = fs.lstatSync(file)
+  const valid = stat => stat.isFile() && ownedProfileEntry(stat) && !(stat.mode & (strict ? 0o077 : 0o022))
+  if (!valid(before))
+    throw new Error(strict ? "Checkout profile JSON must be an owner-only regular file"
+      : "Profile JSON must be a regular owner-controlled file")
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+  try {
+    const stat = fs.fstatSync(fd)
+    if (!valid(stat) || stat.ino !== before.ino || stat.dev !== before.dev)
+      throw new Error(strict ? "Checkout profile JSON must be an owner-only regular file"
+        : "Profile JSON must be a regular owner-controlled file")
+    return parseProfile(fs.readFileSync(fd, "utf8"))
+  } finally { fs.closeSync(fd) }
 }
 
 export function dockerEnvName(name, raw) {
@@ -61,7 +80,7 @@ export function dockerEnvName(name, raw) {
 }
 
 const platformEnv = /^(PATH|HOME|USER|LOGNAME|SHELL|TERM|COLORTERM|LANG|LANGUAGE|LC_[A-Z_]+|TMPDIR|TMP|TEMP|TZ|DISPLAY|WAYLAND_DISPLAY|DBUS_SESSION_BUS_ADDRESS|XDG_RUNTIME_DIR|SSH_AUTH_SOCK|BASH_ENV|HARNESS_TASKER_DOCKER_BOARD|HARNESS_TASKER_DOCKER_REPOSITORY)$/
-const scopedEnv = /^(GANTUS_|GITLAB_|GLAB_|GIT_|SSH_|OPENCODE_CONFIG|XDG_CONFIG_HOME|XDG_DATA_HOME|XDG_STATE_HOME|XDG_CACHE_HOME|MCP_|TASKER_MANUAL_PRIORITIES$)/
+const scopedEnv = /^(GANTUS_|GITLAB_|GLAB_|GIT_|SSH_|OPENCODE_CONFIG|XDG_CONFIG_HOME|XDG_DATA_HOME|XDG_STATE_HOME|XDG_CACHE_HOME|MCP_|TASKER_MANUAL_PRIORITIES$|AUTOPILOT_MANUAL_PRIORITIES$)/
 const reservedEnv = /^(HARNESS_TASKER_|HOME$|USER$|LOGNAME$|XDG_RUNTIME_DIR$|BASH_ENV$|GIT_TERMINAL_PROMPT$|GIT_ASKPASS$|SSH_ASKPASS$|GANTUS_TASK_KEY_PREFIX$)/
 const gitlabTransportEnv = /^(PATH|HOME|XDG_CONFIG_HOME|GLAB_CONFIG_DIR|SSL_CERT_FILE|SSL_CERT_DIR|CURL_CA_BUNDLE|https?_proxy|no_proxy|HTTPS?_PROXY|NO_PROXY)$/
 export class MissingProfileCredentials extends Error {}
@@ -75,6 +94,8 @@ export function matchesGitlabHost(source, host) {
 }
 
 export function privateProfileEnv(file) {
+  const directory = path.dirname(file)
+  checkProfileDirectory(directory, fs.lstatSync(directory), directory === profileRoot())
   const stat = fs.lstatSync(file)
   if (!stat.isFile() || (stat.mode & 0o077) || !ownedProfileEntry(stat))
     throw new Error("Profile env file must be a regular owner-only file (chmod 600): " + path.basename(file))

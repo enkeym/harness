@@ -268,6 +268,20 @@ test("readiness requires a successful native build turn covering the exact recei
   assert.equal(completedBuildTurn(proof,null),false)
   assert.equal(completedBuildTurn({verifiedAt:null},turn),false)
 })
+test("status history keeps each cycle once and does not expose stored secrets", t => {
+  const { c, state, job } = fixture(t)
+  atomicJSON(path.join(cycleDir(c, job, 1), "session.json"), {
+    cycle: 1, root: checkout(c, job), sessionID: "ses_cycle1", token: "secret-session-fixture"
+  })
+  atomicJSON(path.join(cycleDir(c, job, 1), "scope.json"), { branch: "feature/STR-1", cookie: "secret-scope-fixture" })
+  const described = describeSession(c, state, job, { running: true, health: "healthy", includeHistory: true })
+  assert.deepEqual(described.sessions.map(row => row.sessionID), ["ses_cycle2", "ses_cycle1"])
+  assert.equal(described.sessions[0].status, described.sessionStatus)
+  assert.equal(described.sessions[1].status, "historical")
+  assert.equal(new Set(described.sessions.map(row => row.sessionID)).size, 2)
+  const serialized = JSON.stringify(described)
+  assert.doesNotMatch(serialized, /secret-session-fixture|secret-scope-fixture/)
+})
 test("corrupt auxiliary scope metadata does not hide a valid historical native ID",t=>{
   const {c,state,job}=fixture(t)
   fs.writeFileSync(path.join(cycleDir(c,job,1),"scope.json"),"{broken")
