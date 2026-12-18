@@ -56,7 +56,7 @@ export async function registerBrief(context, handoff, policy = readBriefPolicy("
   }))
   await context.tool.transform(editor => editor.add({
     name: "brief_transition",
-    description: "Open a managed brief as directed by task-brief with stage=plan, or enter authorized implementation with stage=implement. End the turn after success.",
+    description: "Open a managed brief as directed by task-brief with stage=plan, or enter authorized implementation with stage=implement; continue the same session after the turn. End the turn after success.",
     input: {
       type: "object",
       properties: {
@@ -102,7 +102,7 @@ export async function registerBrief(context, handoff, policy = readBriefPolicy("
         await context.storage.set(briefKey(sessionID), {
           pending: { id: randomUUID(), plan: { id: plan.id } }
         })
-        return { content: "Brief transfer queued. Finish this turn now; the harness compacts this session after execution succeeds. Do not implement, call more tools or launch another worker." }
+        return { content: "Brief transfer queued. Finish this turn now; the harness continues this session after execution succeeds. Do not implement, call more tools or launch another worker." }
       } finally {
         queueing.delete(sessionID)
       }

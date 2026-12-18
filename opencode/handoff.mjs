@@ -52,9 +52,10 @@ export async function registerHandoff(context, onTransfer, options = {}) {
     isCurrent,
     kind = "handoff"
   }) => {
-    if (active.has(sessionID)) {
+    const running = active.get(sessionID)
+    if (running) {
       if (transfer) {
-        await active.get(sessionID)
+        await running.promise
         if (isCurrent && !await isCurrent()) return false
         return execute({
           sessionID,
@@ -66,19 +67,24 @@ export async function registerHandoff(context, onTransfer, options = {}) {
       await notify(
         sessionID,
         "preparing",
-        "Очистка контекста уже выполняется в этой сессии."
+        running.kind === "brief"
+          ? "Продолжение уже выполняется в этой сессии."
+          : "Очистка контекста уже выполняется в этой сессии."
       )
       return false
     }
     const completed = Promise.withResolvers()
-    active.set(sessionID, completed.promise)
+    active.set(sessionID, { kind, promise: completed.promise })
     try {
+      const shouldCompact = kind !== "brief"
       await notify(
         sessionID,
         "preparing",
-        "Готовлю очистку контекста в текущей сессии: сохраняю план и доказательства."
+        shouldCompact
+          ? "Готовлю очистку контекста в текущей сессии: сохраняю план и доказательства."
+          : "Готовлю продолжение в текущей сессии: сохраняю план и доказательства."
       )
-      await waitForIdleBeforeCompaction(context, sessionID)
+      if (shouldCompact) await waitForIdleBeforeCompaction(context, sessionID)
       if (isCurrent && !await isCurrent()) return false
       const source = await context.session.get({ sessionID })
       const directory = source.location.directory
@@ -113,26 +119,30 @@ export async function registerHandoff(context, onTransfer, options = {}) {
       const instructionBefore = manualResume && plan?.id === activePlan.id
         ? await currentInstruction(context, sessionID, reference)
         : ""
-      const operation = beginCompaction(sessionID, {
-        planID: activePlan?.id,
-        planPath: activePlan?.file,
-        kind,
-        reason: "manual"
-      })
-      try {
-        await compactSession(context, sessionID, operation)
-      } catch (error) {
-        cancelCompactions(sessionID, error.message)
-        await notify(sessionID, "error", error.message)
-        throw error
+      let result
+      if (shouldCompact) {
+        const operation = beginCompaction(sessionID, {
+          planID: activePlan?.id,
+          planPath: activePlan?.file,
+          kind,
+          reason: "manual"
+        })
+        try {
+          await compactSession(context, sessionID, operation)
+        } catch (error) {
+          cancelCompactions(sessionID, error.message)
+          await notify(sessionID, "error", error.message)
+          throw error
+        }
+        result = await waitForCompaction(operation, waitMs)
+        if (result.status !== "completed") {
+          const message = compactionErrorText(result)
+          await notify(sessionID, "error", message)
+          throw new Error(message)
+        }
       }
-      const result = await waitForCompaction(operation, waitMs)
-      if (result.status !== "completed") {
-        const message = compactionErrorText(result)
-        await notify(sessionID, "error", message)
-        throw new Error(message)
-      }
-      if (isCurrent && !await isCurrent({ afterCompaction: true })) return false
+      if (isCurrent && !await isCurrent(shouldCompact ? { afterCompaction: true } : undefined))
+        return false
       const currentSource = await context.session.get({ sessionID })
       if (currentSource.location?.directory !== directory) {
         await notify(
@@ -167,21 +177,25 @@ export async function registerHandoff(context, onTransfer, options = {}) {
       const instruction = transfer || newSteering || (savedInstruction && steering.retryDelivery)
         ? savedInstruction
         : instructionBefore
-      const history = activePlan && (instruction || !result.text?.includes?.(reference.split("\n")[0]))
-        ? await context.session.context?.({ sessionID }).catch(() => undefined)
-        : undefined
-      const compacted = history?.findLast((message) =>
-        message.type === "compaction" && message.status === "completed"
-      )
-      const summary = compacted?.summary ?? (typeof result.text === "string" ? result.text : "")
-      const recent = compacted?.metadata?.recent
-      const retained = instruction && (
-        summary.endsWith("\nNew user instruction: " + instruction) ||
-        (typeof recent === "string" && recent
-          .split(/\n\n(?=\[(?:User|Assistant|Tool)\]: )/)
-          .includes(`[User]: ${instruction}`))
-      )
-      const referenceRetained = reference && summary.split("\n").includes(reference.split("\n")[0])
+      let retained = false
+      let referenceRetained = false
+      if (shouldCompact) {
+        const history = activePlan && (instruction || !result.text?.includes?.(reference.split("\n")[0]))
+          ? await context.session.context?.({ sessionID }).catch(() => undefined)
+          : undefined
+        const compacted = history?.findLast((message) =>
+          message.type === "compaction" && message.status === "completed"
+        )
+        const summary = compacted?.summary ?? (typeof result.text === "string" ? result.text : "")
+        const recent = compacted?.metadata?.recent
+        retained = instruction && (
+          summary.endsWith("\nNew user instruction: " + instruction) ||
+          (typeof recent === "string" && recent
+            .split(/\n\n(?=\[(?:User|Assistant|Tool)\]: )/)
+            .includes(`[User]: ${instruction}`))
+        )
+        referenceRetained = reference && summary.split("\n").includes(reference.split("\n")[0])
+      }
       const continuation = activePlan
         ? [
             referenceRetained ? continuationPrompt : reference,
@@ -224,9 +238,13 @@ export async function registerHandoff(context, onTransfer, options = {}) {
       await notify(
         sessionID,
         "ready",
-        activePlan
-          ? "Контекст очищен; план и кеш сохранены."
-          : "Контекст очищен; открытого плана нет."
+        shouldCompact
+          ? activePlan
+            ? "Контекст очищен; план и кеш сохранены."
+            : "Контекст очищен; открытого плана нет."
+          : activePlan
+            ? "Продолжение доставлено; план сохранён."
+            : "Продолжение доставлено; открытого плана нет."
       )
       await onTransfer?.(sessionID)
       return true
