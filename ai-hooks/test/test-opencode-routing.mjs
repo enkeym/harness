@@ -21,33 +21,6 @@ import {
   writeModelResponse
 } from "./opencode-support.mjs"
 
-function assertCurrentCheckpoint(request, plan, required = false) {
-  const pattern = /Current bound plan \(verified for this request; follow newer user instructions\):\n\n([\s\S]*?)\n\nEnd current bound plan\./g
-  const checkpointBlocks = []
-  const stripCheckpoint = (text) => text.replace(pattern, (_, body) => {
-    checkpointBlocks.push(body.trim())
-    return ""
-  })
-  const withoutCheckpoint = structuredClone(request)
-  for (const item of withoutCheckpoint.input) {
-    if (item.role !== "user") continue
-    if (typeof item.content === "string") item.content = stripCheckpoint(item.content)
-    if (Array.isArray(item.content)) {
-      for (const part of item.content) {
-        if (typeof part?.text === "string") part.text = stripCheckpoint(part.text)
-      }
-    }
-  }
-  assert.ok(checkpointBlocks.length <= 1, "Only one verified bound plan may be projected")
-  if (required) assert.equal(checkpointBlocks.length, 1, "The current bound plan must be projected")
-  assert.doesNotMatch(JSON.stringify(request), /BRIEF_NATIVE_START/)
-  assert.doesNotMatch(JSON.stringify(withoutCheckpoint), /Answers: neutral nodata/)
-  if (checkpointBlocks.length) assert.ok(
-    checkpointBlocks[0] && plan.includes(checkpointBlocks[0]),
-    "The projected plan must be the current plan, not an earlier handoff"
-  )
-}
-
 test("OpenCode sends skill and search routing to custom and built-in agents", async (t) => {
   let child
   let server
@@ -828,7 +801,7 @@ export default { id: "harness", setup: async context => {
         (value) =>
           value.model === "deepseek-flash" &&
           value.tools?.length &&
-          JSON.stringify(value).includes("Harness resume after compaction") &&
+          JSON.stringify(value).includes("Implementation is authorized.") &&
           JSON.stringify(value).includes("BRIEF_NATIVE_ANSWERS") &&
           !JSON.stringify(value).includes(
             "Summarize this conversation for continuation."
@@ -842,7 +815,7 @@ export default { id: "harness", setup: async context => {
       (value) =>
         value.model === "deepseek-flash" &&
         value.tools?.length &&
-        JSON.stringify(value).includes("Harness resume after compaction") &&
+        JSON.stringify(value).includes("Implementation is authorized.") &&
         JSON.stringify(value).includes("BRIEF_NATIVE_ANSWERS") &&
         !JSON.stringify(value).includes(
           "Summarize this conversation for continuation."
@@ -854,9 +827,15 @@ export default { id: "harness", setup: async context => {
       JSON.stringify(implementationRequest)
     )?.[1]
   assert.ok(implementationPlan)
+  assert.equal(implementationPlan, plannedFile)
   const planText = fs.readFileSync(path.join(directory, implementationPlan), "utf8")
   assert.match(planText, /Answers: neutral nodata/)
-  assertCurrentCheckpoint(implementationRequest, planText, true)
+  assert.match(
+    JSON.stringify(implementationRequest),
+    /Read it and continue the first unfinished step there\./
+  )
+  assert.match(JSON.stringify(implementationRequest), /Implementation is authorized\./)
+  assert.doesNotMatch(JSON.stringify(implementationRequest), /Planning phase\./)
   assert.equal(
     (JSON.stringify(implementationRequest).match(/BRIEF_NATIVE_ANSWERS/g) ?? [])
       .length,

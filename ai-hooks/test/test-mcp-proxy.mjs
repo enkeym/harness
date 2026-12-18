@@ -14,20 +14,22 @@ const proxy = path.resolve(here, '../bin/mcp-proxy.mjs');
 const backend = path.join(here, 'fixtures/fake-mcp.mjs');
 const initialize = { protocolVersion: '2024-11-05', capabilities: { tools: { listChanged: true } }, serverInfo: { name: 'fake', version: '1' } };
 
-function client(t, { lazy = false, playwright = false, restartOnLegacyFallback = false, extension = false, token = true, protocol, policy = {}, stubborn = false, descendant = false, breakOnce = false, name, resources = false, onRequest, onNotification, handshakeDelayMs = 0, recordCalls = false, recordInitialize = false, environment = {} } = {}) {
+function client(t, { lazy = false, playwright = false, restartOnLegacyFallback = false, extension = false, token = true, protocol, policy = {}, stubborn = false, descendant = false, breakOnce = false, name, resources = false, onRequest, onNotification, handshakeDelayMs = 0, recordCalls = false, recordInitialize = false, clock = false, environment = {} } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-proxy-'));
   const starts = path.join(dir, 'starts');
   const calls = recordCalls ? path.join(dir, 'calls') : undefined;
   const handshake = recordInitialize ? path.join(dir, 'initialize.json') : undefined;  const catalog = path.join(dir, 'catalog.json');
   const policyFile = path.join(dir, 'policy.json');
+  const clockFile = clock ? path.join(dir, 'clock') : undefined;
+  if (clockFile) fs.writeFileSync(clockFile, '1000000000000');
   fs.writeFileSync(policyFile, JSON.stringify(policy));
   const tools = playwright
     ? JSON.parse(fs.readFileSync(path.resolve(here, '../../mcp/playwright-tools.json'), 'utf8')).tools.filter(tool => ['browser_navigate', 'browser_tabs', 'browser_click', 'browser_take_screenshot', 'browser_evaluate', 'browser_run_code_unsafe'].includes(tool.name))
     : [{ name: 'read', description: 'Cached description', inputSchema: { type: 'object' } }];
   const backendArgs = extension ? [backend, '--extension'] : [backend];
   fs.writeFileSync(catalog, JSON.stringify({ command: process.execPath, args: backendArgs, initialize, tools }));
-  const p = spawn(process.execPath, [proxy, ...(lazy ? ['--catalog', catalog, ...(playwright ? ['--playwright-compat'] : [])] : ['--compact']), ...(restartOnLegacyFallback ? ['--restart-on-legacy-fallback'] : []), '--', process.execPath, ...backendArgs], {
-    env: { ...process.env, HARNESS_ENV_FILE: path.join(dir, 'harness.env'), PLAYWRIGHT_MCP_EXTENSION_TOKEN: token ? 'test-token' : '', HARNESS_MCP_POLICY_FILE: policyFile, FAKE_MCP_STARTS: starts, FAKE_MCP_STUBBORN: stubborn ? '1' : '', FAKE_MCP_DESCENDANT: descendant ? '1' : '', FAKE_MCP_BREAK_ONCE: breakOnce ? '1' : '', FAKE_MCP_NAME: name ?? '', FAKE_MCP_RESOURCES: resources ? '1' : '', FAKE_MCP_HANDSHAKE_DELAY_MS: String(handshakeDelayMs), ...(calls ? { FAKE_MCP_CALLS: calls } : {}), ...(handshake ? { FAKE_MCP_INITIALIZE: handshake } : {}), ...(protocol ? { FAKE_MCP_PROTOCOL: protocol } : {}), ...environment }, stdio: ['pipe', 'pipe', 'pipe'],
+  const p = spawn(process.execPath, [...(clockFile ? ['--import', path.join(here, 'fixtures/proxy-clock.mjs')] : []), proxy, ...(lazy ? ['--catalog', catalog, ...(playwright ? ['--playwright-compat'] : [])] : ['--compact']), ...(restartOnLegacyFallback ? ['--restart-on-legacy-fallback'] : []), '--', process.execPath, ...backendArgs], {
+    env: { ...process.env, HARNESS_ENV_FILE: path.join(dir, 'harness.env'), PLAYWRIGHT_MCP_EXTENSION_TOKEN: token ? 'test-token' : '', HARNESS_MCP_POLICY_FILE: policyFile, FAKE_MCP_STARTS: starts, FAKE_MCP_STUBBORN: stubborn ? '1' : '', FAKE_MCP_DESCENDANT: descendant ? '1' : '', FAKE_MCP_BREAK_ONCE: breakOnce ? '1' : '', FAKE_MCP_NAME: name ?? '', FAKE_MCP_RESOURCES: resources ? '1' : '', FAKE_MCP_HANDSHAKE_DELAY_MS: String(handshakeDelayMs), ...(calls ? { FAKE_MCP_CALLS: calls } : {}), ...(handshake ? { FAKE_MCP_INITIALIZE: handshake } : {}), ...(protocol ? { FAKE_MCP_PROTOCOL: protocol } : {}), ...(clockFile ? { PROXY_CLOCK: clockFile } : {}), ...environment }, stdio: ['pipe', 'pipe', 'pipe'],
   });
   const pending = new Map();
   const notifications = [];
@@ -66,7 +68,7 @@ function client(t, { lazy = false, playwright = false, restartOnLegacyFallback =
       send({ id, method, params });
     });
   }
-  return { rpc, send, starts, calls, handshake, notifications, messages, exited, p };
+  return { rpc, send, starts, calls, handshake, clock: clockFile, notifications, messages, exited, p };
 }
 
 test('legacy fallback starts a fresh backend after stdio discovery times out', { timeout: 5000 }, async (t) => {
@@ -1487,11 +1489,16 @@ test('reusing an id after retired-id eviction ignores the old late reply', { tim
 });
 
 test('a request is not dispatched after its deadline when the event loop was delayed', { timeout: 10000 }, async t => {
-  const c = client(t, { lazy: true, recordCalls: true, policy: { requestTimeoutMs: 40, shutdownGraceMs: 20 } });
+  const c = client(t, { lazy: true, recordCalls: true, clock: true, handshakeDelayMs: 300, policy: { requestTimeoutMs: 5000, shutdownGraceMs: 20 } });
   await c.rpc('initialize', initialize);
-  const call = JSON.stringify({ jsonrpc: '2.0', id: 'late-dispatch', method: 'tools/call', params: { name: 'read' } });
-  const blocker = JSON.stringify({ jsonrpc: '2.0', method: 'notifications/noop', params: { pad: 'x'.repeat(80 * 1024 * 1024) } });
-  c.p.stdin.write(`${call}\n${blocker}\n`);
+  c.send({ id: 'late-dispatch', method: 'tools/call', params: { name: 'read' } });
+  const startDeadline = Date.now() + 5000;
+  while (!fs.existsSync(c.starts) && Date.now() < startDeadline)
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.ok(fs.existsSync(c.starts));
+  const advanced = path.join(path.dirname(c.clock), 'clock.next');
+  fs.writeFileSync(advanced, String(Number(fs.readFileSync(c.clock, 'utf8')) + 10000));
+  fs.renameSync(advanced, c.clock);
   const response = await (async () => {
     const until = Date.now() + 5000;
     while (Date.now() < until) {
