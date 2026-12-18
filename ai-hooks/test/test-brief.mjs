@@ -49,6 +49,7 @@ function fixture(t) {
     commands = new Map(),
     compacted = [],
     prompts = []
+  const events = []
   const original = { providerID: "fixture", id: "daily", variant: "high" }
   sessions.set("source", {
     location: { directory },
@@ -64,7 +65,7 @@ function fixture(t) {
       set: async (key, value) => stored.set(key, structuredClone(value)),
       remove: async (key) => stored.delete(key)
     },
-    rpc: { register: async () => ({ events: { emit: async () => {} } }) },
+    rpc: { register: async () => ({ events: { emit: async (name, data) => events.push({ name, data }) } }) },
     command: { transform: async (edit) => edit({ add: value => commands.set(value.name, value) }) },
     tool: {
       transform: async (edit) =>
@@ -134,6 +135,7 @@ function fixture(t) {
     commands,
     compacted,
     prompts,
+    events,
     setCompact: (value) => {
       compact = value
     },
@@ -147,7 +149,7 @@ function fixture(t) {
   }
 }
 
-test("brief compacts the source session and keeps the plan bound to it", async (t) => {
+test("brief continues the source session without compaction and keeps the plan bound to it", async (t) => {
   const f = fixture(t)
   const handoff = await registerHandoff(f.context)
   const brief = await registerBrief(f.context, handoff, f.policy)
@@ -158,9 +160,10 @@ test("brief compacts the source session and keeps the plan bound to it", async (
 
   await brief.settle("source", true)
   assert.equal(f.sessions.size, 1)
-  assert.equal(f.compacted.length, 1)
-  assert.equal(f.compacted[0].sessionID, "source")
-  assert.match(f.prompts.at(-1).text, /Harness continuation/)
+  assert.equal(f.compacted.length, 0)
+  assert.equal(f.prompts.at(-1).sessionID, "source")
+  assert.equal(f.prompts.at(-1).delivery, "steer")
+  assert.match(f.prompts.at(-1).text, /Task plan: \.opencode\/plans\//)
   assert.match(f.prompts.at(-1).text, /ready and implementation is already authorized; then call brief_transition\(stage=implement\)/)
   const planningContext = { sessionID: "source", system: [] }
   await f.hooks.context(planningContext)
@@ -186,7 +189,7 @@ test("brief compacts the source session and keeps the plan bound to it", async (
   await brief.settle("source", true)
 
   assert.equal(f.sessions.size, 1)
-  assert.equal(f.compacted.length, 2)
+  assert.equal(f.compacted.length, 0)
   assert.match(
     fs.readFileSync(planFile, "utf8"),
     /Executable plan: update module contract/
@@ -197,9 +200,95 @@ test("brief compacts the source session and keeps the plan bound to it", async (
   )
   assert.equal((await readPlan(f.context, "source")).stage, "implementation")
   assert.match(fs.readFileSync(planFile, "utf8"), /^## Стадия\n\nimplementation$/m)
+  const implementationContext = { sessionID: "source", system: [] }
+  await f.hooks.context(implementationContext)
+  const implementationSystem = implementationContext.system
+    .map((value) => value.text)
+    .join("\n")
+  assert.match(implementationSystem, /Implementation is authorized/)
+  assert.doesNotMatch(implementationSystem, /Planning phase\./)
   assert.equal(f.stored.get("brief:source").pending, undefined)
+  const prompts = f.prompts.length
   await brief.settle("source", true)
-  assert.equal(f.compacted.length, 2)
+  assert.equal(f.compacted.length, 0)
+  assert.equal(f.prompts.length, prompts)
+})
+
+test("brief transitions preserve the session model, history and tracked acceptance without compaction", async (t) => {
+  const f = fixture(t)
+  const history = [{ type: "user", text: "Original request" }]
+  f.context.session.context = async () => history
+  const brief = await registerBrief(f.context, await registerHandoff(f.context), f.policy)
+  const transition = (input) => f.tools.get("brief_transition").execute(input, { sessionID: "source" })
+  await transition({ stage: "plan", handoff: "Track release behavior", trackAcceptance: true })
+  assert.equal(await brief.settle("source", true), true)
+  let plan = await readPlan(f.context, "source")
+  fs.appendFileSync(plan.file, "\n## Acceptance\n\n- [ ] Existing release path stays compatible\n")
+  f.finish()
+  await transition({ stage: "implement", handoff: planPath(plan) })
+  assert.equal(await brief.settle("source", true), true)
+  plan = await readPlan(f.context, "source")
+  assert.equal(plan.stage, "implementation")
+  assert.equal(plan.trackAcceptance, true)
+  assert.equal(plan.acceptance.criteria.length, 1)
+  assert.equal(f.sessions.size, 1)
+  assert.deepEqual(f.sessions.get("source").model, f.original)
+  assert.deepEqual(await f.context.session.context(), history)
+  assert.equal(f.compacted.length, 0)
+  assert.equal(f.prompts.length, 2)
+})
+
+test("brief ready and concurrent notifications do not claim context cleanup", async (t) => {
+  const f = fixture(t)
+  const handoff = await registerHandoff(f.context)
+  const brief = await registerBrief(f.context, handoff, f.policy)
+  await f.call("source", "plan")
+  assert.equal(await brief.settle("source", true), true)
+
+  assert.equal(f.events.at(-1).data.status, "ready")
+  assert.match(f.events.at(-1).data.message, /Продолжение доставлено/)
+  assert.doesNotMatch(f.events.at(-1).data.message, /очищ/i)
+
+  f.finish()
+  await f.call("source", "implement", "Executable plan: edit the module")
+  const prompt = f.context.session.prompt
+  const delivering = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  f.context.session.prompt = async (value) => {
+    delivering.resolve()
+    await release.promise
+    return prompt(value)
+  }
+  const automatic = brief.settle("source", true)
+  await delivering.promise
+  assert.equal(await handoff({ sessionID: "source" }), false)
+  assert.match(f.events.at(-1).data.message, /Продолжение уже выполняется/)
+  assert.doesNotMatch(f.events.at(-1).data.message, /Очистка/i)
+  release.resolve()
+  await automatic
+  assert.equal(f.prompts.length, 2)
+  assert.equal(f.stored.get("brief:source").pending, undefined)
+})
+
+test("brief ignores a retained reference in an old summary without compaction", async (t) => {
+  const f = fixture(t)
+  const brief = await registerBrief(f.context, await registerHandoff(f.context), f.policy)
+  await f.call("source", "plan")
+  const plan = await readPlan(f.context, "source")
+  const referenceLine = `Task plan: ${path.relative(f.directory, plan.file)}`
+  f.context.session.context = async () => [{
+    type: "compaction",
+    status: "completed",
+    summary: `${referenceLine}\nOld summary left this reference in place.`
+  }]
+
+  assert.equal(await brief.settle("source", true), true)
+
+  assert.equal(f.compacted.length, 0)
+  assert.equal(f.prompts.length, 1)
+  assert.match(f.prompts[0].text, new RegExp(`^${referenceLine.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`))
+  assert.match(f.prompts[0].text, /Harness continuation under the existing user instructions/)
+  assert.doesNotMatch(f.prompts[0].text, /^Harness continuation: continue the active task plan/)
 })
 
 test("replacing a plan section ignores heading examples in fenced code", () => {
@@ -387,7 +476,7 @@ test("fallback preserves an authored first checkpoint", async (t) => {
   )
 })
 
-test("brief preserves observed TokenSave evidence through planning and implementation without an agent save", async (t) => {
+test("brief keeps observed TokenSave evidence in the same uncompacted session without an agent save", async (t) => {
   const f = fixture(t)
   fs.writeFileSync(path.join(f.directory, "source.mjs"), "first\nsecond\n")
   const text = `file: source.mjs\nmode: lines\ndigest: ${"a".repeat(64)}\n\n     2\tsecond`
@@ -419,14 +508,8 @@ test("brief preserves observed TokenSave evidence through planning and implement
   await f.call("source", "implement", "Plan ready; next edit source.mjs:2")
   await brief.settle("source", true)
 
-  const directory = path.join(f.directory, ".opencode/context-cache")
-  const files = fs.readdirSync(directory)
-  assert.equal(files.length, 1)
-  const saved = JSON.parse(
-    fs.readFileSync(path.join(directory, files[0]), "utf8")
-  )
-  assert.ok(saved.sources.some((source) => source.file === "source.mjs"))
-  assert.match(saved.plan, /^\.opencode\/plans\//)
+  assert.equal(f.compacted.length, 0)
+  assert.equal(f.sessions.size, 1)
   const plans = fs.readdirSync(path.join(f.directory, ".opencode/plans"))
   assert.equal(plans.length, 1)
   assert.match(
@@ -436,20 +519,9 @@ test("brief preserves observed TokenSave evidence through planning and implement
     ),
     /next edit source.mjs:2/
   )
-  const restored = await f.tools
-    .get("context_cache")
-    .execute(
-      { action: "restore", sources: [{ file: "source.mjs", lines: "2" }] },
-      { sessionID: "source" }
-    )
-  assert.match(restored.content, /2\tsecond/)
   assert.match(
-    (
-      await f.tools
-        .get("context_cache")
-        .execute({ action: "restore" }, { sessionID: "other" })
-    ).content,
-    /No saved/
+    JSON.stringify(await f.context.session.context()),
+    /second/
   )
 })
 
@@ -486,7 +558,7 @@ test("routine turns, disabled routing, errors and cancellation compact nothing",
   assert.equal(disabled.tools.size, 0)
 })
 
-test("compaction failures keep the queued phase and concurrent requests do not fork", async (t) => {
+test("concurrent brief requests do not fork and ignore a configured compaction failure", async (t) => {
   const f = fixture(t)
   const brief = await registerBrief(
     f.context,
@@ -506,20 +578,18 @@ test("compaction failures keep the queued phase and concurrent requests do not f
     attempts++
     throw new Error("compaction lost")
   })
-  await assert.rejects(brief.settle("source", true), /compaction lost/)
-  assert.ok(f.stored.get("brief:source").pending)
-  f.setCompact(async (value) => {
-    attempts++
-    return { id: value.id }
-  })
-  await brief.settle("source", true)
-  assert.equal(attempts, 2)
+  assert.equal(await brief.settle("source", true), true)
+  assert.equal(attempts, 0)
+  assert.equal(f.compacted.length, 0)
+  assert.equal(f.prompts.length, 1)
   assert.equal(f.sessions.size, 1)
   assert.equal((await readPlan(f.context, "source")).stage, "planning")
   assert.equal(f.stored.get("brief:source").pending, undefined)
+  await brief.settle("source", true)
+  assert.equal(f.prompts.length, 1)
 })
 
-test("brief waits for a manual Handoff and compacts once", async (t) => {
+test("brief waits for a manual Handoff and only the manual handoff compacts once", async (t) => {
   const f = fixture(t)
   const handoff = await registerHandoff(f.context)
   const brief = await registerBrief(f.context, handoff, f.policy)
@@ -552,10 +622,10 @@ test("brief waits for a manual Handoff and compacts once", async (t) => {
   f.finish()
   await f.call("source", "implement")
   await brief.settle("source", true)
-  assert.equal(f.compacted.length, 2)
+  assert.equal(f.compacted.length, 1)
   const prompts = f.prompts.length
   await brief.settle("source", true)
-  assert.equal(f.compacted.length, 2)
+  assert.equal(f.compacted.length, 1)
   assert.equal(f.prompts.length, prompts)
 })
 
@@ -565,6 +635,7 @@ test("manual Handoff keeps planning instructions and the session model", async (
   const brief = await registerBrief(f.context, handoff, f.policy)
   await f.call("source", "plan")
   await brief.settle("source", true)
+  assert.equal(f.compacted.length, 0)
   f.finish()
 
   await handoff({ sessionID: "source" })
@@ -575,7 +646,7 @@ test("manual Handoff keeps planning instructions and the session model", async (
 
   assert.equal(f.sessions.size, 1)
   assert.deepEqual(f.sessions.get("source").model, f.original)
-  assert.equal(f.compacted.length, 3)
+  assert.equal(f.compacted.length, 1)
 })
 
 test("new steering while waiting cancels delivery without restoring the stale queue", async (t) => {
@@ -605,8 +676,10 @@ test("steering during the final session lookup prevents delivery of a cancelled 
   )
   await f.call("source", "plan")
   const get = f.context.session.get
+  let lookups = 0
   f.context.session.get = async (args) => {
-    if (f.compacted.length)
+    lookups++
+    if (lookups === 2)
       await f.hooks.prompt({
         sessionID: "source",
         prompt: { text: "Change the scope" }
@@ -615,7 +688,7 @@ test("steering during the final session lookup prevents delivery of a cancelled 
   }
 
   assert.equal(await brief.settle("source", true), false)
-  assert.equal(f.compacted.length, 1)
+  assert.equal(f.compacted.length, 0)
   assert.equal(f.prompts.length, 0)
   assert.equal(f.stored.get("brief:source").pending, undefined)
   assert.equal(f.stored.has("brief-delivered:source"), false)
@@ -626,22 +699,34 @@ test("cancelling queued delivery preserves the plan on either side of implementa
   const brief = await registerBrief(f.context, await registerHandoff(f.context), f.policy)
   await f.call("source", "plan")
   const planning = await readPlan(f.context, "source")
-  const wait = f.context.session.wait
-  f.context.session.wait = async () =>
-    f.hooks.prompt({ sessionID: "source", prompt: { text: "Hold delivery before implementation" } })
+  const get = f.context.session.get
+  const cancelOnLookup = () => {
+    let armed = true
+    f.context.session.get = async (args) => {
+      if (armed) {
+        armed = false
+        await f.hooks.prompt({
+          sessionID: "source",
+          prompt: { text: "Hold delivery" }
+        })
+      }
+      return get(args)
+    }
+  }
+  cancelOnLookup()
   assert.equal(await brief.settle("source", true), false)
   assert.equal((await readPlan(f.context, "source")).stage, "planning")
 
   await f.call("source", "implement", planPath(planning))
-  f.context.session.wait = async () =>
-    f.hooks.prompt({ sessionID: "source", prompt: { text: "Hold delivery after implementation" } })
+  cancelOnLookup()
   assert.equal(await brief.settle("source", true), false)
-  f.context.session.wait = wait
+  f.context.session.get = get
 
   const implementation = await readPlan(f.context, "source")
   assert.equal(implementation.id, planning.id)
   assert.equal(implementation.file, planning.file)
   assert.equal(implementation.stage, "implementation")
+  assert.equal(f.compacted.length, 0)
   assert.equal(f.stored.get("brief:source").pending, undefined)
   assert.equal(f.prompts.length, 0)
 })
@@ -666,7 +751,7 @@ test("a failed continuation keeps the pending brief even when its prompt hook ra
   assert.equal(f.stored.get("brief:source").pending, undefined)
 })
 
-test("a compaction failure is retried without losing the authorized implementation", async (t) => {
+test("a failed automatic continuation is retried without losing the authorized implementation", async (t) => {
   const f = fixture(t)
   const brief = await registerBrief(
     f.context,
@@ -674,16 +759,25 @@ test("a compaction failure is retried without losing the authorized implementati
     f.policy
   )
   await f.call("source", "plan")
-  f.setCompact(async () => {
-    throw new Error("compaction unavailable")
-  })
-  await assert.rejects(brief.settle("source", true), /compaction unavailable/)
-  f.setCompact(async (value) => ({ id: value.id }))
   await brief.settle("source", true)
   f.finish()
   await f.call("source", "implement", "Executable plan: edit the module")
-  await brief.settle("source", true)
+  const prompt = f.context.session.prompt
+  f.context.session.prompt = async () => {
+    throw new Error("continuation unavailable")
+  }
+  await assert.rejects(brief.settle("source", true), /continuation unavailable/)
+  const pending = f.stored.get("brief:source").pending
+  assert.ok(pending)
+  assert.notEqual(f.stored.get("brief-delivered:source")?.transferID, pending.id)
+  assert.equal((await readPlan(f.context, "source")).stage, "implementation")
+  assert.equal(f.compacted.length, 0)
+  assert.equal(f.prompts.length, 1)
 
+  f.context.session.prompt = prompt
+  assert.equal(await brief.settle("source", true), true)
+  assert.equal(f.compacted.length, 0)
+  assert.equal(f.prompts.length, 2)
   assert.equal((await readPlan(f.context, "source")).stage, "implementation")
   assert.equal(f.stored.get("brief:source").pending, undefined)
   assert.match(
@@ -747,7 +841,7 @@ test("a continuation cannot restart planning or fork an authorized implementatio
   assert.deepEqual(f.stored.get("brief:source"), state)
   assert.equal((await readPlan(f.context, "source")).stage, "implementation")
   assert.equal(f.sessions.size, 1)
-  assert.equal(f.compacted.length, 2)
+  assert.equal(f.compacted.length, 0)
 })
 
 test("ordinary Build edits need no route or plan", async (t) => {
@@ -2111,7 +2205,7 @@ test("a repeated check result does not transfer, compact or call the model again
   assert.equal(f.stored.get("brief:source").pending, undefined)
 })
 
-test("separate plugin instances deliver one compaction", async (t) => {
+test("separate plugin instances deliver one continuation without compaction", async (t) => {
   const f = fixture(t)
   const first = await registerBrief(
     f.context,
@@ -2135,7 +2229,8 @@ test("separate plugin instances deliver one compaction", async (t) => {
     ["fulfilled", "fulfilled"]
   )
   assert.equal(f.sessions.size, 1)
-  assert.equal(f.compacted.length, 1)
+  assert.equal(f.compacted.length, 0)
+  assert.equal(f.prompts.length, 1)
 })
 
 test("planning keeps production edits behind the implementation transition", async (t) => {

@@ -92,6 +92,7 @@ test("Handoff compacts the same session and reuses the managed plan", async (t) 
   assert.match(fs.readFileSync(plan.file, "utf8"), /implement step 2/i)
   assert.equal(fs.existsSync(path.join(f.directory, ".opencode/HANDOFF.md")), false)
   assert.equal(f.events.at(-1).data.status, "ready")
+  assert.equal(f.events.at(-1).data.message, "Контекст очищен; план и кеш сохранены.")
   assert.equal(f.events.at(-1).data.targetID, undefined)
 })
 
@@ -312,6 +313,8 @@ test("Handoff caches observed ranges and keeps them bound to the same session", 
   )
   const restored = await run({ action: "restore", sources: [{ file: "source.mjs", lines: "2" }] }, { sessionID: "source" })
   assert.match(restored.content, /2\tsecond/)
+  const foreign = await run({ action: "restore" }, { sessionID: "other" })
+  assert.match(foreign.content, /No saved context cache/i)
 })
 
 test("Handoff compacts a session without creating or resuming a plan", async (t) => {

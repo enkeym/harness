@@ -6,6 +6,7 @@ import path from "node:path"
 import { completePlan, createPlan, planKey, recordSteering, steeringKey, verificationKey, verificationReference } from "../../opencode/plan-store.mjs"
 import { registerContextCache } from "../../opencode/evidence-cache.mjs"
 import { registerBrief } from "../../opencode/brief.mjs"
+import { registerHandoff } from "../../opencode/handoff.mjs"
 import { clearTaskCheckpoint, compactionContinuation, taskCheckpoint } from "../../opencode/task-checkpoint.mjs"
 import { cachePolicy } from "../../opencode/cache-policy.mjs"
 import { sandbox } from "./opencode-support.mjs"
@@ -25,6 +26,7 @@ function checkpointFixture(t) {
       set: async (key, value) => stored.set(key, structuredClone(value)),
       remove: async (key) => stored.delete(key)
     },
+    rpc: { register: async () => ({ events: { emit: async () => {} } }) },
     command: { transform: async () => {} },
     session: {
       hook: async (name, callback) => {
@@ -99,6 +101,37 @@ function checkpointFixture(t) {
     file
   }
 }
+
+test("brief transitions keep a small session uncompacted across both stages", async (t) => {
+  const f = checkpointFixture(t)
+  const handoff = await registerHandoff(f.context)
+  const brief = await registerBrief(f.context, handoff, { enabled: true })
+  let compactions = 0
+  f.context.session.compact = async () => {
+    compactions++
+    throw new Error("brief must not compact")
+  }
+  const transition = (stage, handoffText) =>
+    f.tools.get("brief_transition").execute(
+      { stage, handoff: handoffText },
+      { sessionID: "source" }
+    )
+
+  await transition("plan", "Small-context brief")
+  assert.equal(await brief.settle("source", true), true)
+  const plan = f.stored.get(planKey("source"))
+  assert.equal(plan.stage, "planning")
+
+  await transition("implement", path.relative(f.directory, plan.file))
+  assert.equal(await brief.settle("source", true), true)
+
+  assert.equal(f.stored.get(planKey("source")).stage, "implementation")
+  assert.equal(compactions, 0)
+  assert.equal(f.prompts.length, 2)
+  assert.ok(f.prompts.every(
+    (prompt) => prompt.sessionID === "source" && prompt.delivery === "steer"
+  ))
+})
 
 test("A1 auto compaction keeps one plan and cache reference", async (t) => {
   const f = checkpointFixture(t)

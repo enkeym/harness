@@ -4,11 +4,10 @@ Contents: Report · MR comments · Finding · Summary · Menu.
 
 ## Report
 
-Two parts and nothing around them: the report in plain chat markdown, then
-the menu. No preamble on what was run — that goes to the summary.
-Show the findings before opening the menu. Use the same colored severity
-headings in a pre-menu report, the final answer and any revised report;
-never flatten findings into a single list without severity labels.
+Two parts only: the report in plain chat markdown, then the menu. No preamble
+on what was run — it belongs to the summary. Show findings before the menu. Use
+the same colored severity headings in pre-menu, final and revised reports; never
+flatten findings into one unlabeled list.
 
 ~~~
 **Ревью: <режим из строки-заголовка>**
@@ -34,11 +33,12 @@ never flatten findings into a single list without severity labels.
 <сводка>
 ~~~
 
-A severity with no findings — its title dropped. Use [shared severity](../../shared/review-pass.md#finding-severity); do not promote lint/style or unverified suspicions. Show the real impact first.
+Drop a severity with no findings. Use [shared severity](../../shared/review-pass.md#finding-severity);
+do not promote lint/style or unverified suspicions. Show real impact first.
 
 ## Task compliance
 
-For MR mode with a confirmed card, this block precedes severities and the
+For MR mode with a confirmed card, this block precedes severities and
 standards/security findings:
 
 ~~~
@@ -49,26 +49,25 @@ standards/security findings:
 | <критерий или граничный сценарий> | `<sha>:<path>:<line>` или `<тест>` | выполнено/не выполнено/не проверено |
 ~~~
 
-- Cover every mandatory requirement and boundary case; a condition's needed
-  files are evidence even when the quality pass would skip them.
-- A missing mandatory result is ❌ even when the current tests are green. A
-  confirmed extra is listed separately and never replaces a missed criterion.
-- A manual criterion not actually run stays `не проверено`.
+- Cover every mandatory requirement and boundary case; needed files are
+  evidence even when quality review skips them.
+- Missing mandatory result → ❌ even with green tests. A confirmed extra is
+  listed separately and never replaces a missed criterion.
+- An unrun manual criterion stays `не проверено`.
 - No card or no confirmed key/access → `Соответствие задаче не проверено:
-  <причина>`; never print a task-level ✅. A merge offer requires a confirmed
-  task-level ✅ when a card applies; ❌ or `не проверено` blocks it. A later
-  card `name`/`desc` edit invalidates that ✅; the merge gate rechecks the
-  same card on a fresh board snapshot before the irreversible write.
+  <причина>`; never print task-level ✅. A merge offer requires confirmed task ✅
+  when a card applies; ❌ or `не проверено` blocks it. Editing card `name`/`desc`
+  invalidates that ✅; the merge gate rechecks the card on a fresh board snapshot
+  before the irreversible write.
 
 ## MR comments
 
 One per finding, Minor included, in number order — the body of a draft note
 (*Drafts* of [gitlab.md](gitlab.md)). Delivery is always draft-only, including
-«отправь» and follow-up requests; only the user publishes manually in GitLab.
-In chat only when drafts cannot be
-sent, and then nothing else — no header, severities, verdict or checked
-lines; one fence per comment, copied whole into GitLab or Telegram. The
-anchor line above the fence; four backticks keep inner ` ``` ` blocks inside:
+«отправь» and follow-ups; only the user publishes manually. In chat only when
+drafts cannot be sent, and then nothing else — no header, severities, verdict or
+checked lines; one fence per comment, copied whole into GitLab or Telegram. The
+anchor line goes above the fence; four backticks keep inner ` ``` ` blocks:
 
 ~~~
 **<N>.** `<path>:<line>`
@@ -86,22 +85,21 @@ anchor line above the fence; four backticks keep inner ` ``` ` blocks inside:
 ````
 ~~~
 
-- The fence holds exactly the comment text, plain lines, no `>` prefix.
-- Neutral, about the change, not the person; no mention of AI, a model or a
-  tool — it goes out under the user's name. `Как воспроизвести` only when the
-  manual check fits one line.
-- `suggestion` only when the replacement sits on diff lines; GitHub remote →
-  plain ` ```suggestion `. Otherwise a plain code block; a multi-file fix or a
-  design choice → no code block.
+- Fence holds exactly comment text, plain lines, no `>` prefix.
+- Neutral about the change, not the person; no mention of AI, model or tool —
+  it goes under the user's name. `Как воспроизвести` only when the check fits
+  one line.
+- `suggestion` only when replacement sits on diff lines; GitHub remote → plain
+  ` ```suggestion `. Otherwise a plain code block; multi-file fix or design
+  choice → no code block.
 - Markup both Telegram and GitLab render: `**bold**`, inline code, ` ``` `
   fences with a language, plain `-`/`1.` lists, emoji. No `#` headings, `>`
-  quotes, `---`, tables, markdown links, `*`/`_` italics — Telegram shows them
-  raw. Identifiers, paths, anything with `_` or `*` in backticks: bare
-  `__init__` turns italic.
+  quotes, `---`, tables, markdown links, `*`/`_` italics (Telegram shows raw).
+  Identifiers/paths with `_`/`*` in backticks: bare `__init__` turns italic.
 
 ## Finding
 
-One block per finding, Critical and Important:
+One block per Critical/Important finding:
 
 ~~~
 **<N>. <суть в 3–6 словах>**
@@ -126,48 +124,65 @@ One block per finding, Critical and Important:
 ```
 ~~~
 
-- Manual check: steps run as written on a local or dev stand, never prod; a
-  harmless security payload (`<b>x</b>`, a second test user's id). A defect no
-  action shows (race, type hole, dead branch) → a static check: the
-  `path:line` and what to compare, or a command and its expected output.
-  "Убедитесь, что …" without the how is not a step.
-- Label a proposed manual reproduction as not run unless actually observed.
-- The fix covers every line it changes; multi-file or a design choice → the
-  key part plus one line on the rest.
-- The MR comment is not repeated here.
-- Never paste a secret's value into the report, a draft or an MR comment; name
-  the file, the variable and the exposure, and keep the value out.
-- Minor: one list item each, no code blocks, the path in backticks —
+- Manual check: steps run as written on a local/dev stand, never prod; harmless
+  security payload (`<b>x</b>`, a second test user's id). A defect no action
+  shows (race, type hole, dead branch) → static check: `path:line` and what to
+  compare, or command and expected output. "Убедитесь, что …" without how is
+  not a step.
+- Label proposed manual reproduction as not run unless observed.
+- Fix covers every line it changes; multi-file/design choice → key part plus one
+  line on the rest.
+- Do not repeat the MR comment here.
+- Never paste a secret value into report/draft/MR comment; name file, variable
+  and exposure, keep the value out.
+- Minor: one list item each, no code blocks, path in backticks —
   `- <N>. <path>:<line> — проблема — проверка`.
 
 ## Summary
 
 ~~~
 - **Итог:** approved | changes requested | частично — батч <k> из <n> | не досмотрено — Critical <n>, Important <n>, Minor <n>, Info <n>
-- **Проверено без замечаний:** <категории>
+- **Проверено:** <существенные сценарии: подтверждено/опровергнуто/пробел; категории без замечаний>
 - **Стиль проекта:** <файл стиля> | файла стиля нет
 - **Покрытие:** прочитано <n> из <m> файлов описи | не читал: <файлы>
 - **Комментарии в MR:** <n> открытых, не повторял; исправлены: <id> | не исправлены: <id> | MR нет
-- **Не проверено:** <что и почему — тесты не запускались, нужен контекст задачи>
+- **Не проверено:** <пробелы и почему — тесты не запускались, нужен контекст задачи>
 ~~~
 
-Empty section = "нет". Nothing found → the summary, then no menu and no drafts
-for a local review; an MR review continues with the merge menu below. An unread
-file on the coverage line or missing required review evidence → never
-`approved` and no merge offer. Name any gap in independent coverage under
-`Не проверено`. A partial batch is `частично`, names the next group in place
-of the menu, and gets no fix, drafts or merge action.
+Empty section = "нет". Nothing found → summary, then no menu/drafts for local
+review; MR review continues with the merge menu below. An unread coverage file or
+missing required review evidence → never `approved` and no merge offer. Summary
+shows checked material scenarios and results, not just categories/counts;
+Minor/Info or clean do not replace a risk result. Name any missing evidence or
+independent coverage gap under `Не проверено`. A partial batch is `частично`,
+names the next group in place of the menu, and gets no fix, drafts or merge.
+Remaining menu rules: ask once, recommended first, using the client's
+interactive question tool when offered (numbered chat list only as fallback).
+Local branch belongs to the user when every reviewed commit matches
+`git config user.email`; uncommitted changes follow `git log HEAD..@{u}`
+(soft-reset), none/no upstream → user's. Existing-code review uses current
+project; anything else is a colleague's. Colleague's branch needs explicit
+checkout consent for fixes; another ref → no fix options/menu, straight to Only
+review. [MR mode](mr-scope.md) has no findings/fix menu; findings offer drafts,
+and only a clean MR gets the merge menu:
 
-## Menu
+```
+MR !<iid> готов к merge?
+- Merge (Recommended) — MR чистый, задача подтверждена
+- Оставить без действий — ничего не пишем в GitLab
+```
 
-Ask once after the summary, recommended option first. Use the client's
-interactive question tool whenever it offers one, within its schema; a numbered
-chat list alone is not a question and is the fallback only without such a tool.
-
-For local scope, the branch is the user's when every reviewed commit is
-authored by `git config user.email`. For uncommitted changes use the commits
-of `git log HEAD..@{u}` (the soft-reset flow); no commits or no upstream →
-the user's. An explicit existing-code review uses the current project; preserve the same ownership and checkout restrictions. Anything else is a colleague's.
+The merge menu appears only after the full report and every gate of
+[gitlab.md](gitlab.md#merge-a-clean-mr). `Merge` authorizes exactly that pinned
+MR, merged by the coordinator through one `review-merge`; `Оставить без
+действий` → one line, no recap. A queue asks per MR after its report. Fix
+selected → question tool offering findings by number/severity group, `multiple`
+allowed; typed numbers only without such tool. Chosen fixes: exactly the shown
+fix; never `git add` (soft-reset keeps colleague's change staged and fix
+unstaged, apart in VS Code). Then project typecheck script from
+[../../shared/project-facts.md](../../shared/project-facts.md), linter without
+fix flags, tests of touched module, real output. No commit or push — `/commit`
+is the user's call.
 
 The user's branch:
 
@@ -186,34 +201,6 @@ A colleague's:
 - Не исправлять — отчёт остаётся справкой
 ```
 
-- Fixes on a colleague's branch need an explicit checkout consent first;
-  without it there are no fix options.
-
-- Target is another ref → no fix options, no menu: a colleague's branch goes
-  straight to Only review. [MR mode](mr-scope.md) has no findings/fix menu; findings
-  offer drafts, and only a clean MR gets the merge menu:
-
-```
-MR !<iid> готов к merge?
-- Merge (Recommended) — MR чистый, задача подтверждена
-- Оставить без действий — ничего не пишем в GitLab
-```
-
-- The merge menu appears only after the full report and every gate of
-  [gitlab.md](gitlab.md#merge-a-clean-mr) is satisfied. `Merge` authorizes
-  exactly that pinned MR, which the coordinator merges through one
-  `review-merge`; `Оставить без действий` → one line, no recap. A queue
-  asks for each MR separately, after its own report.
-- Only review → *Drafts* of [gitlab.md](gitlab.md) into the MR of
-  *Current branch with an open MR*; no MR fits → the MR comments in chat,
-  one line why.
+- Only review → *Drafts* of [gitlab.md](gitlab.md) into the MR of *Current
+  branch with an open MR*; no MR fits → MR comments in chat, one line why.
 - Не исправлять → one line, no recap.
-- Fix selected → question tool offering the findings by number and by severity
-  group, `multiple` allowed; typed numbers only without such a tool. Do not
-  require a multiple-selection control.
-- Chosen fixes: exactly the fix shown, nothing more; never `git add` — in the
-  soft-reset flow the colleague's change stays staged and the fix unstaged,
-  so VS Code shows them apart. Then the project typecheck script from
-  [../../shared/project-facts.md](../../shared/project-facts.md), linter without fix
-  flags, tests of the touched module, real output. No commit or push —
-  `/commit` is the user's call.
