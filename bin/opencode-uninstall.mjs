@@ -6,7 +6,7 @@ import {
   writeConfig
 } from "../opencode/config.mjs"
 import { isHarnessInstruction } from "../opencode/instructions.mjs"
-import { harnessLinks, skillLinks } from "./install-files.mjs"
+import { harnessLinks, skillLinks, warnLegacyLinks } from "./install-files.mjs"
 import { uninstallShell } from "./shell-install.mjs"
 import { harnessEnvFile } from "./env.mjs"
 
@@ -46,16 +46,104 @@ function removeHarnessPlugins(plugins) {
   return Array.isArray(plugins) ? plugins.filter((plugin) => !removed.has(plugin)) : plugins
 }
 
-function removeHarnessServers(servers, managed) {
-  for (const name of managed) {
+function isHarnessInterpreter(value, names) {
+  if (typeof value !== "string" || !value) return false
+  if (!value.includes("/")) return names.includes(value)
+  if (!path.isAbsolute(value)) return false
+  return names.includes(path.basename(value))
+}
+
+function expandHomePath(value, home) {
+  if (typeof value !== "string") return value
+  return value.startsWith("~/") ? path.join(home, value.slice(2)) : value
+}
+
+function canonicalHarnessArg(value, { home, root }) {
+  const expanded = expandHomePath(value, home)
+  if (typeof expanded !== "string" || !path.isAbsolute(expanded)) return expanded
+  const normalized = path.normalize(expanded)
+  const aliases = [
+    [path.normalize(path.join(home, ".ai-hooks")), "harness/ai-hooks"],
+    [path.normalize(path.join(root, "ai-hooks")), "harness/ai-hooks"],
+    [path.normalize(path.join(home, ".config/harness/repo")), "harness/repo"],
+    [path.normalize(root), "harness/repo"]
+  ]
+  for (const [prefix, canonical] of aliases) {
+    if (normalized === prefix) return canonical
+    if (normalized.startsWith(`${prefix}${path.sep}`))
+      return `${canonical}${normalized.slice(prefix.length)}`
+  }
+  return normalized
+}
+
+function interpreterMatches(actual, expected, { home, root }) {
+  if (actual === expected) return true
+  if (typeof actual !== "string" || typeof expected !== "string") return false
+  if (!expected.includes("/")) {
+    const names = expected === "node" ? ["node", "nodejs"] : [expected]
+    return isHarnessInterpreter(actual, names)
+  }
+  return (
+    canonicalHarnessArg(actual, { home, root }) ===
+    canonicalHarnessArg(expected, { home, root })
+  )
+}
+
+function standardCommandMatches(command, definition, name, { home, root }) {
+  if (!definition || typeof definition.command !== "string") return false
+  const args = Array.isArray(definition.args) ? definition.args : []
+  const matches = (expected) => {
+    if (command.length !== expected.length) return false
+    if (!interpreterMatches(command[0], expected[0], { home, root })) return false
+    for (let index = 1; index < command.length; index += 1) {
+      if (
+        canonicalHarnessArg(command[index], { home, root }) !==
+        canonicalHarnessArg(expected[index], { home, root })
+      )
+        return false
+    }
+    return true
+  }
+  if (matches([definition.command, ...args])) return true
+  if (name === "playwright") {
+    const dockerArgs = [...args]
+    dockerArgs.splice(1, 0, "--playwright-headless")
+    if (matches([definition.command, ...dockerArgs])) return true
+  }
+  return false
+}
+
+function legacyCommandMatches(command, name, { home, root }) {
+  const serve = canonicalHarnessArg(
+    path.join(home, ".ai-hooks/bin/mcp-serve.sh"),
+    { home, root }
+  )
+  const canonical = (index) =>
+    canonicalHarnessArg(command[index], { home, root })
+  if (command.length === 2 && canonical(0) === serve && command[1] === name)
+    return true
+  if (
+    command.length === 3 &&
+    isHarnessInterpreter(command[0], ["bash"]) &&
+    canonical(1) === serve &&
+    command[2] === name
+  )
+    return true
+  return false
+}
+
+function harnessServerCommand(server, name, definition, { home, root }) {
+  const command = Array.isArray(server.command) ? server.command : []
+  if (!command.length) return false
+  if (legacyCommandMatches(command, name, { home, root })) return true
+  return standardCommandMatches(command, definition, name, { home, root })
+}
+
+function removeHarnessServers(servers, definitions, { home, root }) {
+  for (const name of Object.keys(definitions)) {
     const server = servers?.[name]
     if (!server) continue
-    const command = Array.isArray(server.command) ? server.command : []
-    const harnessCommand = command.some((arg) =>
-      typeof arg === "string" &&
-      (arg.includes("/.ai-hooks/") || arg.endsWith("/mcp-proxy.mjs") || arg.endsWith("/mcp-serve.sh"))
-    )
-    if (!harnessCommand) {
+    if (!harnessServerCommand(server, name, definitions[name], { home, root })) {
       console.error(`✗ mcp.${name} — сервер не принадлежит harness; сохранён`)
       continue
     }
@@ -118,10 +206,10 @@ export function uninstallHarness({
   if (Array.isArray(desired.plugins)) {
     desired.plugins = removeHarnessPlugins(desired.plugins)
   }
-  const managed = new Set(Object.keys(
-    JSON.parse(fs.readFileSync(path.join(root, "mcp/servers.json"), "utf8"))
-  ))
-  removeHarnessServers(desired.mcp?.servers, managed)
+  const serverDefinitions = JSON.parse(
+    fs.readFileSync(path.join(root, "mcp/servers.json"), "utf8")
+  )
+  removeHarnessServers(desired.mcp?.servers, serverDefinitions, { home, root })
   if (JSON.stringify(current) !== JSON.stringify(desired)) {
     if (check) {
       drift++
@@ -135,6 +223,7 @@ export function uninstallHarness({
   drift += uninstallShell(home, check)
   const links = [
     [path.join(directory, "plugins/harness"), "opencode"],
+    [path.join(directory, "plugins/harness.js"), "opencode/harness.js"],
     [path.join(directory, "agents/ask.md"), "opencode/agent/ask.md"],
     [path.join(directory, "commands/impact-map.md"), "opencode/commands/impact-map.md"],
     [path.join(directory, "commands/review.md"), "opencode/commands/review.md"],
@@ -144,6 +233,7 @@ export function uninstallHarness({
     Number(left === path.join(home, ".config/harness/repo")) -
     Number(right === path.join(home, ".config/harness/repo"))
   )
+  warnLegacyLinks(home, root)
   for (const [target, relative] of links) {
     drift += removeLink(target, path.resolve(root, relative), check)
   }

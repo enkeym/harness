@@ -1,3 +1,4 @@
+import './env-isolate.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -5,6 +6,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { installShell, uninstallShell } from '../../bin/shell-install.mjs';
 import { harnessLinks, installDefaults, installLink } from '../../bin/install-files.mjs';
+import { runInstaller, sandbox as installerSandbox } from './opencode-support.mjs';
 
 function sandbox(t) {
   t.mock.method(console, 'error', () => {});
@@ -94,6 +96,48 @@ test('dangling configuration and shell links do not create their missing referen
   assert.throws(() => installShell(home, false, { SHELL: '/bin/bash' }), /Dangling/);
   assert.equal(fs.existsSync(missing), false);
   assert.equal(fs.readlinkSync(config), missing);
+});
+
+test('CLI warns about exact legacy links without drift, writes or touching foreign links', t => {
+  const home = installerSandbox(t);
+  const directory = path.join(home, 'opencode');
+  fs.mkdirSync(directory, { recursive: true });
+  const run = runInstaller(home);
+  const installed = run(directory);
+  assert.equal(installed.status, 0, installed.stderr + installed.stdout);
+
+  const root = path.resolve(import.meta.dirname, '../..');
+  const legacyTarget = path.join(root, 'bin/autopilot');
+  const legacy = ['agent', 'autopilot'].map(name => path.join(home, '.local/bin', name));
+  for (const link of legacy) {
+    fs.mkdirSync(path.dirname(link), { recursive: true });
+    fs.symlinkSync(legacyTarget, link);
+  }
+  const foreign = path.join(home, '.local/bin/foreign');
+  const foreignTarget = path.join(home, 'own-tool');
+  fs.writeFileSync(foreignTarget, 'user');
+  fs.symlinkSync(foreignTarget, foreign);
+  const links = [...legacy, foreign];
+  const targets = new Map(links.map(link => [link, fs.readlinkSync(link)]));
+  const settings = path.join(directory, 'opencode.jsonc');
+  const content = fs.readFileSync(settings, 'utf8');
+  const mtime = fs.statSync(settings, { bigint: true }).mtimeNs;
+
+  const checked = run(directory, '--check');
+  assert.equal(checked.status, 0, checked.stderr + checked.stdout);
+  for (const link of legacy) assert.ok(checked.stderr.includes(link), checked.stderr);
+  assert.doesNotMatch(checked.stderr, /\.local\/bin\/foreign|own-tool/);
+  for (const link of links) assert.equal(fs.readlinkSync(link), targets.get(link));
+  assert.equal(fs.readFileSync(settings, 'utf8'), content);
+  assert.equal(fs.statSync(settings, { bigint: true }).mtimeNs, mtime);
+
+  const reinstalled = run(directory);
+  assert.equal(reinstalled.status, 0, reinstalled.stderr + reinstalled.stdout);
+  for (const link of legacy) assert.ok(reinstalled.stderr.includes(link), reinstalled.stderr);
+  assert.doesNotMatch(reinstalled.stderr, /\.local\/bin\/foreign|own-tool/);
+  for (const link of links) assert.equal(fs.readlinkSync(link), targets.get(link));
+  assert.equal(fs.readFileSync(settings, 'utf8'), content);
+  assert.equal(fs.statSync(settings, { bigint: true }).mtimeNs, mtime);
 });
 
 test('link conflicts preserve active user directories, files and dangling links', t => {

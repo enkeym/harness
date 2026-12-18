@@ -147,6 +147,74 @@ test('catalog discovery and ping do not launch the lazy backend; concurrent call
   for (const response of results) assert.equal(response.result.content[0].text, 'file content once');
 });
 
+test('catalog server/discover is answered locally without launching Chrome or the backend', async (t) => {
+  const c = client(t, { lazy: true, playwright: true, extension: true });
+  const probe = await c.rpc('server/discover');
+  assert.equal(probe.error.code, -32601);
+  assert.match(probe.error.message, /initialize|legacy/i);
+  assert.equal(probe.result, undefined);
+  assert.equal(fs.existsSync(c.starts), false);
+
+  assert.deepEqual((await c.rpc('initialize', initialize)).result, initialize);
+  assert.ok((await c.rpc('tools/list')).result.tools.some(tool => tool.name === 'browser_tabs'));
+  assert.deepEqual((await c.rpc('ping')).result, {});
+  assert.equal(fs.existsSync(c.starts), false);
+});
+
+test('Playwright diagnostics record bounded phases without payload, URLs or tokens', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-trace-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const trace = path.join(dir, 'trace.jsonl');
+  const c = client(t, {
+    lazy: true,
+    playwright: true,
+    extension: true,
+    token: true,
+    environment: { HARNESS_MCP_TRACE_FILE: trace },
+  });
+  assert.equal((await c.rpc('initialize', initialize)).error, undefined);
+  assert.equal((await c.rpc('server/discover')).error.code, -32601);
+  await c.rpc('tools/list');
+  await c.rpc('tools/call', {
+    name: 'browser_tabs',
+    arguments: { action: 'new', url: 'http://127.0.0.1:5173/secret-url?token=secret-query' },
+  });
+  await c.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: 'secret-expression()' } });
+
+  const raw = fs.readFileSync(trace, 'utf8');
+  assert.doesNotMatch(raw, /secret-url|secret-query|secret-expression|test-token|http:\/\//);
+  const events = raw.trim().split('\n').map(line => JSON.parse(line));
+  assert.ok(events.every(event => Number.isFinite(event.time) && Number.isInteger(event.seq) && Number.isInteger(event.generation) && typeof event.event === 'string'));
+  for (const category of ['discovery', 'extension', 'command']) {
+    assert.ok(events.some(event => event.category === category), category);
+  }
+  assert.ok(events.some(event => event.method === 'server/discover' && event.outcome));
+  assert.ok(events.some(event => ['launch', 'handshake', 'ready'].includes(event.event)));
+  assert.ok(events.some(event => event.event === 'queued' && event.method === 'tools/call'));
+  assert.ok(events.some(event => event.event === 'sent' && event.action === 'new'));
+  assert.ok(events.some(event => event.event === 'reply'));
+  assert.ok(events.some(event => event.event === 'outcome'));
+});
+
+test('two simultaneous first new-tab calls share one launch and keep separate targets', async t => {
+  const c = client(t, { lazy: true, playwright: true, extension: true, recordCalls: true });
+  await c.rpc('initialize', initialize);
+
+  const [first, second] = await Promise.all([
+    c.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'new', url: 'http://127.0.0.1:5173/first' } }, 'first'),
+    c.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'new', url: 'http://127.0.0.1:5173/second' } }, 'second'),
+  ]);
+  assert.equal(first.error, undefined);
+  assert.equal(second.error, undefined);
+  assert.deepEqual(first.result.structuredContent.arguments, { action: 'new', url: 'http://127.0.0.1:5173/first' });
+  assert.deepEqual(second.result.structuredContent.arguments, { action: 'new', url: 'http://127.0.0.1:5173/second' });
+  assert.equal(fs.readFileSync(c.starts, 'utf8'), 'start\n');
+  assert.deepEqual(fs.readFileSync(c.calls, 'utf8').trim().split('\n').map(line => line.split(':')[1]), [
+    'browser_tabs',
+    'browser_tabs',
+  ]);
+});
+
 test('the MCP artifact reader preserves full content, UTF-8 ranges, and error replies', async (t) => {
   const state = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-artifact-'));
   t.after(() => fs.rmSync(state, { recursive: true, force: true }));
@@ -242,7 +310,7 @@ test('Playwright starts on the first browser call, reuses attached tabs and acce
   assert.equal(fs.readFileSync(c.starts, 'utf8'), 'start\n');
 });
 
-test('first Playwright navigation reuses the extension bootstrap tab', async t => {
+test('Playwright forwards explicit navigation without assuming bootstrap ownership', async t => {
   const c = client(t, { lazy: true, playwright: true, extension: true, recordCalls: true });
   await c.rpc('initialize', initialize);
 
@@ -260,19 +328,19 @@ test('first Playwright navigation reuses the extension bootstrap tab', async t =
   assert.equal(fs.readFileSync(c.starts, 'utf8'), 'start\n');
 });
 
-test('a first new-tab navigation opens the target in the extension bootstrap tab', async t => {
+test('new-tab with url stays a new tab instead of navigating an unconfirmed bootstrap tab', async t => {
   const c = client(t, { lazy: true, playwright: true, extension: true, recordCalls: true });
   await c.rpc('initialize', initialize);
 
   const first = await c.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'new', url: 'http://127.0.0.1:5173/start' } });
   assert.equal(first.error, undefined);
-  assert.deepEqual(first.result.structuredContent.arguments, { url: 'http://127.0.0.1:5173/start' });
+  assert.deepEqual(first.result.structuredContent.arguments, { action: 'new', url: 'http://127.0.0.1:5173/start' });
 
   const second = await c.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'new', url: 'http://127.0.0.1:5173/next' } });
   assert.deepEqual(second.result.structuredContent.arguments, { action: 'new', url: 'http://127.0.0.1:5173/next' });
 
   assert.deepEqual(fs.readFileSync(c.calls, 'utf8').trim().split('\n').map(line => line.split(':')[1]), [
-    'browser_navigate',
+    'browser_tabs',
     'browser_tabs',
   ]);
 });
@@ -285,15 +353,15 @@ test('a tab list does not create a content tab before the first navigation', asy
   assert.deepEqual(listed.result.structuredContent.arguments, { action: 'list' });
 
   const navigated = await c.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'new', url: 'http://127.0.0.1:5173/start' } });
-  assert.deepEqual(navigated.result.structuredContent.arguments, { url: 'http://127.0.0.1:5173/start' });
+  assert.deepEqual(navigated.result.structuredContent.arguments, { action: 'new', url: 'http://127.0.0.1:5173/start' });
 
   assert.deepEqual(fs.readFileSync(c.calls, 'utf8').trim().split('\n').map(line => line.split(':')[1]), [
     'browser_tabs',
-    'browser_navigate',
+    'browser_tabs',
   ]);
 });
 
-test('a rejected new-tab call does not arm the tab shortcut', async t => {
+test('a rejected new-tab call does not affect the next explicit new tab', async t => {
   const c = client(t, { lazy: true, playwright: true, extension: true, recordCalls: true });
   await c.rpc('initialize', initialize);
 
@@ -302,11 +370,11 @@ test('a rejected new-tab call does not arm the tab shortcut', async t => {
   assert.equal(fs.existsSync(c.starts), false);
 
   const navigated = await c.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'new', url: 'http://127.0.0.1:5173/start' } });
-  assert.deepEqual(navigated.result.structuredContent.arguments, { url: 'http://127.0.0.1:5173/start' });
-  assert.deepEqual(fs.readFileSync(c.calls, 'utf8').trim().split('\n').map(line => line.split(':')[1]), ['browser_navigate']);
+  assert.deepEqual(navigated.result.structuredContent.arguments, { action: 'new', url: 'http://127.0.0.1:5173/start' });
+  assert.deepEqual(fs.readFileSync(c.calls, 'utf8').trim().split('\n').map(line => line.split(':')[1]), ['browser_tabs']);
 });
 
-test('a failed first navigation does not arm the tab shortcut', async t => {
+test('a failed navigation does not alter explicit new-tab handling', async t => {
   const c = client(t, {
     lazy: true,
     playwright: true,
@@ -319,15 +387,16 @@ test('a failed first navigation does not arm the tab shortcut', async t => {
   const failed = await c.rpc('tools/call', { name: 'browser_navigate', arguments: { url: 'http://127.0.0.1:5173/broken' } });
   assert.equal(failed.error.code, -32602);
 
-  await c.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'new', url: 'http://127.0.0.1:5173/start' } });
+  const navigated = await c.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'new', url: 'http://127.0.0.1:5173/start' } });
+  assert.deepEqual(navigated.result.structuredContent.arguments, { action: 'new', url: 'http://127.0.0.1:5173/start' });
 
   assert.deepEqual(fs.readFileSync(c.calls, 'utf8').trim().split('\n').map(line => line.split(':')[1]), [
     'browser_navigate',
-    'browser_navigate',
+    'browser_tabs',
   ]);
 });
 
-test('a tool-level first navigation error does not arm the tab shortcut', async t => {
+test('a tool-level navigation error does not alter explicit new-tab handling', async t => {
   const c = client(t, {
     lazy: true,
     playwright: true,
@@ -340,11 +409,12 @@ test('a tool-level first navigation error does not arm the tab shortcut', async 
   const failed = await c.rpc('tools/call', { name: 'browser_navigate', arguments: { url: 'http://127.0.0.1:5173/broken' } });
   assert.equal(failed.result.isError, true);
 
-  await c.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'new', url: 'http://127.0.0.1:5173/start' } });
+  const navigated = await c.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'new', url: 'http://127.0.0.1:5173/start' } });
+  assert.deepEqual(navigated.result.structuredContent.arguments, { action: 'new', url: 'http://127.0.0.1:5173/start' });
 
   assert.deepEqual(fs.readFileSync(c.calls, 'utf8').trim().split('\n').map(line => line.split(':')[1]), [
     'browser_navigate',
-    'browser_navigate',
+    'browser_tabs',
   ]);
 });
 
@@ -386,7 +456,7 @@ test('Playwright forwards an unknown target navigation unchanged', async t => {
   ]);
 });
 
-test('a successful about:blank navigation arms the tab shortcut', async t => {
+test('a successful about:blank navigation still keeps explicit new-tab separate', async t => {
   const c = client(t, { lazy: true, playwright: true, extension: true, recordCalls: true });
   await c.rpc('initialize', initialize);
 
@@ -401,7 +471,7 @@ test('a successful about:blank navigation arms the tab shortcut', async t => {
   ]);
 });
 
-test('the new-tab shortcut is re-armed after a backend restart', async t => {
+test('new-tab with url stays new and is not replayed after a backend restart', async t => {
   const c = client(t, {
     lazy: true,
     playwright: true,
@@ -420,12 +490,12 @@ test('the new-tab shortcut is re-armed after a backend restart', async t => {
 
   const navigated = await c.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'new', url: 'http://127.0.0.1:5173/start' } }, 'navigate');
   assert.equal(navigated.error, undefined);
-  assert.deepEqual(navigated.result.structuredContent.arguments, { url: 'http://127.0.0.1:5173/start' });
+  assert.deepEqual(navigated.result.structuredContent.arguments, { action: 'new', url: 'http://127.0.0.1:5173/start' });
 
   assert.deepEqual(fs.readFileSync(c.calls, 'utf8').trim().split('\n').map(line => line.split(':')[1]), [
     'browser_navigate',
     'browser_evaluate',
-    'browser_navigate',
+    'browser_tabs',
   ]);
   assert.equal(fs.readFileSync(c.starts, 'utf8'), 'start\nstart\n');
 });
@@ -439,10 +509,10 @@ test('parallel Playwright sessions open their own target tabs', async t => {
     first.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'new', url: 'http://127.0.0.1:5173/first' } }),
     second.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'new', url: 'http://127.0.0.1:5173/second' } }),
   ]);
-  assert.deepEqual(navigatedFirst.result.structuredContent.arguments, { url: 'http://127.0.0.1:5173/first' });
-  assert.deepEqual(navigatedSecond.result.structuredContent.arguments, { url: 'http://127.0.0.1:5173/second' });
-  assert.deepEqual(fs.readFileSync(first.calls, 'utf8').trim().split('\n').map(line => line.split(':')[1]), ['browser_navigate']);
-  assert.deepEqual(fs.readFileSync(second.calls, 'utf8').trim().split('\n').map(line => line.split(':')[1]), ['browser_navigate']);
+  assert.deepEqual(navigatedFirst.result.structuredContent.arguments, { action: 'new', url: 'http://127.0.0.1:5173/first' });
+  assert.deepEqual(navigatedSecond.result.structuredContent.arguments, { action: 'new', url: 'http://127.0.0.1:5173/second' });
+  assert.deepEqual(fs.readFileSync(first.calls, 'utf8').trim().split('\n').map(line => line.split(':')[1]), ['browser_tabs']);
+  assert.deepEqual(fs.readFileSync(second.calls, 'utf8').trim().split('\n').map(line => line.split(':')[1]), ['browser_tabs']);
 });
 
 test('browser_tabs rejects a url without action or with an incompatible explicit action', async t => {
@@ -457,9 +527,26 @@ test('browser_tabs rejects a url without action or with an incompatible explicit
     const response = await c.rpc('tools/call', { name: 'browser_tabs', arguments: input });
     assert.equal(response.error?.code, -32602, JSON.stringify(input));
     assert.match(response.error?.message ?? '', /action "new"/, JSON.stringify(input));
+    assert.doesNotMatch(response.error?.message ?? '', /selected tab/, JSON.stringify(input));
+    assert.match(response.error?.message ?? '', /provably owns/, JSON.stringify(input));
     assert.equal(response.result, undefined, JSON.stringify(input));
   }
   assert.equal(fs.existsSync(c.starts), false);
+});
+
+test('browser_tabs schema keeps the documented omitted-action default and states the list risk', async t => {
+  const c = client(t, { lazy: true, playwright: true });
+  await c.rpc('initialize', initialize);
+  const listed = await c.rpc('tools/list');
+  const tabs = listed.result.tools.find(tool => tool.name === 'browser_tabs');
+  assert.equal(tabs.inputSchema.properties.action.default, 'list');
+  assert.equal(tabs.inputSchema.required?.includes('action') ?? false, false);
+  assert.match(tabs.inputSchema.properties.action.description, /Defaults to list when omitted/);
+  assert.match(tabs.inputSchema.properties.action.description, /about:blank/);
+  assert.match(tabs.inputSchema.properties.action.description, /health check/);
+  const omitted = await c.rpc('tools/call', { name: 'browser_tabs', arguments: {} });
+  assert.equal(omitted.error, undefined);
+  assert.equal(omitted.result.structuredContent.arguments.action, 'list');
 });
 
 test('browser_tabs rejects empty, whitespace and non-string new urls before starting the backend', async t => {
@@ -631,15 +718,16 @@ test('browser_tabs recovery guidance is limited to tool errors on new with url',
   assert.equal(rejected.result, undefined);
 });
 
-test('browser_tabs schema documents default list, new with url and the navigation fallback', async t => {
+test('browser_tabs schema documents default list, health checks and explicit owned tabs', async t => {
   const c = client(t, { lazy: true, playwright: true });
   await c.rpc('initialize', initialize);
   const schema = (await c.rpc('tools/list')).result.tools.find(tool => tool.name === 'browser_tabs').inputSchema;
   assert.match(schema.properties.action.description, /Defaults to list/i);
-  assert.match(schema.properties.action.description, /browser_navigate/);
-  assert.match(schema.properties.url.description, /new with url/);
-  assert.match(schema.properties.url.description, /browser_navigate/);
+  assert.match(schema.properties.action.description, /health/i);
+  assert.match(schema.properties.action.description, /prove.*ownership|ownership/i);
+  assert.match(schema.properties.url.description, /action "new"/);
   assert.match(schema.properties.url.description, /snapshot/i);
+  assert.match(schema.properties.url.description, /about:blank/);
   assert.equal(schema.anyOf, undefined);
   assert.equal(schema.oneOf, undefined);
   assert.equal(fs.existsSync(c.starts), false);
@@ -871,19 +959,43 @@ test('Playwright browser calls use the browser request timeout without restartin
   assert.equal(fs.readFileSync(c.starts, 'utf8'), 'start\n');
 });
 
+test('Playwright run_code_unsafe uses its own budget separate from browser and request limits', async t => {
+  const c = client(t, {
+    lazy: true,
+    playwright: true,
+    extension: true,
+    recordCalls: true,
+    environment: { FAKE_MCP_DELAY_ID: 'slow', FAKE_MCP_DELAY_MS: '250' },
+    policy: {
+      requestTimeoutMs: 100,
+      browserRequestTimeoutMs: 150,
+      browserRunTimeoutMs: 1000,
+      shutdownGraceMs: 20,
+    },
+  });
+  await c.rpc('initialize', initialize);
+  const response = await c.rpc('tools/call', { name: 'browser_run_code_unsafe', arguments: { code: 'return 1' } }, 'slow');
+  assert.equal(response.error, undefined);
+  assert.equal(response.result.structuredContent.arguments.code.includes('return 1'), true);
+  assert.equal(fs.readFileSync(c.starts, 'utf8'), 'start\n');
+});
+
 test('Playwright timeout restart preserves unknown completion and adds tab recovery guidance', async t => {
   const c = client(t, {
     lazy: true,
     playwright: true,
     recordCalls: true,
     environment: { FAKE_MCP_HANG_NAMES: 'browser_evaluate,browser_navigate' },
-    policy: { browserRequestTimeoutMs: 200, shutdownGraceMs: 20 },
+    policy: { browserRequestTimeoutMs: 1000, shutdownGraceMs: 20 },
   });
   await c.rpc('initialize', initialize);
-  const [evaluated, navigated] = await Promise.all([
-    c.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: 'location.href' } }, 'evaluate'),
-    c.rpc('tools/call', { name: 'browser_navigate', arguments: { url: 'http://127.0.0.1:5173/start' } }, 'navigate'),
-  ]);
+  const evaluatedPromise = c.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: 'location.href' } }, 'evaluate');
+  const navigatedPromise = c.rpc('tools/call', { name: 'browser_navigate', arguments: { url: 'http://127.0.0.1:5173/start' } }, 'navigate');
+  const sentDeadline = Date.now() + 1500;
+  while ((!fs.existsSync(c.calls) || fs.readFileSync(c.calls, 'utf8').trim().split('\n').length < 2) && Date.now() < sentDeadline)
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.ok(fs.readFileSync(c.calls, 'utf8').trim().split('\n').length >= 2);
+  const [evaluated, navigated] = await Promise.all([evaluatedPromise, navigatedPromise]);
   for (const response of [evaluated, navigated]) {
     assert.equal(response.error.code, -32603);
     assert.match(response.error.message, /timed out; completion unknown/);
@@ -906,12 +1018,21 @@ test('Playwright restart serves fresh calls and does not replay timed-out browse
     playwright: true,
     recordCalls: true,
     environment: { FAKE_MCP_HANG_NAMES: 'browser_evaluate' },
-    policy: { browserRequestTimeoutMs: 200, shutdownGraceMs: 20 },
+    policy: { browserRequestTimeoutMs: 800, shutdownGraceMs: 20 },
   });
   await c.rpc('initialize', initialize);
-  const timedOut = await c.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: 'location.href' } }, 'reused');
+  const warm = await c.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'list' } }, 'warm');
+  assert.equal(warm.error, undefined);
+  const timedOutPromise = c.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: 'location.href' } }, 'reused');
+  const sentDeadline = Date.now() + 1000;
+  while ((!fs.existsSync(c.calls) || fs.readFileSync(c.calls, 'utf8').trim().split('\n').length < 2) && Date.now() < sentDeadline)
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.ok(fs.readFileSync(c.calls, 'utf8').trim().split('\n').length >= 2);
+  const timedOut = await timedOutPromise;
   assert.equal(timedOut.error.code, -32603);
+  assert.match(timedOut.error.message, /timed out; completion unknown/);
   assert.match(timedOut.error.message, /browser_tabs.*list|action "list"/i);
+  assert.equal(fs.readFileSync(c.calls, 'utf8').trim().split('\n').length, 2);
 
   const listed = await c.rpc('tools/call', { name: 'browser_tabs' }, 'reused');
   assert.equal(listed.error, undefined);
@@ -921,6 +1042,7 @@ test('Playwright restart serves fresh calls and does not replay timed-out browse
   assert.equal(navigated.error, undefined);
   assert.equal(fs.readFileSync(c.starts, 'utf8'), 'start\nstart\n');
   assert.deepEqual(fs.readFileSync(c.calls, 'utf8').trim().split('\n').map(line => line.split(':')[1]), [
+    'browser_tabs',
     'browser_evaluate',
     'browser_tabs',
     'browser_navigate',
@@ -933,11 +1055,16 @@ test('a repeated Playwright timeout after restart keeps the recovery guidance', 
     playwright: true,
     recordCalls: true,
     environment: { FAKE_MCP_HANG_NAMES: 'browser_evaluate' },
-    policy: { browserRequestTimeoutMs: 200, shutdownGraceMs: 20 },
+    policy: { browserRequestTimeoutMs: 800, shutdownGraceMs: 20 },
   });
   await c.rpc('initialize', initialize);
-  for (const round of ['first', 'second']) {
-    const timedOut = await c.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: 'location.href' } }, round);
+  for (const [index, round] of ['first', 'second'].entries()) {
+    const timedOutPromise = c.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: 'location.href' } }, round);
+    const sentDeadline = Date.now() + 1500;
+    while ((!fs.existsSync(c.calls) || fs.readFileSync(c.calls, 'utf8').trim().split('\n').length < index + 1) && Date.now() < sentDeadline)
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.ok(fs.readFileSync(c.calls, 'utf8').trim().split('\n').length >= index + 1);
+    const timedOut = await timedOutPromise;
     assert.equal(timedOut.error.code, -32603);
     assert.match(timedOut.error.message, /timed out; completion unknown/);
     assert.match(timedOut.error.message, /Playwright backend was restarted/);
@@ -974,12 +1101,79 @@ test('a cancelled Playwright browser call gets no recovery text and is not repla
   assert.equal(c.p.exitCode, null);
   const after = await c.rpc('tools/call', { name: 'browser_tabs' });
   assert.equal(after.error, undefined);
-  assert.equal(fs.readFileSync(c.starts, 'utf8'), 'start\n');
+  assert.equal(fs.readFileSync(c.starts, 'utf8'), 'start\nstart\n');
   assert.deepEqual(fs.readFileSync(c.calls, 'utf8').trim().split('\n').map(line => line.split(':')[1]), [
     'browser_tabs',
     'browser_evaluate',
     'browser_tabs',
   ]);
+});
+
+test('catalog backend exit reports unknown outcome for a sent call and stays serving', async t => {
+  const c = client(t, {
+    lazy: true,
+    playwright: true,
+    extension: true,
+    recordCalls: true,
+    environment: { FAKE_MCP_EXIT_NAMES: 'browser_evaluate' },
+    policy: { browserRequestTimeoutMs: 1000, shutdownGraceMs: 20 },
+  });
+  await c.rpc('initialize', initialize);
+  const failed = await c.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: 'location.href' } }, 'exit-call');
+  assert.equal(failed.error.code, -32603);
+  assert.match(failed.error.message, /MCP backend exited \(7\)/);
+  assert.match(failed.error.message, /completion unknown/);
+  assert.match(failed.error.message, /Playwright backend was restarted/);
+  assert.equal(c.p.exitCode, null);
+  const after = await c.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'list' } });
+  assert.equal(after.error, undefined);
+  assert.equal(fs.readFileSync(c.starts, 'utf8'), 'start\nstart\n');
+  assert.deepEqual(fs.readFileSync(c.calls, 'utf8').trim().split('\n').map(line => line.split(':')[1]), [
+    'browser_evaluate',
+    'browser_tabs',
+  ]);
+});
+
+test('a handshake deadline restart reports queued calls as unsent and does not dispatch them', async t => {
+  const c = client(t, {
+    lazy: true,
+    handshakeDelayMs: 300,
+    recordCalls: true,
+    policy: { launchTimeoutMs: 100, requestTimeoutMs: 1000, shutdownGraceMs: 20 },
+  });
+  await c.rpc('initialize', initialize);
+  const call = await c.rpc('tools/call', { name: 'read' });
+  assert.equal(call.error.code, -32603);
+  assert.match(call.error.message, /initialization timed out/i);
+  assert.match(call.error.message, /not sent|before this request was sent|not dispatched/i);
+  assert.match(call.error.message, /not replayed/i);
+  assert.equal(fs.existsSync(c.calls), false);
+  assert.equal(fs.readFileSync(c.starts, 'utf8'), 'start\n');
+  assert.equal(c.p.exitCode, null);
+});
+
+test('browser_tabs list uses its short connection budget separate from long browser scenarios', async t => {
+  const c = client(t, {
+    lazy: true,
+    playwright: true,
+    extension: true,
+    recordCalls: true,
+    environment: { FAKE_MCP_HANG_NAMES: 'browser_tabs' },
+    policy: { browserListTimeoutMs: 300, browserRequestTimeoutMs: 5000, shutdownGraceMs: 20 },
+  });
+  await c.rpc('initialize', initialize);
+  const warm = await c.rpc('tools/call', { name: 'browser_navigate', arguments: { url: 'about:blank' } }, 'warm');
+  assert.equal(warm.error, undefined);
+  const started = Date.now();
+  const listedPromise = c.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'list' } }, 'list');
+  const sentDeadline = Date.now() + 800;
+  while ((!fs.existsSync(c.calls) || !fs.readFileSync(c.calls, 'utf8').includes('browser_tabs')) && Date.now() < sentDeadline)
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.ok(fs.readFileSync(c.calls, 'utf8').includes('browser_tabs'));
+  const listed = await listedPromise;
+  assert.equal(listed.error.code, -32603);
+  assert.match(listed.error.message, /timed out; completion unknown/);
+  assert.ok(Date.now() - started < 1000);
 });
 
 test('catalog mode recovers from a broken backend pipe without replaying the pending call', async t => {
@@ -1000,13 +1194,18 @@ test('catalog mode recovers from a broken backend pipe without replaying the pen
   assert.equal(fs.readFileSync(c.starts, 'utf8'), 'start\nstart\n');
 });
 
-test('a lazy handshake longer than the request deadline still gives the request its full deadline', async t => {
-  const c = client(t, { lazy: true, handshakeDelayMs: 300, policy: { requestTimeoutMs: 150, shutdownGraceMs: 20 } });
+test('a lazy handshake longer than the call deadline rejects as unsent and does not dispatch', async t => {
+  const c = client(t, { lazy: true, handshakeDelayMs: 300, recordCalls: true, policy: { requestTimeoutMs: 150, shutdownGraceMs: 20 } });
   await c.rpc('initialize', initialize);
   const call = await c.rpc('tools/call', { name: 'read' });
-  assert.equal(call.error, undefined);
-  assert.equal(call.result.content[0].text, 'file content once');
+  assert.equal(call.error.code, -32603);
+  assert.match(call.error.message, /not sent|before dispatch|not dispatched/i);
+  assert.equal(fs.existsSync(c.calls), false);
   assert.equal(fs.readFileSync(c.starts, 'utf8'), 'start\n');
+  await new Promise((resolve) => setTimeout(resolve, 220));
+  const next = await c.rpc('tools/call', { name: 'read' });
+  assert.equal(next.error, undefined);
+  assert.equal(next.result.content[0].text, 'file content once');
 });
 
 test('cancelling during a delayed handshake neither sends the call nor breaks the next one', async t => {
@@ -1044,5 +1243,318 @@ test('a cancelled request is dropped and forwarded instead of timing out the bac
   const call = await c.rpc('tools/call', { name: 'read' });
   assert.equal(call.error, undefined);
   assert.equal(call.result.content[0].text, 'file content once');
+  assert.equal(fs.readFileSync(c.starts, 'utf8'), 'start\nstart\n');
+});
+
+test('a cancelled sent call ignores its late reply when the client reuses the id', async t => {
+  const c = client(t, {
+    lazy: true,
+    playwright: true,
+    extension: true,
+    recordCalls: true,
+    environment: { FAKE_MCP_DELAY_ID: 'reuse-me', FAKE_MCP_DELAY_MS: '220' },
+    policy: { browserRequestTimeoutMs: 1000, shutdownGraceMs: 20 },
+  });
+  await c.rpc('initialize', initialize);
+  c.send({ id: 'reuse-me', method: 'tools/call', params: { name: 'browser_click', arguments: { target: 'old' } } });
+  const deadline = Date.now() + 1000;
+  while (!fs.existsSync(c.calls) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.ok(fs.existsSync(c.calls));
+  c.send({ method: 'notifications/cancelled', params: { requestId: 'reuse-me' } });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const reused = await c.rpc('tools/call', { name: 'browser_click', arguments: { target: 'new' } }, 'reuse-me');
+  assert.equal(reused.error, undefined);
+  assert.deepEqual(reused.result.structuredContent.arguments, { target: 'new' });
+  await new Promise((resolve) => setTimeout(resolve, 260));
+  assert.deepEqual(c.messages.filter(message => message.id === 'reuse-me').map(message => message.result?.structuredContent?.arguments), [{ target: 'new' }]);
   assert.equal(fs.readFileSync(c.starts, 'utf8'), 'start\n');
+  assert.equal(fs.readFileSync(c.calls, 'utf8').trim().split('\n').length, 2);
+});
+
+test('trace exposes only whitelisted labels and discovery stages with callSeq', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-trace-labels-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const trace = path.join(dir, 'trace.jsonl');
+  const secret = 'AlphaNumericSecret987654';
+  const c = client(t, { lazy: true, playwright: true, recordCalls: true, environment: { HARNESS_MCP_TRACE_FILE: trace } });
+  assert.equal((await c.rpc('initialize', initialize)).error, undefined);
+  await c.rpc('tools/list');
+  await c.rpc('tools/call', { name: secret });
+  await c.rpc('tools/call', { name: 'browser_tabs', arguments: { action: secret } });
+  await c.rpc('tools/call', { name: 'browser_click', arguments: { target: secret } });
+  c.send({ id: 'secret-method', method: secret, params: {} });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  const raw = fs.readFileSync(trace, 'utf8');
+  assert.doesNotMatch(raw, new RegExp(secret));
+  const events = raw.trim().split('\n').map(line => JSON.parse(line));
+  const initializeOutcome = events.find(event => event.method === 'initialize' && event.outcome === 'ok');
+  const listOutcome = events.find(event => event.method === 'tools/list' && event.outcome === 'ok');
+  assert.ok(Number.isInteger(initializeOutcome.callSeq));
+  assert.ok(Number.isInteger(listOutcome.callSeq));
+  assert.notEqual(initializeOutcome.callSeq, listOutcome.callSeq);
+  assert.ok(events.some(event => event.event === 'discovery' && event.method === 'initialize' && event.stage === 'received' && event.callSeq === initializeOutcome.callSeq));
+  assert.equal(listOutcome.stage, 'replied');
+  assert.ok(events.some(event => event.tool === 'browser_click' && event.outcome));
+  assert.ok(events.every(event => event.tool !== secret && event.action !== secret && event.method !== secret));
+});
+
+test('a fast late reply settles a cancelled sent request without restarting the backend', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-cancel-settle-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const trace = path.join(dir, 'trace.jsonl');
+  const pidFile = path.join(dir, 'pids');
+  const c = client(t, {
+    lazy: true,
+    playwright: true,
+    recordCalls: true,
+    environment: { HARNESS_MCP_TRACE_FILE: trace, FAKE_MCP_PID_FILE: pidFile, FAKE_MCP_DELAY_ID: 'late-reply', FAKE_MCP_DELAY_MS: '120' },
+    policy: { browserRequestTimeoutMs: 500, shutdownGraceMs: 20 },
+  });
+  await c.rpc('initialize', initialize);
+  c.send({ id: 'late-reply', method: 'tools/call', params: { name: 'browser_click', arguments: { target: 'old' } } });
+  const deadline = Date.now() + 1000;
+  while (!fs.existsSync(c.calls) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+  c.send({ method: 'notifications/cancelled', params: { requestId: 'late-reply' } });
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  const events = fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.ok(events.some(event => event.event === 'settle' && event.tool === 'browser_click' && event.outcome === 'cancelled-late-reply'));
+  assert.ok(!events.some(event => event.event === 'settle' && event.outcome === 'cancel-timeout'));
+  assert.deepEqual(c.messages.filter(message => message.id === 'late-reply'), []);
+  assert.equal(c.p.exitCode, null);
+  assert.equal(fs.readFileSync(c.starts, 'utf8'), 'start\n');
+  assert.equal(fs.readFileSync(pidFile, 'utf8').trim().split('\n').length, 1);
+});
+
+test('a cancelled catalog request whose backend ignores cancellation restarts the hung generation and recovers', { timeout: 10000 }, async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-cancel-restart-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const trace = path.join(dir, 'trace.jsonl');
+  const pidFile = path.join(dir, 'pids');
+  const c = client(t, {
+    lazy: true,
+    playwright: true,
+    extension: true,
+    recordCalls: true,
+    environment: { HARNESS_MCP_TRACE_FILE: trace, FAKE_MCP_PID_FILE: pidFile, FAKE_MCP_HANG_NAMES: 'browser_evaluate,browser_run_code_unsafe' },
+    policy: { browserRequestTimeoutMs: 400, browserRunTimeoutMs: 5000, shutdownGraceMs: 20 },
+  });
+  await c.rpc('initialize', initialize);
+  const warm = await c.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'list' } }, 'warm');
+  assert.equal(warm.error, undefined);
+  assert.equal(fs.readFileSync(pidFile, 'utf8').trim().split('\n').length, 1);
+  c.send({ id: 'cancel-hang', method: 'tools/call', params: { name: 'browser_evaluate', arguments: { expression: 'location.href' } } });
+  const otherHang = c.rpc('tools/call', { name: 'browser_run_code_unsafe', arguments: { code: 'old-marker' } }, 'other-hang');
+  const sentDeadline = performance.now() + 1000;
+  while ((!fs.existsSync(c.calls) || fs.readFileSync(c.calls, 'utf8').trim().split('\n').length < 3) && performance.now() < sentDeadline)
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.ok(fs.readFileSync(c.calls, 'utf8').trim().split('\n').length >= 3);
+  c.send({ method: 'notifications/cancelled', params: { requestId: 'cancel-hang' } });
+  const notified = await otherHang;
+  assert.equal(notified.error.code, -32603);
+  assert.match(notified.error.message, /completion unknown/i);
+  assert.match(notified.error.message, /Playwright backend was restarted/i);
+  assert.equal(c.messages.filter(message => message.id === 'cancel-hang').length, 0);
+  const recovered = await c.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'list' } }, 'recover');
+  assert.equal(recovered.error, undefined);
+  const pids = fs.readFileSync(pidFile, 'utf8').trim().split('\n');
+  assert.equal(pids.length, 2);
+  assert.notEqual(pids[0], pids[1]);
+  assert.equal(fs.readFileSync(c.starts, 'utf8'), 'start\nstart\n');
+  assert.deepEqual(fs.readFileSync(c.calls, 'utf8').trim().split('\n').map(line => line.split(':')[1]), [
+    'browser_tabs',
+    'browser_evaluate',
+    'browser_run_code_unsafe',
+    'browser_tabs',
+  ]);
+  const events = fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.ok(events.some(event => event.event === 'settle' && event.tool === 'browser_evaluate' && event.outcome === 'cancel-timeout'));
+  assert.ok(events.some(event => event.event === 'restart'));
+});
+
+test('an active duplicate client id is rejected without overwriting the pending request', async t => {
+  const c = client(t, {
+    lazy: true,
+    playwright: true,
+    recordCalls: true,
+    environment: { FAKE_MCP_DELAY_ID: 'dup', FAKE_MCP_DELAY_MS: '180' },
+    policy: { browserRequestTimeoutMs: 1000, shutdownGraceMs: 20 },
+  });
+  await c.rpc('initialize', initialize);
+  c.send({ id: 'dup', method: 'tools/call', params: { name: 'browser_click', arguments: { target: 'first' } } });
+  const deadline = Date.now() + 1000;
+  while (!fs.existsSync(c.calls) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+  c.send({ id: 'dup', method: 'tools/call', params: { name: 'browser_click', arguments: { target: 'second' } } });
+  const replies = await (async () => {
+    const until = Date.now() + 1000;
+    while (Date.now() < until) {
+      const found = c.messages.filter(message => message.id === 'dup');
+      if (found.length >= 2) return found;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    return c.messages.filter(message => message.id === 'dup');
+  })();
+  const duplicate = replies.find(message => message.error?.code === -32600);
+  const result = replies.find(message => message.result);
+  assert.ok(duplicate);
+  assert.match(duplicate.error.message, /Duplicate active request id/);
+  assert.ok(result);
+  assert.deepEqual(result.result.structuredContent.arguments, { target: 'first' });
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(c.messages.filter(message => message.id === 'dup').length, 2);
+  assert.equal(fs.readFileSync(c.calls, 'utf8').trim().split('\n').length, 1);
+});
+
+test('active duplicate ids cannot bypass local artifact or catalog handlers', async t => {
+  const c = client(t, {
+    lazy: true,
+    playwright: true,
+    recordCalls: true,
+    environment: { FAKE_MCP_DELAY_ID: 'dup', FAKE_MCP_DELAY_MS: '600' },
+    policy: { browserRequestTimeoutMs: 2000, shutdownGraceMs: 20 },
+  });
+  await c.rpc('initialize', initialize);
+  c.send({ id: 'dup', method: 'tools/call', params: { name: 'browser_click', arguments: { target: 'first' } } });
+  const sentDeadline = Date.now() + 1000;
+  while (!fs.existsSync(c.calls) && Date.now() < sentDeadline)
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.ok(fs.existsSync(c.calls));
+  c.send({ id: 'dup', method: 'tools/call', params: { name: 'harness_read_result', arguments: {} } });
+  c.send({ id: 'dup', method: 'initialize' });
+  c.send({ id: 'dup', method: 'ping' });
+  c.send({ id: 'dup', method: 'tools/list' });
+  c.send({ id: 'dup', method: 'server/discover' });
+  const replies = await (async () => {
+    const until = Date.now() + 2500;
+    while (Date.now() < until) {
+      const found = c.messages.filter(message => message.id === 'dup');
+      if (found.length >= 6) return found;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    return c.messages.filter(message => message.id === 'dup');
+  })();
+  const duplicates = replies.filter(message => message.error?.code === -32600);
+  assert.equal(duplicates.length, 5, JSON.stringify(replies));
+  for (const duplicate of duplicates)
+    assert.match(duplicate.error.message, /Duplicate active request id/);
+  const results = replies.filter(message => message.result);
+  assert.equal(results.length, 1, JSON.stringify(replies));
+  assert.deepEqual(results[0].result.structuredContent.arguments, { target: 'first' });
+  assert.equal(fs.readFileSync(c.calls, 'utf8').trim().split('\n').length, 1);
+});
+
+test('reusing an id after retired-id eviction ignores the old late reply', { timeout: 10000 }, async t => {
+  const c = client(t, {
+    lazy: true,
+    playwright: true,
+    extension: true,
+    recordCalls: true,
+    environment: {
+      FAKE_MCP_DELAY_ID: 'old-evict',
+      FAKE_MCP_DELAY_TOOL: 'browser_run_code_unsafe',
+      FAKE_MCP_DELAY_MS: '600',
+      FAKE_MCP_DELAY_TOOL_MS: '2000',
+      FAKE_MCP_DUPLICATE_REPLY_ID: 'old-evict',
+      FAKE_MCP_DUPLICATE_REPLY_MS: '1200',
+      FAKE_MCP_HANG_NAMES: 'browser_evaluate',
+    },
+    policy: { browserRequestTimeoutMs: 5000, browserRunTimeoutMs: 6000, shutdownGraceMs: 20 },
+  });
+  await c.rpc('initialize', initialize);
+  c.send({ id: 'old-evict', method: 'tools/call', params: { name: 'browser_click', arguments: { target: 'old' } } });
+  const oldDeadline = Date.now() + 1000;
+  while ((!fs.existsSync(c.calls) || !fs.readFileSync(c.calls, 'utf8').includes('browser_click')) && Date.now() < oldDeadline)
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  c.send({ method: 'notifications/cancelled', params: { requestId: 'old-evict' } });
+  const total = 1025;
+  for (let index = 0; index < total; index += 1)
+    c.send({ id: `hung-${index}`, method: 'tools/call', params: { name: 'browser_evaluate', arguments: { expression: 'location.href' } } });
+  const sentDeadline = Date.now() + 2000;
+  while ((!fs.existsSync(c.calls) || fs.readFileSync(c.calls, 'utf8').trim().split('\n').length < total + 1) && Date.now() < sentDeadline)
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.ok(fs.readFileSync(c.calls, 'utf8').trim().split('\n').length >= total + 1);
+  for (let index = 0; index < total; index += 1)
+    c.send({ method: 'notifications/cancelled', params: { requestId: `hung-${index}` } });
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  const reused = c.rpc('tools/call', { name: 'browser_run_code_unsafe', arguments: { code: 'new-marker' } }, 'old-evict');
+  const response = await reused;
+  assert.equal(response.error, undefined);
+  assert.match(response.result.structuredContent.arguments.code, /new-marker/);
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  const replies = c.messages.filter(message => message.id === 'old-evict');
+  assert.equal(replies.length, 1);
+  assert.match(replies[0].result.structuredContent.arguments.code, /new-marker/);
+  assert.equal(fs.readFileSync(c.starts, 'utf8'), 'start\n');
+});
+
+test('a request is not dispatched after its deadline when the event loop was delayed', { timeout: 10000 }, async t => {
+  const c = client(t, { lazy: true, recordCalls: true, policy: { requestTimeoutMs: 40, shutdownGraceMs: 20 } });
+  await c.rpc('initialize', initialize);
+  const call = JSON.stringify({ jsonrpc: '2.0', id: 'late-dispatch', method: 'tools/call', params: { name: 'read' } });
+  const blocker = JSON.stringify({ jsonrpc: '2.0', method: 'notifications/noop', params: { pad: 'x'.repeat(80 * 1024 * 1024) } });
+  c.p.stdin.write(`${call}\n${blocker}\n`);
+  const response = await (async () => {
+    const until = Date.now() + 5000;
+    while (Date.now() < until) {
+      const found = c.messages.find(message => message.id === 'late-dispatch');
+      if (found) return found;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  })();
+  assert.ok(response);
+  assert.equal(response.error.code, -32603);
+  assert.match(response.error.message, /timed out before it was sent|not sent/i);
+  assert.match(response.error.message, /not dispatched/i);
+  assert.equal(fs.existsSync(c.calls), false);
+});
+
+test('backend list with no tabs creates and returns about:blank without proxy substitution', async t => {
+  const c = client(t, {
+    lazy: true,
+    playwright: true,
+    extension: true,
+    recordCalls: true,
+    environment: { FAKE_MCP_EMPTY_TABS: '1' },
+  });
+  assert.equal((await c.rpc('initialize', initialize)).error, undefined);
+  const listed = (await c.rpc('tools/list')).result.tools.find(tool => tool.name === 'browser_tabs');
+  assert.match(listed.inputSchema.properties.action.description, /not passive/i);
+  assert.match(listed.inputSchema.properties.action.description, /about:blank/);
+  assert.match(listed.inputSchema.properties.action.description, /health check/i);
+  const response = await c.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'list' } });
+  assert.equal(response.error, undefined);
+  assert.deepEqual(response.result.structuredContent.arguments, { action: 'list' });
+  assert.deepEqual(response.result.structuredContent.tabs, [{ index: 0, url: 'about:blank', current: true }]);
+  assert.equal(response.result.content[0].text, '- 0: (current) about:blank');
+  assert.equal(fs.readFileSync(c.calls, 'utf8').trim().split('\n').map(line => line.split(':')[1]).join(), 'browser_tabs');
+});
+
+test('new-tab hint and error guidance keep ownership and list-only-for-task rules aligned', async t => {
+  const c = client(t, {
+    lazy: true,
+    playwright: true,
+    recordCalls: true,
+    environment: { FAKE_MCP_EMPTY_TABS: '1', FAKE_MCP_IS_ERROR: 'browser_tabs' },
+  });
+  await c.rpc('initialize', initialize);
+  const response = await c.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'new', url: 'http://127.0.0.1:5173/start' } });
+  const text = response.result.content.map(block => block.text).join('\n');
+  assert.match(text, /prove ownership|actual task needs/i);
+  assert.match(text, /about:blank/);
+  assert.match(text, /health check|health/i);
+  assert.doesNotMatch(text, /Run browser_tabs action "list" first/i);
+
+  const success = client(t, {
+    lazy: true,
+    playwright: true,
+    recordCalls: true,
+    environment: { FAKE_MCP_EMPTY_TABS: '1' },
+  });
+  await success.rpc('initialize', initialize);
+  const created = await success.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'new' } });
+  const hint = created.result.content.map(block => block.text).join('\n');
+  assert.match(hint, /actual task needs/i);
+  assert.match(hint, /health check/i);
+  assert.match(hint, /about:blank/);
+  assert.match(hint, /prove ownership|this task owns/i);
+  assert.match(hint, /browser_navigate/);
 });

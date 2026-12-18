@@ -412,7 +412,8 @@ function status(c, state, json, includeHistory) {
       cycle:job.cycle,priority:job.task?.priority??null,taskRevision:job.taskRevision??0,requirementsChangedAt:job.requirementsChangedAt??null,lastTurnAt:job.lastTurnAt??null,updatedAt:new Date(job.updatedAt).toISOString(),reason:job.reason??null,
       log:path.join(folder(c,job),"worker.log"),buildLog:path.join(cycle,"build.log"),publishLog:path.join(cycle,"publish.log")}
   })
-  const info={running,health,lastPoll,pollError,feedbackError:state.meta("feedbackError"),capacity:state.meta("capacity"),ownership:state.ownerships(),jobs,nextPollAt:state.meta("nextPollAt")}
+  const taskScope=c.taskKeys===null?"all":c.taskKeys.size===0?"empty":"restricted"
+  const info={running,health,taskScope,lastPoll,pollError,feedbackError:state.meta("feedbackError"),capacity:state.meta("capacity"),ownership:state.ownerships(),jobs,nextPollAt:state.meta("nextPollAt")}
   if(json) console.log(JSON.stringify(info,null,2))
   else {
     console.log("Tasker:",health,"| last poll:",lastPoll?new Date(lastPoll.at).toISOString():"never")

@@ -87,7 +87,11 @@ export function config(file, { allowDisabled = false, host: hostValidation = fal
   if (!allowDisabled && raw.enabled !== true) fail("Tasker is not explicitly enabled")
   const { env, isolated } = profileEnvironment(raw, path.resolve(file), harnessRoot)
   const manualPriorities = env.TASKER_MANUAL_PRIORITIES?.trim()
-  const selectedPriorities = new Set(manualPriorities ? manualPriorities.split(",").map(value => value.trim()) : [])
+  const legacyPriorities = env.AUTOPILOT_MANUAL_PRIORITIES?.trim()
+  if (manualPriorities && legacyPriorities && manualPriorities !== legacyPriorities)
+    fail("TASKER_MANUAL_PRIORITIES conflicts with legacy AUTOPILOT_MANUAL_PRIORITIES; reconcile the profile before start")
+  const prioritySource = manualPriorities || legacyPriorities || ""
+  const selectedPriorities = new Set(prioritySource ? prioritySource.split(",").map(value => value.trim()) : [])
   if ([...selectedPriorities].some(value => !PRIORITIES.includes(value)))
     fail("TASKER_MANUAL_PRIORITIES must be a comma-separated list of " + PRIORITIES.join(", "))
   if (hostValidation && !env.GANTUS_SESSION_COOKIE?.trim())

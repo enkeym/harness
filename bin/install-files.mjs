@@ -45,6 +45,21 @@ export function harnessLinks(home) {
   ];
 }
 
+export function warnLegacyLinks(home, root) {
+  const expected = path.resolve(root, 'bin/autopilot');
+  for (const target of [
+    path.join(home, '.local/bin/agent'),
+    path.join(home, '.local/bin/autopilot')
+  ]) {
+    let stat;
+    try { stat = fs.lstatSync(target); } catch (error) { if (error.code === 'ENOENT') continue; throw error; }
+    if (!stat.isSymbolicLink()) continue;
+    const resolved = path.resolve(path.dirname(target), fs.readlinkSync(target));
+    if (resolved !== expected) continue;
+    console.error(`⚠ ${target} — устаревшая ссылка harness; сохранена, удалите вручную`);
+  }
+}
+
 export function skillLinks(root, directory, { shared = false } = {}) {
   return fs.readdirSync(path.join(root, 'skills'))
     .filter((name) => (shared && name === 'shared') || fs.existsSync(path.join(root, 'skills', name, 'SKILL.md')))

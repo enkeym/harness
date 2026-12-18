@@ -855,6 +855,19 @@ export default { id: "harness", setup: async context => {
   const nativeResume = requests.length
   await prompt(native, "Resume from the checkpoint.")
   const mandatoryRead = /Read the (?:relevant section of the )?plan (?:and continue|to establish)|Read it and continue/
+  const forbiddenPlanRead = /Read the relevant section of the plan/
+  const conditionalPlanRead = "Continue the next unfinished step. Use the current bound plan when it is shown in this request; otherwise read the relevant section of the plan only if its current state is missing or changed."
+  const systemText = (payload) => {
+    const pieces = []
+    if (typeof payload?.instructions === "string") pieces.push(payload.instructions)
+    if (typeof payload?.system === "string") pieces.push(payload.system)
+    if (Array.isArray(payload?.system)) pieces.push(...payload.system.map(itemText))
+    for (const item of payload?.input ?? []) {
+      if (item.role !== "system" && item.role !== "developer") continue
+      pieces.push(itemText(item))
+    }
+    return pieces.join("\n")
+  }
   const resumedInput = requests
     .slice(nativeResume)
     .find((request) => request.primary)?.input
@@ -866,6 +879,8 @@ export default { id: "harness", setup: async context => {
   assert.equal((projection.match(/Cached context:/g) ?? []).length, 1)
   assert.match(JSON.stringify(resumedInput), /BOUND_PLAN_FIRST/)
   assert.doesNotMatch(JSON.stringify(resumedInput), mandatoryRead)
+  assert.ok(systemText(resumedInput).includes(conditionalPlanRead))
+  assert.doesNotMatch(systemText(resumedInput), forbiddenPlanRead)
 
   const planPath = path.join(directory, nativeSummary.match(/^Task plan: (.+)$/m)[1])
   fs.writeFileSync(planPath, fs.readFileSync(planPath, "utf8").replaceAll("BOUND_PLAN_FIRST", "BOUND_PLAN_EDITED"))
@@ -883,14 +898,16 @@ export default { id: "harness", setup: async context => {
   const fallbackInput = JSON.stringify(requests.slice(fallbackStart).find(request => request.primary)?.input)
   assert.match(fallbackInput, /Current bound plan \(verified/)
   assert.match(fallbackInput, /BOUND_PLAN_EDITED/)
-  assert.doesNotMatch(fallbackInput, /OVERSIZED_PLAN_DETAIL|Read the relevant section of the plan/)
+  assert.doesNotMatch(fallbackInput, /OVERSIZED_PLAN_DETAIL/)
+  assert.doesNotMatch(fallbackInput, forbiddenPlanRead)
 
   fs.appendFileSync(planPath, "\n## Continuation\n\nScope: Verify projected plan.\nConstraints: Keep FIXTURE_LIMIT.\nCheckpoint: Bind plan.\nNext step: Run EXCERPT_NEXT.\n\n## Acceptance\n\n- [ ] EXCERPT_ACCEPTANCE\n")
   const excerptStart = requests.length
   await prompt(native, "Continue from the explicit excerpt.")
   const excerptInput = JSON.stringify(requests.slice(excerptStart).find(request => request.primary)?.input)
   assert.match(excerptInput, /FIXTURE_LIMIT.*EXCERPT_NEXT.*EXCERPT_ACCEPTANCE/)
-  assert.doesNotMatch(excerptInput, /OVERSIZED_PLAN_DETAIL|Read the relevant section of the plan/)
+  assert.doesNotMatch(excerptInput, /OVERSIZED_PLAN_DETAIL/)
+  assert.doesNotMatch(excerptInput, forbiddenPlanRead)
 
   const denied = await prepare("Restricted plan", "Do not disclose the plan.", [
     { action: "read", resource: ".opencode/plans/*", effect: "deny" }
@@ -899,9 +916,13 @@ export default { id: "harness", setup: async context => {
   await wait(async () => Boolean(await summary(denied)))
   const deniedStart = requests.length
   await prompt(denied, "Continue under the same restriction.")
-  const deniedInput = JSON.stringify(requests.slice(deniedStart).find(request => request.primary)?.input)
-  assert.match(deniedInput, /Read the relevant section of the plan/)
+  const deniedPayload = requests.slice(deniedStart).find(request => request.primary)?.input
+  const deniedInput = JSON.stringify(deniedPayload)
+  const deniedSystem = systemText(deniedPayload)
+  assert.ok(deniedSystem.includes(conditionalPlanRead))
+  assert.doesNotMatch(deniedSystem, forbiddenPlanRead)
   assert.doesNotMatch(deniedInput, /BOUND_PLAN_FIRST|Current bound plan \(verified/)
+  assert.doesNotMatch(deniedInput, mandatoryRead)
 
   const approval = await prepare("Plan requires confirmation", "Preserve the read permission.", [
     { action: "read", resource: ".opencode/plans/*", effect: "ask" }
@@ -919,9 +940,23 @@ export default { id: "harness", setup: async context => {
   await api(`/session/${approval}/permission/${request.id}/reply`, { decision: "once" })
   await untilIdle(approval)
   assert.equal(await pending(), undefined)
-  const approvedInput = JSON.stringify(requests.slice(approvalStart).find(value => value.primary)?.input)
+  const approvedPayload = requests.slice(approvalStart).find(value => value.primary)?.input
+  const approvedInput = JSON.stringify(approvedPayload)
   assert.match(approvedInput, /BOUND_PLAN_FIRST/)
   assert.doesNotMatch(approvedInput, mandatoryRead)
+  const approvedSystem = systemText(approvedPayload)
+  assert.ok(approvedSystem.includes(conditionalPlanRead))
+  assert.doesNotMatch(approvedSystem, forbiddenPlanRead)
+  const approvedUsers = approvedPayload.input.filter(item => item.role === "user")
+  assert.equal((JSON.stringify(approvedUsers).match(/Current bound plan \(verified/g) ?? []).length, 1)
+  assert.equal((JSON.stringify(approvedUsers.slice(0, -1)).match(/Current bound plan \(verified/g) ?? []).length, 0)
+  const approvedInstruction = approvedUsers.at(-1)
+  const approvedLastText = itemText(approvedInstruction)
+  const excerptAt = approvedLastText.indexOf("Current bound plan (verified")
+  const instructionAt = approvedLastText.indexOf("Harness resume after compaction:")
+  assert.ok(excerptAt >= 0 && instructionAt > excerptAt)
+  assert.match(approvedLastText, /BOUND_PLAN_FIRST/)
+  assert.match(approvedInput, /Resume after requesting approval\./)
 
   const manualInstruction = "MANUAL_STEERING: run only the corrected check."
   const manual = await prepare("Manual steering", manualInstruction)
@@ -949,7 +984,12 @@ export default { id: "harness", setup: async context => {
   assert.doesNotMatch(JSON.stringify(resumed().input), mandatoryRead)
 
   const automatic = await prepare("Successive automatic compactions", "A16_AUTO_START")
-  for (const step of ["A16_AUTO_NEXT_ONE", "A16_AUTO_NEXT_TWO"]) {
+  const autoSteps = [
+    ["A16_AUTO_NEXT_ONE", 0],
+    ["A16_AUTO_NEXT_TWO", 1]
+  ]
+  let autoProjections = 0
+  for (const [step, expectedProjections] of autoSteps) {
     const start = requests.length
     const count = async () => (await api(`/session/${automatic}/message`)).data.filter(
       message => message.type === "compaction" && message.status === "completed"
@@ -957,11 +997,20 @@ export default { id: "harness", setup: async context => {
     const before = await count()
     await prompt(automatic, step)
     assert.equal(await count(), before + 1, step)
-    const input = JSON.stringify(requests.slice(start).find(request => request.primary)?.input)
-    assert.match(input, /BOUND_PLAN_FIRST/, step)
+    const autoPayload = requests.slice(start).find(request => request.primary)?.input
+    const input = JSON.stringify(autoPayload)
+    const autoUsers = JSON.stringify(autoPayload.input.filter(item => item.role === "user"))
+    const projections = (autoUsers.match(/Current bound plan \(verified/g) ?? []).length
+    assert.equal(projections, expectedProjections, step)
+    autoProjections += projections
+    assert.match(input, /Task plan:/, step)
+    if (projections) assert.match(input, /BOUND_PLAN_FIRST/, step)
+    assert.ok(systemText(autoPayload).includes(conditionalPlanRead), step)
+    assert.doesNotMatch(systemText(autoPayload), forbiddenPlanRead, step)
     assert.doesNotMatch(input, mandatoryRead, step)
     assert.ok(input.includes(step))
   }
+  assert.equal(autoProjections, 1)
 })
 
 test("A16 A17 installed OpenCode retains usage metadata and resumes planless work on the next prompt", async (t) => {

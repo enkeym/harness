@@ -145,11 +145,9 @@ export async function registerBrief(context, handoff, policy = readBriefPolicy("
     if (phase === "planning") {
       event.system.push({ type: "text", text: `${planningInstructions}${pointer} Call stage=implement only when implementation is authorized. Pass only the plan path in the Handoff; do not repeat the objective, decisions, checkpoint and remaining steps in the Handoff.` })
     } else {
-      const restored = await projectTaskCheckpoint(context, event, plan, location, source)
+      await projectTaskCheckpoint(context, event, plan, location, source)
       const blocked = acceptanceBlockerNotice(plan)
-      const resume = blocked || (restored
-        ? "Continue the next unfinished step from the current bound plan shown in this request. Read a section of the file if you need more detail."
-        : "Continue the next unfinished step. Read the relevant section of the plan only if its current state is missing or changed.")
+      const resume = blocked || "Continue the next unfinished step. Use the current bound plan when it is shown in this request; otherwise read the relevant section of the plan only if its current state is missing or changed."
       const completion = blocked
         ? "Keep the plan open until blocked criteria are resolved."
         : plan.trackAcceptance

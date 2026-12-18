@@ -314,6 +314,27 @@ test("board discovery fetches details and queues only the exact configured card"
   ])
 })
 
+test("task scope boundaries exclude empty lists and duplicates while absent fields allow selection", async t => {
+  const emptyServer = boardServer([{ id: "one", taskKey: "STR-1", columnId: "todo" }], () => [])
+  const empty = await startController(t, emptyServer, { taskKeys: [] })
+  await firstPoll(empty.state)
+  assert.equal(empty.state.get("one"), undefined)
+
+  const duplicateServer = boardServer([
+    { id: "dup-a", taskKey: "STR-1", columnId: "todo" },
+    { id: "dup-b", taskKey: "STR-1", columnId: "todo" }
+  ], () => [])
+  const duplicate = await startController(t, duplicateServer, {})
+  await firstPoll(duplicate.state)
+  assert.equal(duplicate.state.get("dup-a"), undefined)
+  assert.equal(duplicate.state.get("dup-b"), undefined)
+
+  const allowedServer = boardServer([{ id: "one", taskKey: "STR-1", columnId: "todo" }], () => [])
+  const allowed = await startController(t, allowedServer, {})
+  await firstPoll(allowed.state)
+  assert.equal(allowed.state.get("one")?.phase, "queued")
+})
+
 test("repeated polling preserves first discovery and does not attempt early reservation", async t => {
   const server = boardServer([{ id: "one", taskKey: "STR-1", columnId: "todo" }], () => [])
   const { state } = await startController(t, server, { pollSeconds: 1, memoryPerJobMiB: 1, diskPerJobMiB: 1 })

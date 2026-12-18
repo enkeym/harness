@@ -28,6 +28,6 @@ Select the smallest applicable skill set when task or scope changes; simple answ
 ## Browser and internet
 
 - Public research: web search/retrieval. Browser interaction, authenticated dashboards, UI reproduction/requested checks: Playwright MCP. Honor requested tools.
-- Start with browser_tabs action "list"; reuse/create target tab; inspect URL/snapshot; fresh refs after navigation. Browser calls need PLAYWRIGHT_MCP_EXTENSION_TOKEN from `~/harness/.env`. Never treat, navigate or close extension Welcome/about:blank as target.
+- browser_tabs action "list" is not passive: upstream creates about:blank when no current tab exists, so use it only when the actual task needs its target tab, not for health checks (use the tool catalog); reuse only a tab this task provably owns or create one with a known HTTP(S) URL; inspect URL/snapshot; fresh refs after navigation. Browser calls need PLAYWRIGHT_MCP_EXTENSION_TOKEN from `~/harness/.env`. Never treat, navigate or close extension Welcome/about:blank or another tab as target.
 - Local Playwright/browser checks: `http://localhost:<port>`.
 - Discovery/connection alone is not completion. Repeated connection/navigation failure: report blocker; public retrieval only if sufficient. Public search cannot verify private settings; never guess them. Omit screenshot filename unless needed; relative workspace path.

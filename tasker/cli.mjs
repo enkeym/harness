@@ -7,16 +7,20 @@ import { profileNames, profileLocation, readProfile, runtimeRoot, dockerEnvName,
 import { dockerSettings, dockerName, dockerHome, isDockerContainerId, profileStopMarker, writerLaunchJournal, writerStopJournal } from "./docker.mjs"
 import { dockerCall, dockerState, stoppedContainer, writerProfileLabel, writerState } from "./docker-control.mjs"
 import { withLifecycleLock } from "./locks.mjs"
-import { assertWriterBrokerStopped, serveWriter, settleManagedWriter, writerExecutionLock } from "./host-writer.mjs"
-import { initProfile, migrateProfile } from "./profile-storage.mjs"
+import { serveWriter, settleManagedWriter, writerExecutionLock } from "./host-writer.mjs"
+import { assertNoPendingMigration, initProfile, migrateProfile } from "./profile-storage.mjs"
+import { legacyDockerName } from "./migration-locks.mjs"
 import { authorizeProfile } from "./auth.mjs"
 
 const template = fileURLToPath(new URL("./config.example.json", import.meta.url))
 const usage = "tasker projects | init NAME | auth NAME | migrate NAME | status [NAME] [--json] | writer-broker NAME | start/stop/restart NAME|--all | doctor NAME | sessions [NAME] [--json] | logs NAME [TASK/SESSION] [--follow] | inspect/open/takeover NAME TASK/SESSION | retry/manual/auto/pause/resume NAME TASK/SESSION"
 const profileConflict = "Profile conflict: checkout and legacy JSON both exist"
+const legacyWriterLabel = "org.harness.autopilot.profile"
 function selectedProfile(name) {
-  const { file, conflict } = profileLocation(name)
+  assertNoPendingMigration(name)
+  const { file, conflict, migrationRequired } = profileLocation(name)
   if (conflict) throw new Error(profileConflict + " for " + name)
+  if (migrationRequired) throw new Error("Profile migration required: " + name + " (legacy autopilot)")
   return { file, raw: readProfile(file) }
 }
 function requireDocker(name, raw) {
@@ -114,15 +118,34 @@ function stopProfile(name, lifecycleLock) {
   if (failures.length) throw new Error(failures.join("; "))
   stop.complete()
 }
+function listLabeled(label, value, description) {
+  const result = dockerCall(["ps", "--all", "--filter", `label=${label}=${value}`, "--quiet", "--no-trunc"], true)
+  if (!result.ok) throw new Error("Docker " + description + " list failed (" + result.error + ")")
+  const ids = result.stdout.trim().split(/\s+/).filter(Boolean)
+  if (ids.some(id => !isDockerContainerId(id))) throw new Error("Invalid Docker " + description + " list")
+  return ids
+}
 function assertMigrationStopped(name) {
   const current = dockerState(name)
   if (current && !stoppedContainer(current)) throw new Error("Stop the Docker profile before migration")
   if (profileStopMarker(name).pending || writerStopJournal(name).pending.size || writerLaunchJournal(name).pending.length)
     throw new Error("Stop the Docker profile and settle its writers before migration")
+  const legacyName = legacyDockerName(name)
+  const legacyList = dockerCall(["ps", "--all", "--filter", "name=^/?" + legacyName + "$", "--quiet", "--no-trunc"], true)
+  if (!legacyList.ok) throw new Error("Docker legacy container list failed (" + legacyList.error + ")")
+  const legacyIds = legacyList.stdout.trim().split(/\s+/).filter(Boolean)
+  if (legacyIds.some(id => !isDockerContainerId(id))) throw new Error("Invalid Docker legacy container list")
+  for (const id of legacyIds) {
+    const state = dockerState(name, id)
+    if (state && !stoppedContainer(state)) throw new Error("Stop the legacy autopilot container before migration")
+  }
   const profile = dockerName(name)
   for (const id of listWriters(profile))
     if (!writerExited(writerState(profile, id))) throw new Error("Stop the Docker writers before migration")
-  assertWriterBrokerStopped(name)
+  for (const value of [profile, legacyName]) for (const id of listLabeled(legacyWriterLabel, value, "legacy writer")) {
+    const state = dockerState(name, id)
+    if (state && !writerExited(state)) throw new Error("Stop the legacy autopilot writer before migration")
+  }
 }
 function controllerCall(operation, name, args = [], capture = false, settings = selectedDockerSettings(name)) {
   const controllerArgs = [operation, settings.profilePath, ...args]
@@ -135,6 +158,17 @@ function controllerCall(operation, name, args = [], capture = false, settings = 
   return compose(settings, ["run", "--rm", "--no-deps", "-T", "--entrypoint", "node", "tasker", "/opt/harness/tasker/controller.mjs", ...controllerArgs], capture)
 }
 function doctor(name) {
+  const location = profileLocation(name)
+  if (location.conflict) {
+    console.error("Doctor: conflict — " + profileConflict + " for " + name)
+    process.exitCode = 1
+    return
+  }
+  if (location.migrationRequired) {
+    console.error("Doctor: migration_required — legacy autopilot profile must be migrated before use: " + name)
+    process.exitCode = 1
+    return
+  }
   const profile = selectedProfile(name)
   let validated
   try { validated = hostConfig(name, profile, true) } catch (error) {
@@ -161,21 +195,26 @@ function displayRemote(remote) {
 }
 function profileRows() {
   return profileNames().map(name => {
+    const location = profileLocation(name)
+    if (location.conflict) return { name, state: "conflict", scope: "-", enabled: false, error: profileConflict }
+    if (location.migrationRequired) return { name, state: "migration_required", scope: "-", enabled: false, error: "Migration required from legacy autopilot" }
     try {
       const { raw } = selectedProfile(name)
       const backend = raw.backend ?? "docker"
       return {
-        name, backend: backend === "docker" ? backend : "unsupported",
+        name, state: backend === "docker" ? "ready" : "unsupported", scope: taskScopeOf(raw),
+        backend: backend === "docker" ? backend : "unsupported",
         enabled: raw.enabled === true, remote: displayRemote(raw.remote)
       }
-    } catch (error) { return { name, enabled: false, error: error.message } }
+    } catch (error) { return { name, state: "error", scope: "-", enabled: false, error: error.message } }
   })
 }
 function enabledProfiles() {
   const profiles = []
   for (const name of profileNames()) {
-    const { file, conflict } = profileLocation(name)
+    const { file, conflict, migrationRequired } = profileLocation(name)
     if (conflict) throw new Error(profileConflict + " for " + name)
+    if (migrationRequired) continue
     let raw
     try { raw = readProfile(file) } catch { continue }
     if (raw.enabled !== true) continue
@@ -184,31 +223,43 @@ function enabledProfiles() {
   assertDistinctProfiles(profiles)
   return profiles
 }
+function taskScopeOf(raw) {
+  if (raw.taskKeys === undefined) return "all"
+  return Array.isArray(raw.taskKeys) && raw.taskKeys.length === 0 ? "empty" : "restricted"
+}
 function stateRow(name, includeHistory) {
+  const location = profileLocation(name)
   try {
+    if (location.conflict) throw new Error(profileConflict + " for " + name)
+    if (location.migrationRequired) return { name, backend: "docker", service: {}, data: null, taskScope: "-", state: "migration_required", error: "Migration required from legacy autopilot; run tasker migrate " + name }
     { const profile = selectedProfile(name)
       requireDocker(name, profile.raw)
+      const taskScope = taskScopeOf(profile.raw)
       const current = dockerState(name)
       const service = { ActiveState: current?.Running ? "active" : current?.Status ?? "not-created", NRestarts: current?.RestartCount ?? "-" }
       const home = dockerHome(name)
       let startup = null
       try { startup = JSON.parse(fs.readFileSync(path.join(home, ".local/state/harness/tasker/supervisor.json"), "utf8")) } catch {}
-      if (!current && !fs.existsSync(home)) return { name, backend: "docker", service, data: null, error: null }
+      if (!current && !fs.existsSync(home)) return { name, backend: "docker", service, data: null, taskScope, state: "not_created", error: null }
       const result = controllerCall("status", name, ["--json", ...(includeHistory ? [] : ["--current"])], true, selectedDockerSettings(name, profile))
       let data
       try { if (result.ok) data = JSON.parse(result.stdout) } catch {}
       if (data && current?.Running && startup?.state === "circuit_open") data.health = "circuit_open"
       if (data) for (const job of data.jobs) if (job.checkout?.startsWith("/home/tasker/")) job.checkout = path.join(home, job.checkout.slice("/home/tasker/".length))
-      return { name, backend: "docker", service, startup, data: data ?? null, error: current?.Running && startup?.state === "circuit_open" ? "Repeated startup failures; inspect logs and restart" : data ? null : "Controller status unavailable" }
+      const liveQueue = data ? (data.jobs ?? []).filter(job => job.inTaskScope !== false && job.mode === "auto" && !job.active &&
+        ["queued", "claiming", "building", "ready", "publishing"].includes(job.phase)).length : 0
+      const state = !data ? "status_unavailable" : taskScope === "empty" ? "empty_task_scope" : data.pollError ? "poll_error"
+        : liveQueue ? "ready" : (data.jobs?.length ? "idle" : "queue_empty")
+      return { name, backend: "docker", service, startup, data: data ?? null, taskScope, state, error: current?.Running && startup?.state === "circuit_open" ? "Repeated startup failures; inspect logs and restart" : data ? null : "Controller status unavailable" }
     }
-  } catch (error) { return { name, service: {}, data: null, error: error.message } }
+  } catch (error) { return { name, service: {}, data: null, taskScope: "-", state: location.conflict ? "conflict" : "error", error: error.message } }
 }
 function status(names, json, showHistory = false) {
   const rows = names.map(name => stateRow(name, json || showHistory))
   if (rows.some(row => row.error)) process.exitCode = 1
   if (json) { console.log(JSON.stringify(rows, null, 2)); return }
-  console.table(rows.map(({ name, backend, service, startup, data, error }) => ({
-    project: name, backend: backend ?? "-", service: service.ActiveState ?? "unknown", health: service.ActiveState === "active" && startup?.state === "circuit_open" ? "circuit_open" : data?.health ?? (data?.running ? "running" : "stopped"),
+  console.table(rows.map(({ name, backend, service, startup, data, error, taskScope, state }) => ({
+    project: name, state: state ?? "-", scope: taskScope ?? "-", backend: backend ?? "-", service: service.ActiveState ?? "unknown", health: service.ActiveState === "active" && startup?.state === "circuit_open" ? "circuit_open" : data?.health ?? (data?.running ? "running" : "stopped"),
     active: data?.jobs.filter(job => job.active).length ?? 0,
     queued: data?.jobs.filter(job => job.inTaskScope !== false && job.mode === "auto" && !job.active && ["queued","claiming","building","ready","publishing"].includes(job.phase)).length ?? 0,
     manual: data?.ownership?.filter(row => row.mode === "manual").length ?? 0,
@@ -239,7 +290,13 @@ async function main() {
   if (op === "init" && (args.length === 1 || (args.length === 2 && args[1] === "--docker"))) { init(args[0]); return }
   if (op === "migrate" && args.length === 1) {
     const [name] = args
-    const moved = profileLifecycle(name, () => migrateProfile(name, () => assertMigrationStopped(name)))
+    if (!validProfile(name)) throw new Error("Invalid profile name")
+    const moved = migrateProfile(name, () => assertMigrationStopped(name), {
+      imageCheck: image => {
+        const check = dockerCall(["run", "--rm", "--pull=never", "--network", "none", "--entrypoint", "test", image, "-f", "/opt/harness/tasker/controller.mjs"], true)
+        if (!check.ok) throw new Error("Legacy profile image is not compatible with Tasker: " + image)
+      }
+    })
     console.log(name + (moved ? ": migrated to Harness .tasker/" : ": already in Harness .tasker/"))
     return
   }
@@ -262,7 +319,16 @@ async function main() {
     // Stop must work even when credentials/config are broken. Other operations
     // validate the enabled registry so two projects cannot claim one board.
     const enabled = op === "stop" ? null : enabledProfiles()
-    const targets = name === "--all" ? (enabled ? enabled.map(row => row.name) : names) : [name]
+    const stoppable = names.filter(target => {
+      const location = profileLocation(target)
+      return !location.migrationRequired && !location.conflict
+    })
+    const targets = name === "--all" ? (enabled ? enabled.map(row => row.name) : stoppable) : [name]
+    if (name !== "--all" && op !== "stop") {
+      const location = profileLocation(name)
+      if (location.conflict) throw new Error(profileConflict + " for " + name)
+      if (location.migrationRequired) throw new Error("Profile migration required: " + name + " (legacy autopilot)")
+    }
     if (enabled && targets.some(target => !enabled.some(row => row.name === target))) throw new Error("Project is not enabled")
     for (const target of targets) {
       try {
