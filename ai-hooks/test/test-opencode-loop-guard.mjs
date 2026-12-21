@@ -379,10 +379,10 @@ test("research guidance skips empty results and preserves a worker's next action
   assert.equal(system.length, 1)
   assert.match(system[0].text, /confirmed-read.*next authorized action/)
   addRead("necessary-read", { type: "text", value: "Additional evidence" })
-  assert.match((await project()).guidance[0].text, /End broad research/)
+  assert.match((await project()).guidance[0].text, /research rounds? remaining/)
 })
 
-test("focused execute permits only narrow single-symbol callers and impact lookups", async (t) => {
+test("focused execute ignores lookup syntax while action still limits repeated recovery", async (t) => {
   const f = await fixture(t)
   const readRound = (id) => [
     { role: "assistant", content: [{ type: "tool-call", name: "read", id }] },
@@ -421,7 +421,7 @@ test("focused execute permits only narrow single-symbol callers and impact looku
     'return await tools.tokensave.tokensave_callers({...{symbol:"finishCompaction", limit:3}})',
     'return await tools.tokensave.tokensave_callers({...opts, symbol:"finishCompaction", limit:3})',
     'return await tools.tokensave.tokensave_impact({symbol:"finishCompaction", limit:3, max_depth:depth})'
-  ]) await assert.rejects(call(code), /Harness research/)
+  ]) await assert.doesNotReject(call(code))
   await assert.doesNotReject(call(
     'return await tools.tokensave.tokensave_callers({symbol:"finishCompaction", limit:100, limit:3})'
   ))
@@ -1269,15 +1269,36 @@ test("research guidance moves from focused direct reads to the action checkpoint
       assert.equal(projected.tools.read, undefined)
       assert.equal(projected.tools.grep, undefined)
     } else if (i >= contextPolicy.opencode.researchActionAfter) {
-      assert.match(projected.guidance[0].text, /End broad research/)
-      assert.equal(projected.tools.grep, undefined)
+      assert.match(projected.guidance[0].text, new RegExp(`${contextPolicy.opencode.researchStopAfter - i} research rounds? remaining`))
+      assert.ok(projected.tools.grep)
       assert.ok(projected.tools.read)
     }
     assert.ok(projected.tools.execute)
   }
 })
 
-test("focused mode stops broad search, keeps direct reads and actions, and confirmed progress resets it", async t => {
+test("focused shell research uses the round budget regardless of command syntax", async t => {
+  const f = await fixture(t)
+  const messages = [{ role: "user", content: "Find and fix the issue." }]
+  for (let i = 1; i <= contextPolicy.opencode.researchActionAfter; i++)
+    observedCall(messages, "grep", "g" + i, { pattern: `symbol${i}` }, `Finding ${i}`)
+  await f.contextHook({ agent: "build", messages })
+  const before = command => f.before({ agent: "build", tool: "shell", input: { command, workdir: import.meta.dirname } })
+  const file = `'${import.meta.filename}'`
+
+  await assert.doesNotReject(before(String.raw`grep -a -o -E '"syntax"?:?\{[^}]{0,400}' ${file} | head -5`))
+  await assert.doesNotReject(before(`rg -n -m 3 syntax ${file}`))
+  await assert.doesNotReject(before("grep syntax test-opencode-loop-guard.mjs | head -n 5"))
+  const first = `grep -n -i "copy" ${file} | head -30`
+  const context = `grep -n -i -A4 -B4 "copy" ${file}`
+  await assert.doesNotReject(before(`${context} | head -20`))
+  await assert.doesNotReject(before(`${first}; ${context} | head -20`))
+  await assert.doesNotReject(before(`grep -C 4 -m 2 'copy;paste' ${file}`))
+  await assert.doesNotReject(before(`${first}; ${context}`))
+  await assert.doesNotReject(before(`rg --fixed-strings --json syntax ${file}`))
+})
+
+test("focused mode preserves available tools and confirmed progress resets it", async t => {
   const f = await fixture(t)
   const threshold = contextPolicy.opencode.researchActionAfter
   const messages = [{ role: "user", content: "Find and fix the issue." }]
@@ -1287,15 +1308,13 @@ test("focused mode stops broad search, keeps direct reads and actions, and confi
   const hint = event.guidance.find(part => part.text.startsWith("Harness research:"))
   assert.ok(hint)
   assert.match(hint.text, new RegExp(`${threshold} research rounds since the last action`))
-  assert.match(hint.text, /End broad research/)
-  assert.equal(event.tools.grep, undefined)
-  assert.equal(event.tools.glob, undefined)
+  assert.match(hint.text, new RegExp(`${contextPolicy.opencode.researchStopAfter - threshold} research rounds? remaining`))
+  assert.doesNotMatch(hint.text, /End broad research|search is closed/)
+  assert.ok(event.tools.grep)
+  assert.ok(event.tools.glob)
   assert.ok(event.tools.read)
   assert.ok(event.tools.edit)
-  await assert.rejects(
-    f.before({ agent: "build", tool: "grep", input: { pattern: "another" } }),
-    /End broad research/
-  )
+  await assert.doesNotReject(f.before({ agent: "build", tool: "grep", input: { pattern: "another" } }))
   await assert.doesNotReject(
     f.before({ agent: "build", tool: "read", input: { path: "hud/component-1.tsx" } })
   )
@@ -1309,19 +1328,19 @@ test("focused mode stops broad search, keeps direct reads and actions, and confi
       input: { code: "return await tools.tokensave.tokensave_read({ file: 'hud/component-1.tsx' })" }
     })
   )
-  await assert.rejects(
+  await assert.doesNotReject(
     f.before({
       agent: "build",
       tool: "execute",
       input: {
         code: "return [await tools.tokensave.tokensave_read({ graph_root: '/tmp', file: 'a.ts' }), await tools.tokensave.tokensave_search({ query: 'x' })]"
       }
-    }),
-    /End broad research/
+    })
   )
   const explore = await f.contextHook({ agent: "explore", messages })
   assert.ok(explore.tools.read)
-  assert.equal(explore.tools.grep, undefined)
+  assert.ok(explore.tools.grep)
+  await assert.doesNotReject(f.before({ agent: "explore", tool: "tokensave_tokensave_search", input: { query: "x" } }))
   await assert.doesNotReject(
     f.before({ agent: "explore", tool: "read", input: { path: "hud/component-1.tsx" } })
   )
@@ -1332,6 +1351,35 @@ test("focused mode stops broad search, keeps direct reads and actions, and confi
   await assert.doesNotReject(
     f.before({ agent: "build", tool: "grep", input: { pattern: "another" } })
   )
+})
+
+test("mixed searches share the checkpoint until confirmed progress", async t => {
+  const f = await fixture(t)
+  const messages = [{ role: "user", content: "Investigate and fix." }]
+  const calls = [
+    ["grep", { pattern: "copy" }],
+    ["glob", { pattern: "*.json" }],
+    ["shell", { command: "rg --json copy file.json" }],
+    ["tokensave_tokensave_search", { query: "copy" }],
+    ["execute", { code: "return await tools.ragsave.rag_search({query:'copy'})" }]
+  ]
+  for (let i = 0; i < contextPolicy.opencode.researchStopAfter; i++) {
+    const [tool, input] = calls[i % calls.length]
+    await f.contextHook({ agent: "build", messages })
+    await assert.doesNotReject(f.before({ agent: "build", tool, input }))
+    const result = tool === "execute"
+      ? "Найдено фрагментов: 1 (проект: /tmp)\n\n--- 1. file.json:1-2  score=1.0000\n copy"
+      : `Finding ${i}`
+    observedCall(messages, tool, `mixed-${i}`, input, result)
+  }
+  const stopped = await f.contextHook({ agent: "build", messages })
+  assert.equal(stopped.tools.grep, undefined)
+  assert.match(stopped.guidance[0].text, /Research is closed/)
+  const recovery = () => f.before({ agent: "build", tool: "shell", input: { command: "rg --json copy file.json" } })
+  await assert.doesNotReject(recovery())
+  await assert.rejects(recovery(), /already used/)
+  observedCall(messages, "edit", "applied", { file: "file.json" }, "Applied")
+  assert.ok((await f.contextHook({ agent: "build", messages })).tools.grep)
 })
 
 test("unique files consume the same research budget until confirmed progress resets it", async t => {
@@ -1364,7 +1412,7 @@ test("parallel reads are one round; shell reads, repeated status and checks cann
   observedCall(messages, "shell", "cat", { command: "cat source.mjs" }, "Source")
   assert.match((await project()).guidance[0].text, /2 research rounds.*next authorized action now/)
   observedCall(messages, "bash", "grep", { command: "git grep symbol" }, "New finding")
-  assert.match((await project()).guidance[0].text, /3 research rounds.*End broad research/)
+  assert.match((await project()).guidance[0].text, /3 research rounds.*2 research rounds remaining/)
   observedCall(messages, "context_cache", "status1", { action: "status" }, "Pending")
   observedCall(messages, "context_cache", "status2", { action: "status" }, "Pending")
   assert.match((await project()).guidance[0].text, /same complete evidence as status1/)
@@ -1450,7 +1498,7 @@ test("read-only scope stays read-only and compaction carries round identity with
   const resumed = [{ role: "user", content: "Compacted summary" }]
   observedCall(resumed, "grep", "g3", { pattern: "symbol3" }, "Evidence three")
   const next = await f.contextHook({ agent: "explore", messages: resumed })
-  assert.match(next.guidance[0].text, /3 research rounds.*End broad research/)
+  assert.match(next.guidance[0].text, /3 research rounds.*2 research rounds remaining/)
   assert.doesNotMatch(next.guidance[0].text, /tool call g[12]/)
   const retained = [resumed[0], ...messages.slice(3), ...resumed.slice(1)]
   const retainedEvent = await f.contextHook({ agent: "explore", messages: retained })
@@ -1735,7 +1783,7 @@ test("research guidance escalates through focused mode to the action checkpoint"
       assert.equal(projected.tools.read, undefined)
     } else if (i >= contextPolicy.opencode.researchActionAfter) {
       assert.match(projected.guidance[0].text, /Repeated approach/)
-      assert.match(projected.guidance[0].text, /End broad research/)
+      assert.match(projected.guidance[0].text, /research rounds? remaining/)
       assert.ok(projected.tools.read)
     }
     assert.ok(projected.tools.execute)
@@ -1850,7 +1898,7 @@ test("execute nested native, shell and RAGSave calls count as research and verif
   observedCall(messages, "execute", "native", { code: "return await tools.read({ path: 'a.mjs' })" }, "Read file a.mjs, lines 1-2\n1: a\n2: b")
   observedCall(messages, "execute", "shell", { code: "return await tools.shell({ command: 'rg -n symbol .' })" }, "a.mjs:1:symbol")
   const focused = await f.contextHook({ agent: "build", messages })
-  assert.match(focused.guidance[0].text, /2 research rounds.*End broad research/)
+  assert.match(focused.guidance[0].text, /2 research rounds.*3 research rounds remaining/)
   observedCall(messages, "execute", "seq", {
     code: "const a = await tools['tokensave']['tokensave_read']({ file: 'a.mjs' });\nconst b = await tools['tokensave']['tokensave_read']({ file: 'b.mjs' });\nreturn [a, b]"
   }, `file: a.mjs\nmode: lines\ndigest: ${"a".repeat(64)}\n\n1\ta`)
@@ -1869,18 +1917,18 @@ test("execute nested native, shell and RAGSave calls count as research and verif
   assert.ok(verified.tools.read)
 })
 
-test("focused mode blocks shell search while shell and artifact reads stay targeted", async t => {
+test("focused mode keeps shell searches and points to the artifact reader before action limits recovery", async t => {
   const f = await fixture(t)
   const actionText = "Research is closed for this checkpoint. Execute the next required action using retained evidence. Do not finalize while required work remains."
   const messages = [{ role: "user", content: "Investigate." }]
   observedCall(messages, "grep", "g1", { pattern: "one" }, "One")
   observedCall(messages, "grep", "g2", { pattern: "two" }, "Two")
   const focused = await f.contextHook({ agent: "build", messages })
-  assert.equal(focused.tools.grep, undefined)
+  assert.ok(focused.tools.grep)
+  assert.match(focused.guidance[0].text, /full_result.*artifact reader/)
   assert.ok(focused.tools.read)
-  await assert.rejects(
-    f.before({ agent: "build", tool: "shell", input: { command: "rg -n symbol ." } }),
-    /End broad research/
+  await assert.doesNotReject(
+    f.before({ agent: "build", tool: "shell", input: { command: "rg -n symbol ." } })
   )
   await assert.doesNotReject(
     f.before({ agent: "build", tool: "shell", input: { command: "cat source.mjs" } })
@@ -1974,7 +2022,7 @@ test("compaction keeps focused budget and repeated checks cannot reset it", asyn
   observedCall(messages, "read", "r2", { path: "b.mjs" }, "Source B")
   const focused = await f.contextHook({ agent: "build", messages })
   assert.match(focused.guidance[0].text, /2 research rounds/)
-  assert.equal(focused.tools.grep, undefined)
+  assert.ok(focused.tools.grep)
 
   await f.sessionHooks.get("compaction")({ sessionID: "session" })
   f.guard.finishCompaction("session", true)
@@ -1983,7 +2031,8 @@ test("compaction keeps focused budget and repeated checks cannot reset it", asyn
   const joined = next.messages.map(message => message.content?.[0]?.text ?? "").join("\n")
   assert.match(joined, /2 research rounds/)
   assert.match(joined, /Research checkpoint: 2 research round\(s\)/)
-  assert.equal(next.tools.grep, undefined)
+  assert.match(joined, /3 research rounds remaining/)
+  assert.ok(next.tools.grep)
 
   observedCall(resumed, "shell", "test2", { command: "node --test a.test.mjs" }, "Tests passed")
   const repeated = await f.contextHook({ agent: "build", messages: resumed })
@@ -2049,6 +2098,25 @@ test("exhausted recoveries prompt a strategy change and timing noise cannot rese
   )
 })
 
+test("action checkpoint classifies JavaScript calls independently of comments, literals and optional chaining", async t => {
+  const f = await fixture(t)
+  const messages = [{ role: "user", content: "Investigate and fix." }]
+  for (let i = 1; i <= contextPolicy.opencode.researchStopAfter; i++)
+    observedCall(messages, "read", "r" + i, { path: `file-${i}.mjs` }, `Source ${i}`)
+  await f.contextHook({ agent: "build", messages })
+  const before = code => f.before({ agent: "build", tool: "execute", input: { code } })
+  const lookup = `tools?.tokensave.tokensave_callers({symbol:"copy", ...options})`
+  const other = `tools["tokensave"]?.["tokensave_impact"]({symbol:"copy"})`
+  const edit = `tools.edit({path:"a.mjs", oldString:"a", newString:"tools.read({})"})`
+  await assert.doesNotReject(before(`await ${edit}; // tools.tokensave.tokensave_search({})`))
+  await assert.rejects(before(`return "tools.edit({})"`), /concrete action/)
+  await assert.rejects(before(`return Promise.all([${lookup}, ${other}])`), /one targeted recovery/)
+  await assert.doesNotReject(before(`return await ${lookup}`))
+  await assert.rejects(before(`return await ${lookup}`), /already used/)
+  await assert.doesNotReject(before(`return Promise.all([${other}])`))
+  await assert.rejects(before("return tools.read({path:'extra'})"), /recoveries are used/)
+})
+
 test("action checkpoint rejects no-op execute calls that cannot advance the task", async t => {
   const f = await fixture(t)
   const messages = [{ role: "user", content: "Investigate and fix." }]
@@ -2106,13 +2174,12 @@ test("review regressions: subagent parity, diff text, mixed execute rounds and s
   for (let i = 1; i <= contextPolicy.opencode.researchActionAfter; i++)
     observedCall(focusedMessages, "grep", "g" + i, { pattern: `p${i}` }, `Finding ${i}`)
   await focused.contextHook({ agent: "build", messages: focusedMessages })
-  await assert.rejects(
+  await assert.doesNotReject(
     focused.before({
       agent: "build",
       tool: "execute",
       input: { code: "await tools.shell({ command: 'rg -n symbol .' }); return await tools.edit({ path: 'a.mjs', oldString: 'a', newString: 'b' })" }
-    }),
-    /End broad research/
+    })
   )
   await assert.doesNotReject(
     focused.before({
@@ -2191,10 +2258,10 @@ test("compaction in research mode keeps prior rounds before focused mode", async
   observedCall(resumed, "read", "r2", { path: "b.mjs" }, "Source B")
   const focused = await f.contextHook({ agent: "build", messages: resumed })
   assert.match(focused.guidance[0].text, /2 research rounds/)
-  assert.equal(focused.tools.grep, undefined)
+  assert.ok(focused.tools.grep)
 })
 
-test("RAGSave-only projects route native reads to semantic search and hide search in focused mode", async t => {
+test("RAGSave-only projects keep the suggested semantic search available in focused mode", async t => {
   const f = await fixture(t)
   fs.mkdirSync(path.join(f.directory, ".ragsave"))
   fs.writeFileSync(path.join(f.directory, ".ragsave", "rag.db"), "")
@@ -2207,7 +2274,8 @@ test("RAGSave-only projects route native reads to semantic search and hide searc
     tools: { read: {}, grep: {}, glob: {}, execute: {}, ragsave_rag_search: {} }
   })
   assert.equal(second.guidance.filter(part => part.text.startsWith("Harness retrieval:")).length, 0)
-  assert.equal(second.tools.ragsave_rag_search, undefined)
+  assert.ok(second.tools.ragsave_rag_search)
+  assert.equal(second.tools.shell, undefined)
   observedCall(messages, "glob", "gl3", { pattern: "*.mjs" }, "Source C")
   const event = await f.contextHook({
     agent: "build",
@@ -2219,7 +2287,8 @@ test("RAGSave-only projects route native reads to semantic search and hide searc
   assert.match(reminder.text, /RAGSave/)
   assert.doesNotMatch(reminder.text, /TokenSave/)
   assert.match(reminder.text, /semantic/)
-  assert.equal(event.tools.ragsave_rag_search, undefined)
+  assert.ok(event.tools.ragsave_rag_search)
+  await assert.doesNotReject(f.before({ tool: "ragsave_rag_search", input: { query: "semantic" } }))
 })
 
 test("research state carries into a bound plan without imposing one on small tasks", async t => {

@@ -3,10 +3,10 @@ import { createHash } from "node:crypto"
 import fs from "node:fs/promises"
 import path from "node:path"
 import { createInterface } from "node:readline"
+import { parse } from "acorn"
 import { artifactReaderName, mcpArtifactReaderName } from "../ai-hooks/bin/context-artifact.mjs"
 import { contextPolicy } from "../ai-hooks/bin/context-policy.mjs"
 import { briefEditTargets, isFileEdit } from "./brief-edits.mjs"
-import { objectLiteralAfter, objectProperties, stringValueAt } from "./code-arguments.mjs"
 import { deduplicateContext } from "./context-cache.mjs"
 import { projectedTextLines } from "./instructions.mjs"
 import { boundToolResult, registerArtifactReader } from "./output-bounds.mjs"
@@ -14,7 +14,7 @@ import { sanitizeMessageTexts } from "./dsml.mjs"
 import { inside } from "./local-state.mjs"
 import { acceptanceBlockerNotice, readPlan } from "./plan-store.mjs"
 import { compareCompactionOrder, compactionOrderOf } from "./session-compaction.mjs"
-import { cacheCompletion, cacheLifecycleKey, executeResearchEvidence, executeTokenSaveReadInput, isIndexedDirectReadTool, isIndexedResearchTool, isUnchangedRead, nativeReadContinuation, recordedCacheCompletion, readResultBlocks, researchEvidence, tokenSaveReadRange } from "./read-results.mjs"
+import { cacheCompletion, cacheLifecycleKey, executeResearchEvidence, executeTokenSaveReadInput, isIndexedResearchTool, isUnchangedRead, nativeReadContinuation, recordedCacheCompletion, readResultBlocks, researchEvidence, tokenSaveReadRange } from "./read-results.mjs"
 import { projectIndexMarkers } from "./retrieval-routing.mjs"
 import { canonicalProfile, researchProfiles, workerProfiles } from "./subagent-profiles.mjs"
 
@@ -70,21 +70,21 @@ const hasReviewSource = (event) =>
     !/(?:^|\/)\.opencode\/plans\//.test(path.normalize(target))
   )
 
-const researchCategories = new Set(["search", "read"])
 const researchModes = Object.freeze({ RESEARCH: "research", FOCUSED: "focused", ACTION: "action" })
 const actionInstruction = "Research is closed for this checkpoint. Execute the next required action using retained evidence. Do not finalize while required work remains."
-const focusedInstruction = "End broad research. Broad search is closed for this checkpoint. Retrieve only the specific missing fact needed for the next action, then act."
+const focusedInstruction = total => {
+  const remaining = contextPolicy.opencode.researchStopAfter - total
+  return `${total} research rounds since the last action. ${remaining} research round${remaining === 1 ? "" : "s"} remaining before the action checkpoint. Focus on missing evidence. For full_result use the artifact reader named in the preview.`
+}
 const repeatRecoveryInstruction = "This targeted recovery was already used; change strategy or delegate the next step instead of repeating it."
 const strategyInstruction = "All targeted recoveries are used without confirmed progress; change strategy or delegate the next step using retained evidence."
 const modeMessage = (mode, total = 0) => mode === researchModes.ACTION
   ? `Harness research: ${actionInstruction}`
   : mode === researchModes.FOCUSED
-    ? `Harness research: ${total} research rounds since the last action. ${focusedInstruction}`
+    ? `Harness research: ${focusedInstruction(total)}`
     : ""
 const researchTools = new Set(["read", "grep", "glob", "webfetch", "websearch"])
-const nativeSearchTools = new Set(["grep", "glob", "websearch"])
 const shellTools = new Set(["shell", "bash"])
-const shellSearchCommand = /^(?:grep|rg|git(?:\s+-C\s+(?:"[^"]*"|'[^']*'|\S+))?\s+grep)(?=\s|$)/
 const shellVerifyCommand = new RegExp(
   "^(?:" + [
     "node\\s+--test\\b",
@@ -247,7 +247,7 @@ const isResearchResult = (part, call, executeEvidence) => {
   if (part.name === "tokensave_tokensave_read" && isUnchangedRead(part.result)) return false
   if (part.name === "execute") {
     const classified = classifyExecuteCall(call?.input)
-    const edit = isFileEdit("execute", call?.input)
+    const edit = isGuardEdit("execute", call?.input)
     if (edit && !(classified.researchCount > 0)) return false
     const blocks = executeResearchEvidence(part.result)
     if (blocks.length) {
@@ -260,19 +260,32 @@ const isResearchResult = (part, call, executeEvidence) => {
   return isResearchCategory(classifyCall(part.name, call?.input))
 }
 
-const executeOperationName = text => {
-  const segments = [...text.matchAll(/\.\s*([A-Za-z_$][\w$]*)|\[\s*["']([^"']+)["']\s*\]/g)]
-    .map(match => match[1] ?? match[2])
-  if (segments[0] === "tools" || segments[0] === "tool") segments.shift()
-  const name = segments.at(-1) ?? text
+const literalString = node => {
+  if (node?.type === "Literal" && typeof node.value === "string") return node.value
+  if (node?.type === "TemplateLiteral" && !node.expressions.length) return node.quasis[0].value.cooked
+}
+const executeOperationName = callee => {
+  const segments = []
+  while (callee.type === "MemberExpression" || callee.type === "ChainExpression") {
+    if (callee.type === "ChainExpression") {
+      callee = callee.expression
+      continue
+    }
+    const key = callee.computed ? literalString(callee.property) : callee.property.name
+    if (!key) return
+    segments.push(key)
+    callee = callee.object
+  }
+  if (callee.type !== "Identifier") return
+  if (!segments.length) return /^(?:tokensave|ragsave|rag)_/.test(callee.name) ? callee.name : undefined
+  if (callee.name !== "tools" && callee.name !== "tool") return
+  const name = segments[0]
   if (segments.includes("tokensave") && /^tokensave_/.test(name) && !name.startsWith("tokensave_tokensave_"))
     return `tokensave_${name}`
   if (segments.includes("ragsave") && /^rag_/.test(name) && !name.startsWith("ragsave_rag_"))
     return `ragsave_${name}`
   return name
 }
-const shellSearchText = command => Boolean(splitShellSegments(command)?.some(segment =>
-  shellSearchCommand.test(segment.trim())))
 const shellSegmentMatches = (command, pattern) => Boolean(splitShellSegments(command)?.some(segment =>
   pattern.test(segment.replace(/^do\s+/, "").trim())))
 const shellNoOpOnly = command => {
@@ -285,134 +298,83 @@ const shellNoOpOnly = command => {
 const classifyShellCall = input => {
   const command = input?.command
   if (typeof command !== "string") return "action"
-  if (isShellResearch({ name: "shell", input })) return shellSearchText(command) ? "search" : "read"
+  if (isShellResearch({ name: "shell", input })) return "research"
   if (shellSegmentMatches(command, shellVerifyCommand)) return "verify"
   if (isShellOutputOnly({ name: "shell", input }) || shellNoOpOnly(command)) return "control"
   return "action"
 }
-const integerValueAt = (node) => {
-  const text = node.trim()
-  if (!/^(?:0|[1-9]\d*)$/.test(text)) return undefined
-  const value = Number(text)
-  return Number.isSafeInteger(value) ? value : undefined
-}
-const executeCallInput = (code, match) => {
-  const open = code.indexOf("(", match.index + match[0].length)
-  if (open < 0) return {}
-  const object = objectLiteralAfter(code, open + 1)
-  const properties = object && objectProperties(object)
-  if (!properties) return {}
-  const input = {}
-  for (const [key, node] of properties) {
-    const value = stringValueAt(node, 0)
-    if (value !== null) input[key] = value
-    else if (key === "symbols") input.symbols = true
-    else if (key === "limit" || key === "max_depth") {
-      const integer = integerValueAt(node)
-      if (integer === undefined) input[key] = null
-      else input[key] = integer
-    }
+const executeCallInput = object => {
+  const input = Object.create(null)
+  if (object?.type !== "ObjectExpression") return input
+  for (const property of object.properties) {
+    if (property.type !== "Property") return {}
+    const key = !property.computed && property.key.type === "Identifier" ? property.key.name : literalString(property.key)
+    if (key === undefined) return {}
+    input[key] = literalString(property.value)
   }
   return input
 }
-const narrowLookupTools = new Set([
-  "tokensave_tokensave_callers",
-  "tokensave_tokensave_impact",
-  "tokensave_callers",
-  "tokensave_impact"
-])
-const isNarrowLookupCall = (tool, input) => {
-  if (!narrowLookupTools.has(tool)) return false
-  if (typeof input?.symbol !== "string" || !input.symbol.trim() || input.symbols !== undefined) return false
-  if (!Number.isInteger(input.limit) || input.limit <= 0 || input.limit > 3) return false
-  if (/impact$/.test(tool))
-    return Number.isInteger(input.max_depth) && input.max_depth >= 0 && input.max_depth <= 1
-  return input.max_depth === undefined ||
-    (Number.isInteger(input.max_depth) && input.max_depth >= 0 && input.max_depth <= 1)
-}
-const promiseAllRanges = code => {
-  const ranges = []
-  for (const match of code.matchAll(/\bPromise\s*\.\s*all(?:Settled)?\s*\(/g)) {
-    let depth = 0
-    let quote = null
-    let escaped = false
-    let regex = false
-    let inClass = false
-    let lastSignificant = "("
-    for (let index = match.index + match[0].length - 1; index < code.length; index++) {
-      const char = code[index]
-      if (escaped) { escaped = false; continue }
-      if (quote) {
-        if (char === "\\" && quote !== "'") { escaped = true; continue }
-        if (char === quote) quote = null
-        continue
-      }
-      if (regex) {
-        if (char === "\\") { escaped = true; continue }
-        if (char === "[") { inClass = true; continue }
-        if (char === "]") { inClass = false; continue }
-        if (char === "/" && !inClass) { regex = false; lastSignificant = ")" }
-        continue
-      }
-      if (char === "/" && code[index + 1] === "/") {
-        const end = code.indexOf("\n", index + 2)
-        index = end < 0 ? code.length : end - 1
-        continue
-      }
-      if (char === "/" && code[index + 1] === "*") {
-        const end = code.indexOf("*/", index + 2)
-        if (end < 0) break
-        index = end + 1
-        continue
-      }
-      if (char === "/" && !/[A-Za-z0-9_$)\]]/.test(lastSignificant)) {
-        regex = true
-        inClass = false
-        continue
-      }
-      if (char === '"' || char === "'" || char === "`") { quote = char; lastSignificant = char; continue }
-      if (char === "(") depth++
-      else if (char === ")" && --depth === 0) {
-        ranges.push([match.index, index])
-        break
-      }
-      if (!/\s/.test(char)) lastSignificant = char
+const parsedCalls = new WeakMap()
+const executeToolCalls = input => {
+  const code = input?.code
+  if (typeof code !== "string") return []
+  const cached = parsedCalls.get(input)
+  if (cached?.code === code) return cached.calls
+  const calls = []
+  let program
+  try {
+    program = parse(code, { ecmaVersion: "latest", allowReturnOutsideFunction: true, allowAwaitOutsideFunction: true })
+  } catch (error) {
+    if (!(error instanceof SyntaxError || error instanceof RangeError)) throw error
+    return []
+  }
+  const pending = [{ node: program }]
+  while (pending.length) {
+    let { node, group } = pending.pop()
+    if (node.type === "CallExpression") {
+      const callee = node.callee
+      const name = executeOperationName(callee)
+      if (name) calls.push({ name, input: executeCallInput(node.arguments[0]), group })
+      if (callee.type === "MemberExpression" && callee.object.name === "Promise" &&
+          ["all", "allSettled"].includes(callee.computed ? literalString(callee.property) : callee.property.name))
+        group ??= node.start
+    }
+    for (const child of Object.values(node)) {
+      if (Array.isArray(child)) {
+        for (const item of child) if (item?.type) pending.push({ node: item, group })
+      } else if (child?.type) pending.push({ node: child, group })
     }
   }
-  return ranges
+  parsedCalls.set(input, { code, calls })
+  return calls
 }
 const classifyExecuteCall = input => {
-  if (isSingleExecuteEdit(input)) return { category: "action", nested: [] }
-  const code = input?.code ?? ""
-  const matches = executeToolCalls(code)
+  const matches = executeToolCalls(input)
   if (!matches.length) return { category: "action", nested: [] }
-  const nested = matches.map(match => executeOperationName(match[0]))
-  const categories = matches.map((match, index) =>
-    classifyCall(nested[index], executeCallInput(code, match)))
+  const nested = matches.map(match => match.name)
+  const categories = matches.map(match => classifyCall(match.name, match.input))
   const researchCount = nested.filter((name, index) => isResearchCategory(categories[index])).length
   if (!researchCount)
     return {
       category: categories.includes("action") ? "action" : categories.includes("verify") ? "verify" : "control",
       nested
     }
-  const ranges = promiseAllRanges(code)
   const parallelGroups = new Set()
   let researchRounds = 0
   for (let index = 0; index < matches.length; index++) {
     if (!isResearchCategory(categories[index])) continue
-    const group = ranges.findIndex(([start, end]) => matches[index].index > start && matches[index].index < end)
-    if (group < 0) researchRounds++
+    const group = matches[index].group
+    if (group === undefined) researchRounds++
     else if (!parallelGroups.has(group)) {
       parallelGroups.add(group)
       researchRounds++
     }
   }
   return {
-    category: categories.includes("action") ? "action" : researchCount && categories.includes("search") ? "search" : "read",
+    category: categories.includes("action") ? "action" : "research",
     nested,
     researchCount,
     researchRounds: Math.max(1, researchRounds),
-    hasSearch: categories.includes("search"),
     nonIndexedResearch: nested.some((name, index) =>
       isResearchCategory(categories[index]) && !isIndexedResearchTool(name) && name !== "ragsave_rag_search"),
     parallel: parallelGroups.size > 0
@@ -421,11 +383,8 @@ const classifyExecuteCall = input => {
 function classifyCall(tool, input) {
   if (tool === "execute") return classifyExecuteCall(input)
   if (shellTools.has(tool)) return classifyShellCall(input)
-  if (researchTools.has(tool)) return nativeSearchTools.has(tool) ? "search" : "read"
-  if (isIndexedResearchTool(tool))
-    return isIndexedDirectReadTool(tool) || isNarrowLookupCall(tool, input) ? "read" : "search"
-  if (isArtifactReader(tool)) return "read"
-  if (tool === "tokensave_tokensave_more") return "read"
+  if (researchTools.has(tool) || isIndexedResearchTool(tool) || isArtifactReader(tool) ||
+      tool === "tokensave_tokensave_more") return "research"
   if (tool === "tokensave_tokensave_status" || tool === "ragsave_rag_status") return "control"
   if (tool === "context_cache") {
     if (input?.action === "verify") return "verify"
@@ -435,7 +394,7 @@ function classifyCall(tool, input) {
   if (auxiliaryTools.has(tool) || tool === "context_cache_restore") return "control"
   return "action"
 }
-const isResearchCategory = category => researchCategories.has(category)
+const isResearchCategory = category => category === "research"
 const categoryOf = call => {
   const result = classifyCall(call?.name, call?.input)
   return typeof result === "string" ? result : result.category
@@ -445,27 +404,18 @@ const repeatable = name => researchTools.has(name) || shellTools.has(name) ||
   auxiliaryTools.has(name) || isIndexedResearchTool(name) || isArtifactReader(name) || name === "ragsave_rag_search"
 const isReadOnlyAgent = agent =>
   agent !== "build" && !workerProfiles.includes(canonicalProfile(agent))
-const researchModeOf = state => {
-  const total = state?.progress?.rounds?.length ?? 0
+const researchModeOf = total => {
   if (total >= contextPolicy.opencode.researchStopAfter) return researchModes.ACTION
   if (total >= contextPolicy.opencode.researchActionAfter) return researchModes.FOCUSED
   return researchModes.RESEARCH
 }
-const executeToolCallPattern = /\btools?\s*(?:\s*\.\s*[A-Za-z_$][\w$]*|\s*\[\s*["'][^"']+["']\s*\])+|(?<![.\w$])(?:tokensave|ragsave|rag)_[a-z_]+/g
-const executeToolCalls = code =>
-  typeof code === "string" ? [...code.matchAll(executeToolCallPattern)] : []
-const isSingleExecuteEdit = input => {
-  if (!isFileEdit("execute", input)) return false
-  const calls = executeToolCalls(input?.code)
-  return calls.length === 1
-}
+const isGuardEdit = (tool, input) => tool === "execute"
+  ? executeToolCalls(input).some(call => isFileEdit(call.name, call.input))
+  : isFileEdit(tool, input)
 const executeEditTargets = input => {
-  const code = input?.code
-  if (typeof code !== "string") return []
   const targets = []
-  for (const call of executeToolCalls(code)) {
-    if (!isFileEdit(executeOperationName(call[0]), {})) continue
-    const values = executeCallInput(code, call)
+  for (const { name, input: values } of executeToolCalls(input)) {
+    if (!isFileEdit(name, values)) continue
     const target = values.path ?? values.file
     if (typeof target === "string" && target) targets.push(target)
   }
@@ -490,12 +440,9 @@ const editArguments = call => {
     const input = call?.input ?? {}
     return [{ oldString: input.oldString ?? input.old_string, newString: input.newString ?? input.new_string }]
   }
-  const code = call.input?.code
-  if (typeof code !== "string") return []
-  return executeToolCalls(code)
-    .filter(match => isFileEdit(executeOperationName(match[0]), {}))
-    .map(match => {
-      const input = executeCallInput(code, match)
+  return executeToolCalls(call.input)
+    .filter(match => isFileEdit(match.name, match.input))
+    .map(({ input }) => {
       return { oldString: input.oldString ?? input.old_string, newString: input.newString ?? input.new_string }
     })
 }
@@ -524,11 +471,9 @@ const hasVerifiedStatus = (value, depth = 0) => {
 }
 const verifyActionKey = (call, text, category = categoryOf(call)) => {
   if (category !== "verify") return null
-  const code = call.input?.code ?? ""
   const cachedVerify = call.name === "context_cache" ||
-    (call.name === "execute" && executeToolCalls(code).some(match =>
-      executeOperationName(match[0]) === "context_cache" &&
-      executeCallInput(code, match).action === "verify"))
+    (call.name === "execute" && executeToolCalls(call.input).some(match =>
+      match.name === "context_cache" && match.input.action === "verify"))
   if (cachedVerify && !hasVerifiedStatus(text)) return null
   return stableKey([call.name, call.input, verifyFingerprint(text)])
 }
@@ -536,7 +481,7 @@ const isProgressAction = (call, result, verifySeen = new Set(), editEpoch = 0, c
   if (!call || !result || ["error", "error-text"].includes(result.type)) return false
   const text = readResultBlocks(result).join("\n").trim()
   if (!text) return false
-  const edit = isFileEdit(call.name, call.input)
+  const edit = isGuardEdit(call.name, call.input)
   if (edit) {
     if (isNoOpEdit(call, text)) return false
     const targets = call.name === "execute"
@@ -696,7 +641,7 @@ export function projectResearchProgress(messages, retainedCalls = new Map(), dir
       const call = calls.get(part.id)
       const research = isResearchResult(part, call, executeEvidence)
       const error = toolErrorMessage(part)
-      const eligible = repeatable(part.name) || error && isFileEdit(part.name, call?.input)
+      const eligible = repeatable(part.name) || error && isGuardEdit(part.name, call?.input)
       const complete = eligible ? researchEvidence(part.result) : null
       const blocks = executeEvidence.get(part.id) ?? complete
       const retained = retainedCalls.get(part.id)
@@ -744,8 +689,8 @@ export function projectResearchProgress(messages, retainedCalls = new Map(), dir
       if (progressAction) {
         action = true
         const fresh = !actionIDs.has(part.id)
-        if (fresh && isFileEdit(call.name, call.input)) edits++
-        edit ||= isFileEdit(call.name, call.input) || cacheCompletion(call.input, part.result) !== null
+        if (fresh && isGuardEdit(call.name, call.input)) edits++
+        edit ||= isGuardEdit(call.name, call.input) || cacheCompletion(call.input, part.result) !== null
         if (fresh) {
           prior = []
           reset = true
@@ -832,7 +777,6 @@ async function researchActionPrompt(event, messages, retainedCalls, directory, s
     }
   }
 
-  const threshold = contextPolicy.opencode.researchActionAfter
   const progress = projectResearchProgress(messages, retainedCalls, directory, state?.carriedProgress)
   if (state) {
     state.progress = {
@@ -872,19 +816,18 @@ async function researchActionPrompt(event, messages, retainedCalls, directory, s
   }
   const { rounds, reads, latest: latestReads, repeated } = progress
   const total = rounds.length
-  const mode = total >= contextPolicy.opencode.researchStopAfter ? researchModes.ACTION
-    : total >= threshold ? researchModes.FOCUSED : researchModes.RESEARCH
+  const mode = researchModeOf(total)
   const continuation = latestReads.some(part => {
     const range = researchRange(part)
     return range?.next !== undefined || range?.hasArtifact
   })
   const readOnly = isReadOnlyAgent(event.agent)
-  if (event.tools && typeof event.tools === "object") for (const name of Object.keys(event.tools)) {
-    const category = classifyCall(name, {})
-    if (mode === researchModes.ACTION) {
+  if (mode === researchModes.ACTION && event.tools) {
+    for (const name of Object.keys(event.tools)) {
+      const category = classifyCall(name, {})
       const keep = !readOnly || category === "control" || name === "execute"
       if (isResearchCategory(category) || !keep) delete event.tools[name]
-    } else if (mode === researchModes.FOCUSED && category === "search") delete event.tools[name]
+    }
   }
   const active = Boolean(mode !== researchModes.RESEARCH || repeated.length || continuation || state?.resume && total > 0)
   if (!active && !hints.size) return
@@ -956,9 +899,8 @@ async function researchActionPrompt(event, messages, retainedCalls, directory, s
     else instruction = `Tool call ${part.id} returned the same complete evidence as ${retainedCalls.get(previous) ?? previous}. Reuse it if scope and inputs match; change the approach instead of repeating it. ${instruction}`
   }
   const level = `${repeated.length ? "Repeated approach. " : ""}${mode === researchModes.FOCUSED
-    ? `${total} research rounds since the last action. ` : ""}`
-  const closing = mode === researchModes.FOCUSED ? `${focusedInstruction} ${action}` : action
-  const text = `Harness research: ${level}${[...hints, instruction].join(" ")} ${closing}`
+    ? `${focusedInstruction(total)} ` : ""}`
+  const text = `Harness research: ${level}${[...hints, instruction].join(" ")} ${action}`
   appendResearchGuidance(event, text)
 }
 
@@ -1071,12 +1013,12 @@ export async function registerLoopGuard(
       const projectedLines = projectedTextLines(event.messages)
       const plan = await readPlan(context, event.sessionID)
       const closed = Boolean(plan?.completedAt)
-      const mode = closed ? null : researchModeOf(s)
+      const roundTotal = s.progress?.rounds?.length ?? 0
+      const mode = closed ? null : researchModeOf(roundTotal)
       const reference = closed ? "" : await contextCache.reference(event.sessionID)
       const cached = reference
         ? reference.split("\n").filter((line) => !projectedLines.has(line)).join("\n")
         : ""
-      const roundTotal = s.progress?.rounds?.length ?? 0
       const researchGuidanceEmitted = event.messages.some(message =>
         message.role === "user" &&
         (Array.isArray(message.content) ? message.content : []).some(part =>
@@ -1115,8 +1057,7 @@ export async function registerLoopGuard(
   await context.tool.hook("execute.before", async (event) => {
     if (!event.sessionID) return
     const s = state(event.sessionID)
-    const mode = researchModeOf(s)
-    if (mode === researchModes.RESEARCH) return
+    if (researchModeOf(s.progress?.rounds?.length ?? 0) !== researchModes.ACTION) return
     let agent = s.agent ?? event.agent
     if (!agent) {
       const session = await context.session.get?.({ sessionID: event.sessionID })
@@ -1128,16 +1069,10 @@ export async function registerLoopGuard(
     const nested = typeof classified === "object" ? classified : null
     const nestedResearch = nested?.researchCount ?? (blockedNestedResearch(event.tool, event.input) ? 1 : 0)
     const research = isResearchCategory(category) || nestedResearch > 0
-    if (mode === researchModes.FOCUSED) {
-      if (category === "search" || nested?.hasSearch)
-        throw new Error(`Harness research: ${focusedInstruction}`)
-      return
-    }
     if (isReadOnlyAgent(agent) && category !== "control" && !research)
       throw new Error(`Harness research: ${actionInstruction}`)
     if (!research) {
-      if (event.tool === "execute" && !isSingleExecuteEdit(event.input) &&
-          !(nested?.nested?.length))
+      if (event.tool === "execute" && !nested?.nested?.length)
         throw new Error(`Harness research: ${actionInstruction} Call a concrete action tool or one targeted recovery instead of a no-op execute.`)
       return
     }
@@ -1191,7 +1126,7 @@ export async function registerLoopGuard(
     )
       s.skills.add(event.input.id)
     if (event.tool === "skill" && event.status === "completed") s.skillVersions.clear()
-    if (event.status !== "completed" || event.error || event.result?.isError || !isFileEdit(event.tool, event.input)) return
+    if (event.status !== "completed" || event.error || event.result?.isError || !isGuardEdit(event.tool, event.input)) return
     s.skillVersions.clear()
     if (s.reviewReminded || !event.result || event.result.isError ||
         event.agent === "ask" || event.agent === "plan" ||

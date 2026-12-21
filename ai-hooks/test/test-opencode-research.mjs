@@ -596,7 +596,7 @@ test("reproduces stale label", () => assert.notEqual(key("a"), key("b")))
       )
     } else {
       assert.match(guidance[readsBeforePrompt], /answer/)
-      assert.match(guidance[readsBeforePrompt + 1], /End broad research/, role)
+      assert.match(guidance[readsBeforePrompt + 1], /research rounds? remaining/, role)
       assert.ok(
         calls.every((part) => part.name === "read"),
         role
