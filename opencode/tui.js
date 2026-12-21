@@ -7,6 +7,7 @@ import {
 import { OPENCODE_GO_PROVIDER_ID } from "./opencode-go-tuning/tuning.mjs"
 import { requestedEffortFor } from "./subagent-profiles.mjs"
 import setupRpc from "./setup-offers-rpc.mjs"
+import { cycleTheme } from "./theme-cycle.mjs"
 
 const SETUP_RPC_RETRY_MS = [250, 500, 1000, 2000, 4000]
 
@@ -173,6 +174,29 @@ const cycleSubagent = (context, direction) => {
     context.ui.router.navigate({ type: "session", sessionID: next.id })
 }
 
+const cycleHarnessTheme = async (context, direction) => {
+  try {
+    const name = await cycleTheme({
+      direction,
+      projectDirectory: context.location?.directory
+    })
+    if (!name) return
+    context.ui?.toast?.show?.({
+      title: "Theme",
+      message: name,
+      variant: "info",
+      duration: 1200
+    })
+  } catch (error) {
+    context.ui?.toast?.show?.({
+      title: "Theme",
+      message: `Не удалось переключить тему: ${error?.message ?? error}`,
+      variant: "error",
+      duration: 5000
+    })
+  }
+}
+
 export default {
   id: "harness",
   setup: async (context) => {
@@ -272,6 +296,30 @@ export default {
         {
           bind: "alt+}",
           run: () => cycleSubagent(context, -1)
+        },
+        {
+          id: "harness.theme.next",
+          title: "Next theme",
+          group: "Harness",
+          palette: true,
+          bind: "alt+n",
+          run: () => cycleHarnessTheme(context, 1)
+        },
+        {
+          id: "harness.theme.previous",
+          title: "Previous theme",
+          group: "Harness",
+          palette: true,
+          bind: "alt+b",
+          run: () => cycleHarnessTheme(context, -1)
+        },
+        {
+          bind: "alt+т",
+          run: () => cycleHarnessTheme(context, 1)
+        },
+        {
+          bind: "alt+и",
+          run: () => cycleHarnessTheme(context, -1)
         }
       ]
     }))

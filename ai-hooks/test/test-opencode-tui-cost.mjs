@@ -301,7 +301,7 @@ test("the TUI cycles active subagent tabs", async () => {
   assert.equal(previous.bind, "alt+]")
   assert.deepEqual(
     f.commands().filter((item) => item.bind?.startsWith("alt+")).map((item) => item.bind),
-    ["alt+[", "alt+]", "alt+х", "alt+ъ", "alt+{", "alt+}"]
+    ["alt+[", "alt+]", "alt+х", "alt+ъ", "alt+{", "alt+}", "alt+n", "alt+b", "alt+т", "alt+и"]
   )
 
   next.run()
