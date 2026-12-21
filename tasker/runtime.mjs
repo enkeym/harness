@@ -40,8 +40,10 @@ import { lacksProjectFingerprint, verificationInputsCurrent } from "../opencode/
 import { observeBuildProgress, progressForSession } from "./build-observations.mjs"
 import { checkoutFingerprint } from "./checkout-progress.mjs"
 import { PUBLICATION_INTENT_VERSION, publicationIntent, publisherMove, publishWrites } from "./publish-writes.mjs"
-import { checkProfileDirectory } from "./profiles.mjs"
 import { gitAuthEnvironment, gitNetworkCommands } from "./git-auth.mjs"
+import { controllerReadinessConfirmation, readinessConfirmationWait, READINESS_CONFIRMATION_BLOCKER } from "./readiness-verifier.mjs"
+
+export { controllerReadinessConfirmation }
 
 export function readJSON(file, { privateRecord = false } = {}) {
   let fd
@@ -395,16 +397,22 @@ export function prepare(c, state, job) {
   return job
 }
 export function claim(c, state, job) {
-  if (state.mode(job.key, job.id) !== "auto" || !claimWindowElapsed(job)) return job
+  if (state.mode(job.key, job.id) !== "auto" || !claimWindowElapsed(job, Date.now(), state.ownership(job.key))) return job
   const ownershipVersion = state.ownership(job.key)?.updatedAt ?? null
   const stillOwned = () => state.mode(job.key, job.id) === "auto" &&
     (state.ownership(job.key)?.updatedAt ?? null) === ownershipVersion
   const s = boardSnapshot(c),
     card = exactCard(s, job)
   if (job.phase === "claiming") {
-    if (card.columnId !== s.work.id)
-      fail("Interrupted card move not confirmed; inspect before retrying")
-    return state.saveAutomatic(job, { phase: "building", reason: null }, ownershipVersion) ?? job
+    if (!stillOwned()) return job
+    if (card.columnId === s.work.id)
+      return state.saveAutomatic(job, { phase: "building", reason: null, readRetries: 0, retryAt: 0 }, ownershipVersion) ?? job
+    if (card.columnId !== job.sourceColumn)
+      fail("Interrupted card move moved the card elsewhere; inspect before retrying")
+    const unconfirmed = new Error("Interrupted card move not confirmed; reconcile before retrying")
+    unconfirmed.ambiguous = true
+    unconfirmed.code = "network"
+    throw unconfirmed
   }
   if (job.phase !== "queued" || !stillOwned())
     return job
@@ -455,8 +463,18 @@ export function claim(c, state, job) {
   if (!claimed) return job
   job = claimed
   if (!stillOwned()) return state.save(job, { phase: "queued" })
-  if (current.columnId !== fresh.work.id) move(c, fresh, current, fresh.work)
-  return state.save(job, { phase: "building", reason: null, readRetries: 0 })
+  if (current.columnId !== fresh.work.id) {
+    try {
+      move(c, fresh, current, fresh.work)
+    } catch (error) {
+      const uncertain = new Error("Card move outcome is uncertain; reconcile by reading the board: " + String(error?.message ?? error))
+      uncertain.code = error?.code
+      uncertain.ambiguous = true
+      throw uncertain
+    }
+  }
+  if (!stillOwned()) return job
+  return state.saveAutomatic(job, { phase: "building", reason: null, readRetries: 0, retryAt: 0 }, ownershipVersion) ?? job
 }
 const acceptanceRequirements = job => hash([requirementsFingerprint(job.task ?? {}), job.feedback ?? []])
 
@@ -1121,19 +1139,6 @@ async function currentReadiness(c, job) {
   return latest && hash(latest) === hash(ready) ? latest : null
 }
 
-export function controllerReadinessConfirmation(c, request) {
-  if (request.controllerRoot !== c.root || request.remote !== c.remote || request.base !== c.base ||
-      !writerTurnId.test(request.turn?.turn ?? "")) return false
-  const directory = path.join(c.root, "readiness-confirmations")
-  try {
-    checkProfileDirectory(directory, fs.lstatSync(directory))
-    const record = readJSON(path.join(directory, request.turn.turn + ".json"), { privateRecord: true })
-    return record?.version === 1 && record.requestDigest === hash(request)
-  } catch {
-    return false
-  }
-}
-
 function independentlyConfirmed(c, ready) {
   if (!ready.isolated) return true
   if (typeof c.confirmReadiness !== "function") return false
@@ -1144,6 +1149,20 @@ function independentlyConfirmed(c, ready) {
     turn: ready.turn,
     snapshot: ready.snapshot
   }) === true
+}
+
+export async function readinessConfirmationProof(c, job) {
+  if (!readinessConfirmationWait(job)) return null
+  const waitingProof = job.proof
+  if (!waitingProof || typeof waitingProof !== "object" || Array.isArray(waitingProof) ||
+      typeof waitingProof.writerTurn !== "string") return null
+  const ready = await currentReadiness(c, job)
+  if (!ready || !completedBuildTurn(ready.proof, ready.turn)) return null
+  if (ready.proof.writerTurn !== waitingProof.writerTurn ||
+      ready.snapshot?.turn?.writerTurn !== waitingProof.writerTurn ||
+      hash(ready.proof) !== hash(waitingProof)) return null
+  if (!independentlyConfirmed(c, ready)) return null
+  return ready.proof
 }
 const buildPrompt = (c, job, continuation) =>
   [
@@ -1177,6 +1196,17 @@ function progress(c, job) {
   const root = checkout(c, job)
   return checkoutFingerprint(root, checkoutGit(c, root, { encoding: "buffer" }))
 }
+function blockReadinessConfirmation(state, job, proof, ownershipVersion) {
+  state.saveAutomatic(job, {
+    phase: "blocked",
+    blockedFrom: "building",
+    blockedKind: READINESS_CONFIRMATION_BLOCKER,
+    proof,
+    reason: "Independent readiness confirmation is missing or stale",
+    retryAt: 0
+  }, ownershipVersion)
+  fail("Independent readiness confirmation is missing or stale")
+}
 export async function build(c, state, job) {
   if (state.mode(job.key, job.id) !== "auto") return job
   const ownershipVersion = state.ownership(job.key)?.updatedAt ?? null
@@ -1191,9 +1221,11 @@ export async function build(c, state, job) {
   const existing = await currentReadiness(c, job)
   const previousTurn = readJSON(path.join(f.base, "turn.json"))
   if (existing && completedBuildTurn(existing.proof, existing.turn)) {
-    if (!independentlyConfirmed(c, existing)) fail("Independent readiness confirmation is missing or stale")
+    if (!independentlyConfirmed(c, existing))
+      blockReadinessConfirmation(state, job, existing.proof, ownershipVersion)
     return state.saveAutomatic(job, {
       phase: "ready",
+      blockedKind: null,
       proof: existing.proof,
       reason: null,
       retryAt: 0,
@@ -1242,13 +1274,15 @@ export async function build(c, state, job) {
   }
   const ready = await currentReadiness(c, job)
   if (ready && completedBuildTurn(ready.proof, ready.turn)) {
-    if (!independentlyConfirmed(c, ready)) fail("Independent readiness confirmation is missing or stale")
+    if (!independentlyConfirmed(c, ready))
+      blockReadinessConfirmation(state, job, ready.proof, ownershipVersion)
     // The writer can finish between polling ticks. Never publish a receipt
     // for an older task snapshot just because the last poll was unchanged.
     const latest = refreshBuildTask(c, state, job, ownershipVersion)
     if (!latest || (latest.taskRevision ?? 0) !== launchedRevision) return state.get(job.id)
     return state.saveAutomatic(latest, {
       phase: "ready",
+      blockedKind: null,
       proof: ready.proof,
       reason: null,
       noProgress: 0,

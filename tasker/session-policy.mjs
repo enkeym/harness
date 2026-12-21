@@ -7,9 +7,14 @@ const researchHistoryLimit = 128
 export function initialTodoJob(job, todoId) {
   return job.phase === "queued" && job.cycle === 1 && job.sourceColumn === todoId
 }
-export function claimWindowElapsed(job, now = Date.now()) {
-  return job.phase !== "queued" || job.cycle > 1 || !Number.isFinite(job.createdAt) ||
-    now >= job.createdAt + initialClaimDelayMs
+export function claimWindowElapsed(job, now = Date.now(), ownership = null) {
+  if (job.phase !== "queued" || job.cycle > 1) return true
+  const observations = []
+  if (Number.isFinite(job.createdAt)) observations.push(job.createdAt)
+  if (job.id != null && ownership?.cardId === job.id && Number.isFinite(ownership.firstSeenAt))
+    observations.push(ownership.firstSeenAt)
+  if (!observations.length) return true
+  return now >= Math.min(...observations) + initialClaimDelayMs
 }
 
 // Runtime observations never change task ownership or prove completion.

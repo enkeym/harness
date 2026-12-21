@@ -13,14 +13,27 @@ export function openState(root) {
   fs.mkdirSync(root, { recursive: true, mode: 0o700 })
   const db = new DatabaseSync(path.join(root, "jobs.sqlite"))
   db.exec("PRAGMA busy_timeout=10000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL")
-  db.exec("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, task_key TEXT NOT NULL UNIQUE, phase TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS ownership (task_key TEXT PRIMARY KEY, mode TEXT NOT NULL CHECK(mode IN ('auto','manual','paused')), card_id TEXT, updated_at INTEGER NOT NULL)")
+  db.exec("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, task_key TEXT NOT NULL UNIQUE, phase TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS ownership (task_key TEXT PRIMARY KEY, mode TEXT NOT NULL CHECK(mode IN ('auto','manual','paused')), card_id TEXT, updated_at INTEGER NOT NULL, first_seen_at INTEGER)")
+  const hasFirstSeenAt = () => db.prepare("PRAGMA table_info(ownership)").all().some(column => column.name === "first_seen_at")
+  if (!hasFirstSeenAt()) {
+    db.exec("BEGIN IMMEDIATE")
+    try {
+      if (!hasFirstSeenAt())
+        db.exec("ALTER TABLE ownership ADD COLUMN first_seen_at INTEGER")
+      db.exec("COMMIT")
+    } catch (error) { db.exec("ROLLBACK"); throw error }
+  }
   const decode = row => row && { ...JSON.parse(row.data), id: row.id, key: row.task_key, phase: row.phase, revision: row.revision }
-  const writeMode = (key, mode, cardId, previous) =>
-    db.prepare("INSERT INTO ownership VALUES(?,?,?,?) ON CONFLICT(task_key) DO UPDATE SET mode=excluded.mode, card_id=COALESCE(ownership.card_id,excluded.card_id), updated_at=excluded.updated_at").run(key, mode, cardId, Math.max(Date.now(), (previous?.updatedAt ?? 0) + 1))
+  const writeMode = (key, mode, cardId, previous, firstSeenAt = undefined) => {
+    const nextFirstSeenAt = firstSeenAt !== undefined
+      ? firstSeenAt
+      : previous && (!previous.cardId || !cardId || previous.cardId === cardId) ? previous.firstSeenAt ?? null : null
+    return db.prepare("INSERT INTO ownership(task_key,mode,card_id,updated_at,first_seen_at) VALUES(?,?,?,?,?) ON CONFLICT(task_key) DO UPDATE SET mode=excluded.mode, card_id=COALESCE(ownership.card_id,excluded.card_id), updated_at=excluded.updated_at, first_seen_at=excluded.first_seen_at").run(key, mode, cardId, Math.max(Date.now(), (previous?.updatedAt ?? 0) + 1), nextFirstSeenAt)
+  }
   return {
     close: () => db.close(),
-    ownership: key => db.prepare("SELECT task_key AS key, mode, card_id AS cardId, updated_at AS updatedAt FROM ownership WHERE task_key=?").get(key) ?? null,
-    ownerships: () => db.prepare("SELECT task_key AS key, mode, card_id AS cardId, updated_at AS updatedAt FROM ownership ORDER BY task_key").all(),
+    ownership: key => db.prepare("SELECT task_key AS key, mode, card_id AS cardId, updated_at AS updatedAt, first_seen_at AS firstSeenAt FROM ownership WHERE task_key=?").get(key) ?? null,
+    ownerships: () => db.prepare("SELECT task_key AS key, mode, card_id AS cardId, updated_at AS updatedAt, first_seen_at AS firstSeenAt FROM ownership ORDER BY task_key").all(),
     mode(key, id = null) {
       const row = this.ownership(key)
       // A replacement card with the same key is never silently adopted.
@@ -43,16 +56,26 @@ export function openState(root) {
         return this.ownership(key)
       } catch (error) { db.exec("ROLLBACK"); throw error }
     },
-    holdAutomatic(key, cardId, job, ownershipVersion) {
+    holdAutomatic(key, cardId, job, ownershipVersion, now = Date.now()) {
       db.exec("BEGIN IMMEDIATE")
       try {
         const previous = this.ownership(key)
         const current = this.byKey(key)
         const sameJob = job ? current?.id === cardId && current.revision === job.revision && current.phase === "queued"
           : !current && !this.get(cardId)
-        const eligible = sameJob && (previous?.updatedAt ?? null) === ownershipVersion &&
-          (previous?.mode ?? "auto") === "auto" && (!previous?.cardId || previous.cardId === cardId)
-        if (eligible) writeMode(key, "manual", cardId, previous)
+        const versionMatches = (previous?.updatedAt ?? null) === ownershipVersion
+        const sameCard = !previous?.cardId || previous.cardId === cardId
+        const eligible = sameJob && versionMatches &&
+          (previous?.mode ?? "auto") === "auto" && sameCard
+        const observations = [now]
+        if (cardId != null && previous?.cardId === cardId && Number.isFinite(previous.firstSeenAt))
+          observations.push(previous.firstSeenAt)
+        if (cardId != null && job?.id === cardId && Number.isFinite(job.createdAt))
+          observations.push(job.createdAt)
+        const firstSeenAt = Math.min(...observations)
+        if (eligible) writeMode(key, "manual", cardId, previous, firstSeenAt)
+        else if (sameJob && versionMatches && previous?.mode === "manual" && sameCard && previous.firstSeenAt == null)
+          writeMode(key, "manual", cardId, previous, firstSeenAt)
         db.exec("COMMIT")
         return eligible
       } catch (error) { db.exec("ROLLBACK"); throw error }
