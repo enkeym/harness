@@ -3,6 +3,8 @@ import assert from "node:assert/strict"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { Worker } from "node:worker_threads"
+import { DatabaseSync } from "node:sqlite"
 import { openState, newFeedback, fingerprintFeedback, capacity } from "../state.mjs"
 
 test("durable queue has no card cap, rejects duplicate IDs and keys", t => {
@@ -64,6 +66,97 @@ test("automatic manual hold rejects stale job revisions and replacement bindings
   assert.equal(reader.holdAutomatic(job.key, job.id, current, null), false)
   assert.equal(reader.ownership(job.key), null)
   assert.equal(reader.get(job.id).phase, "claiming")
+})
+
+test("legacy ownership rows migrate without a mark and use the first available observation", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "tasker-legacy-hold-"))
+  let state
+  t.after(() => { state?.close(); fs.rmSync(root, { recursive: true, force: true }) })
+  const raw = new DatabaseSync(path.join(root, "jobs.sqlite"))
+  raw.exec("CREATE TABLE ownership (task_key TEXT PRIMARY KEY, mode TEXT NOT NULL CHECK(mode IN ('auto','manual','paused')), card_id TEXT, updated_at INTEGER NOT NULL)")
+  raw.prepare("INSERT INTO ownership VALUES('STR-1','manual','one',5)").run()
+  raw.close()
+  state = openState(root)
+  assert.equal(state.ownership("STR-1").firstSeenAt, null)
+  assert.equal(state.holdAutomatic("STR-1", "one", undefined, 5, 9_000), false)
+  assert.equal(state.ownership("STR-1").firstSeenAt, 9_000)
+  assert.equal(state.holdAutomatic("STR-1", "one", undefined, 5, 12_000), false)
+  assert.equal(state.ownership("STR-1").firstSeenAt, 9_000)
+})
+
+test("opening a migrated database does not wait for another writer", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "tasker-migrated-reader-"))
+  let blocker
+  t.after(() => {
+    if (blocker) {
+      try { blocker.exec("ROLLBACK") } catch {}
+      blocker.close()
+    }
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  const raw = new DatabaseSync(path.join(root, "jobs.sqlite"))
+  raw.exec("PRAGMA journal_mode=WAL; CREATE TABLE ownership (task_key TEXT PRIMARY KEY, mode TEXT NOT NULL CHECK(mode IN ('auto','manual','paused')), card_id TEXT, updated_at INTEGER NOT NULL)")
+  raw.close()
+  const migrated = openState(root)
+  migrated.close()
+
+  blocker = new DatabaseSync(path.join(root, "jobs.sqlite"))
+  blocker.exec("BEGIN IMMEDIATE")
+  const started = Date.now()
+  const state = openState(root)
+  try {
+    assert.ok(Date.now() - started < 1000, "openState waited for the writer lock")
+    assert.deepEqual(state.ownerships(), [])
+  } finally {
+    state.close()
+    blocker.exec("ROLLBACK")
+    blocker.close()
+    blocker = null
+  }
+})
+
+test("concurrent opens migrate a legacy ownership table without duplicate-column races", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "tasker-legacy-race-"))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const raw = new DatabaseSync(path.join(root, "jobs.sqlite"))
+  raw.exec("PRAGMA journal_mode=WAL; CREATE TABLE jobs (id TEXT PRIMARY KEY, task_key TEXT NOT NULL UNIQUE, phase TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL); CREATE TABLE meta (key TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE ownership (task_key TEXT PRIMARY KEY, mode TEXT NOT NULL CHECK(mode IN ('auto','manual','paused')), card_id TEXT, updated_at INTEGER NOT NULL)")
+  raw.close()
+  const count = 16
+  const gate = new SharedArrayBuffer(8)
+  const sync = new Int32Array(gate)
+  const stateUrl = new URL("../state.mjs", import.meta.url).href
+  const workers = Array.from({ length: count }, () => new Worker(`
+    const { parentPort, workerData } = require("node:worker_threads")
+    import(workerData.stateUrl).then(({ openState }) => {
+      const sync = new Int32Array(workerData.gate)
+      Atomics.add(sync, 0, 1)
+      Atomics.notify(sync, 0)
+      while (Atomics.load(sync, 1) === 0) Atomics.wait(sync, 1, 0)
+      try {
+        const state = openState(workerData.root)
+        state.close()
+        parentPort.postMessage(null)
+      } catch (error) {
+        parentPort.postMessage(String(error?.message ?? error))
+      }
+    })
+  `, { eval: true, workerData: { gate, root, stateUrl } }))
+  const results = workers.map(worker => new Promise((resolve, reject) => {
+    worker.once("message", resolve)
+    worker.once("error", reject)
+  }))
+  try {
+    const deadline = Date.now() + 5000
+    while (Atomics.load(sync, 0) < count) {
+      assert.ok(Date.now() < deadline, "Workers did not reach the open barrier")
+      Atomics.wait(sync, 0, Atomics.load(sync, 0), 10)
+    }
+    Atomics.store(sync, 1, 1)
+    Atomics.notify(sync, 1, count)
+    assert.deepEqual((await Promise.all(results)).filter(Boolean), [])
+  } finally {
+    await Promise.all(workers.map(worker => worker.terminate()))
+  }
 })
 
 test("feedback dedup survives repeated polls, handles edits and equal comments", () => {

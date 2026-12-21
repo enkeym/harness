@@ -7,6 +7,7 @@ import { spawn } from "node:child_process"
 import { once } from "node:events"
 import { openState } from "../state.mjs"
 import { changeOwnership, handoffStatus } from "../ownership.mjs"
+import { claimWindowElapsed } from "../session-policy.mjs"
 import { executionLock } from "../runtime.mjs"
 import { nextCrashState } from "../docker/supervisor.mjs"
 function fixture(t) {
@@ -80,6 +81,92 @@ test("explicit auto from pause verifies handback before releasing ownership", t=
   assert.equal(verified,"4")
   assert.equal(status.mode,"auto")
 })
+test("priority hold persists firstSeenAt with the card binding across polls, ownership changes and restart",t=>{
+  const {state,root}=fixture(t)
+  const firstSeenAt=1_000_000
+  assert.equal(state.holdAutomatic("STR-1","one",undefined,null,firstSeenAt),true)
+  assert.equal(state.get("one"),undefined)
+  assert.deepEqual({mode:state.ownership("STR-1").mode,cardId:state.ownership("STR-1").cardId,firstSeenAt:state.ownership("STR-1").firstSeenAt},
+    {mode:"manual",cardId:"one",firstSeenAt})
+  assert.equal(state.holdAutomatic("STR-1","one",undefined,null,firstSeenAt+500),false)
+  assert.equal(state.ownership("STR-1").firstSeenAt,firstSeenAt)
+  const restarted=openState(root)
+  try { assert.equal(restarted.ownership("STR-1").firstSeenAt,firstSeenAt) } finally { restarted.close() }
+  state.setMode("STR-1","auto","one","manual")
+  assert.equal(state.ownership("STR-1").firstSeenAt,firstSeenAt)
+  state.setMode("STR-1","manual","one","auto")
+  assert.equal(state.ownership("STR-1").firstSeenAt,firstSeenAt)
+  state.setMode("STR-1","paused","one","manual")
+  assert.equal(state.ownership("STR-1").firstSeenAt,firstSeenAt)
+  state.setMode("STR-1","auto","one","paused")
+  assert.equal(state.ownership("STR-1").firstSeenAt,firstSeenAt)
+  assert.throws(()=>state.setMode("STR-1","auto","replacement","auto"),/Task ID changed/)
+  assert.equal(state.ownership("STR-1").firstSeenAt,firstSeenAt)
+})
+
+test("claim window expires 600000 ms after firstSeenAt and never inherits it across card IDs or review cycles",t=>{
+  const {state}=fixture(t)
+  const firstSeenAt=2_000_000
+  state.holdAutomatic("STR-1","one",undefined,null,firstSeenAt)
+  state.setMode("STR-1","auto","one","manual")
+  const job={id:"one",key:"STR-1",phase:"queued",cycle:1,createdAt:firstSeenAt+1_000}
+  const ownership=state.ownership("STR-1")
+  assert.equal(claimWindowElapsed(job,firstSeenAt+599_999,ownership),false)
+  assert.equal(claimWindowElapsed(job,firstSeenAt+600_000,ownership),true)
+  assert.equal(claimWindowElapsed({...job,id:"replacement"},firstSeenAt+600_000,ownership),false)
+  assert.equal(claimWindowElapsed({...job,id:"replacement"},firstSeenAt+1_000+600_000,ownership),true)
+  assert.equal(claimWindowElapsed({...job,cycle:2},firstSeenAt,ownership),true)
+  assert.equal(claimWindowElapsed({...job,phase:"claiming"},firstSeenAt,ownership),true)
+  assert.equal(claimWindowElapsed(job,firstSeenAt+600_000,{cardId:"one",firstSeenAt:null}),false)
+  assert.equal(claimWindowElapsed(job,firstSeenAt+1_000+600_000,{cardId:"one",firstSeenAt:null}),true)
+})
+
+test("priority hold keeps the earliest valid observation for the same card",t=>{
+  const {state}=fixture(t)
+  const createdAt=3_000_000
+  state.add({id:"one",key:"STR-1",phase:"queued",cycle:1,sourceColumn:"todo",createdAt})
+  const job=state.get("one")
+  assert.equal(state.holdAutomatic(job.key,job.id,job,null,createdAt+540_000),true)
+  assert.equal(state.ownership(job.key).firstSeenAt,createdAt)
+  state.setMode(job.key,"auto",job.id,"manual")
+  const ownership=state.ownership(job.key)
+  assert.equal(claimWindowElapsed(job,createdAt+599_999,ownership),false)
+  assert.equal(claimWindowElapsed(job,createdAt+600_000,ownership),true)
+})
+
+test("claim window accepts missing ownership and missing job id without throwing",t=>{
+  const {state}=fixture(t)
+  const createdAt=4_000_000
+  assert.equal(claimWindowElapsed({phase:"queued",cycle:1,createdAt},createdAt+1),false)
+  state.holdAutomatic("STR-1","one",undefined,null,createdAt)
+  const ownership=state.ownership("STR-1")
+  assert.equal(claimWindowElapsed({phase:"queued",cycle:1,id:undefined,createdAt},createdAt+1,ownership),false)
+  assert.equal(claimWindowElapsed({phase:"queued",cycle:1,id:"one",createdAt},createdAt+600_000,null),true)
+})
+
+test("legacy manual ownership without a card binds the first P0 card once",t=>{
+  const {state}=fixture(t)
+  state.setMode("STR-1","manual")
+  const legacy=state.ownership("STR-1")
+  assert.equal(legacy.cardId,null)
+  assert.equal(legacy.firstSeenAt,null)
+  const firstAt=5_000_000
+  assert.equal(state.holdAutomatic("STR-1","one",undefined,legacy.updatedAt,firstAt),false)
+  assert.equal(state.ownership("STR-1").mode,"manual")
+  assert.equal(state.ownership("STR-1").cardId,"one")
+  assert.equal(state.ownership("STR-1").firstSeenAt,firstAt)
+
+  assert.equal(state.holdAutomatic("STR-1","two",undefined,state.ownership("STR-1").updatedAt,firstAt+1_000),false)
+  assert.equal(state.ownership("STR-1").cardId,"one")
+  assert.equal(state.ownership("STR-1").firstSeenAt,firstAt)
+
+  state.setMode("STR-1","auto","one","manual")
+  assert.equal(state.ownership("STR-1").firstSeenAt,firstAt)
+  assert.equal(state.holdAutomatic("STR-1","one",undefined,state.ownership("STR-1").updatedAt,firstAt+2_000),true)
+  assert.equal(state.ownership("STR-1").mode,"manual")
+  assert.equal(state.ownership("STR-1").firstSeenAt,firstAt)
+})
+
 test("supervisor bounds repeated startup failures and resets on new container",()=>{
   let state=nextCrashState(null,"a",1000)
   for(let i=1;i<=3;i++)state=nextCrashState(state,"a",1000+i*10000)

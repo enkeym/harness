@@ -12,14 +12,15 @@ import { hash, openState } from "../state.mjs"
 import { claim, jobLock } from "../runtime.mjs"
 import { folder } from "../project.mjs"
 import { createAdmission } from "../admission.mjs"
-import { recoverWriter } from "../controller.mjs"
+import { recoverWriter, recordWorkerError } from "../controller.mjs"
+import { claimWindowElapsed } from "../session-policy.mjs"
 
 const controller = new URL("../controller.mjs", import.meta.url).href
 const project = new URL("../project.mjs", import.meta.url).href
 const database = new URL("../state.mjs", import.meta.url).href
 const runtime = new URL("../runtime.mjs", import.meta.url).href
 
-async function startController(t, server, profile = {}, jobs = [], { manualPriorities = "", claimId, allowClaimGit = false, ownership = [], beforeStart, gitDelayMs = 0, failGitClone = false, hangWorkers = false } = {}) {
+async function startController(t, server, profile = {}, jobs = [], { manualPriorities = "", claimId, allowClaimGit = false, claimPauseMode, ownership = [], beforeStart, gitDelayMs = 0, failGitClone = false, hangWorkers = false } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "tasker-poll-"))
   server.listen(0, "127.0.0.1")
   await once(server, "listening")
@@ -47,15 +48,17 @@ for arg do
 done
 exec ${JSON.stringify(git)} "$@"
 `, { mode: 0o700 })
-  if (hangWorkers) {
-    const flock = spawnSync("sh", ["-c", "command -v flock"], { encoding: "utf8" }).stdout.trim()
-    fs.writeFileSync(path.join(bin, "flock"), `#!/bin/sh
+  const workerPids = path.join(home, "worker-pids")
+  const flock = spawnSync("sh", ["-c", "command -v flock"], { encoding: "utf8" }).stdout.trim()
+  fs.writeFileSync(path.join(bin, "flock"), `#!/bin/sh
 case " $* " in
-  *"/controller.mjs worker "*) exec sleep 30 ;;
+  *"/controller.mjs worker "*)
+    printf '%s\\n' "$$" >> ${JSON.stringify(workerPids)}
+    ${hangWorkers ? "exec sleep 30" : `exec ${JSON.stringify(flock)} "$@"`}
+    ;;
+  *) exec ${JSON.stringify(flock)} "$@" ;;
 esac
-exec ${JSON.stringify(flock)} "$@"
 `, { mode: 0o700 })
-  }
   const file = path.join(home, "profile.json")
   fs.writeFileSync(file, JSON.stringify({
     enabled: true, remote, baseBranch: "main", branchPrefix: "feature",
@@ -78,22 +81,80 @@ exec ${JSON.stringify(flock)} "$@"
     const c = config(${JSON.stringify(file)})
     const state = openState(c.root)
     const claimId = ${JSON.stringify(claimId)}
+    const pauseMode = ${JSON.stringify(claimPauseMode)}
+    const claimState = pauseMode ? new Proxy(state, {
+      get(target, property) {
+        if (property === "saveAutomatic") return (job, patch, ownershipVersion) => {
+          const saved = target.saveAutomatic(job, patch, ownershipVersion)
+          if (saved && patch?.phase === "claiming") target.setMode(job.key, pauseMode, job.id, "auto")
+          return saved
+        }
+        const value = target[property]
+        return typeof value === "function" ? value.bind(target) : value
+      }
+    }) : state
     try {
-      if (claimId) claim(c, state, state.get(claimId))
-      else await serve(c, state)
+      if (claimId) claim(c, claimState, state.get(claimId))
+      else await serve(c, claimState)
     } finally { state.close() }
   `
   const child = spawn(process.execPath, ["--input-type=module", "-e", program], {
-    env: { ...process.env, HOME: home, PATH: bin + ":" + process.env.PATH }, stdio: ["ignore", "ignore", "pipe"]
+    env: { ...process.env, HOME: home, PATH: bin + ":" + process.env.PATH }, stdio: ["ignore", "ignore", "pipe"],
+    detached: true
   })
   let stderr = ""
   child.stderr.on("data", chunk => { stderr += chunk })
   const exited = once(child, "exit")
+  const signalGroup = (pid, signal) => {
+    try { process.kill(-pid, signal); return true } catch (error) {
+      if (error.code === "ESRCH") return false
+      throw error
+    }
+  }
+  const groupAlive = pid => {
+    try { process.kill(-pid, 0); return true } catch (error) {
+      if (error.code === "ESRCH") return false
+      throw error
+    }
+  }
+  const workerGroups = () => fs.existsSync(workerPids)
+    ? [...new Set(fs.readFileSync(workerPids, "utf8").split("\n").map(Number)
+      .filter(pid => Number.isSafeInteger(pid) && pid > 1))]
+    : []
+  const waitGroupsGone = async (pids, timeout) => {
+    const deadline = Date.now() + timeout
+    while (pids.some(groupAlive)) {
+      if (Date.now() >= deadline) return false
+      await sleep(10)
+    }
+    return true
+  }
   t.after(async () => {
-    child.kill("SIGKILL")
     server.closeAllConnections()
     server.close()
-    await exited
+    signalGroup(child.pid, "SIGTERM")
+    const stopped = await Promise.race([
+      exited.then(() => true),
+      once(AbortSignal.timeout(3000), "abort").then(() => false)
+    ])
+    if (!stopped) {
+      signalGroup(child.pid, "SIGKILL")
+      await exited
+    }
+    if (groupAlive(child.pid)) {
+      signalGroup(child.pid, "SIGKILL")
+      if (!await waitGroupsGone([child.pid], 2000))
+        throw new Error("Controller process group did not exit before cleanup")
+    }
+    const workers = workerGroups().filter(groupAlive)
+    if (workers.length) {
+      for (const pid of workers) signalGroup(pid, "SIGTERM")
+      if (!await waitGroupsGone(workers, 1000)) {
+        for (const pid of workers.filter(groupAlive)) signalGroup(pid, "SIGKILL")
+        if (!await waitGroupsGone(workers, 2000))
+          throw new Error("Detached worker process group did not exit before cleanup")
+      }
+    }
     state.close()
     fs.rmSync(home, { recursive: true, force: true })
   })
@@ -237,21 +298,35 @@ function boardServer(cards, readDetails, beforeRead) {
     columns: [["todo", "todo"], ["work", "inprogress"], ["review", "review"]]
       .map(([id, status]) => ({ id, boardId: "board", status }))
   }
-  return createServer(async (request, response) => {
+  const server = createServer(async (request, response) => {
+    let rawBody = ""
+    if (request.method === "PATCH") {
+      for await (const chunk of request) rawBody += chunk
+      let body = rawBody
+      try { body = rawBody ? JSON.parse(rawBody) : null } catch {}
+      server.patches.push({ url: request.url, method: request.method, body })
+    }
     await beforeRead?.(request.url)
+    const boardPayload = request.url === "/api/kanban/boards/team" && server.boardOverrides.length
+      ? server.boardOverrides.shift()
+      : { ...board, cards: cards.map(({ id, columnId }) => ({ id, columnId })) }
     const payloads = {
       "/api/auth/me": { id: 42, employeeId: "employee" },
       "/api/data/bootstrap": {
         departments: [{ id: "dept", tag: "STR", teamComments: { Team: true } }],
-        tasks: cards.map(({ id, taskKey, priority }) => ({ id, taskKey, priority, dept: "dept", team: "Team", assignee: "employee" }))
+        tasks: cards.map(({ id, taskKey, priority, assignee = "employee" }) => ({ id, taskKey, priority, dept: "dept", team: "Team", assignee }))
       },
-      "/api/kanban/boards/team": { ...board, cards: cards.map(({ id, columnId }) => ({ id, columnId })) }
+      "/api/kanban/boards/team": boardPayload
     }
-    const payload = payloads[request.url] ?? await readDetails?.(request.url, request.method)
+    const payload = payloads[request.url] ?? await readDetails?.(request.url, request.method, rawBody, { request, response, cards, server })
+    if (response.destroyed) return
     response.setHeader("content-type", "application/json")
     response.statusCode = payload === undefined ? 503 : 200
     response.end(JSON.stringify(payload ?? {}))
   })
+  server.patches = []
+  server.boardOverrides = []
+  return server
 }
 
 async function firstPoll(state) {
@@ -464,6 +539,56 @@ test("manual priorities persist before discovery and queued admission without re
   assert.equal(state.get("new")?.phase, "queued")
 })
 
+test("manual priority hold records firstSeenAt once across polls, restart, pause, manual and repeated P0", async t => {
+  const cards = [{ id: "one", taskKey: "STR-1", columnId: "todo", priority: "P0" }]
+  const server = boardServer(cards, () => [])
+  const { root, state } = await startController(t, server, { pollSeconds: 1 }, [], { manualPriorities: "P0" })
+  await firstPoll(state)
+
+  const held = state.ownership("STR-1")
+  assert.equal(held.mode, "manual")
+  assert.equal(held.cardId, "one")
+  assert.ok(Number.isFinite(held.firstSeenAt))
+  assert.equal(state.get("one"), undefined)
+  assert.equal(state.meta("capacity").hostReservations, 0)
+  const firstSeenAt = held.firstSeenAt
+
+  const nextPoll = async () => {
+    const at = state.meta("lastPoll").at
+    const deadline = AbortSignal.timeout(8000)
+    while (state.meta("lastPoll").at === at && !deadline.aborted) await sleep(25)
+    assert.ok(state.meta("lastPoll").at > at)
+  }
+  await nextPoll()
+  assert.equal(state.ownership("STR-1").firstSeenAt, firstSeenAt)
+
+  const reopened = openState(root)
+  try { assert.equal(reopened.ownership("STR-1").firstSeenAt, firstSeenAt) } finally { reopened.close() }
+
+  state.setMode("STR-1", "auto", "one", "manual")
+  await nextPoll()
+  assert.equal(state.ownership("STR-1").mode, "manual")
+  assert.equal(state.ownership("STR-1").firstSeenAt, firstSeenAt)
+  assert.equal(state.get("one"), undefined)
+
+  state.setMode("STR-1", "paused", "one", "manual")
+  assert.equal(state.ownership("STR-1").firstSeenAt, firstSeenAt)
+  state.setMode("STR-1", "auto", "one", "paused")
+  assert.equal(state.ownership("STR-1").firstSeenAt, firstSeenAt)
+  state.setMode("STR-1", "manual", "one", "auto")
+  assert.equal(state.ownership("STR-1").firstSeenAt, firstSeenAt)
+  state.setMode("STR-1", "auto", "one", "manual")
+
+  cards[0].priority = "P2"
+  await nextPoll()
+  const job = state.get("one")
+  assert.equal(job.phase, "queued")
+  assert.ok(job.createdAt >= firstSeenAt)
+  assert.equal(state.ownership("STR-1").firstSeenAt, firstSeenAt)
+  assert.equal(claimWindowElapsed(job, firstSeenAt + 599_999, state.ownership("STR-1")), false)
+  assert.equal(claimWindowElapsed(job, firstSeenAt + 600_000, state.ownership("STR-1")), true)
+})
+
 test("a fresh claim uses the current card priority before Git or card writes", async t => {
   const card = { id: "one", taskKey: "STR-1", columnId: "todo", priority: "P0" }
   const detailReads = []
@@ -548,6 +673,123 @@ test("a matching priority does not interrupt reconciliation of an existing claim
   assert.equal(state.mode(job.key, job.id), "auto")
   assert.equal(state.get(job.id).phase, "building")
   assert.deepEqual(detailReads, [])
+})
+
+for (const mode of ["503-before-write", "503-after-write", "connection-drop", "200-no-change", "stale-get"]) {
+  test(`ambiguous claim move (${mode}) reconciles from stored claiming without a second PATCH`, async t => {
+    const card = { id: "one", taskKey: "STR-1", columnId: "todo", priority: "P2" }
+    const moved = ["503-after-write", "connection-drop", "stale-get"].includes(mode)
+    const server = boardServer([card], (route, method, raw, { response, server }) => {
+      if (method !== "PATCH") return []
+      if (mode === "503-before-write") return undefined
+      if (mode === "503-after-write") { card.columnId = "work"; return undefined }
+      if (mode === "connection-drop") { card.columnId = "work"; response.destroy(); return undefined }
+      if (mode === "200-no-change") return []
+      card.columnId = "work"
+      server.boardOverrides.push({
+        board: { id: "board", deptId: "dept", teamId: "team", teamName: "Team" },
+        columns: [["todo", "todo"], ["work", "inprogress"], ["review", "review"]]
+          .map(([id, status]) => ({ id, boardId: "board", status })),
+        cards: [{ id: "one", columnId: "todo" }]
+      })
+      return []
+    })
+    const job = { id: "one", key: "STR-1", phase: "queued", cycle: 1, sourceColumn: "todo",
+      createdAt: Date.now() - 600_000, task: { priority: "P2" } }
+    const first = await startController(t, server, {}, [job], { claimId: "one", allowClaimGit: true })
+    assert.equal((await first.exited)[0], 1, first.stderr())
+    assert.equal(server.patches.length, 1)
+    assert.equal(server.patches[0].body.columnId, "work")
+    assert.equal(card.columnId, moved ? "work" : "todo")
+
+    const stored = openState(first.root)
+    let saved
+    try { saved = stored.get("one") } finally { stored.close() }
+    assert.equal(saved.phase, "claiming")
+
+    const replayServer = boardServer([card], () => [])
+    const replay = await startController(t, replayServer, {}, [saved], { claimId: "one", allowClaimGit: true })
+    const [status] = await replay.exited
+    assert.equal(replayServer.patches.length, 0)
+    if (moved) {
+      assert.equal(status, 0, replay.stderr())
+      assert.equal(replay.state.get("one").phase, "building")
+    } else {
+      assert.equal(status, 1, replay.stderr())
+      assert.match(replay.stderr(), /Interrupted card move not confirmed/)
+      assert.equal(replay.state.get("one").phase, "claiming")
+    }
+    assert.equal(card.columnId, moved ? "work" : "todo")
+  })
+}
+
+for (const pausedMode of ["paused", "manual"]) {
+  test(`claim pause after saving claiming rolls back before a later auto claim (${pausedMode})`, async t => {
+    const job = { id: "one", key: "STR-1", phase: "queued", cycle: 1, sourceColumn: "todo",
+      createdAt: Date.now() - 600_000, task: { priority: "P2" } }
+    const firstCard = { id: job.id, taskKey: job.key, columnId: "todo", priority: "P2" }
+    const firstServer = boardServer([firstCard], () => [])
+    const first = await startController(t, firstServer, {}, [job], {
+      claimId: job.id, allowClaimGit: true, claimPauseMode: pausedMode
+    })
+    assert.deepEqual(await first.exited, [0, null], first.stderr())
+    assert.equal(firstServer.patches.length, 0)
+    assert.equal(firstCard.columnId, "todo")
+    assert.equal(first.state.mode(job.key, job.id), pausedMode)
+    assert.equal(first.state.get(job.id).phase, "queued")
+
+    first.state.setMode(job.key, "auto", job.id, pausedMode)
+    assert.equal(first.state.mode(job.key, job.id), "auto")
+    assert.equal(first.state.get(job.id).phase, "queued")
+
+    const replayCard = { ...firstCard, columnId: "todo" }
+    const replayServer = boardServer([replayCard], (route, method) => {
+      if (method === "PATCH" && route === "/api/kanban/cards/one") replayCard.columnId = "work"
+      return []
+    })
+    const replay = await startController(t, replayServer, {}, [first.state.get(job.id)], {
+      claimId: job.id, allowClaimGit: true
+    })
+    assert.deepEqual(await replay.exited, [0, null], replay.stderr())
+    assert.equal(replayServer.patches.length, 1)
+    assert.equal(replayServer.patches[0].body.columnId, "work")
+    assert.equal(replayCard.columnId, "work")
+    assert.equal(replay.state.get(job.id).phase, "building")
+    assert.doesNotMatch(replay.stderr(), /Interrupted card move|uncertain/i)
+  })
+}
+
+test("claim reconciliation separates transient read errors, ambiguous writes and ownership loss", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "tasker-claim-reconcile-"))
+  const state = openState(root)
+  t.after(() => { state.close(); fs.rmSync(root, { recursive: true, force: true }) })
+  state.add({ id: "one", key: "STR-1", phase: "claiming", cycle: 1, sourceColumn: "todo",
+    createdAt: Date.now() - 600_000, workerAttempt: "attempt" })
+  const job = state.get("one")
+  const network = Object.assign(new Error("board read failed"), { code: "network" })
+  const c = { attempts: 2, interval: 15_000, get gantus() { throw network } }
+  assert.throws(() => claim(c, state, job), /board read failed/)
+  assert.equal(state.get("one").phase, "claiming")
+
+  const retried = recordWorkerError(c, state, { id: "one", cycle: 1, workerAttempt: "attempt" }, network, null)
+  assert.equal(retried.phase, "claiming")
+  assert.equal(retried.readRetries, 1)
+  assert.ok(retried.retryAt > Date.now())
+
+  const ambiguous = Object.assign(new Error("Interrupted card move not confirmed"), { ambiguous: true, code: "network" })
+  const exhausted = recordWorkerError(c, state, { id: "one", cycle: 1, workerAttempt: "attempt" }, ambiguous, null)
+  assert.equal(exhausted.phase, "blocked")
+  assert.equal(exhausted.blockedFrom, "claiming")
+  assert.equal(exhausted.readRetries, 2)
+  assert.equal(exhausted.retryAt, 0)
+  assert.match(exhausted.reason, /Interrupted card move not confirmed/)
+
+  state.setMode("STR-1", "manual", "one")
+  const current = state.get("one")
+  const lost = claim({ get gantus() { throw new Error("must not read board after ownership loss") } }, state, current)
+  assert.equal(lost, current)
+  assert.equal(state.get("one").phase, "blocked")
+  assert.equal(state.get("one").blockedFrom, "claiming")
 })
 
 for (const operation of ["discovery", "claim"]) {

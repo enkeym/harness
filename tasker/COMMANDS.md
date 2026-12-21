@@ -28,7 +28,7 @@ OpenCode V2, Python >= 3.12, git/curl/bash/flock.
 | `tasker init NAME --docker` | То же для Docker-профиля (совместимый вариант вызова). |
 | `tasker auth NAME` | Интерактивно проверяет GitLab (пользователь и базовая ветка) и Gantus (пользователь и доска), сохраняя токен и session cookie в приватный `NAME.env` с правами `600`. Ввод скрыт. |
 | `tasker migrate NAME` | Переносит существующий Docker-профиль из `~/.config/harness/tasker/` или legacy `~/.config/harness/autopilot/` в `.tasker/`: JSON/env, SQLite state и job-папки с `repo`/`cycle-*`, без расширения `taskKeys`. Требует остановки обеих версий, writer и `writer-broker`; проверяет локальный совместимый образ (`--pull=never`). При сбое оставляет маркер, блокирующий запуск; повтор под блокировками проверяет остановку, сохраняет неизменённые собственные артефакты в приватном карантине и безопасно завершает архив до/после `complete`, при конфликте сохраняет данные. |
-| `tasker doctor NAME` | Preflight без публикации: проверяет Gantus, GitLab и Docker readiness. Если у профиля нет собственных учётных данных, отдельно проверяет хост и явно пишет `Docker readiness: NOT CHECKED`. |
+| `tasker doctor NAME` | Preflight без публикации: проверяет Gantus, GitLab и Docker readiness. Если у профиля нет собственных учётных данных, отдельно проверяет хост, явно пишет `Docker readiness: NOT CHECKED` и readiness контроллера не показывает. С учётными данными запускает `doctor` контроллера: его JSON содержит `readiness` с `automaticPublication` (`external-confirmation-required`, если контроллер принимает внешние подтверждения из приватного каталога, иначе `unavailable`), `confirmationDirectory`, `confirmationReader`, `builtInTrustSource: unavailable` и `reason`; встроенного доверенного источника нет. |
 
 Минимальные поля `NAME.json`: `remote`, `baseBranch`, `branchPrefix`,
 `taskKeyPrefix`, `dockerImage`, `enabled`. В `NAME.env` обязательны
@@ -59,17 +59,19 @@ OpenCode V2, Python >= 3.12, git/curl/bash/flock.
 
 `status` показывает `mode` (auto/manual/paused), `phase`, `sessionStatus` и
 `sessionID`. `running` означает удержание execution lock, а не гарантию
-активной генерации LLM.
+активной генерации LLM. Контроллерский `status` печатает
+`Automatic publication: <automaticPublication> | <reason>`, а `status NAME --json`
+включает объект `readiness`.
 
 ## Владение задачей
 
 | Команда | Что делает |
 | --- | --- |
 | `tasker manual NAME TASK` | Переводит задачу в ручное владение: Tasker не возобновляет её автоматически. |
-| `tasker auto NAME TASK` | Возвращает задачу контроллеру. |
+| `tasker auto NAME TASK` | Снимает ручное владение и возвращает задачу контроллеру. Не снимает `blocked` и не запускает сверку заблокированной задачи. После ручной работы контроллер сверяет remote и требования; при неизвестном результате внешней записи задача проходит только сверку без повторного неоднозначного переноса. |
 | `tasker pause NAME TASK` | Временно удерживает задачу без смены владельца. |
 | `tasker resume NAME TASK` | Снимает `pause` (только для paused). |
-| `tasker retry NAME TASK` | Перечитывает результат без запуска нового turn и возобновляет reconciliation после `blocked`. Не сбрасывает identity, session, branch и неоднозначную запись. |
+| `tasker retry NAME TASK` | Для `blocked`-задачи в режиме `auto` возвращает фазу `blockedFrom` в очередь сверки без нового turn. CLI сам доску не перечитывает: последующая сверка контроллером перечитывает результат и доску. Не сбрасывает identity, session, branch и неоднозначную запись, не повторяет неоднозначную внешнюю запись автоматически. Валидное независимое подтверждение в ожидании подтверждения контроллер применяет сам и переводит задачу в `ready` без нового turn. |
 
 `auto` — режим по умолчанию: берутся только назначенные текущему сотруднику
 карточки из колонки `todo` с уникальными ID/key. `manual` исключает карточку
@@ -81,6 +83,13 @@ OpenCode V2, Python >= 3.12, git/curl/bash/flock.
     TASKER_MANUAL_PRIORITIES=P0,P1
 
 Допустимы точные значения `P0`–`P3`; пустое значение выключает правило.
+Для карточки, удержанной по приоритету, сохраняется время первого наблюдения
+с привязкой к ID/key в профиле, без создания задания и занятия worker;
+повторный опрос и рестарт срок не сдвигают, новый ID время не наследует, для
+старых записей без метки отсчёт идёт от первого доступного наблюдения. При
+явном `auto` после снижения приоритета окно в 600 000 мс считается от
+сохранённого времени; изменение приоритета не снимает `pause`/`manual`,
+ошибки и явные запреты.
 Ограничить прогон одной карточкой можно в JSON профиля:
 
     "taskKeys": ["STR-153"]

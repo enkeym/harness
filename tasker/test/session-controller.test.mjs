@@ -12,17 +12,29 @@ import {checkout, git, requirementsFingerprint} from "../project.mjs"
 import {cycleDir} from "../sessions.mjs"
 import {agent,atomicJSON,jobLock,executionLock,lockBusy,publish,receipt} from "../runtime.mjs"
 import { configureDockerRuntime } from "../controller.mjs"
+import { writeReadinessConfirmation } from "../readiness-verifier.mjs"
+import { dockerOptions, launchServe } from "./docker-controller-fixture.mjs"
 import {createEvidenceSnapshot,snapshotFileFor} from "../../opencode/tasker-evidence.mjs"
 
 const controller=new URL("../controller.mjs",import.meta.url).pathname
 const dockerTestImage = process.env.TASKER_TEST_CONTROLLER_IMAGE
 function fixture(t, profile = {}) {
   const home=fs.mkdtempSync(path.join(os.tmpdir(),"tasker-cli-session-"))
-  t.after(()=>fs.rmSync(home,{recursive:true,force:true}))
+  const cidDir=fs.mkdtempSync(path.join(home,"containers-"))
+  const cleanups=[]
+  let state
+  t.after(async()=>{
+    while(cleanups.length)await cleanups.pop()()
+    if(state)await state.close()
+    fs.rmSync(home,{recursive:true,force:true})
+  })
   const remote="git@gitlab.test:team/project.git", origin="https://gantus.test", team="board"
   const root=path.join(home,".local/state/harness/tasker",hash([origin,team,remote]))
   const c={root}, file=path.join(home,"test.json"), bin=path.join(home,"bin"), marker=path.join(home,"manual.json")
+  const locks=path.join(home,"runtime-locks")
   fs.mkdirSync(bin,{recursive:true})
+  fs.mkdirSync(locks)
+  for(const name of ["board.lock","repository.lock"])fs.writeFileSync(path.join(locks,name),"")
   fs.writeFileSync(file,JSON.stringify({enabled:true,backend:"docker",remote,baseBranch:"main",branchPrefix:"feature",envFile:"test.env",...profile}),{mode:0o600})
   fs.writeFileSync(path.join(home,"test.env"),"GANTUS_BASE_URL="+origin+"\nGANTUS_TEAM_ID="+team+"\nGANTUS_USER_ID=42\nGANTUS_SESSION_COOKIE=session=x\nGANTUS_REVIEW_COLUMN_ID=review\nGANTUS_REVIEW_FROM_COLUMN_IDS=work\nGITLAB_TOKEN=test-token\n",{mode:0o600})
   // A deterministic CLI fixture: native help is separately verified against pinned OpenCode in CI.
@@ -38,8 +50,7 @@ function fixture(t, profile = {}) {
   ].join("\n")+"\n",{mode:0o700})
   const env={...process.env,HOME:home,PATH:bin+":"+process.env.PATH}
   delete env.HARNESS_TASKER_SCOPE
-  const state=openState(root)
-  t.after(()=>state.close())
+  state=openState(root)
   state.add({id:"one",key:"STR-1",phase:"building",cycle:2,branch:"feature/STR-1"})
   const job=state.get("one"), dir=checkout(c,job)
   fs.mkdirSync(dir,{recursive:true})
@@ -51,7 +62,7 @@ function fixture(t, profile = {}) {
   const run=(op,...args)=>spawnSync(process.execPath,[controller,op,file,...args],{env,encoding:"utf8",timeout:10000})
   const start=(op,...args)=>spawn(process.execPath,[controller,op,file,...args],{env,stdio:["ignore","pipe","pipe"]})
   const status=()=>{const out=run("status","--json");assert.equal(out.status,0,out.stderr);return JSON.parse(out.stdout).jobs[0]}
-  return {c,home,marker,dir,state,job,run,start,status,env}
+  return {c,home,root,file,locks,cidDir,marker,dir,state,job,run,start,status,env,onCleanup:fn=>cleanups.push(fn)}
 }
 async function waitFor(fn,timeout=5000) {
   const end=Date.now()+timeout
@@ -402,8 +413,9 @@ test("an isolated build receipt rejects a replaced snapshot and a different Dock
 
 test("a fresh Docker controller publishes and reconciles through the production clients", {
   skip: dockerTestImage ? false : "set TASKER_TEST_CONTROLLER_IMAGE to a built tasker/docker/Dockerfile image"
-}, t => {
-  const { c, home, dir, state, job } = fixture(t)
+}, async t => {
+  const f = fixture(t, { pollSeconds: 1 })
+  const { c, home, dir, state, job, locks } = f
   const bin = path.join(home, "bin")
   const remote = git(dir, "remote", "get-url", "origin")
   const bare = path.join(home, "remote.git")
@@ -451,7 +463,7 @@ esac
   atomicJSON(path.join(cycle, "turn.json"), turn)
   atomicJSON(path.join(data, "session.json"), { sessionID, root: dir, cycle: job.cycle })
   state.save(job, {
-    phase: "building", startHead: head, task, workerAttempt: "fixture",
+    phase: "building", sourceColumn: "todo", startHead: head, task, workerAttempt: "fixture",
     previousPublication: { branch: job.branch + "-previous", mr: 2, publishedHead: head }
   })
 
@@ -514,18 +526,9 @@ process.stdout.write(JSON.stringify(result) + "\\n200")
 `, { mode: 0o700 })
   const services = path.join(home, "services.json")
   atomicJSON(services, { events: [], column: "work", comments: [], mr: null })
-  const locks = path.join(home, "runtime-locks")
-  fs.mkdirSync(locks)
-  for (const file of ["board.lock", "repository.lock"]) fs.writeFileSync(path.join(locks, file), "")
-  const source = path.resolve(import.meta.dirname, "../..")
   const run = (operation, ...args) => spawnSync("docker", [
-    "run", "--rm", "--pull=never", "--network", "none", "--user", `${process.getuid()}:${process.getgid()}`,
-    "--env", "HOME=" + home, "--env", "PATH=" + bin + ":/usr/local/bin:/usr/bin:/bin",
-    "--env", "HARNESS_TASKER_DOCKER_BOARD=" + hash(["https://gantus.test", "board"]),
-    "--env", "HARNESS_TASKER_DOCKER_REPOSITORY=" + hash(["gitlab.test", "team/project"]),
-    "--volume", `${home}:${home}`, "--volume", `${locks}:/run/tasker/locks`,
-    ...["tasker", "opencode", "bin", "ai-hooks", "skills/gantus/scripts"].flatMap(dir => ["--volume", `${source}/${dir}:/opt/harness/${dir}:ro`]),
-    dockerTestImage, "flock", "/run/tasker/locks/repository.lock", "flock", "/run/tasker/locks/board.lock",
+    "run", "--rm", ...dockerOptions(home, locks), "--entrypoint", "flock",
+    dockerTestImage, "/run/tasker/locks/repository.lock", "flock", "/run/tasker/locks/board.lock",
     "flock", path.join(c.root, "service.lock"),
     "node", "/opt/harness/tasker/controller.mjs", operation, path.join(home, "test.json"), ...args
   ], { encoding: "utf8", timeout: 30000 })
@@ -534,17 +537,21 @@ process.stdout.write(JSON.stringify(result) + "\\n200")
   const blocked = run("worker", job.id, "fixture")
   assert.equal(blocked.status, 1, blocked.stderr)
   assert.equal(state.get(job.id).blockedFrom, "building")
+  assert.equal(state.get(job.id).blockedKind, "readiness-confirmation")
+  assert.equal(state.get(job.id).proof.writerTurn, turnId)
   assert.match(state.get(job.id).reason, /Independent readiness confirmation/)
   assert.deepEqual(readServices().events, [])
   assert.equal(git(home, "--git-dir=" + bare, "for-each-ref", "refs/heads"), "")
-  const approvals = path.join(c.root, "readiness-confirmations")
-  fs.mkdirSync(approvals, { mode: 0o700 })
-  atomicJSON(path.join(approvals, turnId + ".json"), { version: 1, requestDigest: hash({ controllerRoot: c.root, remote, base: "main", turn, snapshot }) })
-  state.save(state.get(job.id), { phase: "building", reason: null })
-
-  const attempted = run("worker", job.id, "fixture")
-  assert.equal(attempted.status, 0, attempted.stderr)
-  assert.equal(state.get(job.id).phase, "publishing", state.get(job.id).reason)
+  const request = { controllerRoot: c.root, remote, base: "main", turn, snapshot }
+  const approval = writeReadinessConfirmation({ root: c.root, request, trusted: structuredClone(request) })
+  assert.equal(approval.ok, true, approval.reason)
+  const serving = await launchServe(f, "serve")
+  await waitFor(() => ["publishing", "awaiting_review"].includes(state.get(job.id).phase) &&
+    readServices().events.length >= 3, 25000)
+  await serving.stop()
+  assert.ok(["publishing", "awaiting_review"].includes(state.get(job.id).phase), state.get(job.id).reason + " " + serving.stderr())
+  assert.equal(state.get(job.id).blockedKind ?? null, null)
+  assert.equal(state.get(job.id).proof.writerTurn, turnId)
   assert.deepEqual(readServices().events, ["MR", "QA", "move"])
   assert.equal(readServices().mr.sha, head)
   assert.match(readServices().comments[0].body, new RegExp("Tasker-Commit: " + head))
