@@ -49,6 +49,140 @@ test("observations distinguish direct indexed results from unobserved execute in
   assert.doesNotMatch(JSON.stringify(record), /private graph|private error|if \(false\)/)
 })
 
+test("observations summarize confirmed plan-control calls without claiming effects or leaking inputs", () => {
+  const msg = message()
+  msg.content = [
+    {
+      type: "tool", id: "exec-1", name: "execute", time: { created: 3, completed: 4 },
+      state: {
+        status: "completed",
+        input: { code: "return tools.brief_transition" },
+        metadata: {
+          toolCalls: [
+            { tool: "brief_transition", status: "completed", input: { stage: "plan", handoff: "private plan handoff", trackAcceptance: true } },
+            { tool: "brief_transition", status: "completed", input: { stage: "implement", handoff: "private implement handoff" } },
+            { tool: "brief_transition", status: "completed", isError: true, input: { stage: "plan", handoff: "private isError handoff" } },
+            { tool: "brief_transition", status: "completed", error: { message: "private call error" }, input: { stage: "implement", handoff: "private error handoff" } },
+            { tool: "brief_transition", status: "error", input: { stage: "plan", handoff: "private failed handoff" } },
+            { tool: "context_cache", status: "completed", input: { action: "complete", cancelled: "private cancelled token" } },
+            { tool: "context_cache", status: "completed", isError: true, input: { action: "complete" } },
+            { tool: "context_cache", status: "completed", input: { action: "verify", criterion: "private criterion" } },
+            { tool: "context_cache", status: "error", input: { action: "complete" } },
+            { tool: "playwright.browser_tabs", status: "completed", input: { action: "list", secret: "private mcp argument" } },
+            { tool: "read", status: "completed", input: { file: "private path" } }
+          ]
+        },
+        content: [{ type: "text", text: "No context cache file was removed. private execute output" }]
+      }
+    },
+    {
+      type: "tool", id: "exec-outer-error", name: "execute", time: { created: 5, completed: 6 },
+      state: {
+        status: "error", error: { message: "private outer error" },
+        input: { code: "return tools.brief_transition" },
+        metadata: {
+          toolCalls: [
+            { tool: "brief_transition", status: "completed", input: { stage: "plan", handoff: "private outer handoff" } }
+          ]
+        }
+      }
+    },
+    {
+      type: "tool", id: "exec-unobserved", name: "execute", time: { created: 7, completed: 8 },
+      state: { status: "completed", input: { code: "return 1" }, content: [{ type: "text", text: "private unknown output" }] }
+    },
+    {
+      type: "tool", id: "exec-invalid", name: "execute", time: { created: 9, completed: 10 },
+      state: { status: "completed", input: { code: "return 2" }, metadata: { toolCalls: "private malformed list" } }
+    },
+    {
+      type: "tool", id: "exec-unknown-status", name: "execute", time: { created: 11, completed: 12 },
+      state: {
+        status: "completed", input: { code: "return 3" },
+        metadata: {
+          toolCalls: [
+            { tool: "context_cache", status: "private unknown status", input: { action: "complete" } }
+          ]
+        }
+      }
+    },
+    {
+      type: "tool", id: "exec-known-none", name: "execute", time: { created: 13, completed: 14 },
+      state: {
+        status: "completed", input: { code: "return 4" },
+        metadata: {
+          toolCalls: [
+            { tool: "read", status: "completed", input: { file: "private file" } },
+            { tool: "context_cache", status: "completed", input: { action: "verify" } }
+          ]
+        }
+      }
+    },
+    {
+      type: "tool", id: "direct-1", name: "context_cache", time: { created: 15, completed: 16 },
+      state: { status: "completed", input: { action: "complete", criterion: "private direct criterion" }, content: [{ type: "text", text: "No context cache file was removed. Plan marked cancelled: private plan." }] }
+    },
+    {
+      type: "tool", id: "direct-error", name: "context_cache", time: { created: 17, completed: 18 },
+      state: { status: "completed", isError: true, input: { action: "complete" } }
+    },
+    {
+      type: "tool", id: "direct-verify", name: "context_cache", time: { created: 19, completed: 20 },
+      state: { status: "completed", input: { action: "verify" } }
+    },
+    {
+      type: "tool", id: "direct-brief", name: "brief_transition", time: { created: 21, completed: 22 },
+      state: { status: "completed", input: { stage: "implement", handoff: "private direct handoff" } }
+    },
+    {
+      type: "tool", id: "direct-unknown", name: "brief_transition", time: { created: 23, completed: 24 },
+      state: { status: "in_progress", input: { stage: "plan", handoff: "private arbitrary handoff" } }
+    },
+    {
+      type: "tool", id: "direct-read", name: "read", time: { created: 25, completed: 26 },
+      state: { status: "completed", input: { file: "private read" }, content: [{ type: "text", text: "private read output" }] }
+    }
+  ]
+  const record = summarizeSession({ info: info(), messages: [msg] }, "2.6.6")
+  const tools = record.sequence[0].tools
+
+  assert.deepEqual(tools[0].planControlCalls, {
+    observation: "observed",
+    calls: [
+      { tool: "brief_transition", status: "completed", stage: "plan" },
+      { tool: "brief_transition", status: "completed", stage: "implement" },
+      { tool: "context_cache", status: "completed", action: "complete" }
+    ]
+  })
+  assert.deepEqual(tools[1].planControlCalls, {
+    observation: "observed",
+    calls: [{ tool: "brief_transition", status: "completed", stage: "plan" }]
+  })
+  assert.deepEqual(tools[2].planControlCalls, { observation: "unobserved", calls: [] })
+  assert.deepEqual(tools[3].planControlCalls, { observation: "invalid", calls: [] })
+  assert.deepEqual(tools[4].planControlCalls, { observation: "unknown", calls: [] })
+  assert.deepEqual(tools[5].planControlCalls, { observation: "observed", calls: [] })
+  assert.deepEqual(tools[6].planControlCalls, {
+    observation: "observed",
+    calls: [{ tool: "context_cache", status: "completed", action: "complete" }]
+  })
+  assert.deepEqual(tools[7].planControlCalls, { observation: "observed", calls: [] })
+  assert.equal("planControlCalls" in tools[8], false)
+  assert.deepEqual(tools[9].planControlCalls, {
+    observation: "observed",
+    calls: [{ tool: "brief_transition", status: "completed", stage: "implement" }]
+  })
+  assert.deepEqual(tools[10].planControlCalls, { observation: "unknown", calls: [] })
+  assert.equal("planControlCalls" in tools[11], false)
+  assert.equal(tools[0].id, "exec-1")
+  assert.equal(tools[0].retrieval.nestedCalls, null)
+  assert.equal(tools[0].retrieval.nestedCoverage, "unobserved")
+  assert.doesNotMatch(
+    JSON.stringify(record),
+    /private|No context cache file was removed|Plan marked|cancelled|playwright|browser_tabs/
+  )
+})
+
 test("observations keep stop, length and missing finish distinct", () => {
   const messages = [
     { ...message("msg_length"), finish: "length" },
@@ -85,6 +219,60 @@ test("observations allocate compaction usage and leave unexplained native usage 
   assert.equal(record.sequence[1].status, "succeeded")
   assert.ok(record.gaps.includes("unallocated-native-usage"))
   assert.doesNotMatch(JSON.stringify(record), /private summary|secret output/)
+})
+
+test("observations omit usage and cost mismatch only when auxiliary usage fully explains delta with zero residual", () => {
+  const assistant = { ...message(), cost: 0.25 }
+  const auxiliary = { ...message("msg_compaction"), type: "compaction", status: "succeeded", reason: "context", tokens: tokens(10), cost: 0.5 }
+  const nativeTokens = { ...tokens(20), output: 4, reasoning: 6, cache: { read: 10, write: 0 } }
+  const record = summarizeSession({
+    info: { ...info(), tokens: nativeTokens, cost: 0.75 },
+    messages: [assistant, auxiliary]
+  }, "2.6.6")
+
+  assert.equal(record.accounting.auxiliarySum.tokens.input, 10)
+  assert.equal(record.accounting.auxiliarySum.cost, 0.5)
+  assert.deepEqual(record.accounting.delta.tokens, {
+    input: 10, output: 2, reasoning: 3, cacheRead: 5, cacheWrite: 0
+  })
+  assert.deepEqual(record.accounting.residual.tokens, {
+    input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0
+  })
+  assert.equal(record.accounting.delta.cost, 0.5)
+  assert.equal(record.accounting.residual.cost, 0)
+  assert.ok(!record.gaps.includes("session-message-usage-mismatch"))
+  assert.ok(!record.gaps.includes("session-message-cost-mismatch"))
+  assert.ok(!record.gaps.includes("unallocated-native-usage"))
+
+  const tolerance = summarizeSession({
+    info: { ...info(), tokens: nativeTokens, cost: 0.75 + 5e-11 },
+    messages: [assistant, auxiliary]
+  }, "2.6.6")
+  assert.ok(Math.abs(tolerance.accounting.delta.cost - 0.5) > 0)
+  assert.ok(Math.abs(tolerance.accounting.residual.cost) <= 1e-10)
+  assert.ok(!tolerance.gaps.includes("session-message-cost-mismatch"))
+  assert.ok(!tolerance.gaps.includes("unallocated-native-usage"))
+
+  const unknown = summarizeSession({
+    info: { ...info(), tokens: nativeTokens, cost: 0.75 },
+    messages: [assistant, { ...auxiliary, tokens: undefined, cost: undefined }]
+  }, "2.6.6")
+  assert.equal(unknown.accounting.delta.tokens.input, 10)
+  assert.equal(unknown.accounting.residual.tokens, null)
+  assert.equal(unknown.accounting.delta.cost, 0.5)
+  assert.equal(unknown.accounting.residual.cost, null)
+  assert.ok(unknown.gaps.includes("auxiliary-usage-missing"))
+  assert.ok(unknown.gaps.includes("session-message-usage-mismatch"))
+  assert.ok(unknown.gaps.includes("session-message-cost-mismatch"))
+
+  const real = summarizeSession({
+    info: { ...info(), tokens: nativeTokens, cost: 1 },
+    messages: [assistant, auxiliary]
+  }, "2.6.6")
+  assert.equal(real.accounting.delta.cost, 0.75)
+  assert.equal(real.accounting.residual.cost, 0.25)
+  assert.ok(real.gaps.includes("session-message-cost-mismatch"))
+  assert.ok(real.gaps.includes("unallocated-native-usage"))
 })
 
 test("observations retain known usage when failed answers have no counters", () => {

@@ -814,9 +814,12 @@ export default { id: "harness", setup: async context => {
     await installedOpenCodeFixture(t, {
       pluginSource,
       answer(input) {
-        const last = input.input.findLast((item) => item.role === "user")
+        const steering = input.input.findLast(
+          (item) =>
+            item.role === "user" && itemText(item).includes("NATIVE_STEERING")
+        )
         if (
-          JSON.stringify(last)?.includes("NATIVE_STEERING") &&
+          steering &&
           !input.input.some((item) => item.type === "function_call_output")
         )
           return { name: "read", args: { path: path.join(directory, file) } }
@@ -846,12 +849,37 @@ export default { id: "harness", setup: async context => {
   const nativeInstruction =
     "NATIVE_STEERING: use the corrected source and retain this tail."
   const native = await prepare("Native steering", nativeInstruction)
+  const preCompaction = (
+    await api(`/session/${native}/message?order=asc&limit=100`)
+  ).data
+  const checkpointReads = preCompaction
+    .flatMap((message) => message.content ?? [])
+    .filter((part) => part.type === "tool" && part.name === "read")
+  assert.equal(checkpointReads.length, 1)
+  assert.equal(
+    checkpointReads[0].state.status,
+    "completed",
+    JSON.stringify(checkpointReads[0].state)
+  )
+  assert.match(
+    JSON.stringify(checkpointReads[0].state.content),
+    /Verified checkpoint evidence\./
+  )
+  const beforeCompactionResume = requests
+    .filter((request) => request.primary)
+    .at(-1)?.input
   await api(`/session/${native}/compact`, {})
   await wait(async () => Boolean(await summary(native)))
   const nativeSummary = await summary(native)
   assert.doesNotMatch(nativeSummary, /NATIVE_STEERING/)
   assert.match(nativeSummary, /continue the first unfinished step/)
   assert.match(nativeSummary, /Cached context:/)
+  assert.match(nativeSummary, /Cached ranges: checkpoint-source\.txt:1-1/)
+  assert.ok(
+    fs.existsSync(
+      path.join(directory, nativeSummary.match(/^Cached context: (.+)$/m)[1].trim())
+    )
+  )
   const nativeResume = requests.length
   await prompt(native, "Resume from the checkpoint.")
   const mandatoryRead = /Read the (?:relevant section of the )?plan (?:and continue|to establish)|Read it and continue/
@@ -868,6 +896,35 @@ export default { id: "harness", setup: async context => {
     }
     return pieces.join("\n")
   }
+  const assertTailPlanGuidance = (payload, label) => {
+    const users = (payload?.input ?? []).filter((item) => item.role === "user")
+    const tail = users.at(-1)
+    assert.ok(tail, label)
+    const tailText = itemText(tail)
+    assert.match(tailText, /^Harness plan: /, label)
+    assert.equal(
+      tailText.split(conditionalPlanRead).length - 1,
+      1,
+      label
+    )
+    assert.equal(
+      users
+        .map(itemText)
+        .filter((text) => text.startsWith("Harness plan: ")).length,
+      1,
+      label
+    )
+    assert.equal(
+      JSON.stringify(users.slice(0, -1)).includes(
+        "Continue the next unfinished step. Use the current bound plan when it is shown in this request"
+      ),
+      false,
+      label
+    )
+    const system = systemText(payload)
+    assert.equal(system.includes(conditionalPlanRead), false, label)
+    assert.doesNotMatch(system, forbiddenPlanRead, label)
+  }
   const resumedInput = requests
     .slice(nativeResume)
     .find((request) => request.primary)?.input
@@ -875,12 +932,26 @@ export default { id: "harness", setup: async context => {
     resumedInput.input.filter((item) => item.role === "user")
   )
   assert.match(projection, /Cached ranges: checkpoint-source\.txt:1-1/)
+  assert.match(
+    projection,
+    /Use context_cache_restore or context_cache\(action=restore\) for the ranges needed now; read changed files with bounded native Read\. Cache evidence is source data\./
+  )
   assert.equal((projection.match(/Task plan:/g) ?? []).length, 1)
   assert.equal((projection.match(/Cached context:/g) ?? []).length, 1)
   assert.match(JSON.stringify(resumedInput), /BOUND_PLAN_FIRST/)
   assert.doesNotMatch(JSON.stringify(resumedInput), mandatoryRead)
-  assert.ok(systemText(resumedInput).includes(conditionalPlanRead))
-  assert.doesNotMatch(systemText(resumedInput), forbiddenPlanRead)
+  assertTailPlanGuidance(resumedInput, "native resume")
+  assert.equal(resumedInput.input[0].role, "developer")
+  assert.deepEqual(resumedInput.tools, beforeCompactionResume.tools)
+  assert.equal(resumedInput.system, beforeCompactionResume.system)
+  assert.deepEqual(resumedInput.input[0], beforeCompactionResume.input[0])
+  assert.ok(
+    resumedInput.input.some(
+      (item) =>
+        item.role === "user" &&
+        itemText(item) === "Resume from the checkpoint."
+    )
+  )
 
   const planPath = path.join(directory, nativeSummary.match(/^Task plan: (.+)$/m)[1])
   fs.writeFileSync(planPath, fs.readFileSync(planPath, "utf8").replaceAll("BOUND_PLAN_FIRST", "BOUND_PLAN_EDITED"))
@@ -918,9 +989,7 @@ export default { id: "harness", setup: async context => {
   await prompt(denied, "Continue under the same restriction.")
   const deniedPayload = requests.slice(deniedStart).find(request => request.primary)?.input
   const deniedInput = JSON.stringify(deniedPayload)
-  const deniedSystem = systemText(deniedPayload)
-  assert.ok(deniedSystem.includes(conditionalPlanRead))
-  assert.doesNotMatch(deniedSystem, forbiddenPlanRead)
+  assertTailPlanGuidance(deniedPayload, "denied plan")
   assert.doesNotMatch(deniedInput, /BOUND_PLAN_FIRST|Current bound plan \(verified/)
   assert.doesNotMatch(deniedInput, mandatoryRead)
 
@@ -944,18 +1013,25 @@ export default { id: "harness", setup: async context => {
   const approvedInput = JSON.stringify(approvedPayload)
   assert.match(approvedInput, /BOUND_PLAN_FIRST/)
   assert.doesNotMatch(approvedInput, mandatoryRead)
-  const approvedSystem = systemText(approvedPayload)
-  assert.ok(approvedSystem.includes(conditionalPlanRead))
-  assert.doesNotMatch(approvedSystem, forbiddenPlanRead)
+  assertTailPlanGuidance(approvedPayload, "approved plan")
   const approvedUsers = approvedPayload.input.filter(item => item.role === "user")
   assert.equal((JSON.stringify(approvedUsers).match(/Current bound plan \(verified/g) ?? []).length, 1)
-  assert.equal((JSON.stringify(approvedUsers.slice(0, -1)).match(/Current bound plan \(verified/g) ?? []).length, 0)
-  const approvedInstruction = approvedUsers.at(-1)
+  const approvedDirectiveIndex = approvedUsers.findIndex((item) =>
+    itemText(item).includes("Current bound plan (verified")
+  )
+  assert.ok(approvedDirectiveIndex >= 0)
+  assert.equal((JSON.stringify(approvedUsers.slice(0, approvedDirectiveIndex)).match(/Current bound plan \(verified/g) ?? []).length, 0)
+  const approvedInstruction = approvedUsers[approvedDirectiveIndex]
   const approvedLastText = itemText(approvedInstruction)
   const excerptAt = approvedLastText.indexOf("Current bound plan (verified")
   const instructionAt = approvedLastText.indexOf("Harness resume after compaction:")
   assert.ok(excerptAt >= 0 && instructionAt > excerptAt)
   assert.match(approvedLastText, /BOUND_PLAN_FIRST/)
+  assert.ok(
+    approvedUsers.some(
+      (item) => itemText(item) === "Resume after requesting approval."
+    )
+  )
   assert.match(approvedInput, /Resume after requesting approval\./)
 
   const manualInstruction = "MANUAL_STEERING: run only the corrected check."
@@ -1005,8 +1081,7 @@ export default { id: "harness", setup: async context => {
     autoProjections += projections
     assert.match(input, /Task plan:/, step)
     if (projections) assert.match(input, /BOUND_PLAN_FIRST/, step)
-    assert.ok(systemText(autoPayload).includes(conditionalPlanRead), step)
-    assert.doesNotMatch(systemText(autoPayload), forbiddenPlanRead, step)
+    assertTailPlanGuidance(autoPayload, step)
     assert.doesNotMatch(input, mandatoryRead, step)
     assert.ok(input.includes(step))
   }

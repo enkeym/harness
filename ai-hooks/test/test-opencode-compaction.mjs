@@ -393,8 +393,13 @@ test("clearing projections removes managed stale plan blocks without an adjacent
 const projectionCount = messages =>
   (JSON.stringify(messages).match(/Current bound plan/g) ?? []).length
 const roleSequence = messages => messages.map(message => message.role)
+const isGuidance = message =>
+  message.role === "user" &&
+  message.content?.length === 1 &&
+  message.content[0].type === "text" &&
+  message.content[0].text.startsWith("Harness plan: ")
 
-test("compaction checkpoint projects before the new instruction in an existing user without adding roles", async t => {
+test("compaction checkpoint projects before the new instruction in an existing user and appends current guidance", async t => {
   const f = checkpointFixture(t)
   const plan = await f.plan(["- INITIAL_PLAN_TEXT"])
   const { summary } = await taskCheckpoint(f.context, "source")
@@ -412,13 +417,15 @@ test("compaction checkpoint projects before the new instruction in an existing u
   const first = { sessionID: "source", agent: "build", system: [], messages: structuredClone(history) }
   await projectEvent(first)
 
-  assert.equal(first.messages.length, history.length)
-  assert.deepEqual(roleSequence(first.messages), roleSequence(history))
+  assert.equal(first.messages.length, history.length + 1)
+  assert.deepEqual(roleSequence(first.messages), [...roleSequence(history), "user"])
   assert.deepEqual(first.messages.slice(0, history.length - 1), history.slice(0, history.length - 1))
   assert.equal(projectionCount(first.messages), 1)
-  assert.equal(first.messages.at(-1).content.length, 2)
-  assert.match(first.messages.at(-1).content[0].text, /^Current bound plan/)
-  assert.deepEqual(first.messages.at(-1).content[1], instruction)
+  assert.equal(first.messages[history.length - 1].content.length, 2)
+  assert.match(first.messages[history.length - 1].content[0].text, /^Current bound plan/)
+  assert.deepEqual(first.messages[history.length - 1].content[1], instruction)
+  assert.ok(isGuidance(first.messages.at(-1)))
+  assert.match(first.messages.at(-1).content[0].text, /^Harness plan: Implementation is authorized\./)
   const repeated = structuredClone(first)
   await projectEvent(repeated)
   assert.deepEqual(repeated.messages, first.messages)
@@ -430,9 +437,10 @@ test("compaction checkpoint projects before the new instruction in an existing u
   assert.match(revisedText, /REVISED_PLAN_TEXT/)
   assert.doesNotMatch(revisedText, /INITIAL_PLAN_TEXT/)
   assert.equal(projectionCount(revised.messages), 1)
-  assert.deepEqual(roleSequence(revised.messages), roleSequence(history))
+  assert.deepEqual(roleSequence(revised.messages), [...roleSequence(history), "user"])
   assert.deepEqual(revised.messages.slice(0, history.length - 1), history.slice(0, history.length - 1))
-  assert.deepEqual(revised.messages.at(-1).content[1], instruction)
+  assert.deepEqual(revised.messages[history.length - 1].content[1], instruction)
+  assert.ok(isGuidance(revised.messages.at(-1)))
   const before = JSON.stringify(first.messages)
   const after = JSON.stringify(revised.messages)
   let common = 0
@@ -466,16 +474,20 @@ test("compaction checkpoint avoids reprojecting into an earlier user before a lo
   const first = { sessionID: "source", agent: "build", system: [], messages: structuredClone(history) }
   await projectEvent(first)
 
-  assert.deepEqual(first.messages, history)
+  assert.deepEqual(first.messages.slice(0, history.length), history)
+  assert.equal(first.messages.length, history.length + 1)
+  assert.ok(isGuidance(first.messages.at(-1)))
   assert.equal(projectionCount(first.messages), 0)
-  assert.deepEqual(roleSequence(first.messages), roleSequence(history))
+  assert.deepEqual(roleSequence(first.messages), [...roleSequence(history), "user"])
   assert.equal(historyReads, 0)
   assert.equal(permissionChecks, 0)
 
   fs.writeFileSync(plan.file, fs.readFileSync(plan.file, "utf8").replaceAll("TAIL_PLAN_A", "TAIL_PLAN_B"))
   const revised = { sessionID: "source", agent: "build", system: [], messages: structuredClone(history) }
   await projectEvent(revised)
-  assert.deepEqual(revised.messages, history)
+  assert.deepEqual(revised.messages.slice(0, history.length), history)
+  assert.equal(revised.messages.length, history.length + 1)
+  assert.ok(isGuidance(revised.messages.at(-1)))
   assert.equal(projectionCount(revised.messages), 0)
   assert.deepEqual(revised.system, first.system)
   assert.equal(historyReads, 0)
@@ -487,13 +499,14 @@ test("compaction checkpoint avoids reprojecting into an earlier user before a lo
   ]
   const next = { sessionID: "source", agent: "build", system: [], messages: structuredClone(nextHistory) }
   await projectEvent(next)
-  assert.equal(next.messages.length, nextHistory.length)
-  assert.deepEqual(roleSequence(next.messages), roleSequence(nextHistory))
-  assert.deepEqual(next.messages.slice(0, -1), history)
+  assert.equal(next.messages.length, nextHistory.length + 1)
+  assert.deepEqual(roleSequence(next.messages), [...roleSequence(nextHistory), "user"])
+  assert.deepEqual(next.messages.slice(0, nextHistory.length - 1), history)
   assert.equal(projectionCount(next.messages), 1)
-  assert.match(JSON.stringify(next.messages.at(-1)), /TAIL_PLAN_B/)
+  assert.match(JSON.stringify(next.messages[nextHistory.length - 1]), /TAIL_PLAN_B/)
   assert.deepEqual(next.system, revised.system)
-  assert.deepEqual(next.messages.at(-1).content.slice(1), nextHistory.at(-1).content)
+  assert.deepEqual(next.messages[nextHistory.length - 1].content.slice(1), nextHistory.at(-1).content)
+  assert.ok(isGuidance(next.messages.at(-1)))
 
   const repeated = { sessionID: "source", agent: "build", system: [], messages: structuredClone(next.messages) }
   await projectEvent(repeated)
@@ -502,7 +515,8 @@ test("compaction checkpoint avoids reprojecting into an earlier user before a lo
 
   const cleared = structuredClone(next.messages)
   clearTaskCheckpoint(cleared)
-  assert.deepEqual(cleared, nextHistory)
+  assert.deepEqual(cleared.slice(0, nextHistory.length), nextHistory)
+  assert.ok(isGuidance(cleared.at(-1)))
   assert.equal(projectionCount(cleared), 0)
 })
 
@@ -529,8 +543,10 @@ test("compaction checkpoint keeps system stable across the limit and changes out
   )
   const afterLimit = { sessionID: "source", agent: "build", system: [], messages: structuredClone(history) }
   await projectEvent(afterLimit)
-  assert.equal(afterLimit.messages.length, history.length)
-  assert.deepEqual(roleSequence(afterLimit.messages), roleSequence(history))
+  assert.equal(afterLimit.messages.length, history.length + 1)
+  assert.deepEqual(roleSequence(afterLimit.messages), [...roleSequence(history), "user"])
+  assert.deepEqual(afterLimit.messages.slice(0, history.length - 1), history.slice(0, history.length - 1))
+  assert.ok(isGuidance(afterLimit.messages.at(-1)))
   assert.deepEqual(afterLimit.system, beforeLimit.system)
   assert.equal(projectionCount(afterLimit.messages), 1)
   assert.match(JSON.stringify(afterLimit.messages), /NEXT_FROM_EXCERPT/)
@@ -559,16 +575,20 @@ test("compaction checkpoint stays out of context in planning and projects only i
   const implementation = { sessionID: "source", agent: "build", system: [], messages: structuredClone(history) }
   await projectEvent(implementation)
   assert.equal(projectionCount(implementation.messages), 1)
-  assert.deepEqual(roleSequence(implementation.messages), roleSequence(history))
-  assert.match(JSON.stringify(implementation.system), /Implementation is authorized/)
+  assert.deepEqual(roleSequence(implementation.messages), [...roleSequence(history), "user"])
+  assert.deepEqual(implementation.system, [])
+  assert.match(implementation.messages.at(-1).content[0].text, /^Harness plan: Implementation is authorized/)
 
   f.stored.set(planKey("source"), { ...f.stored.get(planKey("source")), stage: "planning" })
   const planning = { sessionID: "source", agent: "build", system: [], messages: structuredClone(history) }
   await projectEvent(planning)
   assert.equal(projectionCount(planning.messages), 0)
-  assert.deepEqual(planning.messages, history)
-  assert.deepEqual(roleSequence(planning.messages), roleSequence(history))
-  assert.match(JSON.stringify(planning.system), /Planning phase/)
+  assert.deepEqual(planning.messages.slice(0, history.length), history)
+  assert.equal(planning.messages.length, history.length + 1)
+  assert.ok(isGuidance(planning.messages.at(-1)))
+  assert.deepEqual(roleSequence(planning.messages), [...roleSequence(history), "user"])
+  assert.deepEqual(planning.system, [])
+  assert.match(planning.messages.at(-1).content[0].text, /^Harness plan: Planning phase\./)
 })
 
 test("compaction checkpoint leaves summary-only history unchanged without a safe user target", async t => {
@@ -587,12 +607,14 @@ test("compaction checkpoint leaves summary-only history unchanged without a safe
   const event = { sessionID: "source", agent: "build", system: [], messages: structuredClone(messages) }
   await f.hooks.get("context")(event)
 
-  assert.deepEqual(event.messages, messages)
+  assert.deepEqual(event.messages.slice(0, messages.length), messages)
   assert.equal(projectionCount(event.messages), 0)
-  assert.equal(event.messages.length, 1)
+  assert.equal(event.messages.length, 2)
+  assert.ok(isGuidance(event.messages.at(-1)))
   assert.equal(historyReads, 0)
   assert.equal(permissionChecks, 0)
-  assert.match(JSON.stringify(event.system), /current bound plan when it is shown in this request/)
+  assert.deepEqual(event.system, [])
+  assert.match(event.messages.at(-1).content[0].text, /current bound plan when it is shown in this request/)
 })
 
 test("reprojecting a checkpoint replaces its own old block and rechecks authorization", async t => {
@@ -620,12 +642,14 @@ test("reprojecting a checkpoint replaces its own old block and rechecks authoriz
   f.context.permission.assert = async () => { throw new Error("Denied") }
   event = { sessionID: "source", agent: "build", system: [], messages: structuredClone(event.messages) }
   await project(event)
-  assert.deepEqual(event.messages, [
+  assert.deepEqual(event.messages.slice(0, 2), [
     { role: "user", content: [{ type: "text", text: summary }] },
     { role: "user", content: [{ type: "text", text: "Continue the old plan." }] }
   ])
+  assert.equal(event.messages.length, 3)
+  assert.ok(isGuidance(event.messages.at(-1)))
   assert.deepEqual(event.system, allowedSystem)
-  assert.doesNotMatch(JSON.stringify(event.system), /ONLY_NEW_PLAN|Current bound plan/)
+  assert.doesNotMatch(JSON.stringify(event.messages), /ONLY_NEW_PLAN|Current bound plan/)
 })
 
 test("two sequential compactions keep the open plan, items, verified state, next step and changed instruction", async (t) => {

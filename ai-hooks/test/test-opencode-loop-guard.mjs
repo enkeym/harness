@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { createHash } from "node:crypto"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -1803,7 +1804,7 @@ test("action checkpoint blocks research and grants limited targeted recoveries w
 
   const exploreState = await reached()
   const explore = await exploreState.f.contextHook({ agent: "explore", messages: exploreState.messages })
-  assert.equal(explore.guidance[0].text, `Harness research: ${actionText}`)
+  assert.equal(explore.guidance[0].text, "Harness research: Research is closed for this checkpoint. For read-only work, no action remains: Answer the supported read-only question now using retained evidence. If one decision-critical fact is missing, use only a remaining targeted recovery for that fact. Do not attempt actions or continue broad research.")
   assert.equal(explore.tools.read, undefined)
   assert.equal(explore.tools.grep, undefined)
   assert.equal(explore.tools.edit, undefined)
@@ -2096,6 +2097,194 @@ test("exhausted recoveries prompt a strategy change and timing noise cannot rese
     (await f.contextHook({ agent: "build", messages })).guidance[0].text,
     `Harness research: ${actionText}`
   )
+})
+
+test("exhausted read-only recoveries remove execute while preserving control and Build actions", async t => {
+  const stop = contextPolicy.opencode.researchStopAfter
+  const actionText = "Research is closed for this checkpoint. Execute the next required action using retained evidence. Do not finalize while required work remains."
+  const tools = () => ({
+    edit: {}, write: {}, read: {}, grep: {}, glob: {}, skill: {}, shell: {},
+    execute: {}, context_cache: {}, tokensave_tokensave_status: {}
+  })
+  const reached = async (agent, prefix) => {
+    const f = await fixture(t)
+    const messages = [{ role: "user", content: "Investigate." }]
+    for (let i = 1; i <= stop; i++)
+      observedCall(messages, "read", `${prefix}${i}`, { path: `file-${i}.mjs` }, `Source ${i}`)
+    return { f, messages, context: () => f.contextHook({ agent, messages, tools: tools() }) }
+  }
+
+  const explore = await reached("explore", "e")
+  const open = await explore.context()
+  assert.equal(open.guidance[0].text, "Harness research: Research is closed for this checkpoint. For read-only work, no action remains: Answer the supported read-only question now using retained evidence. If one decision-critical fact is missing, use only a remaining targeted recovery for that fact. Do not attempt actions or continue broad research.")
+  assert.ok(open.tools.execute)
+  await assert.doesNotReject(explore.f.before({
+    agent: "explore",
+    tool: "execute",
+    input: { code: "return await tools.tokensave.tokensave_read({})" }
+  }))
+  await assert.doesNotReject(explore.f.before({
+    agent: "explore",
+    tool: "execute",
+    input: { code: "return await tools.tokensave.tokensave_search({ query: 'missing' })" }
+  }))
+  const deadEnd = await explore.context()
+  assert.equal(deadEnd.guidance[0].text, "Harness research: Research is closed for this checkpoint. For read-only work, no action remains: Answer the supported read-only question now using retained evidence. Do not continue research or repeat rejected calls.")
+  assert.equal(deadEnd.tools.execute, undefined)
+  assert.ok(deadEnd.tools.skill)
+  assert.ok(deadEnd.tools.context_cache)
+  assert.ok(deadEnd.tools.tokensave_tokensave_status)
+  await assert.rejects(
+    explore.f.before({ agent: "explore", tool: "read", input: { path: "late.mjs" } }),
+    /All targeted recoveries are used/
+  )
+  await assert.rejects(
+    explore.f.before({
+      agent: "explore",
+      tool: "execute",
+      input: { code: "return await tools.tokensave.tokensave_read({ file: 'late.mjs' })" }
+    }),
+    /All targeted recoveries are used/
+  )
+  await assert.doesNotReject(
+    explore.f.before({ agent: "explore", tool: "context_cache", input: { action: "status" } })
+  )
+
+  const build = await reached("build", "b")
+  await build.context()
+  await assert.doesNotReject(build.f.before({ agent: "build", tool: "read", input: { path: "one.mjs" } }))
+  await assert.doesNotReject(build.f.before({ agent: "build", tool: "read", input: { path: "two.mjs" } }))
+  const buildAction = await build.context()
+  assert.equal(buildAction.guidance[0].text, `Harness research: ${actionText}`)
+  assert.ok(buildAction.tools.execute)
+  assert.ok(buildAction.tools.edit)
+  assert.ok(buildAction.tools.shell)
+  await assert.doesNotReject(build.f.before({
+    agent: "build",
+    tool: "execute",
+    input: { code: "return await tools.edit({ path: 'a.mjs', oldString: 'a', newString: 'b' })" }
+  }))
+  await assert.rejects(
+    build.f.before({ agent: "build", tool: "read", input: { path: "late.mjs" } }),
+    /All targeted recoveries are used/
+  )
+  observedCall(build.messages, "edit", "fix", { file: "a.mjs", oldString: "a", newString: "b" }, "Applied")
+  const reset = await build.context()
+  assert.deepEqual(reset.guidance, [])
+  assert.ok(reset.tools.read)
+  assert.ok(reset.tools.execute)
+})
+
+test("parallel targeted recoveries respect the limit and keep the reserved slots", async t => {
+  const stop = contextPolicy.opencode.researchStopAfter
+  const limit = contextPolicy.opencode.researchRecoveryLimit
+  const setup = async () => {
+    const f = await fixture(t)
+    const messages = [{ role: "user", content: "Investigate." }]
+    for (let i = 1; i <= stop; i++)
+      observedCall(messages, "read", "r" + i, { path: `file-${i}.mjs` }, `Source ${i}`)
+    await f.contextHook({ agent: "build", messages })
+    return f
+  }
+
+  const f = await setup()
+  const settled = await Promise.allSettled(["a", "b", "c", "d"].map(name =>
+    f.before({ agent: "build", tool: "read", input: { path: `concurrent-${name}.mjs` } })
+  ))
+  assert.equal(settled.filter(result => result.status === "fulfilled").length, limit)
+  assert.equal(settled.filter(result => result.status === "rejected").length, 4 - limit)
+  for (const result of settled.filter(result => result.status === "rejected"))
+    assert.match(result.reason.message, /All targeted recoveries are used/)
+  await assert.rejects(
+    f.before({ agent: "build", tool: "read", input: { path: "concurrent-extra.mjs" } }),
+    /All targeted recoveries are used/
+  )
+
+  const same = await setup()
+  const pair = await Promise.allSettled([
+    same.before({ agent: "build", tool: "read", input: { path: "same.mjs" } }),
+    same.before({ agent: "build", tool: "read", input: { path: "same.mjs" } })
+  ])
+  assert.equal(pair.filter(result => result.status === "fulfilled").length, 1)
+  assert.match(pair.find(result => result.status === "rejected").reason.message, /already used/)
+})
+
+test("action checkpoint rejects dynamically selected nested tool operations", async t => {
+  const stop = contextPolicy.opencode.researchStopAfter
+  const setup = async agent => {
+    const f = await fixture(t)
+    const messages = [{ role: "user", content: "Investigate." }]
+    for (let i = 1; i <= stop; i++)
+      observedCall(messages, "read", "r" + i, { path: `file-${i}.mjs` }, `Source ${i}`)
+    await f.contextHook({ agent, messages })
+    return f
+  }
+
+  const build = await setup("build")
+  await assert.rejects(build.before({
+    agent: "build",
+    tool: "execute",
+    input: {
+      code: "await tools.edit({ path: 'a.mjs', oldString: 'a', newString: 'b' }); const op = 'read'; return await tools[op]({ path: 'x.mjs' })"
+    }
+  }), /statically named tool operations/)
+  await assert.rejects(build.before({
+    agent: "build",
+    tool: "execute",
+    input: {
+      code: "const read = tools.read; await read({ path: 'x.mjs' }); return await tools.edit({ path: 'a.mjs', oldString: 'a', newString: 'b' })"
+    }
+  }), /statically named tool operations/)
+
+  const explore = await setup("explore")
+  await assert.rejects(explore.before({
+    agent: "explore",
+    tool: "execute",
+    input: {
+      code: "await tools.context_cache({ action: 'status' }); const op = 'read'; return await tools[op]({ path: 'x.mjs' })"
+    }
+  }), /statically named tool operations/)
+  await assert.doesNotReject(explore.before({
+    agent: "explore",
+    tool: "execute",
+    input: { code: "return await tools.context_cache({ action: 'status' })" }
+  }))
+})
+
+test("dead-end execute removal survives compaction and resets for a new turn and other session", async t => {
+  const stop = contextPolicy.opencode.researchStopAfter
+  const f = await fixture(t)
+  const tools = () => ({ read: {}, execute: {}, skill: {}, context_cache: {} })
+  const messages = [{ role: "user", content: "Audit." }]
+  for (let i = 1; i <= stop; i++)
+    observedCall(messages, "read", "r" + i, { path: `file-${i}.mjs` }, `Source ${i}`)
+  await f.contextHook({ agent: "explore", messages, tools: tools() })
+  await assert.doesNotReject(f.before({ agent: "explore", tool: "read", input: { path: "a.mjs" } }))
+  await assert.doesNotReject(f.before({ agent: "explore", tool: "read", input: { path: "b.mjs" } }))
+  assert.equal((await f.contextHook({ agent: "explore", messages, tools: tools() })).tools.execute, undefined)
+
+  await f.sessionHooks.get("compaction")({ sessionID: "session" })
+  f.guard.finishCompaction("session", true)
+  const resumed = [{ role: "user", content: "Compacted summary" }]
+  const compacted = await f.contextHook({ agent: "explore", messages: resumed, tools: tools() })
+  assert.equal(compacted.tools.execute, undefined)
+  assert.ok(compacted.tools.context_cache)
+
+  const other = await f.contextHook({
+    sessionID: "other",
+    agent: "explore",
+    messages: [{ role: "user", content: "Other task." }],
+    tools: tools()
+  })
+  assert.ok(other.tools.execute)
+
+  f.guard.startTurn("session", { agent: "explore" })
+  const fresh = await f.contextHook({
+    agent: "explore",
+    messages: [{ role: "user", content: "New request." }],
+    tools: tools()
+  })
+  assert.ok(fresh.tools.execute)
 })
 
 test("action checkpoint classifies JavaScript calls independently of comments, literals and optional chaining", async t => {
@@ -2500,4 +2689,1129 @@ test("execute-wrapped context_cache verify counts only VERIFIED evidence", async
     assert.deepEqual(verified.guidance, [], id)
     assert.ok(verified.tools.read, id)
   }
+})
+
+test("explore-high rejected action attempts close the loop and allow a read-only answer", async t => {
+  const stop = contextPolicy.opencode.researchStopAfter
+  const f = await fixture(t)
+  const tools = () => ({ read: {}, execute: {}, skill: {}, context_cache: {}, tokensave_tokensave_read: {} })
+  const messages = [{ role: "user", content: "Audit the failure loop." }]
+  for (let i = 1; i <= stop; i++)
+    observedCall(messages, "read", `r${i}`, { path: `file-${i}.mjs` }, `Source ${i}`)
+  const project = () => f.contextHook({ agent: "explore-high", messages, tools: tools() })
+  const open = await project()
+  assert.match(open.guidance[0].text, /Answer the supported read-only question now/)
+  assert.match(open.guidance[0].text, /For read-only work, no action remains/)
+  assert.ok(open.tools.execute)
+
+  let attemptCount = 0
+  const rejection = async (attempt, pattern) => {
+    attemptCount++
+    const id = `failed-${attemptCount}`
+    let message
+    await assert.rejects(
+      f.before({ agent: "explore-high", ...attempt }),
+      error => {
+        message = error.message
+        return true
+      }
+    )
+    assert.match(message, pattern, id)
+    assert.doesNotMatch(message, /Do not finalize/, id)
+    observedCall(messages, attempt.tool, id, attempt.input, message, "error-text")
+    const projected = await project()
+    assert.match(projected.guidance[0].text, /Answer the supported read-only question now/, id)
+    assert.match(projected.guidance[0].text, /For read-only work, no action remains/, id)
+    if (attemptCount >= contextPolicy.opencode.researchRecoveryLimit)
+      assert.equal(projected.tools.execute, undefined, id)
+    return message
+  }
+
+  await rejection({ tool: "execute", input: { code: "const op = 'read'; return await tools[op]({ path: 'a.mjs' })" } }, /statically named tool operations/)
+  await rejection({ tool: "execute", input: { code: "return 'noop-1'" } }, /Answer the supported read-only question now|concrete action tool or one targeted recovery/)
+
+  for (const path of ["recovery-1.mjs", "recovery-2.mjs"])
+    await assert.rejects(
+      f.before({ agent: "explore-high", tool: "read", input: { path } }),
+      /Answer the supported read-only question now/
+    )
+  const recovered = await project()
+  assert.match(recovered.guidance[0].text, /Answer the supported read-only question now/)
+  assert.match(recovered.guidance[0].text, /Do not continue research or repeat rejected calls/)
+  assert.equal(recovered.tools.execute, undefined)
+
+  const failures = [
+    [{ tool: "execute", input: { code: "return await tools.edit({ path: 'a.mjs', oldString: 'a', newString: 'b' })" } }, /Answer the supported read-only question now/],
+    [{ tool: "execute", input: { code: "return Promise.all([tools.read({ path: 'a.mjs' }), tools.grep({ pattern: 'x' })])" } }, /one targeted recovery|recoveries are used|Research is closed/],
+    [{ tool: "execute", input: { code: "return [await tools.edit({ path: 'b.mjs', oldString: 'a', newString: 'b' }), await tools.grep({ pattern: 'y' })]" } }, /one targeted recovery|Research is closed/],
+    [{ tool: "read", input: { path: "recovery-3.mjs" } }, /recoveries are used|Research is closed/],
+    [{ tool: "read", input: { path: "recovery-4.mjs" } }, /recoveries are used|Research is closed/],
+    [{ tool: "execute", input: { code: "return await tools.tokensave.tokensave_read({ file: 'late.mjs' })" } }, /recoveries are used|Research is closed/],
+    [{ tool: "execute", input: { code: "const op = 'grep'; return await tools[op]({ pattern: 'z' })" } }, /statically named tool operations/],
+    [{ tool: "execute", input: { code: "return 'noop-2'" } }, /Answer the supported read-only question now|concrete action tool or one targeted recovery/]
+  ]
+  for (const [attempt, pattern] of failures)
+    await rejection(attempt, pattern)
+  assert.equal(attemptCount, 10)
+  const closed = await project()
+  assert.match(closed.guidance[0].text, /Answer the supported read-only question now/)
+  assert.equal(closed.tools.execute, undefined)
+})
+
+test("action checkpoint distinguishes local tool names from real dynamic operations", async t => {
+  const f = await fixture(t)
+  const messages = [{ role: "user", content: "Investigate and fix." }]
+  for (let i = 1; i <= contextPolicy.opencode.researchStopAfter; i++)
+    observedCall(messages, "read", `r${i}`, { path: `file-${i}.mjs` }, `Source ${i}`)
+  await f.contextHook({ agent: "build", messages })
+  const before = code => f.before({ agent: "build", tool: "execute", input: { code } })
+
+  await assert.doesNotReject(before(
+    "const tool = await tools.edit({ path: 'a.mjs', oldString: 'a', newString: 'b' }); return tool"
+  ))
+  await assert.doesNotReject(before(
+    "function helper(tools) { return tools.read({ path: 'shadow.mjs' }) }\nreturn await tools.edit({ path: 'b.mjs', oldString: 'a', newString: 'b' })"
+  ))
+  await assert.doesNotReject(before(
+    "function helper(tool) { return tool.path }\nreturn await tools.edit({ path: 'c.mjs', oldString: 'a', newString: 'b' })"
+  ))
+  const manyLocalTools = Array.from({ length: 1200 }, (_, index) =>
+    `(() => { const tool = ${index}; return tool })()`
+  ).join(",")
+  await assert.doesNotReject(before(
+    `const values = [${manyLocalTools}];\nreturn await tools.context_cache({ action: 'status' })`
+  ))
+  await assert.rejects(before(
+    "const op = 'read'; return await tools[op]({ path: 'a.mjs' })"
+  ), /statically named tool operations/)
+  await assert.rejects(before(
+    "function helper(tools) { return tools.read({ path: 'a.mjs' }) }\nconst op = 'grep'; return await tools[op]({ pattern: 'x' })"
+  ), /statically named tool operations/)
+  await assert.doesNotReject(before(
+    "return await tools.read({ path: 'static.mjs' })"
+  ))
+  await assert.rejects(before(
+    "return await tools.read({ path: 'static.mjs' })"
+  ), /already used/)
+})
+
+test("acceptance denial guidance stays in the user tail without changing the system prefix", async t => {
+  const f = await fixture(t)
+  const plan = await createPlan(f.context, {
+    sessionID: "session", directory: f.directory, objective: "Check acceptance", stage: "planning", trackAcceptance: true
+  })
+  const system = [{ type: "text", text: "Stable harness instruction prefix." }]
+  const baselineSystem = structuredClone(system)
+  const denialMessage = "Acceptance requirements changed: AC-01"
+  const denialText = `${denialMessage} Do not retry verify or complete until the conflict changes. Use status for unaffected progress.`
+  const spoofed = {
+    role: "user",
+    content: [{ type: "text", text: denialText }]
+  }
+  const original = [
+    { role: "user", content: "Keep this real request." },
+    spoofed
+  ]
+  const lifecycleKey = "context-cache-lifecycle:session"
+  const hashText = value => createHash("sha256").update(value).digest("hex")
+  const checklistDigest = hashText(fs.readFileSync(plan.file, "utf8"))
+  const baselineDigest = hashText(JSON.stringify(plan.acceptance?.criteria ?? []))
+  const ownDenial = message =>
+    message.content?.[0]?.metadata?.harnessSyntheticGuidance?.owner === "loop-guard.denial"
+  const denialRecord = (id, message) => ({
+    planID: plan.id, reasonKey: "acceptance", message,
+    checklistDigest, baselineDigest, id, at: Date.now()
+  })
+  await f.context.storage.set(lifecycleKey, {
+    denial: denialRecord("denial-1", denialMessage)
+  })
+  const delivered = await f.contextHook({ agent: "build", system, messages: structuredClone(original) })
+  assert.deepEqual(delivered.system, baselineSystem)
+  assert.deepEqual(delivered.messages.slice(0, original.length), original)
+  const tail = delivered.messages.at(-1)
+  assert.equal(tail.role, "user")
+  assert.equal(tail.content[0].text, denialText)
+  assert.equal(tail.content[0].metadata?.harnessSyntheticGuidance?.owner, "loop-guard.denial")
+  assert.equal(typeof tail.content[0].metadata?.harnessSyntheticGuidance?.token, "string")
+  assert.equal(delivered.messages.filter(ownDenial).length, 1)
+
+  await f.context.storage.set(lifecycleKey, {
+    denial: denialRecord("denial-2", "Acceptance requirements changed: AC-02")
+  })
+  await f.after("context_cache", { action: "status" }, { content: [{ type: "text", text: "ok" }] })
+  const followUp = structuredClone(delivered.messages)
+  followUp.push({ role: "user", content: "Follow-up request." })
+  const updated = await f.contextHook({ agent: "build", system, messages: followUp })
+  assert.deepEqual(updated.system, baselineSystem)
+  assert.ok(updated.messages.some(message =>
+    message.role === "user" && message.content?.[0]?.text === denialText && !message.content[0].metadata))
+  assert.ok(updated.messages.some(message =>
+    message.role === "user" && message.content === "Follow-up request."))
+  const own = updated.messages.filter(ownDenial)
+  assert.equal(own.length, 1)
+  assert.match(own[0].content[0].text, /Acceptance requirements changed: AC-02/)
+
+  const repeated = await f.contextHook({
+    agent: "build",
+    system,
+    messages: structuredClone(updated.messages)
+  })
+  assert.equal(repeated.messages.filter(ownDenial).length, 0)
+
+  await f.context.storage.set(lifecycleKey, {
+    denial: denialRecord("denial-3", "Acceptance requirements changed: AC-03")
+  })
+  await f.after("context_cache", { action: "status" }, { content: [{ type: "text", text: "ok" }] })
+  const reopened = await f.contextHook({
+    agent: "build",
+    system,
+    messages: structuredClone(updated.messages)
+  })
+  assert.equal(reopened.messages.filter(ownDenial).length, 1)
+  await f.context.storage.set(planKey("session"), { ...plan, completedAt: Date.now() })
+  const closed = await f.contextHook({
+    agent: "build",
+    system,
+    messages: structuredClone(reopened.messages)
+  })
+  assert.equal(closed.messages.filter(ownDenial).length, 0)
+  assert.ok(closed.messages.some(message =>
+    message.role === "user" && message.content?.[0]?.text === denialText && !message.content[0].metadata))
+})
+
+test("synthetic harness guidance in the user tail does not reset research progress", async t => {
+  const f = await fixture(t)
+  const messages = [{ role: "user", content: "Investigate and act on the plan." }]
+  for (let i = 1; i <= contextPolicy.opencode.researchStopAfter; i++)
+    observedCall(messages, "read", `r${i}`, { path: `file-${i}.mjs` }, `Source ${i}`)
+  const first = await f.contextHook({ agent: "build", messages: structuredClone(messages) })
+  assert.match(first.guidance[0].text, /Research is closed for this checkpoint/)
+  const continued = structuredClone(first.messages)
+  continued.push({
+    role: "user",
+    content: [{
+      type: "text",
+      text: "Harness plan: Planning phase.",
+      metadata: {
+        harnessSyntheticGuidance: {
+          owner: "brief",
+          token: globalThis[Symbol.for("harness.syntheticGuidance.token")]
+        }
+      }
+    }]
+  })
+  observedCall(continued, "read", "r6", { path: "file-6.mjs" }, "Fresh source")
+  const repeated = await f.contextHook({ agent: "build", messages: continued })
+  assert.match(repeated.guidance[0].text, /Research is closed for this checkpoint/)
+  assert.match(repeated.guidance[0].text, /Do not finalize while required work remains/)
+})
+
+const actionTools = () => ({
+  edit: {}, write: {}, read: {}, grep: {}, glob: {}, skill: {}, shell: {},
+  execute: {}, context_cache: {}, tokensave_tokensave_status: {}
+})
+
+test("read-only exhausted execute is rejected and guidance has no unavailable actions", async t => {
+  const stop = contextPolicy.opencode.researchStopAfter
+  const limit = contextPolicy.opencode.researchRecoveryLimit
+  const reached = async agent => {
+    const f = await fixture(t)
+    const messages = [{ role: "user", content: "Audit." }]
+    for (let i = 1; i <= stop; i++)
+      observedCall(messages, "read", "r" + i, { path: `file-${i}.mjs` }, `Source ${i}`)
+    const project = () => f.contextHook({ agent, messages, tools: actionTools() })
+    return { f, messages, project }
+  }
+  const explore = await reached("explore-high")
+  const open = await explore.project()
+  assert.match(open.guidance[0].text, /^Harness research: Research is closed for this checkpoint\./)
+  assert.doesNotMatch(open.guidance[0].text, /Execute the next required action|Do not finalize|delegate/i)
+  assert.ok(open.tools.execute)
+
+  await assert.doesNotReject(explore.f.before({
+    agent: "explore-high",
+    tool: "read",
+    input: { path: "recovery-1.mjs" }
+  }))
+  observedCall(explore.messages, "read", "recovery-1", { path: "recovery-1.mjs" }, "Recovered")
+  await assert.doesNotReject(explore.f.before({
+    agent: "explore-high",
+    tool: "execute",
+    input: { code: "return await tools.tokensave.tokensave_read({ file: 'recovery-2.mjs' })" }
+  }))
+  await assert.rejects(explore.f.before({
+    agent: "explore-high",
+    tool: "execute",
+    input: { code: "return await tools.edit({ path: 'a.mjs', oldString: 'a', newString: 'b' })" }
+  }), /Research is closed/)
+  await assert.rejects(explore.f.before({
+    agent: "explore-high",
+    tool: "execute",
+    input: { code: "return 'no-op'" }
+  }), /Research is closed/)
+  const exhausted = await explore.project()
+  assert.equal(exhausted.tools.execute, undefined)
+  assert.match(exhausted.guidance[0].text, /^Harness research: Research is closed for this checkpoint\./)
+  assert.doesNotMatch(exhausted.guidance[0].text, /targeted recovery|delegate|Execute the next|Do not finalize/i)
+
+  await assert.rejects(explore.f.before({
+    agent: "explore-high",
+    tool: "execute",
+    input: { code: "return await tools.tokensave.tokensave_read({ file: 'late.mjs' })" }
+  }), /Research is closed/)
+
+  const build = await reached("build")
+  await build.project()
+  await assert.doesNotReject(build.f.before({ agent: "build", tool: "read", input: { path: "same.mjs" } }))
+  await assert.rejects(build.f.before({ agent: "build", tool: "read", input: { path: "same.mjs" } }), /already used/)
+  await assert.rejects(build.f.before({ agent: "build", tool: "read", input: { path: "same.mjs" } }), /already used/)
+  const buildAction = await build.project()
+  assert.ok(buildAction.tools.execute)
+  assert.ok(buildAction.tools.edit)
+  await assert.doesNotReject(build.f.before({
+    agent: "build",
+    tool: "execute",
+    input: { code: "return await tools.tokensave.tokensave_read({ file: 'single.mjs' })" }
+  }))
+})
+
+test("action checkpoint rejects repeated nested execute recoveries without breaking allowed calls", async t => {
+  const stop = contextPolicy.opencode.researchStopAfter
+  const setUp = async agent => {
+    const f = await fixture(t)
+    const messages = [{ role: "user", content: "Audit." }]
+    for (let i = 1; i <= stop; i++)
+      observedCall(messages, "read", "r" + i, { path: `file-${i}.mjs` }, `Source ${i}`)
+    await f.contextHook({ agent, messages })
+    return code => f.before({ agent, tool: "execute", input: { code } })
+  }
+  for (const [agent, code] of [
+    ["build", "return [1, 2].map(x => tools.tokensave.tokensave_read({ file: 'a' + x + '.mjs' }))"],
+    ["build", "for (let i = 0; i < 2; i++) await tools.tokensave.tokensave_read({ file: 'loop' + i + '.mjs' }); return 'done'"],
+    ["build", "async function load() { return await tools.tokensave.tokensave_read({ file: 'same.mjs' }) }\nawait load(); return await load()"],
+    ["explore-high", "return [1, 2].map(x => tools.tokensave.tokensave_read({ file: 'a' + x + '.mjs' }))"]
+  ]) {
+    const call = await setUp(agent)
+    await assert.rejects(call(code), /targeted recovery|Research is closed/, code)
+  }
+
+  const build = await setUp("build")
+  await assert.doesNotReject(build("return await tools.tokensave.tokensave_read({ file: 'direct.mjs' })"))
+  await assert.doesNotReject(build(
+    "return Promise.all([tools.tokensave.tokensave_status({}), tools.tokensave.tokensave_read({ file: 'mixed.mjs' })])"
+  ))
+  await assert.rejects(build(
+    "return [await tools.edit({ path: 'a.mjs', oldString: 'a', newString: 'b' }), await tools.tokensave.tokensave_read({ file: 'x.mjs' })]"
+  ), /one targeted recovery|Research is closed/)
+})
+
+test("ten varied execute and read rejections stay closed without successful recovery", async t => {
+  const stop = contextPolicy.opencode.researchStopAfter
+  const limit = contextPolicy.opencode.researchRecoveryLimit
+  const f = await fixture(t)
+  const messages = [{ role: "user", content: "Audit the loop." }]
+  for (let i = 1; i <= stop; i++)
+    observedCall(messages, "read", "r" + i, { path: `file-${i}.mjs` }, `Source ${i}`)
+  const project = () => f.contextHook({ agent: "explore-high", messages, tools: actionTools() })
+  await project()
+  for (let i = 1; i <= limit; i++) {
+    await assert.doesNotReject(f.before({
+      agent: "explore-high", tool: "read", input: { path: `used-${i}.mjs` }
+    }))
+    observedCall(messages, "read", `used-${i}`, { path: `used-${i}.mjs` }, `Recovered ${i}`)
+    await project()
+  }
+  const variants = [
+    { tool: "execute", input: { code: "const op='read'; return await tools[op]({ path: 'x.mjs' })" } },
+    { tool: "read", input: { path: "late-1.mjs" } },
+    { tool: "execute", input: { code: "return await tools.tokensave.tokensave_read({ file: 'late-1.mjs' })" } },
+    { tool: "read", input: { path: "late-2.mjs" } },
+    { tool: "execute", input: { code: "return await tools.edit({ path: 'a.mjs', oldString: 'a', newString: 'b' })" } },
+    { tool: "execute", input: { code: "return 'noop'" } },
+    { tool: "read", input: { path: "late-3.mjs" } },
+    { tool: "execute", input: { code: "return Promise.all([tools.read({ path: 'a.mjs' }), tools.read({ path: 'b.mjs' })])" } },
+    { tool: "read", input: { path: "late-4.mjs" } },
+    { tool: "execute", input: { code: "return await tools.tokensave.tokensave_search({ query: 'late' })" } }
+  ]
+  for (const [index, attempt] of variants.entries()) {
+    await assert.rejects(
+      f.before({ agent: "explore-high", ...attempt }),
+      /Research is closed/,
+      `attempt ${index + 1}`
+    )
+    observedCall(messages, attempt.tool, `late-${index}`, attempt.input, "Harness research: rejected", "error-text")
+    const current = await project()
+    assert.equal(current.tools.execute, undefined, `attempt ${index + 1}`)
+  }
+})
+
+test("old edit and verify do not reset recoveries on every projection", async t => {
+  const stop = contextPolicy.opencode.researchStopAfter
+  for (const agent of ["build", "explore-high"]) {
+    const f = await fixture(t)
+    const messages = [{ role: "user", content: "Fix and audit." }]
+    if (agent === "build")
+      observedCall(messages, "edit", "old-edit", { file: "a.mjs", oldString: "a", newString: "b" }, "Applied edit")
+    else
+      observedCall(
+        messages,
+        "context_cache",
+        "old-verify",
+        { action: "verify" },
+        '[{"id":"AC-01","status":"VERIFIED"}]'
+      )
+    for (let i = 1; i <= stop; i++)
+      observedCall(messages, "read", "r" + i, { path: `file-${i}.mjs` }, `Source ${i}`)
+    const project = () => f.contextHook({ agent, messages, tools: actionTools() })
+    const before = (tool, input, id) => f.before({ agent, tool, input, id })
+    const recovered = async (path, index) => {
+      await assert.doesNotReject(before("read", { path }, `ok-${index}`), `${agent} recovery ${index}`)
+      observedCall(messages, "read", `ok-${index}`, { path }, `Recovered ${index}`)
+      await project()
+    }
+    await project()
+    await recovered("recovery-1.mjs", 1)
+    await assert.rejects(
+      before("read", { path: "recovery-1.mjs" }, "repeat-1"),
+      /already used/,
+      `${agent} repeated recovery`
+    )
+    observedCall(
+      messages,
+      "read",
+      "repeat-1",
+      { path: "recovery-1.mjs" },
+      "Harness research: rejected",
+      "error-text"
+    )
+    await project()
+    await recovered("recovery-2.mjs", 2)
+    for (const index of [3, 4, 5]) {
+      await assert.rejects(
+        before("read", { path: `recovery-${index}.mjs` }, `extra-${index}`),
+        /recoveries are used/,
+        `${agent} extra recovery ${index}`
+      )
+      observedCall(
+        messages,
+        "read",
+        `extra-${index}`,
+        { path: `recovery-${index}.mjs` },
+        "Harness research: rejected",
+        "error-text"
+      )
+      await project()
+    }
+    if (agent === "build") {
+      observedCall(messages, "edit", "fresh-edit", { file: "a.mjs", oldString: "b", newString: "c" }, "Applied edit")
+      const reset = await project()
+      assert.deepEqual(reset.guidance, [])
+      for (let i = 1; i <= stop; i++)
+        observedCall(messages, "read", `after-edit-r${i}`, { path: `after-${i}.mjs` }, `After ${i}`)
+      await project()
+      await recovered("after-edit-1.mjs", 6)
+      await assert.rejects(
+        before("read", { path: "after-edit-1.mjs" }, "after-repeat"),
+        /already used/
+      )
+    }
+  }
+})
+
+test("one nested execute operation consumes one targeted recovery attempt", async t => {
+  const stop = contextPolicy.opencode.researchStopAfter
+  const limit = contextPolicy.opencode.researchRecoveryLimit
+  const f = await fixture(t)
+  const messages = [{ role: "user", content: "Audit." }]
+  for (let i = 1; i <= stop; i++)
+    observedCall(messages, "read", "r" + i, { path: `file-${i}.mjs` }, `Source ${i}`)
+  const project = () => f.contextHook({ agent: "explore-high", messages, tools: actionTools() })
+  await project()
+  const before = event => f.toolHooks.get("execute.before")({
+    sessionID: "session",
+    agent: "explore-high",
+    ...event
+  })
+  const after = event => f.toolHooks.get("execute.after")({
+    sessionID: "session",
+    agent: "explore-high",
+    status: "completed",
+    result: {},
+    ...event
+  })
+  const operation = async index => {
+    const code = `return await tools.tokensave.tokensave_read({ file: "source.mjs", mode: "lines", lines: "${index}-${index}" })`
+    const input = { file: "source.mjs", mode: "lines", lines: `${index}-${index}` }
+    const messageID = `msg-${index}`
+    await assert.doesNotReject(before({
+      tool: "execute",
+      messageID,
+      id: `call-wrapper-${index}`,
+      codemode: false,
+      input: { code }
+    }))
+    await assert.doesNotReject(before({
+      tool: "tokensave_tokensave_read",
+      messageID,
+      id: `call-nested-${index}`,
+      codemode: true,
+      input
+    }))
+    await after({
+      tool: "tokensave_tokensave_read",
+      messageID,
+      id: `call-nested-${index}`,
+      codemode: true,
+      input
+    })
+    await after({
+      tool: "execute",
+      messageID,
+      id: `call-wrapper-${index}`,
+      codemode: false,
+      input: { code }
+    })
+  }
+
+  for (let index = 1; index <= limit; index++) {
+    await operation(index)
+    const current = await project()
+    assert.match(current.guidance[0].text, /Answer the supported read-only question now/)
+    if (index < limit) assert.ok(current.tools.execute, `execute remains after recovery ${index}`)
+    else assert.equal(current.tools.execute, undefined, "execute removed after all recoveries")
+  }
+  const exhausted = await project()
+  assert.match(
+    exhausted.guidance[0].text,
+    /All targeted recoveries are used without confirmed progress|Do not continue research or repeat rejected calls/
+  )
+  assert.doesNotMatch(exhausted.guidance[0].text, /remaining targeted recovery/)
+  await assert.rejects(before({
+    tool: "execute",
+    messageID: "msg-late",
+    id: "call-wrapper-late",
+    codemode: false,
+    input: { code: "return await tools.tokensave.tokensave_read({ file: 'late.mjs' })" }
+  }), /All targeted recoveries are used/)
+  await assert.rejects(before({
+    tool: "tokensave_tokensave_read",
+    messageID: "msg-late",
+    id: "call-nested-late",
+    codemode: true,
+    input: { file: "late.mjs" }
+  }), /All targeted recoveries are used/)
+})
+
+test("nested execute recovery linkage fails closed for failed, repeated, isolated and concurrent calls", async t => {
+  const stop = contextPolicy.opencode.researchStopAfter
+  const limit = contextPolicy.opencode.researchRecoveryLimit
+  const setup = async (agent = "explore-high") => {
+    const f = await fixture(t)
+    const messages = [{ role: "user", content: "Audit." }]
+    for (let i = 1; i <= stop; i++)
+      observedCall(messages, "read", "r" + i, { path: `file-${i}.mjs` }, `Source ${i}`)
+    await f.contextHook({ agent, messages, tools: actionTools() })
+    const before = event => f.toolHooks.get("execute.before")({
+      sessionID: "session",
+      agent,
+      ...event
+    })
+    const after = event => f.toolHooks.get("execute.after")({
+      sessionID: "session",
+      agent,
+      status: "completed",
+      result: {},
+      ...event
+    })
+    return { f, messages, before, after }
+  }
+  const readCode = index => `return await tools.tokensave.tokensave_read({ file: "source.mjs", mode: "lines", lines: "${index}-${index}" })`
+  const nested = (index, messageID, codemode = true) => ({
+    tool: "tokensave_tokensave_read",
+    messageID,
+    id: `call-nested-${index}`,
+    codemode,
+    input: { file: "source.mjs", mode: "lines", lines: `${index}-${index}` }
+  })
+
+  const cancelled = await setup()
+  await assert.doesNotReject(cancelled.before({
+    tool: "execute",
+    messageID: "msg-cancel",
+    id: "call-wrapper-cancel",
+    codemode: false,
+    input: { code: readCode(1) }
+  }))
+  await cancelled.after({
+    tool: "execute",
+    messageID: "msg-cancel",
+    id: "call-wrapper-cancel",
+    codemode: false,
+    status: "error",
+    error: new Error("cancelled"),
+    input: { code: readCode(1) }
+  })
+  await assert.rejects(cancelled.before(nested(1, "msg-cancel")), /already used/)
+  await assert.doesNotReject(cancelled.before({
+    tool: "execute",
+    messageID: "msg-cancel-next",
+    id: "call-wrapper-cancel-next",
+    codemode: false,
+    input: { code: readCode(2) }
+  }))
+  await assert.rejects(cancelled.before({
+    tool: "execute",
+    messageID: "msg-cancel-late",
+    id: "call-wrapper-cancel-late",
+    codemode: false,
+    input: { code: readCode(3) }
+  }), /All targeted recoveries are used/)
+
+  const repeated = await setup()
+  const repeatedCode = readCode(1)
+  await assert.doesNotReject(repeated.before({
+    tool: "execute",
+    messageID: "msg-repeat-1",
+    id: "call-wrapper-repeat-1",
+    codemode: false,
+    input: { code: repeatedCode }
+  }))
+  await assert.doesNotReject(repeated.before(nested(1, "msg-repeat-1")))
+  await repeated.after(nested(1, "msg-repeat-1"))
+  await repeated.after({
+    tool: "execute",
+    messageID: "msg-repeat-1",
+    id: "call-wrapper-repeat-1",
+    codemode: false,
+    input: { code: repeatedCode }
+  })
+  await assert.rejects(repeated.before({
+    tool: "execute",
+    messageID: "msg-repeat-2",
+    id: "call-wrapper-repeat-2",
+    codemode: false,
+    input: { code: repeatedCode }
+  }), /already used/)
+  if (limit > 1) {
+    await assert.doesNotReject(repeated.before({
+      tool: "execute",
+      messageID: "msg-repeat-3",
+      id: "call-wrapper-repeat-3",
+      codemode: false,
+      input: { code: readCode(2) }
+    }))
+  }
+
+  const isolated = await setup()
+  await assert.doesNotReject(isolated.before({
+    tool: "execute",
+    messageID: "msg-shared",
+    id: "call-wrapper-isolated",
+    codemode: false,
+    input: { code: readCode(1) }
+  }))
+  await assert.doesNotReject(isolated.before(nested(2, "msg-other")))
+  await assert.rejects(isolated.before({
+    tool: "execute",
+    messageID: "msg-isolated-next",
+    id: "call-wrapper-isolated-next",
+    codemode: false,
+    input: { code: readCode(3) }
+  }), /All targeted recoveries are used/)
+
+  const noSignal = await setup()
+  await assert.doesNotReject(noSignal.before({
+    tool: "execute",
+    messageID: "msg-signal",
+    id: "call-wrapper-signal",
+    codemode: false,
+    input: { code: readCode(1) }
+  }))
+  await assert.rejects(noSignal.before(nested(1, "msg-signal", false)), /already used/)
+  await assert.doesNotReject(noSignal.before({
+    tool: "execute",
+    messageID: "msg-signal-next",
+    id: "call-wrapper-signal-next",
+    codemode: false,
+    input: { code: readCode(2) }
+  }))
+  await assert.rejects(noSignal.before({
+    tool: "execute",
+    messageID: "msg-signal-late",
+    id: "call-wrapper-signal-late",
+    codemode: false,
+    input: { code: readCode(3) }
+  }), /All targeted recoveries are used/)
+
+  const isolatedSession = await setup()
+  const otherMessages = [{ role: "user", content: "Audit other session." }]
+  for (let i = 1; i <= stop; i++)
+    observedCall(otherMessages, "read", "o" + i, { path: `other-${i}.mjs` }, `Other ${i}`)
+  await isolatedSession.f.contextHook({
+    sessionID: "other",
+    agent: "explore-high",
+    messages: otherMessages,
+    tools: actionTools()
+  })
+  await assert.doesNotReject(isolatedSession.before({
+    sessionID: "other",
+    tool: "read",
+    input: { path: "other-recovery.mjs" }
+  }))
+  await assert.doesNotReject(isolatedSession.before({
+    tool: "execute",
+    messageID: "msg-session-shared",
+    id: "call-wrapper-session-main",
+    codemode: false,
+    input: { code: readCode(1) }
+  }))
+  await assert.doesNotReject(isolatedSession.before({
+    sessionID: "other",
+    ...nested(1, "msg-session-shared")
+  }))
+  await assert.rejects(isolatedSession.before({
+    sessionID: "other",
+    tool: "execute",
+    messageID: "msg-session-other-next",
+    id: "call-wrapper-session-other",
+    codemode: false,
+    input: { code: readCode(3) }
+  }), /All targeted recoveries are used/)
+
+  const concurrent = await setup("build")
+  for (const index of [1, 2]) {
+    await assert.doesNotReject(concurrent.before({
+      tool: "execute",
+      messageID: "msg-concurrent",
+      id: `call-wrapper-concurrent-${index}`,
+      codemode: false,
+      input: { code: readCode(index) }
+    }))
+  }
+  await assert.rejects(
+    concurrent.before(nested(3, "msg-concurrent")),
+    /All targeted recoveries are used/
+  )
+  await assert.doesNotReject(concurrent.before(nested(1, "msg-concurrent")))
+  await assert.doesNotReject(concurrent.before(nested(2, "msg-concurrent")))
+
+  const oneWrapper = await setup()
+  await assert.doesNotReject(oneWrapper.before({
+    tool: "execute",
+    messageID: "msg-one",
+    id: "call-wrapper-one",
+    codemode: false,
+    input: { code: readCode(1) }
+  }))
+  await assert.doesNotReject(oneWrapper.before(nested(1, "msg-one")))
+  await assert.doesNotReject(oneWrapper.before(nested(2, "msg-one")))
+  await assert.rejects(oneWrapper.before(nested(3, "msg-one")), /All targeted recoveries are used/)
+})
+
+test("nested execute linkage matches spread, computed and variable arguments without double charge", async t => {
+  const stop = contextPolicy.opencode.researchStopAfter
+  const setup = async () => {
+    const f = await fixture(t)
+    const messages = [{ role: "user", content: "Audit." }]
+    for (let i = 1; i <= stop; i++)
+      observedCall(messages, "read", "r" + i, { path: `file-${i}.mjs` }, `Source ${i}`)
+    await f.contextHook({ agent: "explore-high", messages, tools: actionTools() })
+    const before = event => f.toolHooks.get("execute.before")({
+      sessionID: "session",
+      agent: "explore-high",
+      ...event
+    })
+    const after = event => f.toolHooks.get("execute.after")({
+      sessionID: "session",
+      agent: "explore-high",
+      status: "completed",
+      result: {},
+      ...event
+    })
+    return { before, after }
+  }
+  const wrapper = (state, id, code, messageID = `msg-${id}`) => state.before({
+    tool: "execute",
+    messageID,
+    id,
+    codemode: false,
+    input: { code }
+  })
+  const nested = state => state.before({
+    tool: "tokensave_tokensave_read",
+    messageID: "msg-spread",
+    id: "call-nested-spread",
+    codemode: true,
+    input: { file: "source.mjs", mode: "lines", lines: "1-1" }
+  })
+  const nextWrapper = state => wrapper(
+    state,
+    "call-wrapper-next",
+    `return await tools.tokensave.tokensave_read({ file: "next.mjs" })`,
+    "msg-next"
+  )
+
+  const spread = await setup()
+  await assert.doesNotReject(wrapper(
+    spread,
+    "call-wrapper-spread",
+    `const opts = { mode: "lines" }; return await tools.tokensave.tokensave_read({ ...opts, file: "source.mjs", lines: "1-1" })`,
+    "msg-spread"
+  ))
+  await assert.doesNotReject(nested(spread))
+  await assert.doesNotReject(nextWrapper(spread))
+
+  const computed = await setup()
+  await assert.doesNotReject(wrapper(
+    computed,
+    "call-wrapper-computed",
+    `const field = "file"; return await tools.tokensave.tokensave_read({ [field]: "source.mjs", mode: "lines", lines: "1-1" })`,
+    "msg-spread"
+  ))
+  await assert.doesNotReject(nested(computed))
+  await assert.doesNotReject(nextWrapper(computed))
+
+  const variable = await setup()
+  await assert.doesNotReject(wrapper(
+    variable,
+    "call-wrapper-variable",
+    `const args = { file: "source.mjs", mode: "lines", lines: "1-1" }; return await tools.tokensave.tokensave_read({ ...args })`,
+    "msg-spread"
+  ))
+  await assert.doesNotReject(nested(variable))
+  await assert.doesNotReject(nextWrapper(variable))
+
+  const repeated = await setup()
+  const spreadCode = `const opts = { mode: "lines" }; return await tools.tokensave.tokensave_read({ ...opts, file: "source.mjs", lines: "1-1" })`
+  const spreadInput = { file: "source.mjs", mode: "lines", lines: "1-1" }
+  await assert.doesNotReject(wrapper(repeated, "call-wrapper-repeat", spreadCode, "msg-repeat"))
+  await assert.doesNotReject(repeated.before({
+    tool: "tokensave_tokensave_read",
+    messageID: "msg-repeat",
+    id: "call-nested-repeat",
+    codemode: true,
+    input: spreadInput
+  }))
+  await repeated.after({
+    tool: "tokensave_tokensave_read",
+    messageID: "msg-repeat",
+    id: "call-nested-repeat",
+    codemode: true,
+    input: spreadInput
+  })
+  await repeated.after({
+    tool: "execute",
+    messageID: "msg-repeat",
+    id: "call-wrapper-repeat",
+    codemode: false,
+    input: { code: spreadCode }
+  })
+  await assert.rejects(wrapper(
+    repeated,
+    "call-wrapper-same-args",
+    `return await tools.tokensave.tokensave_read(${JSON.stringify(spreadInput)})`,
+    "msg-same-args"
+  ), /already used/)
+  await assert.doesNotReject(wrapper(
+    repeated,
+    "call-wrapper-different-args",
+    `return await tools.tokensave.tokensave_read(${JSON.stringify({ ...spreadInput, lines: "2-2" })})`,
+    "msg-different-args"
+  ))
+
+  const foreign = await setup()
+  await assert.doesNotReject(wrapper(
+    foreign,
+    "call-wrapper-foreign",
+    `const opts = { mode: "lines" }; return await tools.tokensave.tokensave_read({ ...opts, file: "source.mjs", lines: "1-1" })`,
+    "msg-foreign"
+  ))
+  await assert.doesNotReject(foreign.before({
+    tool: "tokensave_tokensave_read",
+    messageID: "msg-foreign",
+    id: "call-nested-foreign",
+    codemode: true,
+    input: { file: "other.mjs", mode: "lines", lines: "2-2" }
+  }))
+  await assert.rejects(nextWrapper(foreign), /All targeted recoveries are used/)
+})
+
+test("concurrent execute wrappers link unambiguous operations and refuse ambiguous linkage", async t => {
+  const stop = contextPolicy.opencode.researchStopAfter
+  const setup = async () => {
+    const f = await fixture(t)
+    const messages = [{ role: "user", content: "Audit." }]
+    for (let i = 1; i <= stop; i++)
+      observedCall(messages, "read", "r" + i, { path: `file-${i}.mjs` }, `Source ${i}`)
+    await f.contextHook({ agent: "build", messages, tools: actionTools() })
+    const before = event => f.toolHooks.get("execute.before")({
+      sessionID: "session",
+      agent: "build",
+      ...event
+    })
+    return { before }
+  }
+  const readCode = index => `return await tools.tokensave.tokensave_read({ file: "source.mjs", mode: "lines", lines: "${index}-${index}" })`
+  const nested = (index, messageID, id) => ({
+    tool: "tokensave_tokensave_read",
+    messageID,
+    id,
+    codemode: true,
+    input: { file: "source.mjs", mode: "lines", lines: `${index}-${index}` }
+  })
+
+  const concurrent = await setup()
+  for (const index of [1, 2]) {
+    await assert.doesNotReject(concurrent.before({
+      tool: "execute",
+      messageID: "msg-concurrent",
+      id: `call-wrapper-concurrent-${index}`,
+      codemode: false,
+      input: { code: readCode(index) }
+    }))
+  }
+  await assert.doesNotReject(concurrent.before(
+    nested(1, "msg-concurrent", "call-nested-concurrent-1")
+  ))
+  await assert.doesNotReject(concurrent.before(
+    nested(2, "msg-concurrent", "call-nested-concurrent-2")
+  ))
+  await assert.rejects(concurrent.before({
+    tool: "execute",
+    messageID: "msg-concurrent-next",
+    id: "call-wrapper-concurrent-next",
+    codemode: false,
+    input: { code: readCode(3) }
+  }), /All targeted recoveries are used/)
+
+  const ambiguous = await setup()
+  await assert.doesNotReject(ambiguous.before({
+    tool: "execute",
+    messageID: "msg-ambiguous",
+    id: "call-wrapper-ambiguous-1",
+    codemode: false,
+    input: {
+      code: `const opts = { mode: "lines", lines: "1-1" }; return await tools.tokensave.tokensave_read({ ...opts, file: "source.mjs" })`
+    }
+  }))
+  await assert.doesNotReject(ambiguous.before({
+    tool: "execute",
+    messageID: "msg-ambiguous",
+    id: "call-wrapper-ambiguous-2",
+    codemode: false,
+    input: { code: readCode(1) }
+  }))
+  await assert.rejects(
+    ambiguous.before(nested(1, "msg-ambiguous", "call-nested-ambiguous")),
+    /already used|recoveries are used/
+  )
+})
+
+test("incomplete static nested keys do not prove repeats across distinct reads", async t => {
+  const stop = contextPolicy.opencode.researchStopAfter
+  const setup = async () => {
+    const f = await fixture(t)
+    const messages = [{ role: "user", content: "Audit." }]
+    for (let i = 1; i <= stop; i++)
+      observedCall(messages, "read", "r" + i, { path: `file-${i}.mjs` }, `Source ${i}`)
+    await f.contextHook({ agent: "explore-high", messages, tools: actionTools() })
+    const before = event => f.toolHooks.get("execute.before")({
+      sessionID: "session",
+      agent: "explore-high",
+      ...event
+    })
+    const after = event => f.toolHooks.get("execute.after")({
+      sessionID: "session",
+      agent: "explore-high",
+      status: "completed",
+      result: {},
+      ...event
+    })
+    return { before, after }
+  }
+  const wrapper = (state, id, code, messageID) => state.before({
+    tool: "execute",
+    messageID,
+    id,
+    codemode: false,
+    input: { code }
+  })
+  const nested = (state, input, messageID, id) => state.before({
+    tool: "tokensave_tokensave_read",
+    messageID,
+    id,
+    codemode: true,
+    input
+  })
+  const complete = async (state, wrapperID, code, nestedID, input, messageID) => {
+    await assert.doesNotReject(wrapper(state, wrapperID, code, messageID))
+    await assert.doesNotReject(nested(state, input, messageID, nestedID))
+    await state.after({
+      tool: "tokensave_tokensave_read",
+      messageID,
+      id: nestedID,
+      codemode: true,
+      input
+    })
+    await state.after({
+      tool: "execute",
+      messageID,
+      id: wrapperID,
+      codemode: false,
+      input: { code }
+    })
+  }
+
+  const direct = await setup()
+  const directCode = lines =>
+    `const args = { file: "source.mjs", mode: "lines", lines: "${lines}" }; return await tools.tokensave.tokensave_read(args)`
+  const input1 = { file: "source.mjs", mode: "lines", lines: "1-1" }
+  const input2 = { ...input1, lines: "2-2" }
+  await complete(direct, "call-wrapper-args-1", directCode("1-1"), "call-nested-args-1", input1, "msg-args-1")
+  await assert.doesNotReject(wrapper(direct, "call-wrapper-args-2", directCode("2-2"), "msg-args-2"))
+  await assert.doesNotReject(nested(direct, input2, "msg-args-2", "call-nested-args-2"))
+  await direct.after({
+    tool: "tokensave_tokensave_read",
+    messageID: "msg-args-2",
+    id: "call-nested-args-2",
+    codemode: true,
+    input: input2
+  })
+  await direct.after({
+    tool: "execute",
+    messageID: "msg-args-2",
+    id: "call-wrapper-args-2",
+    codemode: false,
+    input: { code: directCode("2-2") }
+  })
+  await assert.rejects(
+    wrapper(direct, "call-wrapper-args-3", directCode("3-3"), "msg-args-3"),
+    /All targeted recoveries are used/
+  )
+
+  const spread = await setup()
+  const spreadCode = lines =>
+    `const opts = { mode: "lines", lines: "${lines}" }; return await tools.tokensave.tokensave_read({ ...opts, file: "source.mjs" })`
+  await complete(spread, "call-wrapper-spread-1", spreadCode("1-1"), "call-nested-spread-1", input1, "msg-spread-1")
+  await assert.doesNotReject(wrapper(spread, "call-wrapper-spread-2", spreadCode("2-2"), "msg-spread-2"))
+  await assert.doesNotReject(nested(spread, input2, "msg-spread-2", "call-nested-spread-2"))
+
+  const variable = await setup()
+  const variableCode = lines =>
+    `const file = "source.mjs"; const mode = "lines"; const lines = "${lines}"; return await tools.tokensave.tokensave_read({ file, mode, lines })`
+  await complete(variable, "call-wrapper-variable-1", variableCode("1-1"), "call-nested-variable-1", input1, "msg-variable-1")
+  await assert.doesNotReject(wrapper(variable, "call-wrapper-variable-2", variableCode("2-2"), "msg-variable-2"))
+  await assert.doesNotReject(nested(variable, input2, "msg-variable-2", "call-nested-variable-2"))
+
+  const repeat = await setup()
+  await complete(repeat, "call-wrapper-repeat-1", directCode("1-1"), "call-nested-repeat-1", input1, "msg-repeat")
+  const alternateCode = `const opts = { file: "source.mjs", mode: "lines", lines: "1-1" }; const args = { ...opts }; return await tools.tokensave.tokensave_read(args)`
+  await assert.doesNotReject(wrapper(repeat, "call-wrapper-repeat-2", alternateCode, "msg-repeat"))
+  await assert.rejects(
+    nested(repeat, input1, "msg-repeat", "call-nested-repeat-2"),
+    /already used/
+  )
+})
+
+test("static JSON primitives distinguish concurrent nested operations and formatting repeats", async t => {
+  const stop = contextPolicy.opencode.researchStopAfter
+  const setup = async () => {
+    const f = await fixture(t)
+    const messages = [{ role: "user", content: "Audit." }]
+    for (let i = 1; i <= stop; i++)
+      observedCall(messages, "read", "r" + i, { path: `file-${i}.mjs` }, `Source ${i}`)
+    await f.contextHook({ agent: "explore-high", messages, tools: actionTools() })
+    return event => f.toolHooks.get("execute.before")({
+      sessionID: "session",
+      agent: "explore-high",
+      ...event
+    })
+  }
+  const wrapper = (before, id, code, messageID) => before({
+    tool: "execute",
+    messageID,
+    id,
+    codemode: false,
+    input: { code }
+  })
+  const nested = (before, id, input, messageID) => before({
+    tool: "tokensave_tokensave_callers",
+    messageID,
+    id,
+    codemode: true,
+    input
+  })
+
+  const formatted = await setup()
+  const formattedInput = { symbol: "x", limit: 3, exact: true, filter: null }
+  await assert.doesNotReject(wrapper(
+    formatted,
+    "call-wrapper-formatted-1",
+    `return await tools.tokensave.tokensave_callers({symbol:"x",limit:3,exact:true,filter:null})`,
+    "msg-formatted"
+  ))
+  await assert.rejects(wrapper(
+    formatted,
+    "call-wrapper-formatted-2",
+    `return await tools.tokensave.tokensave_callers({ symbol: "x", limit: 3, exact: true, filter: null })`,
+    "msg-formatted"
+  ), /already used/)
+  await assert.doesNotReject(nested(
+    formatted,
+    "call-nested-formatted",
+    formattedInput,
+    "msg-formatted"
+  ))
+
+  const numbers = await setup()
+  await assert.doesNotReject(wrapper(
+    numbers,
+    "call-wrapper-numbers-3",
+    `return await tools.tokensave.tokensave_callers({ symbol: "x", limit: 3 })`,
+    "msg-numbers"
+  ))
+  await assert.doesNotReject(wrapper(
+    numbers,
+    "call-wrapper-numbers-4",
+    `return await tools.tokensave.tokensave_callers({ symbol: "x", limit: 4 })`,
+    "msg-numbers"
+  ))
+  await assert.doesNotReject(nested(
+    numbers,
+    "call-nested-numbers-3",
+    { symbol: "x", limit: 3 },
+    "msg-numbers"
+  ))
+  await assert.doesNotReject(nested(
+    numbers,
+    "call-nested-numbers-4",
+    { symbol: "x", limit: 4 },
+    "msg-numbers"
+  ))
+
+  const flags = await setup()
+  await assert.doesNotReject(wrapper(
+    flags,
+    "call-wrapper-flags-true",
+    `return await tools.tokensave.tokensave_callers({ symbol: "x", exact: true, filter: null })`,
+    "msg-flags"
+  ))
+  await assert.doesNotReject(wrapper(
+    flags,
+    "call-wrapper-flags-false",
+    `return await tools.tokensave.tokensave_callers({ symbol: "x", exact: false, filter: "x" })`,
+    "msg-flags"
+  ))
+  await assert.doesNotReject(nested(
+    flags,
+    "call-nested-flags-true",
+    { symbol: "x", exact: true, filter: null },
+    "msg-flags"
+  ))
+  await assert.doesNotReject(nested(
+    flags,
+    "call-nested-flags-false",
+    { symbol: "x", exact: false, filter: "x" },
+    "msg-flags"
+  ))
 })

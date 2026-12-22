@@ -17,6 +17,7 @@ import { compareCompactionOrder, compactionOrderOf } from "./session-compaction.
 import { cacheCompletion, cacheLifecycleKey, executeResearchEvidence, executeTokenSaveReadInput, isIndexedResearchTool, isUnchangedRead, nativeReadContinuation, recordedCacheCompletion, readResultBlocks, researchEvidence, tokenSaveReadRange } from "./read-results.mjs"
 import { projectIndexMarkers } from "./retrieval-routing.mjs"
 import { canonicalProfile, researchProfiles, workerProfiles } from "./subagent-profiles.mjs"
+import { createGuidance, isSyntheticGuidanceMessage } from "./guidance.mjs"
 
 const auxiliaryTools = new Set(["execute", "skill", "subagent", "context_cache", "brief_transition"])
 const nativeResearchNames = new Set(["read", "grep", "glob"])
@@ -38,7 +39,6 @@ const isArtifactReader = (name) =>
   name === mcpArtifactReaderName ||
   name?.endsWith(`.${mcpArtifactReaderName}`) ||
   name?.endsWith(`_${mcpArtifactReaderName}`)
-const resumeParts = new WeakSet()
 const stableKey = (value) => {
   if (Array.isArray(value)) return `[${value.map(stableKey).join(",")}]`
   if (value && typeof value === "object")
@@ -72,14 +72,26 @@ const hasReviewSource = (event) =>
 
 const researchModes = Object.freeze({ RESEARCH: "research", FOCUSED: "focused", ACTION: "action" })
 const actionInstruction = "Research is closed for this checkpoint. Execute the next required action using retained evidence. Do not finalize while required work remains."
+const readOnlyActionInstruction = "Research is closed for this checkpoint. For read-only work, no action remains: Answer the supported read-only question now using retained evidence. If one decision-critical fact is missing, use only a remaining targeted recovery for that fact. Do not attempt actions or continue broad research."
+const readOnlyExhaustedInstruction = "Research is closed for this checkpoint. For read-only work, no action remains: Answer the supported read-only question now using retained evidence. Do not continue research or repeat rejected calls."
+const actionInstructionFor = (readOnly, exhausted = false) => readOnly
+  ? exhausted ? readOnlyExhaustedInstruction : readOnlyActionInstruction
+  : actionInstruction
 const focusedInstruction = total => {
   const remaining = contextPolicy.opencode.researchStopAfter - total
   return `${total} research rounds since the last action. ${remaining} research round${remaining === 1 ? "" : "s"} remaining before the action checkpoint. Focus on missing evidence. For full_result use the artifact reader named in the preview.`
 }
 const repeatRecoveryInstruction = "This targeted recovery was already used; change strategy or delegate the next step instead of repeating it."
 const strategyInstruction = "All targeted recoveries are used without confirmed progress; change strategy or delegate the next step using retained evidence."
-const modeMessage = (mode, total = 0) => mode === researchModes.ACTION
-  ? `Harness research: ${actionInstruction}`
+const readOnlyRepeatRecoveryInstruction = "This targeted recovery was already used; change strategy or answer the supported read-only question using retained evidence instead of repeating it."
+const readOnlyStrategyInstruction = "All targeted recoveries are used without confirmed progress; answer the supported read-only question using retained evidence."
+const readOnlyRecoveryInstruction = "Only one targeted recovery is allowed per call; answer the supported read-only question using retained evidence."
+const recoveryLimit = contextPolicy.opencode.researchRecoveryLimit
+const recoveryExhausted = progress =>
+  (progress?.recoveries?.length ?? 0) >= recoveryLimit ||
+  (progress?.attempts ?? 0) >= recoveryLimit
+const modeMessage = (mode, total = 0, readOnly = false, exhausted = false) => mode === researchModes.ACTION
+  ? `Harness research: ${actionInstructionFor(readOnly, exhausted)}`
   : mode === researchModes.FOCUSED
     ? `Harness research: ${focusedInstruction(total)}`
     : ""
@@ -265,20 +277,27 @@ const literalString = node => {
   if (node?.type === "TemplateLiteral" && !node.expressions.length) return node.quasis[0].value.cooked
 }
 const executeOperationName = callee => {
+  const head = callee?.type === "ChainExpression" ? callee.expression : callee
+  if (head?.type === "MemberExpression") {
+    const key = head.computed ? literalString(head.property) : head.property?.name
+    if (["call", "apply", "bind"].includes(key) && executeOperationName(head.object))
+      return undefined
+  }
   const segments = []
-  while (callee.type === "MemberExpression" || callee.type === "ChainExpression") {
-    if (callee.type === "ChainExpression") {
-      callee = callee.expression
+  let node = callee
+  while (node?.type === "MemberExpression" || node?.type === "ChainExpression") {
+    if (node.type === "ChainExpression") {
+      node = node.expression
       continue
     }
-    const key = callee.computed ? literalString(callee.property) : callee.property.name
+    const key = node.computed ? literalString(node.property) : node.property?.name
     if (!key) return
     segments.push(key)
-    callee = callee.object
+    node = node.object
   }
-  if (callee.type !== "Identifier") return
-  if (!segments.length) return /^(?:tokensave|ragsave|rag)_/.test(callee.name) ? callee.name : undefined
-  if (callee.name !== "tools" && callee.name !== "tool") return
+  if (node?.type !== "Identifier") return
+  if (!segments.length) return /^(?:tokensave|ragsave|rag)_/.test(node.name) ? node.name : undefined
+  if (node.name !== "tools" && node.name !== "tool") return
   const name = segments[0]
   if (segments.includes("tokensave") && /^tokensave_/.test(name) && !name.startsWith("tokensave_tokensave_"))
     return `tokensave_${name}`
@@ -303,16 +322,95 @@ const classifyShellCall = input => {
   if (isShellOutputOnly({ name: "shell", input }) || shellNoOpOnly(command)) return "control"
   return "action"
 }
+const executeCallInputState = new WeakMap()
+const staticJsonValue = node => {
+  if (node?.type === "Literal") {
+    const value = node.value
+    if (typeof value === "string" || typeof value === "boolean" || value === null ||
+        (typeof value === "number" && Number.isFinite(value)))
+      return value
+  }
+  if (node?.type === "TemplateLiteral" && !node.expressions.length) {
+    const value = node.quasis[0].value.cooked
+    if (typeof value === "string") return value
+  }
+  return undefined
+}
 const executeCallInput = object => {
   const input = Object.create(null)
-  if (object?.type !== "ObjectExpression") return input
+  const state = { open: false }
+  executeCallInputState.set(input, state)
+  if (!object) return input
+  if (object.type !== "ObjectExpression") {
+    state.open = true
+    return input
+  }
+  const unknownPriorValues = () => {
+    for (const key of Object.keys(input)) input[key] = undefined
+  }
   for (const property of object.properties) {
-    if (property.type !== "Property") return {}
+    if (property.type !== "Property") {
+      state.open = true
+      unknownPriorValues()
+      continue
+    }
     const key = !property.computed && property.key.type === "Identifier" ? property.key.name : literalString(property.key)
-    if (key === undefined) return {}
-    input[key] = literalString(property.value)
+    if (key === undefined) {
+      state.open = true
+      unknownPriorValues()
+      continue
+    }
+    input[key] = staticJsonValue(property.value)
   }
   return input
+}
+const patternNames = (node, names = []) => {
+  if (!node) return names
+  if (node.type === "Identifier") names.push(node.name)
+  else if (node.type === "ObjectPattern") {
+    for (const property of node.properties)
+      patternNames(property.type === "RestElement" ? property.argument : property.value, names)
+  } else if (node.type === "ArrayPattern") {
+    for (const item of node.elements) patternNames(item, names)
+  } else if (node.type === "AssignmentPattern") patternNames(node.left, names)
+  else if (node.type === "RestElement") patternNames(node.argument, names)
+  return names
+}
+const addLexicalDeclarations = (statements, names) => {
+  for (let statement of statements ?? []) {
+    if (statement?.type === "ExportNamedDeclaration" || statement?.type === "ExportDefaultDeclaration")
+      statement = statement.declaration
+    if (!statement) continue
+    if (statement.type === "VariableDeclaration" && statement.kind !== "var") {
+      for (const declaration of statement.declarations)
+        for (const name of patternNames(declaration.id)) names.add(name)
+    } else if ((statement.type === "FunctionDeclaration" || statement.type === "ClassDeclaration") && statement.id)
+      names.add(statement.id.name)
+    else if (statement.type === "ImportDeclaration")
+      for (const specifier of statement.specifiers) names.add(specifier.local.name)
+  }
+  return names
+}
+const addHoistedVariables = (node, names) => {
+  if (!node || typeof node !== "object") return names
+  if (["FunctionDeclaration", "FunctionExpression", "ArrowFunctionExpression", "ClassDeclaration", "ClassExpression"].includes(node.type))
+    return names
+  if (node.type === "VariableDeclaration" && node.kind === "var") {
+    for (const declaration of node.declarations)
+      for (const name of patternNames(declaration.id)) names.add(name)
+  }
+  for (const value of Object.values(node)) {
+    if (Array.isArray(value)) {
+      for (const child of value) if (child?.type) addHoistedVariables(child, names)
+    } else if (value?.type) addHoistedVariables(value, names)
+  }
+  return names
+}
+const calleeRootIdentifier = callee => {
+  let node = callee
+  while (node?.type === "ChainExpression" || node?.type === "MemberExpression")
+    node = node.type === "ChainExpression" ? node.expression : node.object
+  return node?.type === "Identifier" ? node : null
 }
 const parsedCalls = new WeakMap()
 const executeToolCalls = input => {
@@ -328,33 +426,232 @@ const executeToolCalls = input => {
     if (!(error instanceof SyntaxError || error instanceof RangeError)) throw error
     return []
   }
-  const pending = [{ node: program }]
-  while (pending.length) {
-    let { node, group } = pending.pop()
-    if (node.type === "CallExpression") {
-      const callee = node.callee
-      const name = executeOperationName(callee)
-      if (name) calls.push({ name, input: executeCallInput(node.arguments[0]), group })
-      if (callee.type === "MemberExpression" && callee.object.name === "Promise" &&
-          ["all", "allSettled"].includes(callee.computed ? literalString(callee.property) : callee.property.name))
-        group ??= node.start
-    }
-    for (const child of Object.values(node)) {
-      if (Array.isArray(child)) {
-        for (const item of child) if (item?.type) pending.push({ node: item, group })
-      } else if (child?.type) pending.push({ node: child, group })
+  let dynamic = false
+  let repeatableDepth = 0
+  const resolvedRoots = new Set()
+  const isShadowed = (name, scopes) => scopes.some(scope => scope.has(name))
+  const inRepeatable = fn => {
+    repeatableDepth++
+    try {
+      return fn()
+    } finally {
+      repeatableDepth--
     }
   }
+  function visitPattern(node, scopes, parent, group) {
+    if (!node) return
+    if (node.type === "Identifier") return
+    if (node.type === "ObjectPattern") {
+      for (const property of node.properties) {
+        if (property.type === "RestElement") visitPattern(property.argument, scopes, property, group)
+        else {
+          if (property.computed) visit(property.key, scopes, property, group)
+          visitPattern(property.value, scopes, property, group)
+        }
+      }
+      return
+    }
+    if (node.type === "ArrayPattern") {
+      for (const item of node.elements) visitPattern(item, scopes, node, group)
+      return
+    }
+    if (node.type === "AssignmentPattern") {
+      visitPattern(node.left, scopes, node, group)
+      visit(node.right, scopes, node, group)
+      return
+    }
+    if (node.type === "RestElement") {
+      visitPattern(node.argument, scopes, node, group)
+      return
+    }
+    visit(node, scopes, parent, group)
+  }
+  function visit(node, scopes, parent, group) {
+    if (!node || typeof node !== "object") return
+    switch (node.type) {
+      case "Program": {
+        const names = addLexicalDeclarations(node.body, new Set())
+        addHoistedVariables(node, names)
+        const inner = [...scopes, names]
+        for (const statement of node.body) visit(statement, inner, node, group)
+        return
+      }
+      case "BlockStatement":
+      case "StaticBlock": {
+        const names = addLexicalDeclarations(node.body, new Set())
+        const inner = [...scopes, names]
+        for (const statement of node.body) visit(statement, inner, node, group)
+        return
+      }
+      case "FunctionDeclaration":
+      case "FunctionExpression":
+      case "ArrowFunctionExpression": {
+        const names = new Set()
+        if (node.type === "FunctionExpression" && node.id) names.add(node.id.name)
+        for (const param of node.params)
+          for (const name of patternNames(param)) names.add(name)
+        addHoistedVariables(node.body, names)
+        const inner = [...scopes, names]
+        const singleIife = node.type !== "FunctionDeclaration" && !node.id &&
+          parent?.type === "CallExpression" && parent.callee === node &&
+          repeatableDepth === 0
+        const visitFunction = () => {
+          for (const param of node.params) visitPattern(param, inner, node, group)
+          if (node.body) visit(node.body, inner, node, group)
+        }
+        if (singleIife) visitFunction()
+        else inRepeatable(visitFunction)
+        return
+      }
+      case "ClassDeclaration":
+      case "ClassExpression": {
+        const names = new Set()
+        if (node.type === "ClassExpression" && node.id) names.add(node.id.name)
+        const inner = names.size ? [...scopes, names] : scopes
+        if (node.superClass) visit(node.superClass, inner, node, group)
+        visit(node.body, inner, node, group)
+        return
+      }
+      case "ClassBody": {
+        for (const child of node.body) visit(child, scopes, node, group)
+        return
+      }
+      case "MethodDefinition":
+      case "PropertyDefinition": {
+        if (node.computed && node.key) visit(node.key, scopes, node, group)
+        if (node.value) visit(node.value, scopes, node, group)
+        return
+      }
+      case "Property": {
+        if (node.computed) visit(node.key, scopes, node, group)
+        visit(node.value, scopes, node, group)
+        return
+      }
+      case "MemberExpression": {
+        if (node.computed) visit(node.property, scopes, node, group)
+        visit(node.object, scopes, node, group)
+        return
+      }
+      case "ChainExpression": {
+        visit(node.expression, scopes, node, group)
+        return
+      }
+      case "CatchClause": {
+        const names = new Set(patternNames(node.param))
+        const inner = [...scopes, names]
+        if (node.param) visitPattern(node.param, inner, node, group)
+        visit(node.body, inner, node, group)
+        return
+      }
+      case "ForStatement":
+      case "ForInStatement":
+      case "ForOfStatement": {
+        const declaration = node.type === "ForStatement" ? node.init : node.left
+        const names = new Set()
+        if (declaration?.type === "VariableDeclaration" && declaration.kind !== "var") {
+          for (const item of declaration.declarations)
+            for (const name of patternNames(item.id)) names.add(name)
+        }
+        const inner = names.size ? [...scopes, names] : scopes
+        inRepeatable(() => {
+          if (node.type === "ForStatement") {
+            if (node.init) visit(node.init, inner, node, group)
+            if (node.test) visit(node.test, inner, node, group)
+            if (node.update) visit(node.update, inner, node, group)
+          } else {
+            if (node.left) visit(node.left, inner, node, group)
+            if (node.right) visit(node.right, inner, node, group)
+          }
+          if (node.body) visit(node.body, inner, node, group)
+        })
+        return
+      }
+      case "WhileStatement":
+      case "DoWhileStatement": {
+        inRepeatable(() => {
+          if (node.test) visit(node.test, scopes, node, group)
+          if (node.body) visit(node.body, scopes, node, group)
+        })
+        return
+      }
+      case "VariableDeclaration": {
+        for (const declaration of node.declarations) {
+          visitPattern(declaration.id, scopes, declaration, group)
+          if (declaration.init) visit(declaration.init, scopes, declaration, group)
+        }
+        return
+      }
+      case "ImportDeclaration":
+        return
+      case "SwitchStatement": {
+        visit(node.discriminant, scopes, node, group)
+        const names = new Set()
+        for (const switchCase of node.cases) addLexicalDeclarations(switchCase.consequent, names)
+        const inner = [...scopes, names]
+        for (const switchCase of node.cases) visit(switchCase, inner, node, group)
+        return
+      }
+      case "CallExpression": {
+        const callee = node.callee
+        const name = executeOperationName(callee)
+        const root = name ? calleeRootIdentifier(callee) : null
+        if (name && root && !isShadowed(root.name, scopes)) {
+          calls.push({
+            name,
+            input: executeCallInput(node.arguments[0]),
+            group,
+            repeatable: repeatableDepth > 0
+          })
+          resolvedRoots.add(root)
+        }
+        let childGroup = group
+        if (callee.type === "MemberExpression" && callee.object.name === "Promise" &&
+            ["all", "allSettled"].includes(callee.computed ? literalString(callee.property) : callee.property.name))
+          childGroup ??= node.start
+        visit(callee, scopes, node, childGroup)
+        for (const argument of node.arguments) visit(argument, scopes, node, childGroup)
+        return
+      }
+      case "Identifier": {
+        if (parent) {
+          if (parent.type === "Property" && parent.key === node && !parent.computed && !parent.shorthand) return
+          if (parent.type === "MemberExpression" && parent.property === node && !parent.computed) return
+          if ((parent.type === "MethodDefinition" || parent.type === "PropertyDefinition") &&
+              parent.key === node && !parent.computed) return
+          if ((parent.type === "LabeledStatement" && parent.label === node) ||
+              ((parent.type === "BreakStatement" || parent.type === "ContinueStatement") && parent.label === node))
+            return
+        }
+        if ((node.name === "tools" || node.name === "tool") &&
+            !isShadowed(node.name, scopes) && !resolvedRoots.has(node))
+          dynamic = true
+        return
+      }
+      default: {
+        for (const value of Object.values(node)) {
+          if (Array.isArray(value)) {
+            for (const child of value) if (child?.type) visit(child, scopes, node, group)
+          } else if (value?.type) visit(value, scopes, node, group)
+        }
+      }
+    }
+  }
+  visit(program, [], null, undefined)
+  calls.dynamic = dynamic
   parsedCalls.set(input, { code, calls })
   return calls
 }
 const classifyExecuteCall = input => {
   const matches = executeToolCalls(input)
-  if (!matches.length) return { category: "action", nested: [] }
+  const dynamic = Boolean(matches.dynamic)
+  if (!matches.length)
+    return dynamic
+      ? { category: "research", nested: [], researchCount: 1, researchRounds: 1, nonIndexedResearch: true, dynamic: true, parallel: false }
+      : { category: "action", nested: [] }
   const nested = matches.map(match => match.name)
   const categories = matches.map(match => classifyCall(match.name, match.input))
   const researchCount = nested.filter((name, index) => isResearchCategory(categories[index])).length
-  if (!researchCount)
+  if (!researchCount && !dynamic)
     return {
       category: categories.includes("action") ? "action" : categories.includes("verify") ? "verify" : "control",
       nested
@@ -370,14 +667,18 @@ const classifyExecuteCall = input => {
       researchRounds++
     }
   }
+  const repeatable = matches.some((match, index) =>
+    match.repeatable && isResearchCategory(categories[index]))
   return {
-    category: categories.includes("action") ? "action" : "research",
+    category: dynamic || !categories.includes("action") ? "research" : "action",
     nested,
-    researchCount,
+    researchCount: researchCount + (dynamic ? 1 : 0),
     researchRounds: Math.max(1, researchRounds),
-    nonIndexedResearch: nested.some((name, index) =>
+    nonIndexedResearch: dynamic || nested.some((name, index) =>
       isResearchCategory(categories[index]) && !isIndexedResearchTool(name) && name !== "ragsave_rag_search"),
-    parallel: parallelGroups.size > 0
+    parallel: parallelGroups.size > 0,
+    ...(repeatable ? { repeatable: true } : {}),
+    ...(dynamic ? { dynamic: true } : {})
   }
 }
 function classifyCall(tool, input) {
@@ -425,6 +726,37 @@ const blockedNestedResearch = (tool, input) => {
   if (tool !== "execute") return false
   const classified = classifyExecuteCall(input)
   return classified.nested?.some(name => isResearchCategory(classifyCall(name, {}))) ?? false
+}
+const operationKey = (tool, input) => stableKey([tool, input])
+const staticResearchOperations = input => executeToolCalls(input)
+  .filter(match => isResearchCategory(classifyCall(match.name, match.input)))
+  .map(match => {
+    const state = executeCallInputState.get(match.input)
+    const complete = Boolean(state) && !state.open &&
+      Object.values(match.input).every(value => value !== undefined)
+    const opKey = operationKey(match.name, match.input)
+    return {
+      name: match.name,
+      input: match.input,
+      opKey,
+      complete
+    }
+  })
+const operationMatches = (expected, tool, input) => {
+  if (!expected || expected.name !== tool) return false
+  if (!expected.input || typeof expected.input !== "object" ||
+      !input || typeof input !== "object") return false
+  const open = executeCallInputState.get(expected.input)?.open === true
+  const expectedKeys = Object.keys(expected.input)
+  const actualKeys = Object.keys(input)
+  if (!expectedKeys.length && !open) return actualKeys.length === 0
+  const actualKeySet = new Set(actualKeys)
+  if (!expectedKeys.every(key => {
+    if (!actualKeySet.has(key)) return false
+    const value = expected.input[key]
+    return value === undefined || stableKey(value) === stableKey(input[key])
+  })) return false
+  return open || actualKeys.every(key => Object.hasOwn(expected.input, key))
 }
 const noOpEditText = text => {
   const first = text.trim().split(/\r?\n/, 1)[0] ?? ""
@@ -621,7 +953,8 @@ function sourceEvidenceKey(part, call, directory) {
 }
 
 export function projectResearchProgress(messages, retainedCalls = new Map(), directory, carried) {
-  const history = messages.slice(messages.findLastIndex(message => message.role === "user") + 1)
+  const history = messages.slice(messages.findLastIndex(message =>
+    message.role === "user" && !isSyntheticGuidanceMessage(message)) + 1)
   const visible = carried?.rounds.length ? new Set(history.flatMap(message => message.role === "tool" && Array.isArray(message.content)
     ? message.content.map(part => part.id) : [])) : null
   let prior = carried?.rounds.filter(round => !round.ids.some(id => visible.has(id))) ?? []
@@ -654,8 +987,15 @@ export function projectResearchProgress(messages, retainedCalls = new Map(), dir
         keys.push([kind, scope, error ?? blocks ?? preview])
         if (error && schemaMissingKey(error)) keys.push(["schema", part.namespace, part.name, schemaMissingKey(error)])
         // Wrapper changes alone do not add graph evidence.
-        if (research && part.name === "execute" && executeEvidence.has(part.id))
-          keys.push(["execute-evidence", part.namespace, blocks])
+        if (research && part.name === "execute" && executeEvidence.has(part.id)) {
+          const executeInput = executeTokenSaveReadInput(call?.input?.code)
+          keys.push([
+            "execute-evidence",
+            part.namespace,
+            executeInput?.graph_root ?? executeInput?.project_root ?? null,
+            blocks
+          ])
+        }
         const source = research && sourceEvidenceKey(part, call, directory)
         if (source && complete) keys.push(["source", source])
       }
@@ -681,15 +1021,16 @@ export function projectResearchProgress(messages, retainedCalls = new Map(), dir
         : null
       const classified = { category, verifyKey }
       const replay = previous === part.id
-      const retryVerify = Boolean(previous) && !replay && !actionIDs.has(part.id) &&
+      const knownAction = actionIDs.has(part.id)
+      const retryVerify = Boolean(previous) && !replay && !knownAction &&
         Boolean(verifyKey)
-      const progressAction = !previous
+      const progressAction = !previous || knownAction
         ? isProgressAction(call, part.result, verifySeen, edits, classified)
         : retryVerify && isProgressAction(call, part.result, verifySeen, edits, classified)
       if (progressAction) {
         action = true
         const fresh = !actionIDs.has(part.id)
-        if (fresh && isGuardEdit(call.name, call.input)) edits++
+        if (isGuardEdit(call.name, call.input)) edits++
         edit ||= isGuardEdit(call.name, call.input) || cacheCompletion(call.input, part.result) !== null
         if (fresh) {
           prior = []
@@ -734,24 +1075,34 @@ export function projectResearchProgress(messages, retainedCalls = new Map(), dir
   }
 }
 
-const isResearchGuidance = part =>
-  typeof part?.text === "string" &&
-  (part.text.startsWith("Harness research:") || part.text.startsWith("Harness retrieval:"))
-
-const isResearchGuidanceMessage = message =>
-  message.role === "user" &&
-  Array.isArray(message.content) &&
-  message.content.length === 1 &&
-  isResearchGuidance(message.content[0])
+const researchGuidance = createGuidance("loop-guard.research")
+const denialGuidance = createGuidance("loop-guard.denial")
+const dsmlGuidance = createGuidance("loop-guard.dsml")
+const resumeGuidance = createGuidance("loop-guard.resume")
 
 function appendResearchGuidance(event, text) {
-  if (!Array.isArray(event.messages)) return
-  event.messages.push({ role: "user", content: [{ type: "text", text }] })
+  researchGuidance.append(event, text)
+}
+
+function appendDenialGuidance(event, text) {
+  denialGuidance.append(event, text)
+}
+
+const digestText = value => createHash("sha256").update(value).digest("hex")
+async function denialConflictActive(denial, plan) {
+  if (!plan || plan.completedAt || plan.id !== denial.planID) return false
+  if (!denial.checklistDigest) return true
+  if (denial.baselineDigest !== digestText(JSON.stringify(plan.acceptance?.criteria ?? [])))
+    return false
+  try {
+    return denial.checklistDigest === digestText(await fs.readFile(plan.file, "utf8"))
+  } catch {
+    return false
+  }
 }
 
 async function researchActionPrompt(event, messages, retainedCalls, directory, state) {
-  if (Array.isArray(event.system))
-    event.system = event.system.filter(part => !isResearchGuidance(part))
+  researchGuidance.clearSystem(event.system)
   if (state?.compacting) return
   const latest = messages.at(-1)?.role === "tool" ? messages.at(-1).content : null
   if (!Array.isArray(latest) && !state?.resume) return
@@ -777,18 +1128,33 @@ async function researchActionPrompt(event, messages, retainedCalls, directory, s
     }
   }
 
-  const progress = projectResearchProgress(messages, retainedCalls, directory, state?.carriedProgress)
+  const carriedProgress = state?.carriedProgress
+    ? {
+        ...state.carriedProgress,
+        actionIDs: new Set([
+          ...(state.carriedProgress.actionIDs ?? []),
+          ...(state.progress?.actionIDs ?? [])
+        ])
+      }
+    : state?.progress
+      ? { rounds: [], actionIDs: state.progress.actionIDs ?? [] }
+      : undefined
+  const progress = projectResearchProgress(messages, retainedCalls, directory, carriedProgress)
   if (state) {
     state.progress = {
       rounds: progress.rounds,
       actionIDs: progress.actionIDs,
       recoveries: progress.reset ? [] : (state.progress?.recoveries ?? []),
+      attempts: progress.reset ? 0 : (state.progress?.attempts ?? 0),
       epoch: (state.progress?.epoch ?? 0) + (progress.reset ? 1 : 0),
       edits: progress.edits,
       seen: progress.seen,
       verified: progress.verified
     }
-    if (progress.reset) state.carriedProgress = undefined
+    if (progress.reset) {
+      state.carriedProgress = undefined
+      state.executions?.clear()
+    }
     if (!state.retrievalReminded) {
       const markers = projectIndexMarkers(directory)
       if (markers.tokensave || markers.ragsave) {
@@ -821,18 +1187,19 @@ async function researchActionPrompt(event, messages, retainedCalls, directory, s
     const range = researchRange(part)
     return range?.next !== undefined || range?.hasArtifact
   })
-  const readOnly = isReadOnlyAgent(event.agent)
+  const readOnly = isReadOnlyAgent(event.agent ?? state?.agent)
+  const exhausted = recoveryExhausted(state?.progress)
   if (mode === researchModes.ACTION && event.tools) {
     for (const name of Object.keys(event.tools)) {
       const category = classifyCall(name, {})
-      const keep = !readOnly || category === "control" || name === "execute"
+      const keep = !readOnly || category === "control" || (name === "execute" && !exhausted)
       if (isResearchCategory(category) || !keep) delete event.tools[name]
     }
   }
   const active = Boolean(mode !== researchModes.RESEARCH || repeated.length || continuation || state?.resume && total > 0)
   if (!active && !hints.size) return
   if (mode === researchModes.ACTION) {
-    appendResearchGuidance(event, modeMessage(researchModes.ACTION))
+    appendResearchGuidance(event, modeMessage(researchModes.ACTION, 0, readOnly, exhausted))
     return
   }
   if (!active) {
@@ -919,6 +1286,7 @@ export async function registerLoopGuard(
         agent: undefined,
         progress: undefined,
         carriedProgress: undefined,
+        executions: new Map(),
         compacting: false,
         compactionStart: null,
         compactionFinishedOrder: null,
@@ -936,6 +1304,7 @@ export async function registerLoopGuard(
     s.resume = null
     s.progress = undefined
     s.carriedProgress = undefined
+    s.executions.clear()
     s.taskClosed = true
   }
   const syncLifecycle = async (sessionID, s, wrapper) => {
@@ -965,14 +1334,22 @@ export async function registerLoopGuard(
     const s = event.sessionID ? state(event.sessionID) : null
     if (s && event.agent) s.agent = event.agent
     if (s && s.denial === undefined) await syncLifecycle(event.sessionID, s)
+    researchGuidance.clear(event)
+    denialGuidance.clear(event)
+    dsmlGuidance.clear(event)
+    resumeGuidance.clear(event)
     const denial = s?.denial
-    if (denial && denial.at >= (s.startedAt ?? 0) && denial.id !== s.denialID &&
-        Array.isArray(event.system) && (await readPlan(context, event.sessionID))?.id === denial.planID) {
-      s.denialID = denial.id
-      event.system.push({ type: "text", text: `${denial.message} Do not retry verify or complete until the conflict changes. Use status for unaffected progress.` })
+    let denialNotice = null
+    if (denial && denial.at >= (s.startedAt ?? 0)) {
+      const denialPlan = await readPlan(context, event.sessionID).catch(() => null)
+      const conflictActive = await denialConflictActive(denial, denialPlan)
+      if (!conflictActive) s.denial = null
+      else if (denial.id !== s.denialID) {
+        s.denialID = denial.id
+        denialNotice = `${denial.message} Do not retry verify or complete until the conflict changes. Use status for unaffected progress.`
+      }
     }
     if (Array.isArray(event.messages)) {
-      event.messages = event.messages.filter(message => !isResearchGuidanceMessage(message))
       const { changed, repeated } = sanitizeMessageTexts(event.messages)
       if (changed) {
         process.stderr.write(
@@ -988,6 +1365,7 @@ export async function registerLoopGuard(
         if (resumePlan?.completedAt && resumePlan.completedAt >= (s.startedAt ?? 0)) {
           s.progress = undefined
           s.carriedProgress = undefined
+          s.executions?.clear()
           resumeClosed = true
         }
       }
@@ -995,21 +1373,15 @@ export async function registerLoopGuard(
         await researchActionPrompt(event, messages, retainedCalls, context.location?.directory, s)
       if (s && repeated.length && !s.dsmlLoopWarned) {
         s.dsmlLoopWarned = true
-        event.messages.push({
-          role: "user",
-          content: [
-            {
-              type: "text",
-              text: `Harness DSML guard: ${repeated.length} repeated assistant block(s) contained raw DSML tool-call markup instead of an executed tool call. Do not copy that markup. Emit the tool call through the tool interface, or answer in prose if the tool result is already available.`
-            }
-          ]
-        })
+        dsmlGuidance.append(
+          event,
+          `Harness DSML guard: ${repeated.length} repeated assistant block(s) contained raw DSML tool-call markup instead of an executed tool call. Do not copy that markup. Emit the tool call through the tool interface, or answer in prose if the tool result is already available.`
+        )
       }
     }
     if (s?.resume && Array.isArray(event.messages)) {
       const skills = s.resume
       s.resume = null
-      if (event.messages.some(message => message.content?.some?.(part => resumeParts.has(part)))) return
       const projectedLines = projectedTextLines(event.messages)
       const plan = await readPlan(context, event.sessionID)
       const closed = Boolean(plan?.completedAt)
@@ -1019,14 +1391,16 @@ export async function registerLoopGuard(
       const cached = reference
         ? reference.split("\n").filter((line) => !projectedLines.has(line)).join("\n")
         : ""
-      const researchGuidanceEmitted = event.messages.some(message =>
-        message.role === "user" &&
-        (Array.isArray(message.content) ? message.content : []).some(part =>
-          typeof part?.text === "string" && part.text.startsWith("Harness research:")))
+      const researchGuidanceEmitted = researchGuidance.has(event)
       const modeResume = closed || researchGuidanceEmitted
         ? ""
         : mode === researchModes.ACTION
-          ? modeMessage(researchModes.ACTION)
+          ? modeMessage(
+              researchModes.ACTION,
+              0,
+              isReadOnlyAgent(event.agent ?? s.agent),
+              recoveryExhausted(s.progress)
+            )
           : mode === researchModes.FOCUSED
             ? modeMessage(researchModes.FOCUSED, roundTotal)
             : ""
@@ -1036,22 +1410,19 @@ export async function registerLoopGuard(
         : ""
       const cacheInstructions = [modeResume, progressResume, cached].filter(Boolean).join("\n") ||
         (closed ? "" : "No cached ranges. Do not rebuild the plan; follow the current resume instructions.")
-      const resume = {
-        type: "text",
-        text: [
-          "Harness resume after compaction:",
-          cacheInstructions,
-          !closed && skills.size
-            ? `Active skills before compaction: ${[...skills].join(", ")}. Select only skills relevant to the current step. Reload only a skill whose text is missing from the current context or has changed; do not load the same skill twice while its current text is present; a name alone does not prove its text is loaded.`
-            : "",
-          closed
-            ? "Resume protocol: the previous plan is complete. Continue only the current user request."
-            : acceptanceBlockerNotice(plan) || "Resume protocol: continue the next unfinished step authorized by the plan or user request. Reuse confirmed findings and cached ranges without repeating completed research or checks. Prefer named ranges; read a whole file only when you need the entire contract of a small file."
-        ].filter(Boolean).join("\n")
-      }
-      resumeParts.add(resume)
-      event.messages.push({ role: "user", content: [resume] })
+      const resume = [
+        "Harness resume after compaction:",
+        cacheInstructions,
+        !closed && skills.size
+          ? `Active skills before compaction: ${[...skills].join(", ")}. Select only skills relevant to the current step. Reload only a skill whose text is missing from the current context or has changed; do not load the same skill twice while its current text is present; a name alone does not prove its text is loaded.`
+          : "",
+        closed
+          ? "Resume protocol: the previous plan is complete. Continue only the current user request."
+          : acceptanceBlockerNotice(plan) || "Resume protocol: continue the next unfinished step authorized by the plan or user request. Reuse confirmed findings and cached ranges without repeating completed research or checks. Prefer named ranges; read a whole file only when you need the entire contract of a small file."
+      ].filter(Boolean).join("\n")
+      resumeGuidance.append(event, resume)
     }
+    if (denialNotice) appendDenialGuidance(event, denialNotice)
   })
 
   await context.tool.hook("execute.before", async (event) => {
@@ -1067,37 +1438,100 @@ export async function registerLoopGuard(
     const classified = classifyCall(event.tool, event.input)
     const category = typeof classified === "string" ? classified : classified.category
     const nested = typeof classified === "object" ? classified : null
+    const readOnly = isReadOnlyAgent(agent)
+    const instruction = actionInstructionFor(readOnly, recoveryExhausted(s.progress))
+    const reject = guidance => {
+      s.progress.attempts = (s.progress.attempts ?? 0) + 1
+      if (s.carriedProgress) s.carriedProgress = s.progress
+      throw new Error(`Harness research: ${instruction}${guidance ? ` ${guidance}` : ""}`)
+    }
+    if (nested?.dynamic)
+      reject("Use statically named tool operations so the checkpoint can verify them.")
     const nestedResearch = nested?.researchCount ?? (blockedNestedResearch(event.tool, event.input) ? 1 : 0)
     const research = isResearchCategory(category) || nestedResearch > 0
-    if (isReadOnlyAgent(agent) && category !== "control" && !research)
-      throw new Error(`Harness research: ${actionInstruction}`)
+    if (readOnly && category !== "control" && !research)
+      reject()
     if (!research) {
       if (event.tool === "execute" && !nested?.nested?.length)
-        throw new Error(`Harness research: ${actionInstruction} Call a concrete action tool or one targeted recovery instead of a no-op execute.`)
+        reject("Call a concrete action tool or one targeted recovery instead of a no-op execute.")
       return
     }
     const recoveries = s.progress.recoveries ?? []
-    const singleTarget = event.tool !== "execute" || (nestedResearch === 1 && category !== "action")
-    const opKey = stableKey([event.tool, event.input])
-    const repeated = recoveries.some(entry => entry.opKey === opKey)
-    if (singleTarget && !repeated &&
-        recoveries.length < contextPolicy.opencode.researchRecoveryLimit) {
-      const plan = await readPlan(context, event.sessionID).catch(() => null)
+    if (event.tool !== "execute" && event.codemode === true &&
+        typeof event.id === "string" && typeof event.messageID === "string") {
+      const active = [...s.executions.values()].filter(wrapper =>
+        wrapper.messageID === event.messageID &&
+        wrapper.id !== event.id &&
+        !wrapper.coveredID &&
+        recoveries.some(entry => entry.id === wrapper.recoveryID))
+      const matching = active.filter(wrapper =>
+        operationMatches(wrapper.expected, event.tool, event.input))
+      if (matching.length === 1) {
+        const wrapper = matching[0]
+        const entry = recoveries.find(item => item.id === wrapper.recoveryID)
+        const nestedKey = operationKey(event.tool, event.input)
+        const repeatedElsewhere = recoveries.some(item =>
+          item.id !== entry.id &&
+          (item.opKeys ?? [item.opKey]).includes(nestedKey))
+        if (!repeatedElsewhere) {
+          wrapper.coveredID = event.id
+          const keys = entry.opKeys ?? [entry.opKey]
+          if (!keys.includes(nestedKey)) entry.opKeys = [...keys, nestedKey]
+          entry.actualOperation = event.tool
+          if (s.carriedProgress) s.carriedProgress = s.progress
+          return
+        }
+      }
+    }
+    const staticResearch = event.tool === "execute" ? staticResearchOperations(event.input) : []
+    const singleTarget = event.tool !== "execute" ||
+      (nestedResearch === 1 && category !== "action" && !nested?.repeatable)
+    const opKey = operationKey(event.tool, event.input)
+    const candidateKeys = new Set([
+      opKey,
+      ...staticResearch.filter(item => item.complete).map(item => item.opKey)
+    ])
+    const repeated = recoveries.some(entry =>
+      (entry.opKeys ?? [entry.opKey]).some(key => candidateKeys.has(key)))
+    const attemptsExhausted = (s.progress.attempts ?? 0) >= recoveryLimit
+    const recoveryAllowed = recoveries.length < recoveryLimit &&
+      (!readOnly || !attemptsExhausted)
+    if (singleTarget && !repeated && recoveryAllowed) {
       const entry = {
         id: `recovery-${(s.progress.epoch ?? 0)}-${recoveries.length + 1}-${createHash("sha256").update(opKey).digest("hex").slice(0, 12)}`,
         opKey,
+        opKeys: [...new Set(candidateKeys)],
         operation: event.tool,
-        planID: plan?.id ?? null,
-        stage: plan?.stage ?? null
+        planID: null,
+        stage: null
       }
       s.progress.recoveries = [...recoveries, entry]
       if (s.carriedProgress) s.carriedProgress = s.progress
+      if (event.tool === "execute" && event.codemode === false &&
+          typeof event.id === "string" && typeof event.messageID === "string" &&
+          staticResearch.length === 1)
+        s.executions.set(event.id, {
+          id: event.id,
+          messageID: event.messageID,
+          recoveryID: entry.id,
+          expected: staticResearch[0],
+          coveredID: null
+        })
+      const plan = await readPlan(context, event.sessionID).catch(() => null)
+      entry.planID = plan?.id ?? null
+      entry.stage = plan?.stage ?? null
       return
     }
-    const guidance = repeated ? repeatRecoveryInstruction
-      : recoveries.length >= contextPolicy.opencode.researchRecoveryLimit ? strategyInstruction
-        : "Only one targeted recovery is allowed per call; execute the required action instead."
-    throw new Error(`Harness research: ${actionInstruction} ${guidance}`)
+    const guidance = repeated
+      ? (readOnly ? readOnlyRepeatRecoveryInstruction : repeatRecoveryInstruction)
+      : recoveries.length >= recoveryLimit
+        ? (readOnly ? readOnlyStrategyInstruction : strategyInstruction)
+        : readOnly && attemptsExhausted
+          ? ""
+          : readOnly
+            ? readOnlyRecoveryInstruction
+            : "Only one targeted recovery is allowed per call; execute the required action instead."
+    reject(guidance)
   })
 
   await context.tool.hook("execute.after", async (event) => {
@@ -1108,6 +1542,7 @@ export async function registerLoopGuard(
       )
     if (!event.sessionID) return
     const s = state(event.sessionID)
+    if (typeof event.id === "string") s.executions?.delete(event.id)
     if (event.tool === "execute" || event.tool === "context_cache")
       await syncLifecycle(event.sessionID, s, event.tool === "execute" ? event : undefined)
     if (event.tool === "context_cache" && event.status === "completed" &&
@@ -1144,6 +1579,7 @@ export async function registerLoopGuard(
         s.progress = undefined
         s.carriedProgress = undefined
       }
+      s.executions.clear()
       if (agent) s.agent = agent
       s.taskClosed = false
       s.denial = undefined
@@ -1197,6 +1633,7 @@ export async function registerLoopGuard(
       s.skills.clear()
       s.skillVersions.clear()
       s.carriedProgress = s.taskClosed ? undefined : s.progress
+      s.executions.clear()
       return true
     },
     forgetSession(sessionID) {

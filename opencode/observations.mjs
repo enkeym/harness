@@ -141,6 +141,106 @@ function usageDifference(native, observed) {
   }
 }
 
+const planControlFailureStatuses = new Set([
+  "error",
+  "failed",
+  "interrupted",
+  "cancelled"
+])
+const contextCacheOtherActions = new Set([
+  "save",
+  "restore",
+  "status",
+  "observations",
+  "verify"
+])
+
+function planControlRelevant(name, input) {
+  if (name === "brief_transition") return true
+  if (name !== "context_cache") return false
+  if (!input || typeof input !== "object" || Array.isArray(input)) return true
+  if (input.action === "complete") return true
+  return !contextCacheOtherActions.has(input.action)
+}
+
+function planControlOutcome(name, status, input, isError, error) {
+  if (
+    status !== "completed" &&
+    !planControlFailureStatuses.has(status)
+  )
+    return { outcome: "unknown" }
+  if (
+    status !== "completed" ||
+    Boolean(isError) ||
+    Boolean(error)
+  )
+    return { outcome: "failure" }
+  if (!input || typeof input !== "object" || Array.isArray(input))
+    return { outcome: "invalid" }
+  if (
+    name === "brief_transition" &&
+    (input.stage === "plan" || input.stage === "implement")
+  )
+    return {
+      outcome: "success",
+      call: { tool: "brief_transition", status: "completed", stage: input.stage }
+    }
+  if (name === "context_cache" && input.action === "complete")
+    return {
+      outcome: "success",
+      call: { tool: "context_cache", status: "completed", action: "complete" }
+    }
+  return { outcome: "invalid" }
+}
+
+function planControlSummary(tool) {
+  let observation = "observed"
+  const calls = []
+  const add = (name, status, input, isError, error) => {
+    if (!planControlRelevant(name, input)) return
+    const result = planControlOutcome(name, status, input, isError, error)
+    if (result.outcome === "success") calls.push(result.call)
+    else if (result.outcome === "invalid") observation = "invalid"
+    else if (result.outcome === "unknown" && observation !== "invalid")
+      observation = "unknown"
+  }
+  if (tool.name === "execute") {
+    const metadata = tool.state?.metadata
+    if (
+      !metadata ||
+      typeof metadata !== "object" ||
+      Array.isArray(metadata) ||
+      !("toolCalls" in metadata) ||
+      metadata.toolCalls === undefined
+    )
+      return { observation: "unobserved", calls: [] }
+    if (!Array.isArray(metadata.toolCalls))
+      return { observation: "invalid", calls: [] }
+    for (const call of metadata.toolCalls) {
+      if (!call || typeof call !== "object" || Array.isArray(call)) {
+        observation = "invalid"
+        continue
+      }
+      if (typeof call.tool !== "string") {
+        observation = "invalid"
+        continue
+      }
+      add(call.tool, call.status, call.input, call.isError, call.error)
+    }
+    return { observation, calls }
+  }
+  const input = tool.state?.input
+  if (!planControlRelevant(tool.name, input)) return null
+  add(
+    tool.name,
+    tool.state?.status,
+    input,
+    tool.state?.isError,
+    tool.state?.error
+  )
+  return { observation, calls }
+}
+
 function toolSummary(tool) {
   const input = tool.state?.input
   const content = tool.state?.content
@@ -156,6 +256,7 @@ function toolSummary(tool) {
     typeof code === "string"
       ? [...new Set(code.match(/(?:tokensave|rag)_[a-z_]+/g) ?? [])]
       : []
+  const planControl = planControlSummary(tool)
   return {
     id: tool.id,
     name: tool.name,
@@ -183,6 +284,7 @@ function toolSummary(tool) {
     briefOutput:
       typeof command === "string" &&
       /(?:^|[\s/])brief-output\.sh(?:\s|$)/.test(command),
+    ...(planControl ? { planControlCalls: planControl } : {}),
     retrieval: {
       mentionedTools: mentions,
       mentionsAreExecutionProof: false,
@@ -328,9 +430,28 @@ export function summarizeSession(
     (residual.cost !== null && Math.abs(residual.cost) > 1e-10)
   )
     gaps.add("unallocated-native-usage")
-  if (delta.tokens && Object.values(delta.tokens).some((value) => value !== 0))
+  const explainedAuxiliaryDelta =
+    delta.tokens !== null &&
+    auxiliarySum.missingTokens.length === 0 &&
+    residual.tokens !== null &&
+    Object.values(residual.tokens).every((value) => value === 0) &&
+    counterKeys.every((key) => delta.tokens[key] === auxiliarySum.tokens[key])
+  const explainedAuxiliaryCost =
+    delta.cost !== null &&
+    auxiliarySum.missingCost.length === 0 &&
+    residual.cost !== null &&
+    Math.abs(residual.cost) <= 1e-10
+  if (
+    delta.tokens &&
+    Object.values(delta.tokens).some((value) => value !== 0) &&
+    !explainedAuxiliaryDelta
+  )
     gaps.add("session-message-usage-mismatch")
-  if (delta.cost !== null && Math.abs(delta.cost) > 1e-10)
+  if (
+    delta.cost !== null &&
+    Math.abs(delta.cost) > 1e-10 &&
+    !explainedAuxiliaryCost
+  )
     gaps.add("session-message-cost-mismatch")
   if (
     native.cost === 0 &&

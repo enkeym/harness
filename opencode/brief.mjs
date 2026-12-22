@@ -8,11 +8,23 @@ import { projectedTextLines } from "./instructions.mjs"
 import { recordLifecycle } from "./lifecycle-metrics.mjs"
 import { briefEditTargets, isFileEdit, isPlanTarget, verificationOrder } from "./brief-edits.mjs"
 import { clearTaskCheckpoint, projectTaskCheckpoint } from "./task-checkpoint.mjs"
+import { createGuidance } from "./guidance.mjs"
 
 const registry = (name) =>
   (globalThis[Symbol.for(`harness.brief.${name}`)] ??= new Set())
 
 const noImplementationTransfer = "Do not call brief_transition while implementing this plan."
+const pendingInstruction = "A brief transfer is queued or delivered. End this turn immediately. Do not perform more work in this session."
+const planGuidancePrefix = "Harness plan: "
+const planGuidance = createGuidance("brief")
+
+function clearPlanGuidance(event) {
+  planGuidance.clear(event)
+}
+
+function appendPlanGuidance(event, text) {
+  planGuidance.append(event, planGuidancePrefix + text)
+}
 
 export async function registerBrief(context, handoff, policy = readBriefPolicy("opencode")) {
   if (!policy.enabled) return { settle: async () => {} }
@@ -120,10 +132,11 @@ export async function registerBrief(context, handoff, policy = readBriefPolicy("
   })
   await context.session.hook("context", async event => {
     clearTaskCheckpoint(event.messages)
+    clearPlanGuidance(event)
     const state = await context.storage.get(briefKey(event.sessionID))
     if (state?.pending) {
       event.tools = {}
-      event.system.push({ type: "text", text: "A brief transfer is queued or delivered. End this turn immediately. Do not perform more work in this session." })
+      appendPlanGuidance(event, pendingInstruction)
       return
     }
     let plan
@@ -132,7 +145,7 @@ export async function registerBrief(context, handoff, policy = readBriefPolicy("
     } catch (error) {
       if (error.code !== "ERR_MISSING_PLAN") throw error
       const text = error.planStage === "implementation" ? `${error.message} ${noImplementationTransfer}` : error.message
-      event.system.push({ type: "text", text })
+      appendPlanGuidance(event, text)
       return
     }
     const phase = plan?.completedAt ? undefined : plan?.stage
@@ -143,7 +156,7 @@ export async function registerBrief(context, handoff, policy = readBriefPolicy("
     const line = `Task plan: ${target}`
     const pointer = projectedTextLines(event.messages).has(line) ? "" : ` ${line}.`
     if (phase === "planning") {
-      event.system.push({ type: "text", text: `${planningInstructions}${pointer} Call stage=implement only when implementation is authorized. Pass only the plan path in the Handoff; do not repeat the objective, decisions, checkpoint and remaining steps in the Handoff.` })
+      appendPlanGuidance(event, `${planningInstructions}${pointer} Call stage=implement only when implementation is authorized. Pass only the plan path in the Handoff; do not repeat the objective, decisions, checkpoint and remaining steps in the Handoff.`)
     } else {
       await projectTaskCheckpoint(context, event, plan, location, source)
       const blocked = acceptanceBlockerNotice(plan)
@@ -153,11 +166,14 @@ export async function registerBrief(context, handoff, policy = readBriefPolicy("
         : plan.trackAcceptance
           ? "Use context_cache(action=status) for uncertain progress and observations for missing native check IDs. Reuse matching evidence and verify only missing or invalidated criteria; do not rerun unchanged checks. Explicitly bind relevant reuseReceipt via verify. Call context_cache(action=complete) once all criteria are verified; it revalidates bound evidence once."
           : "Use context_cache(action=complete) when the work is finished."
-      event.system.push({ type: "text", text: `Implementation is authorized.${pointer} ${noImplementationTransfer} ${resume} Record scope changes and the next step in the plan. ${verificationOrder} ${completion}` })
+      appendPlanGuidance(event, `Implementation is authorized.${pointer} ${noImplementationTransfer} ${resume} Record scope changes and the next step in the plan. ${verificationOrder} ${completion}`)
     }
   })
   if (typeof context.tool?.hook === "function") {
     await context.tool.hook("execute.before", async event => {
+      if (event.tool !== "brief_transition" &&
+          (await context.storage.get(briefKey(event.sessionID)))?.pending)
+        throw new Error("A brief transfer is queued; finish this turn before calling more tools.")
       const editing = isFileEdit(event.tool, event.input)
       const delegated = event.tool === "subagent" && event.input?.sessionID
         ? (await context.session.get({ sessionID: event.input.sessionID }))?.agent
@@ -187,7 +203,7 @@ export async function registerBrief(context, handoff, policy = readBriefPolicy("
       }
       if (plan?.ownership !== "managed" || plan.completedAt) return
       if ((await context.storage.get(briefKey(event.sessionID)))?.pending)
-        throw new Error("A brief transfer is queued; finish this turn before editing or starting a worker outside the planning phase.")
+        throw new Error("A brief transfer is queued; finish this turn before editing or starting a worker.")
       if (plan.stage !== "planning") return
       if (worker) throw new Error("Planning permits research delegates only; implementation requires coordinator authorization.")
       const { location } = await context.session.get({ sessionID: event.sessionID })

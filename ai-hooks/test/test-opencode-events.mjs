@@ -19,6 +19,7 @@ function executionSandbox(t) {
     "harness.js",
     "brief.mjs",
     "brief-edits.mjs",
+    "guidance.mjs",
     "evidence-cache.mjs",
     "loop-guard.mjs",
     "question-guard.mjs",
