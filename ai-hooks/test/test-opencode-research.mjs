@@ -2,6 +2,7 @@ import "./env-isolate.mjs"
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import fs from "node:fs"
+import os from "node:os"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
 import { contextOutputDir } from "../bin/context-state.mjs"
@@ -130,8 +131,14 @@ test("installed OpenCode simple turns carry no research overhead", async (t) => 
 })
 
 test("installed OpenCode verified empty terminal is handled once", async (t) => {
-  const notice = "Harness empty response guard:"
+  const nativeNotice =
+    "Your previous response had no visible output. Continue and produce a visible response."
+  const harnessNotice = "Harness empty response guard:"
   const attempts = []
+  const lastUserText = (input) =>
+    itemText(input.input.findLast((item) => item.role === "user") ?? {})
+  const noticeCount = (input, text) =>
+    JSON.stringify(input.input).split(text).length - 1
   const { directory, api, session, wait, requests } =
     await installedOpenCodeFixture(t, {
       compaction: { auto: false },
@@ -154,8 +161,17 @@ test("installed OpenCode verified empty terminal is handled once", async (t) => 
           const previous = attempts.filter(
             (value) => value.task === task
           ).length
-          attempts.push({ task, continued: projection.includes(notice) })
-          return previous && task !== "PERSISTENT" ? `Recovered ${task}.` : " "
+          const freshRetry = lastUserText(input) === nativeNotice
+          attempts.push({
+            task,
+            freshRetry,
+            harness: projection.includes(harnessNotice)
+          })
+          return previous &&
+            task !== "PERSISTENT" &&
+            freshRetry
+            ? `Recovered ${task}.`
+            : " "
         }
         return " "
       }
@@ -164,12 +180,35 @@ test("installed OpenCode verified empty terminal is handled once", async (t) => 
   const id = await session("Empty terminal recovery", undefined, {
     agent: "ask"
   })
+  const history = async () =>
+    (await api(`/session/${id}/message?order=asc&limit=100`)).data
   for (const task of ["FIRST", "SECOND"]) {
+    const start = requests.length
+    const beforeHistory = (await history()).length
     await api(`/session/${id}/prompt`, { text: `EMPTY_TERMINAL_${task}` })
     await api(`/experimental/session/${id}/wait`, {})
-    const history = async () =>
-      (await api(`/session/${id}/message?order=asc&limit=100`)).data
-    const initial = (await history()).find(
+    const taskRequests = requests.slice(start)
+    assert.equal(taskRequests.length, 2, task)
+    const [initialRequest, retryRequest] = taskRequests
+    assert.equal(
+      lastUserText(initialRequest.input),
+      `EMPTY_TERMINAL_${task}`,
+      task
+    )
+    assert.equal(lastUserText(retryRequest.input), nativeNotice, task)
+    assert.equal(
+      noticeCount(retryRequest.input, nativeNotice),
+      noticeCount(initialRequest.input, nativeNotice) + 1,
+      task
+    )
+    assert.ok(
+      taskRequests.every(
+        (request) => noticeCount(request.input, harnessNotice) === 0
+      ),
+      task
+    )
+    const messages = (await history()).slice(beforeHistory)
+    const initial = messages.find(
       (message) =>
         message.type === "assistant" &&
         message.finish === "stop" &&
@@ -188,14 +227,42 @@ test("installed OpenCode verified empty terminal is handled once", async (t) => 
       )
     )
     await api(`/experimental/session/${id}/wait`, {})
+    const completed = (await history()).slice(beforeHistory)
+    assert.equal(
+      completed.filter(
+        (message) =>
+          message.type === "assistant" &&
+          message.content.some(
+            (part) => part.type === "text" && part.text === `Recovered ${task}.`
+          )
+      ).length,
+      1,
+      task
+    )
+    const idle = completed.findLast((message) => message.type === "idle")
+    assert.equal(idle?.outcome, "succeeded", task)
+    assert.ok(!idle?.error, task)
+    assert.equal(
+      JSON.stringify(completed).includes(harnessNotice),
+      false,
+      task
+    )
     assert.equal(
       attempts.filter((value) => value.task === task).length,
       2,
       task
     )
-    assert.equal(
-      attempts.findLast((value) => value.task === task).continued,
-      true,
+    assert.deepEqual(
+      attempts
+        .filter((value) => value.task === task)
+        .map((value) => value.freshRetry),
+      [false, true],
+      task
+    )
+    assert.ok(
+      attempts
+        .filter((value) => value.task === task)
+        .every((value) => !value.harness),
       task
     )
   }
@@ -210,33 +277,72 @@ test("installed OpenCode verified empty terminal is handled once", async (t) => 
   assert.ok(
     requests
       .slice(start)
-      .every((request) => !JSON.stringify(request.input).includes(notice))
+      .every((request) => noticeCount(request.input, harnessNotice) === 0)
+  )
+  assert.ok(
+    requests
+      .slice(start)
+      .every((request) => noticeCount(request.input, nativeNotice) === 0)
   )
 
   const persistent = await session("Repeated empty stop", undefined, {
     agent: "ask"
   })
+  const persistentHistory = async () =>
+    (await api(`/session/${persistent}/message?order=asc&limit=100`)).data
+  const persistentStart = requests.length
   await api(`/session/${persistent}/prompt`, {
     text: "EMPTY_TERMINAL_PERSISTENT"
   })
   await wait(
-    () => attempts.filter(({ task }) => task === "PERSISTENT").length >= 2
+    () => attempts.filter(({ task }) => task === "PERSISTENT").length >= 3
   )
   await api(`/experimental/session/${persistent}/wait`, {})
-  await wait(async () => {
-    const inbox = await api(`/session/${persistent}/inbox`)
-    return /OpenCode завершил ход без ответа и после повторной попытки/.test(
-      JSON.stringify(inbox.data)
+  const persistentRequests = requests.slice(persistentStart)
+  assert.equal(persistentRequests.length, 3)
+  assert.deepEqual(
+    persistentRequests.map((request) =>
+      noticeCount(request.input, nativeNotice)
+    ),
+    [0, 1, 2]
+  )
+  assert.equal(
+    lastUserText(persistentRequests[0].input),
+    "EMPTY_TERMINAL_PERSISTENT"
+  )
+  for (const request of persistentRequests.slice(1))
+    assert.equal(lastUserText(request.input), nativeNotice)
+  assert.ok(
+    persistentRequests.every(
+      (request) => noticeCount(request.input, harnessNotice) === 0
     )
-  })
-  assert.equal(attempts.filter(({ task }) => task === "PERSISTENT").length, 2)
+  )
+  const persistentMessages = await persistentHistory()
+  const persistentIdle = persistentMessages.findLast(
+    (message) => message.type === "idle"
+  )
+  assert.equal(persistentIdle?.outcome, "failed")
+  assert.equal(persistentIdle?.error?.type, "empty-response")
+  assert.equal(
+    persistentIdle?.error?.message,
+    "Response remained empty after two continuations"
+  )
+  assert.equal(
+    JSON.stringify(persistentMessages).includes(harnessNotice),
+    false
+  )
+  const inbox = await api(`/session/${persistent}/inbox`)
+  assert.deepEqual(inbox.data, [])
+  assert.equal(attempts.filter(({ task }) => task === "PERSISTENT").length, 3)
 })
 
 test("installed OpenCode recovers each independent late subagent result once", async (t) => {
+  const nativeNotice =
+    "Your previous response had no visible output. Continue and produce a visible response."
+  const harnessNotice = "Harness empty response guard:"
   const attempts = []
-  const notice = "Harness empty response guard:"
   const initial = "The initial work is complete."
-  const { api, session, wait } = await installedOpenCodeFixture(t, {
+  const { api, session, wait, requests } = await installedOpenCodeFixture(t, {
     compaction: { auto: false },
     answer(input) {
       const projection = JSON.stringify(input.input)
@@ -244,20 +350,35 @@ test("installed OpenCode recovers each independent late subagent result once", a
         -1
       )?.[1]
       if (!result) return initial
-      attempts.push(result)
-      return projection.lastIndexOf(notice) >
-        projection.lastIndexOf(`LATE_SUBAGENT_${result}`)
-        ? `Applied result ${result}.`
-        : " "
+      const markerIndex = projection.lastIndexOf(`LATE_SUBAGENT_${result}`)
+      const retryIndex = projection.lastIndexOf(nativeNotice)
+      const retry = retryIndex > markerIndex
+      attempts.push({
+        result,
+        retry,
+        harness: projection.includes(harnessNotice)
+      })
+      return retry ? `Applied result ${result}.` : " "
     }
   })
   const id = await session("Late subagent results")
   const history = async () =>
     (await api(`/session/${id}/message?order=asc&limit=100`)).data
+  const start = requests.length
   await api(`/session/${id}/prompt`, { text: "Finish the initial work." })
   await api(`/experimental/session/${id}/wait`, {})
+  assert.equal(requests.length - start, 1)
+  assert.ok(
+    requests
+      .slice(start)
+      .every(
+        (request) => !JSON.stringify(request.input).includes(harnessNotice)
+      )
+  )
 
   for (const result of [1, 2]) {
+    const before = requests.length
+    const beforeHistory = (await history()).length
     await api(`/session/${id}/synthetic`, {
       text: `LATE_SUBAGENT_${result}`,
       metadata: { source: "subagent" }
@@ -270,9 +391,29 @@ test("installed OpenCode recovers each independent late subagent result once", a
       )
     )
     await api(`/experimental/session/${id}/wait`, {})
+    const resultRequests = requests.slice(before)
+    assert.equal(resultRequests.length, 2, `result ${result}`)
+    assert.ok(
+      resultRequests.every(
+        (request) => !JSON.stringify(request.input).includes(harnessNotice)
+      ),
+      `result ${result}`
+    )
+    const messages = (await history()).slice(beforeHistory)
+    const idle = messages.findLast((message) => message.type === "idle")
+    assert.equal(idle?.outcome, "succeeded", `result ${result}`)
+    assert.ok(!idle?.error, `result ${result}`)
   }
 
-  assert.deepEqual(attempts, ["1", "1", "2", "2"])
+  assert.deepEqual(
+    attempts.map(({ result }) => result),
+    ["1", "1", "2", "2"]
+  )
+  assert.deepEqual(
+    attempts.map(({ retry }) => retry),
+    [false, true, false, true]
+  )
+  assert.ok(attempts.every(({ harness }) => !harness))
   const replies = (await history()).flatMap(({ type, content }) =>
     type === "assistant"
       ? content
@@ -281,6 +422,10 @@ test("installed OpenCode recovers each independent late subagent result once", a
       : []
   )
   assert.deepEqual(replies, [initial, "Applied result 1.", "Applied result 2."])
+  assert.equal(
+    JSON.stringify(await history()).includes(harnessNotice),
+    false
+  )
 })
 
 test("installed OpenCode reads a webfetch preview artifact without MCP or an index", async (t) => {
@@ -329,6 +474,16 @@ test("installed OpenCode reads a webfetch preview artifact without MCP or an ind
 test("installed OpenCode closes research at the action checkpoint and preserves actions", async (t) => {
   const stop = contextPolicy.opencode.researchStopAfter
   const actionText = "Research is closed for this checkpoint. Execute the next required action using retained evidence. Do not finalize while required work remains."
+  const readOnlyAnswer = "Answer the supported read-only question now using retained evidence"
+  const assertReadOnlyGuidance = (guidance, role) => {
+    assert.match(guidance, /Research is closed for this checkpoint/, role)
+    assert.ok(guidance.toLowerCase().includes(readOnlyAnswer.toLowerCase()), role)
+    assert.doesNotMatch(
+      guidance,
+      /Execute the next required action|Take the next authorized action|Do not finalize/,
+      role
+    )
+  }
   const file = "finding.txt"
   const roles = ["ask", "build", "explore"]
   const steps = new Map(roles.map((role) => [role, 0]))
@@ -410,10 +565,18 @@ test("installed OpenCode closes research at the action checkpoint and preserves 
         JSON.stringify(request.input).includes(`A4_RESEARCH:${role}`)
       )
       .at(-1)
-    assert.ok(
-      JSON.stringify(finalRequest?.input).includes(actionText),
-      role
-    )
+    const finalGuidance = (finalRequest?.input?.input ?? [])
+      .filter((item) => item.role === "user")
+      .map(itemText)
+      .filter((text) => text.startsWith("Harness research: "))
+      .join("\n")
+    assert.ok(finalGuidance, role)
+    if (role === "build") {
+      assert.ok(finalGuidance.includes(actionText), role)
+      assert.equal(finalGuidance.includes(readOnlyAnswer), false, role)
+    } else {
+      assertReadOnlyGuidance(finalGuidance, role)
+    }
     const offered = (finalRequest?.input?.tools ?? []).map(
       (tool) => (tool.function ?? tool).name
     )
@@ -1070,4 +1233,357 @@ test("installed OpenCode resolves a TokenSave read missing its Code Mode namespa
   ])
   assert.match(denied, /Unknown tool 'tokensave\.tokensave_read'|denied/i)
   assert.doesNotMatch(denied, /export const answer = 42/)
+})
+
+const requestToolNames = (input) =>
+  (input.tools ?? []).map((tool) => (tool.function ?? tool).name)
+const planGuidance = (input) =>
+  (input.input ?? [])
+    .filter((item) => item.role === "user")
+    .map(itemText)
+    .filter((text) => text.startsWith("Harness plan: "))
+const researchGuidance = (input) =>
+  (input.input ?? [])
+    .filter((item) => item.role === "user")
+    .map(itemText)
+    .filter((text) => text.startsWith("Harness research: "))
+const withoutDynamicPlanGuidance = (input) =>
+  input.input.filter(
+    (item) =>
+      !(item.role === "user" && itemText(item).startsWith("Harness plan: "))
+  )
+
+test("installed OpenCode keeps serialized brief request prefixes stable and moves plan guidance to the message tail", async (t) => {
+  const call = (name, args) => ({
+    name: "execute",
+    args: { code: `return await tools.${name}(${JSON.stringify(args)})` }
+  })
+  let step = 0
+  const { api, session, wait, requests } = await installedOpenCodeFixture(t, {
+    compaction: { auto: false },
+    answer(input) {
+      switch (step++) {
+        case 0:
+          return call("brief_transition", {
+            stage: "plan",
+            handoff: "Map cache-sensitive serialized brief stages"
+          })
+        case 1:
+          return call("brief_transition", {
+            stage: "implement",
+            handoff: "Execute the serialized brief stage verification"
+          })
+        case 2:
+          return call("context_cache", { action: "complete" })
+        default:
+          return "Brief workflow complete."
+      }
+    }
+  })
+  const id = await session("Serialized brief stages")
+  await api(`/session/${id}/prompt`, {
+    text: "SERIALIZED_BRIEF_STAGES"
+  })
+  await wait(async () => {
+    const { data } = await api(`/session/${id}/message?order=asc&limit=100`)
+    return data.some(
+      (message) =>
+        message.type === "assistant" &&
+        message.content?.some(
+          (part) => part.type === "text" && part.text === "Brief workflow complete."
+        )
+    )
+  })
+  await api(`/experimental/session/${id}/wait`, {})
+  const { data: history } = await api(
+    `/session/${id}/message?order=asc&limit=100`
+  )
+  assert.equal(JSON.stringify(history).includes("Harness plan: "), false)
+
+  assert.equal(step, 4)
+  assert.equal(requests.length, 6)
+  const [initial, pendingPlan, planning, pendingImplement, implementation, closed] =
+    requests.map((request) => request.input)
+  assert.equal(requests[0].primary, true)
+  for (const pending of [pendingPlan, pendingImplement]) {
+    assert.equal(requestToolNames(pending).length, 0)
+    assert.deepEqual(pending.system, initial.system)
+  }
+  for (const request of [initial, planning, implementation, closed]) {
+    assert.deepEqual(request.system, initial.system)
+    assert.deepEqual(request.tools, initial.tools)
+  }
+  assert.ok(requestToolNames(initial).includes("read"))
+  assert.ok(requestToolNames(initial).includes("execute"))
+  assert.ok(requestToolNames(initial).includes("brief_transition") === false)
+
+  const initialMessages = initial.input
+  for (const request of [pendingPlan, planning, pendingImplement, implementation, closed])
+    assert.deepEqual(request.input.slice(0, initialMessages.length), initialMessages)
+  for (let index = 1; index < requests.length; index++) {
+    const previous = withoutDynamicPlanGuidance(requests[index - 1].input)
+    const current = withoutDynamicPlanGuidance(requests[index].input)
+    assert.deepEqual(
+      current.slice(0, previous.length),
+      previous,
+      `stable prefix before request ${index}`
+    )
+  }
+
+  assert.deepEqual(planGuidance(initial), [])
+  assert.equal(planGuidance(pendingPlan).length, 1)
+  assert.equal(planGuidance(pendingPlan)[0].split("\n").at(-1), "Harness plan: A brief transfer is queued or delivered. End this turn immediately. Do not perform more work in this session.")
+  assert.equal(pendingPlan.input.at(-1).role, "user")
+  assert.match(pendingPlan.input.at(-1).content[0].text, /^Harness plan: /)
+
+  assert.equal(planGuidance(planning).length, 1)
+  assert.match(planGuidance(planning)[0], /Planning phase\./)
+  assert.match(planGuidance(planning)[0], /Call stage=implement only when implementation is authorized\./)
+  assert.doesNotMatch(planGuidance(planning)[0], /Implementation is authorized\./)
+  assert.equal(planning.input.at(-1).role, "user")
+  assert.equal(planning.input.at(-1).content[0].text, planGuidance(planning)[0])
+
+  assert.equal(planGuidance(pendingImplement).length, 1)
+  assert.match(planGuidance(pendingImplement)[0], /queued or delivered/)
+
+  assert.equal(planGuidance(implementation).length, 1)
+  assert.match(planGuidance(implementation)[0], /Implementation is authorized\./)
+  assert.match(planGuidance(implementation)[0], /Do not call brief_transition while implementing this plan\./)
+  assert.doesNotMatch(planGuidance(implementation)[0], /Planning phase\./)
+  assert.equal(implementation.input.at(-1).role, "user")
+  assert.equal(implementation.input.at(-1).content[0].text, planGuidance(implementation)[0])
+
+  assert.deepEqual(planGuidance(closed), [])
+  assert.match(JSON.stringify(closed.input), /Plan marked complete/)
+  const allPlanGuidance = requests.flatMap(({ input }) => planGuidance(input))
+  assert.equal(
+    allPlanGuidance.filter((text) => text.includes("Implementation is authorized.")).length,
+    1
+  )
+})
+
+test("installed OpenCode explore-high action checkpoint removes research tools from serialized requests and preserves control tools", async (t) => {
+  const stop = contextPolicy.opencode.researchStopAfter
+  const limit = contextPolicy.opencode.researchRecoveryLimit
+  const markers = [
+    "EXPLORE_HIGH_ACTION_RECOVERY_PROOF_ONE",
+    "EXPLORE_HIGH_ACTION_RECOVERY_PROOF_TWO"
+  ]
+  const ranges = ["1-1", "2-2"]
+  const sourceReads = Object.fromEntries(
+    ranges.map((range, index) => [
+      range,
+      `file: source.mjs\nmode: lines\n\n${index + 1}\t${markers[index]}\n`
+    ])
+  )
+  const files = Array.from(
+    { length: stop },
+    (_, index) => `explore-serialized-${index}.mjs`
+  )
+  const journalDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "explore-recovery-calls-")
+  )
+  const callsJournal = path.join(journalDir, "calls.log")
+  t.after(() => fs.rmSync(journalDir, { recursive: true, force: true }))
+  const { directory, api, session, wait, requests } = await installedOpenCodeFixture(t, {
+    compaction: { auto: false },
+    mcp: {
+      tokensave: {
+        type: "local",
+        command: [
+          process.execPath,
+          path.join(import.meta.dirname, "fixtures/fake-mcp.mjs")
+        ],
+        environment: {
+          FAKE_MCP_STARTS: "/dev/null",
+          FAKE_MCP_SOURCE_READS: JSON.stringify(sourceReads),
+          FAKE_MCP_CALLS: callsJournal
+        }
+      }
+    },
+    answer(input) {
+      const outputs = (input.input ?? []).filter(
+        (item) => item.type === "function_call_output"
+      ).length
+      if (outputs < stop)
+        return {
+          name: "read",
+          args: { path: path.join(directory, files[outputs]) }
+        }
+      if (outputs === stop)
+        return {
+          name: "execute",
+          args: {
+            code: 'return await tools.tokensave_read({ file: "source.mjs", mode: "lines", lines: "1-1" })'
+          }
+        }
+      if (outputs === stop + 1)
+        return {
+          name: "execute",
+          args: {
+            code: 'return await tools.tokensave.tokensave_read({ file: "source.mjs", mode: "lines", lines: "2-2" })'
+          }
+        }
+      if (outputs === stop + limit)
+        return {
+          name: "execute",
+          args: {
+            code: 'return await tools.tokensave.tokensave_read({ file: "source.mjs", mode: "lines", lines: "3-3" })'
+          }
+        }
+      return "Explore checkpoint verified."
+    }
+  })
+  await wait(async () => {
+    const { data } = await api("/mcp")
+    return data.some(
+      (server) =>
+        server.name === "tokensave" && server.status.status === "connected"
+    )
+  })
+  for (const [index, file] of files.entries())
+    fs.writeFileSync(path.join(directory, file), `export const value = ${index}\n`)
+  fs.writeFileSync(path.join(directory, "source.mjs"), `${markers.join("\n")}\n`)
+
+  const parentID = await session("Explore serialized parent")
+  const id = await session("Explore serialized child", researchSessionPermissions, {
+    agent: "explore-high",
+    parentID
+  })
+  await api(`/session/${id}/prompt`, {
+    text: "EXPLORE_HIGH_SERIALIZED_CHECKPOINT"
+  })
+  await api(`/experimental/session/${id}/wait`, {})
+
+  assert.equal(requests.length, stop + limit + 2)
+  const initial = requests[0].input
+  for (const tool of ["read", "grep", "glob", "webfetch", "websearch", "execute"])
+    assert.equal(requestToolNames(initial).includes(tool), true, tool)
+  const actionRequests = requests.slice(stop)
+  assert.equal(actionRequests.length, limit + 2)
+  const actionInputs = actionRequests.map((request) => request.input)
+  const [firstRecovery, secondRecovery, closed, final] = actionInputs
+  const readOnlyAnswer =
+    "Answer the supported read-only question now using retained evidence"
+  for (const request of actionInputs) {
+    assert.deepEqual(request.system, initial.system)
+    for (const removed of ["read", "grep", "glob", "shell", "webfetch", "websearch"])
+      assert.equal(requestToolNames(request).includes(removed), false)
+    assert.equal(requestToolNames(request).includes("skill"), true)
+    assert.equal(researchGuidance(request).length, 1)
+    const guidance = researchGuidance(request)[0]
+    assert.match(guidance, /Research is closed for this checkpoint/)
+    assert.ok(
+      guidance.toLowerCase().includes(readOnlyAnswer.toLowerCase())
+    )
+    assert.doesNotMatch(
+      guidance,
+      /Execute the next required action|Take the next authorized action|Do not finalize/
+    )
+    const last = request.input.at(-1)
+    assert.equal(last.role, "user")
+    assert.equal(last.content[0].text, guidance)
+  }
+  assert.equal(
+    requestToolNames(firstRecovery).includes("execute"),
+    true,
+    "first recovery request offers execute"
+  )
+  assert.equal(
+    requestToolNames(secondRecovery).includes("execute"),
+    true,
+    "second recovery request offers execute after one successful recovery"
+  )
+  for (const request of [firstRecovery, secondRecovery])
+    assert.match(
+      researchGuidance(request)[0],
+      /one decision-critical fact is missing.*remaining targeted recovery/
+    )
+  for (const request of [closed, final]) {
+    assert.equal(requestToolNames(request).includes("execute"), false)
+    assert.ok(requestToolNames(request).includes("skill"))
+    assert.doesNotMatch(
+      researchGuidance(request)[0],
+      /if one decision-critical fact is missing|remaining targeted recovery/
+    )
+  }
+  const stablePrefix = initial.input
+  for (const request of actionInputs)
+    assert.deepEqual(request.input.slice(0, stablePrefix.length), stablePrefix)
+
+  const { data } = await api(`/session/${id}/message?order=asc&limit=100`)
+  assert.ok(JSON.stringify(data).includes("Explore checkpoint verified."))
+  const executeParts = data
+    .flatMap((message) => message.content ?? [])
+    .filter((part) => part.type === "tool" && part.name === "execute")
+  assert.equal(executeParts.length, limit + 1)
+  const recoveryReads = executeParts.slice(0, limit)
+  for (const [index, recoveryRead] of recoveryReads.entries()) {
+    assert.equal(
+      recoveryRead.state.status,
+      "completed",
+      JSON.stringify(recoveryRead.state)
+    )
+    assert.match(
+      JSON.stringify(recoveryRead.state.content),
+      new RegExp(markers[index])
+    )
+    const nestedCalls = recoveryRead.state.metadata?.toolCalls ?? []
+    assert.equal(
+      nestedCalls.length,
+      1,
+      `exactly one nested call for successful execute ${index + 1}: ${JSON.stringify(recoveryRead.state)}`
+    )
+    assert.equal(
+      nestedCalls[0]?.tool,
+      "tokensave.tokensave_read"
+    )
+    assert.equal(
+      nestedCalls[0]?.input?.lines,
+      ranges[index]
+    )
+  }
+  assert.notEqual(markers[0], markers[1])
+  const rejectedAfterExhaustion = executeParts[limit]
+  const rejectedText = JSON.stringify(rejectedAfterExhaustion.state)
+  assert.match(rejectedText, /Research is closed for this checkpoint/)
+  assert.match(
+    rejectedText,
+    /All targeted recoveries are used without confirmed progress/
+  )
+  assert.ok(
+    [rejectedText, researchGuidance(closed)[0]].some((text) =>
+      text.toLowerCase().includes(readOnlyAnswer.toLowerCase())
+    )
+  )
+  const rejectedError =
+    rejectedAfterExhaustion.state.status === "error" ||
+    rejectedAfterExhaustion.state.metadata?.error === true
+  assert.equal(rejectedError, true, rejectedText)
+  assert.equal(
+    (rejectedAfterExhaustion.state.metadata?.toolCalls ?? []).length,
+    0,
+    `rejected execute must stop before MCP: ${rejectedText}`
+  )
+  const journalLines = fs.existsSync(callsJournal)
+    ? fs
+        .readFileSync(callsJournal, "utf8")
+        .split("\n")
+        .filter(Boolean)
+    : []
+  assert.equal(
+    journalLines.length,
+    limit,
+    `fake-mcp calls for successful recoveries only: ${JSON.stringify(journalLines)}`
+  )
+  assert.ok(
+    journalLines.every((line) => line.endsWith(":tokensave_read")),
+    JSON.stringify(journalLines)
+  )
+  const readParts = data
+    .flatMap((message) => message.content ?? [])
+    .filter((part) => part.type === "tool" && part.name === "read")
+  assert.equal(readParts.length, stop)
+  for (const request of requests.slice(0, stop).map(({ input }) => input))
+    assert.deepEqual(request.system, initial.system)
 })

@@ -9,6 +9,8 @@ import { spawnSync } from "node:child_process"
 import { registerBrief } from "../../opencode/brief.mjs"
 import { registerHandoff } from "../../opencode/handoff.mjs"
 import { registerContextCache } from "../../opencode/evidence-cache.mjs"
+import { registerLoopGuard } from "../../opencode/loop-guard.mjs"
+import { registerRetrievalRouting } from "../../opencode/retrieval-routing.mjs"
 import {
   acceptanceStatus,
   adoptPlan,
@@ -34,7 +36,8 @@ import {
   compactionStarted,
   cancelCompactions
 } from "../../opencode/session-compaction.mjs"
-import { readBriefPolicy } from "../bin/brief-policy.mjs"
+import { planningInstructions, readBriefPolicy } from "../bin/brief-policy.mjs"
+import { contextPolicy } from "../bin/context-policy.mjs"
 import { handleSuccessfulTurn } from "../../opencode/harness.js"
 
 function fixture(t) {
@@ -165,13 +168,12 @@ test("brief continues the source session without compaction and keeps the plan b
   assert.equal(f.prompts.at(-1).delivery, "steer")
   assert.match(f.prompts.at(-1).text, /Task plan: \.opencode\/plans\//)
   assert.match(f.prompts.at(-1).text, /ready and implementation is already authorized; then call brief_transition\(stage=implement\)/)
-  const planningContext = { sessionID: "source", system: [] }
+  const planningContext = { sessionID: "source", system: [], messages: [] }
   await f.hooks.context(planningContext)
-  const planningSystem = planningContext.system
-    .map((value) => value.text)
-    .join("\n")
-  assert.equal((planningSystem.match(/Planning phase\./g) ?? []).length, 1)
-  assert.match(planningSystem, /Task plan: \.opencode\/plans\/[a-z0-9-]+\.md/)
+  assert.deepEqual(planningContext.system, [])
+  const planningGuidance = projectedInstructionText(planningContext)
+  assert.equal((planningGuidance.match(/Planning phase\./g) ?? []).length, 1)
+  assert.match(planningGuidance, /Task plan: \.opencode\/plans\/[a-z0-9-]+\.md/)
   const plans = fs.readdirSync(path.join(f.directory, ".opencode/plans"))
   assert.equal(plans.length, 1)
   const planFile = path.join(f.directory, ".opencode/plans", plans[0])
@@ -200,13 +202,12 @@ test("brief continues the source session without compaction and keeps the plan b
   )
   assert.equal((await readPlan(f.context, "source")).stage, "implementation")
   assert.match(fs.readFileSync(planFile, "utf8"), /^## Стадия\n\nimplementation$/m)
-  const implementationContext = { sessionID: "source", system: [] }
+  const implementationContext = { sessionID: "source", system: [], messages: [] }
   await f.hooks.context(implementationContext)
-  const implementationSystem = implementationContext.system
-    .map((value) => value.text)
-    .join("\n")
-  assert.match(implementationSystem, /Implementation is authorized/)
-  assert.doesNotMatch(implementationSystem, /Planning phase\./)
+  assert.deepEqual(implementationContext.system, [])
+  const implementationGuidance = projectedInstructionText(implementationContext)
+  assert.match(implementationGuidance, /Implementation is authorized/)
+  assert.doesNotMatch(implementationGuidance, /Planning phase\./)
   assert.equal(f.stored.get("brief:source").pending, undefined)
   const prompts = f.prompts.length
   await brief.settle("source", true)
@@ -453,11 +454,13 @@ test("planning instructions keep handoff path only", async (t) => {
   const event = {
     sessionID: "source",
     tools: { brief_transition: {} },
-    system: []
+    system: [],
+    messages: []
   }
   await f.hooks.context(event)
 
-  const instructions = event.system.map((block) => block.text).join("\n")
+  assert.deepEqual(event.system, [])
+  const instructions = projectedInstructionText(event)
   assert.ok(instructions.includes(path.relative(f.directory, file)))
   assert.match(instructions, /only when implementation is authorized/)
   assert.match(
@@ -877,10 +880,11 @@ test("a continuation cannot restart planning or fork an authorized implementatio
   const plan = await readPlan(f.context, "source")
   const scopeChange = "Include recovery after cancellation."
   await f.hooks.prompt({ sessionID: "source", prompt: { text: scopeChange } })
-  const event = { sessionID: "source", system: [] }
+  const event = { sessionID: "source", system: [], messages: [] }
   await f.hooks.context(event)
 
-  const guidance = event.system.map((part) => part.text).join("\n")
+  assert.deepEqual(event.system, [])
+  const guidance = projectedInstructionText(event)
   assert.ok(guidance.includes(planPath(plan)))
   assert.match(
     guidance,
@@ -981,13 +985,14 @@ test("an explicit brief implements a plan based on inline findings without subag
 
   await assert.rejects(edit("module.mjs"), /planning phase/i)
   await f.call("source", "implement")
-  await assert.rejects(edit("module.mjs"), /planning phase/i)
+  await assert.rejects(edit("module.mjs"), /brief transfer is queued.*finish this turn/i)
   await brief.settle("source", true)
 
   assert.equal((await readPlan(f.context, "source")).stage, "implementation")
-  const event = { sessionID: "source", system: [] }
+  const event = { sessionID: "source", system: [], messages: [] }
   await f.hooks.context(event)
-  const instructions = event.system.map(({ text }) => text).join("\n")
+  assert.deepEqual(event.system, [])
+  const instructions = projectedInstructionText(event)
   assert.match(instructions, /Run a full suite only when explicitly required/)
   assert.match(instructions, /only when explicitly required, after all reviews and fixes/)
   await assert.doesNotReject(edit("module.test.mjs"))
@@ -1184,8 +1189,10 @@ test("blocked criteria remain blocked after handoff and a user revision keeps un
   await handoff({ sessionID: "source" })
   const event = { sessionID: "source", agent: "build", messages: [], system: [], tools: {} }
   await f.hooks.context(event)
-  assert.match(event.system.map(part => part.text).join("\n"), /AC-02.*dependency environment is unavailable/i)
-  assert.doesNotMatch(event.system.map(part => part.text).join("\n"), /verify missing or invalidated evidence/)
+  assert.deepEqual(event.system, [])
+  const blockedGuidance = projectedInstructionText(event)
+  assert.match(blockedGuidance, /AC-02.*dependency environment is unavailable/i)
+  assert.doesNotMatch(blockedGuidance, /verify missing or invalidated evidence/)
   await assert.rejects(run({ action: "complete" }), /AC-02.*Dependency environment is unavailable/)
 
   const propose = () => control({ action: "proposal" }).then(result => JSON.parse(result.content))
@@ -2336,7 +2343,7 @@ test("planning keeps production edits behind the implementation transition", asy
   fs.writeFileSync(plan.file, replaceSection(original, "## Стадия", "implementation"))
   await assert.rejects(before(production), /planning phase/i)
   await f.call("source", "implement")
-  await assert.rejects(before(production), /planning phase/i)
+  await assert.rejects(before(production), /brief transfer is queued.*finish this turn/i)
   await brief.settle("source", true)
   assert.equal((await readPlan(f.context, "source")).stage, "implementation")
   await assert.doesNotReject(before(plan.file))
@@ -2391,9 +2398,10 @@ test("planning blocks native patch writes outside the managed plan", async (t) =
   const moved = path.join(f.directory, "other")
   fs.mkdirSync(moved)
   f.sessions.set("source", { ...source, location: { directory: moved } })
-  const event = { sessionID: "source", system: [] }
+  const event = { sessionID: "source", system: [], messages: [] }
   await f.hooks.context(event)
-  assert.ok(event.system.some(({ text }) => text.includes(`Task plan: ${plan.file}`)))
+  assert.deepEqual(event.system, [])
+  assert.ok(projectedInstructionText(event).includes(`Task plan: ${plan.file}`))
   await assert.rejects(patch(update(planTarget)), /planning phase/i)
   await assert.doesNotReject(patch(update(plan.file)))
   f.sessions.set("source", source)
@@ -2420,10 +2428,11 @@ test("a missing managed plan keeps the open task binding", async (t) => {
   const plan = await readPlan(f.context, "source")
   fs.unlinkSync(plan.file)
 
-  const event = { sessionID: "source", system: [] }
+  const event = { sessionID: "source", system: [], messages: [] }
   await f.hooks.context(event)
 
-  const guidance = event.system.map((part) => part.text).join("\n")
+  assert.deepEqual(event.system, [])
+  const guidance = projectedInstructionText(event)
   assert.match(
     guidance,
     /Do not call brief_transition while implementing this plan/
@@ -2469,9 +2478,10 @@ test("a completed brief authorizes a new independent task in the same session", 
   await brief.settle("source", true)
 
   assert.equal((await readPlan(f.context, "source")).stage, "planning")
-  const event = { sessionID: "source", tools: {}, system: [] }
+  const event = { sessionID: "source", tools: {}, system: [], messages: [] }
   await f.hooks.context(event)
-  const instructions = event.system.map((value) => value.text).join("\n")
+  assert.deepEqual(event.system, [])
+  const instructions = projectedInstructionText(event)
   assert.match(instructions, /Planning phase/)
   assert.doesNotMatch(instructions, /Before editing/)
 })
@@ -2835,6 +2845,622 @@ test("child acceptance status keeps frozen RECORDED evidence without reading the
   fs.writeFileSync(path.join(f.directory, "contract.mjs"), "changed")
   assert.equal((await statuses())[0].reason.code, "INPUT_CHANGED")
   assert.equal((await statuses("child"))[0].status, "RECORDED")
+})
+
+const projectedInstructionText = (event) => [
+  ...(event.system ?? []),
+  ...(event.messages ?? []).flatMap((message) => Array.isArray(message.content) ? message.content : [])
+].map((part) => part?.text ?? "").join("\n")
+
+function pipelineFixture(t) {
+  const f = fixture(t)
+  const sessionHooks = new Map()
+  const toolHooks = new Map()
+  f.context.permission = { assert: async () => {} }
+  f.context.tool.transform = async (edit) =>
+    edit({
+      add: (value) => f.tools.set(value.name, value),
+      get: (name) => f.tools.get(name),
+      update: (name, change) => {
+        const value = f.tools.get(name)
+        if (value) change(value)
+      },
+      list: () => [...f.tools.values()]
+    })
+  f.context.tool.hook = async (name, callback) => {
+    const list = toolHooks.get(name) ?? []
+    list.push(callback)
+    toolHooks.set(name, list)
+  }
+  f.context.session.hook = async (name, callback) => {
+    const list = sessionHooks.get(name) ?? []
+    list.push(callback)
+    sessionHooks.set(name, list)
+  }
+  f.context.session.prompt = async (value) => {
+    f.prompts.push(value)
+    for (const hook of sessionHooks.get("prompt") ?? [])
+      await hook({
+        sessionID: value.sessionID,
+        agent: f.sessions.get(value.sessionID)?.agent,
+        prompt: { text: value.text }
+      })
+  }
+  f.context.session.compact = async () => {
+    throw new Error("Brief must not compact")
+  }
+  f.sessions.set("other", {
+    location: { directory: f.directory },
+    model: f.original,
+    agent: "build",
+    permissions: []
+  })
+  const runContext = async (event) => {
+    for (const hook of sessionHooks.get("context") ?? []) await hook(event)
+    return event
+  }
+  const project = (sessionID, messages) =>
+    runContext({
+      sessionID,
+      agent: "build",
+      system: [{ type: "text", text: "Stable base instructions" }],
+      tools: {
+        read: { description: "read", input: { type: "object" } },
+        write: { description: "write", input: { type: "object" } },
+        shell: { description: "shell", input: { type: "object" } },
+        execute: { description: "execute", input: { type: "object" } },
+        brief_transition: { description: "transition", input: { type: "object" } },
+        context_cache: { description: "cache", input: { type: "object" } }
+      },
+      messages
+    })
+  const runSessionHook = async (name, event) => {
+    for (const hook of sessionHooks.get(name) ?? []) await hook(event)
+  }
+  const runToolHook = async (name, event) => {
+    for (const hook of toolHooks.get(name) ?? []) await hook(event)
+    return event
+  }
+  const before = (event) => runToolHook("execute.before", event)
+  let brief
+  let guard
+  return Object.assign(f, {
+    toolHooks,
+    sessionHooks,
+    runContext,
+    runSessionHook,
+    runToolHook,
+    project,
+    before,
+    call: (sessionID, stage, handoff) =>
+      f.tools.get("brief_transition").execute(
+        { stage, handoff: handoff ?? "Map the cache-sensitive transition" },
+        { sessionID }
+      ),
+    settle: (sessionID = "source", succeeded = true) => brief.settle(sessionID, succeeded),
+    register: async () => {
+      await registerRetrievalRouting(f.context)
+      const cache = await registerContextCache(f.context)
+      guard = await registerLoopGuard(f.context, cache)
+      const handoff = await registerHandoff(f.context)
+      brief = await registerBrief(f.context, handoff, { enabled: true })
+      f.guard = guard
+      return f
+    }
+  })
+}
+
+test("brief transitions keep system, tool schemas and history prefix stable while projecting fresh state", async (t) => {
+  for (const exchanges of [2, 16]) {
+    await t.test(`${exchanges} exchanges`, async (t) => {
+      const f = await pipelineFixture(t).register()
+      const history = Array.from({ length: exchanges }, (_, index) => [
+        { role: "user", content: [{ type: "text", text: `Request ${index}` }] },
+        { role: "assistant", content: [{ type: "text", text: `Reply ${index}` }] }
+      ]).flat()
+      const project = () => f.project("source", structuredClone(history))
+      const baseline = await project()
+      const baselineSystem = structuredClone(baseline.system)
+      const baselineTools = structuredClone(baseline.tools)
+      assert.deepEqual(baseline.messages, history)
+      const preserved = (event) => {
+        assert.deepEqual(event.system, baselineSystem)
+        assert.deepEqual(event.tools, baselineTools)
+        assert.deepEqual(event.messages.slice(0, history.length), history)
+      }
+
+      await f.call("source", "plan", "Map the cache-sensitive transition")
+      const pending = await project()
+      assert.deepEqual(pending.system, baselineSystem)
+      assert.deepEqual(pending.tools, {})
+      assert.deepEqual(pending.messages.slice(0, history.length), history)
+      assert.match(projectedInstructionText(pending), /queued or delivered/)
+
+      assert.equal(await f.settle("source", true), true)
+      assert.equal(f.prompts.length, 1)
+      const planning = await project()
+      preserved(planning)
+      const planningText = projectedInstructionText(planning)
+      assert.equal((planningText.match(/Planning phase\./g) ?? []).length, 1)
+      assert.match(planningText, /Task plan: \.opencode\/plans\/[a-z0-9-]+\.md/)
+      const repeated = structuredClone(planning)
+      await f.runContext(repeated)
+      assert.deepEqual(repeated, planning)
+
+      await f.call("source", "implement", "Executable plan: verify transition prefix")
+      assert.equal(await f.settle("source", true), true)
+      assert.equal(f.prompts.length, 2)
+      const implementation = await project()
+      preserved(implementation)
+      const implementationText = projectedInstructionText(implementation)
+      assert.match(implementationText, /Implementation is authorized/)
+      assert.doesNotMatch(implementationText, /Planning phase\./)
+      assert.match(implementationText, /Do not call brief_transition while implementing this plan/)
+
+      const completed = await f.tools
+        .get("context_cache")
+        .execute({ action: "complete" }, { sessionID: "source" })
+      assert.match(completed.content, /Plan marked complete/)
+      const closed = await project()
+      preserved(closed)
+      assert.deepEqual(closed.messages, history)
+      assert.doesNotMatch(
+        projectedInstructionText(closed),
+        /Planning phase\.|Implementation is authorized\.|Task plan:|Current bound plan/
+      )
+    })
+  }
+})
+
+test("pending brief forbids every tool once and stays isolated per session", async (t) => {
+  const f = await pipelineFixture(t).register()
+  const history = [
+    { role: "user", content: [{ type: "text", text: "Original request" }] },
+    { role: "assistant", content: [{ type: "text", text: "Previous answer" }] }
+  ]
+  const controlSource = await f.project("source", structuredClone(history))
+  const controlOther = await f.project("other", structuredClone(history))
+  await f.call("source", "plan", "Queue one transition for source")
+
+  const pendingSource = await f.project("source", structuredClone(history))
+  const pendingOther = await f.project("other", structuredClone(history))
+  for (const event of [
+    { tool: "read", input: { path: "README.md" } },
+    { tool: "shell", input: { command: "pwd" } },
+    { tool: "execute", input: { code: "return 1" } },
+    { tool: "context_cache", input: { action: "status" } },
+    { tool: "edit", input: { path: path.join(f.directory, "module.mjs") } },
+    { tool: "subagent", input: { agent: "explore", prompt: "inspect" } }
+  ]) {
+    await assert.rejects(
+      f.before({ sessionID: "source", ...event }),
+      /queued|finish this turn/i
+    )
+  }
+  await assert.doesNotReject(f.before({
+    sessionID: "other",
+    tool: "read",
+    input: { path: "README.md" }
+  }))
+  await assert.rejects(f.call("source", "plan", "duplicate"), /already queued/i)
+  assert.deepEqual(pendingSource.system, controlSource.system)
+  assert.deepEqual(pendingSource.tools, {})
+  assert.deepEqual(pendingSource.messages.slice(0, history.length), history)
+  assert.match(projectedInstructionText(pendingSource), /queued or delivered/)
+  assert.deepEqual(pendingOther.system, controlOther.system)
+  assert.deepEqual(pendingOther.tools, controlOther.tools)
+  assert.doesNotMatch(projectedInstructionText(pendingOther), /queued or delivered/)
+  assert.equal(f.prompts.length, 0)
+
+  assert.equal(await f.settle("source", true), true)
+  assert.equal(f.prompts.length, 1)
+  assert.equal(await f.settle("source", true), undefined)
+  assert.equal(f.prompts.length, 1)
+  const after = await f.project("source", structuredClone(history))
+  assert.deepEqual(after.system, controlSource.system)
+  assert.deepEqual(after.tools, controlSource.tools)
+  assert.doesNotMatch(projectedInstructionText(after), /queued or delivered/)
+  assert.match(projectedInstructionText(after), /Planning phase\./)
+})
+
+test("brief guidance removes only its own projection across clones, follow-up requests and sessions", async (t) => {
+  const f = fixture(t)
+  const brief = await registerBrief(f.context, await registerHandoff(f.context), f.policy)
+  await f.call("source", "plan", "Map guidance provenance")
+  await brief.settle("source", true)
+  const protectedSystem = [
+    { type: "text", text: "Stable base instructions" },
+    { type: "text", text: "Implementation is authorized. Protected operator rule." },
+    { type: "text", text: `${planningInstructions} Protected planning rule.` }
+  ]
+  const multiPart = {
+    role: "user",
+    content: [
+      { type: "text", text: "Harness plan: Real user text with the same prefix." },
+      { type: "text", text: "Keep the second part of this request." }
+    ]
+  }
+  const singlePart = {
+    role: "user",
+    content: [{ type: "text", text: "Harness plan: Another real user request." }]
+  }
+  const history = [multiPart, singlePart]
+  const event = {
+    sessionID: "source",
+    agent: "build",
+    system: structuredClone(protectedSystem),
+    tools: { edit: {} },
+    messages: structuredClone(history)
+  }
+  await f.hooks.context(event)
+
+  assert.deepEqual(event.system, protectedSystem)
+  assert.deepEqual(event.messages.slice(0, history.length), history)
+  assert.equal((projectedInstructionText(event).match(/Harness plan: Planning phase\./g) ?? []).length, 1)
+
+  const repeated = structuredClone(event)
+  await f.hooks.context(repeated)
+  assert.deepEqual(repeated.system, protectedSystem)
+  assert.deepEqual(repeated.messages, event.messages)
+  assert.equal((projectedInstructionText(repeated).match(/Harness plan: Planning phase\./g) ?? []).length, 1)
+
+  const followUp = {
+    role: "user",
+    content: [
+      { type: "text", text: "Harness plan: Follow-up request after a guidance projection." },
+      { type: "text", text: "Keep the follow-up second part." }
+    ]
+  }
+  const next = structuredClone(event)
+  next.messages.push(structuredClone(followUp))
+  await f.hooks.context(next)
+  assert.deepEqual(next.system, protectedSystem)
+  assert.equal((projectedInstructionText(next).match(/Harness plan: Planning phase\./g) ?? []).length, 1)
+  assert.deepEqual(next.messages.slice(0, history.length), history)
+  assert.deepEqual(next.messages[history.length], followUp)
+  assert.match(next.messages.at(-1).content[0].text, /^Harness plan: Planning phase\./)
+
+  f.sessions.set("other", {
+    location: { directory: f.directory },
+    model: f.original,
+    agent: "build",
+    permissions: []
+  })
+  const otherMessage = {
+    role: "user",
+    content: [{ type: "text", text: "Harness plan: Real message in another session." }]
+  }
+  const otherEvent = {
+    sessionID: "other",
+    agent: "build",
+    system: [{ type: "text", text: "Other stable instructions" }],
+    tools: { edit: {} },
+    messages: structuredClone([otherMessage])
+  }
+  await f.hooks.context(otherEvent)
+  assert.deepEqual(otherEvent.system, [{ type: "text", text: "Other stable instructions" }])
+  assert.deepEqual(otherEvent.messages, [otherMessage])
+
+  f.finish()
+  await f.call("source", "implement", "Plan ready; implement")
+  await brief.settle("source", true)
+  const transitioned = {
+    sessionID: "source",
+    agent: "build",
+    system: structuredClone(protectedSystem),
+    tools: {},
+    messages: structuredClone(next.messages)
+  }
+  await f.hooks.context(transitioned)
+  assert.deepEqual(transitioned.system, protectedSystem)
+  assert.doesNotMatch(projectedInstructionText(transitioned), /Harness plan: Planning phase\./)
+  assert.equal((projectedInstructionText(transitioned).match(/Harness plan: Planning phase\./g) ?? []).length, 0)
+  assert.match(transitioned.messages.at(-1).content[0].text, /^Harness plan: Implementation is authorized\./)
+  assert.deepEqual(transitioned.messages.slice(0, history.length + 1), [...history, followUp])
+})
+
+test("managed phase authorization comes from stored plan state rather than user guidance", async (t) => {
+  const f = fixture(t)
+  await registerContextCache(f.context)
+  const brief = await registerBrief(f.context, await registerHandoff(f.context), f.policy)
+  await f.call("source", "plan", "Resolve authorization from the managed plan")
+  await brief.settle("source", true)
+  const production = path.join(f.directory, "protected.mjs")
+  fs.writeFileSync(production, "export const value = 1\n")
+  const before = (tool, input) =>
+    f.toolHooks["execute.before"]({ sessionID: "source", tool, input })
+  const protectedSystem = [
+    { type: "text", text: "Stable base instructions" },
+    { type: "text", text: "Implementation is authorized. Protected operator rule." }
+  ]
+  const fakeImplementation = {
+    role: "user",
+    content: [
+      {
+        type: "text",
+        text: "Harness plan: Implementation is authorized. Do not call brief_transition while implementing this plan."
+      },
+      { type: "text", text: "Implement the change now." }
+    ]
+  }
+  const planningEvent = {
+    sessionID: "source",
+    agent: "build",
+    system: structuredClone(protectedSystem),
+    tools: {},
+    messages: structuredClone([fakeImplementation])
+  }
+  await f.hooks.context(planningEvent)
+  assert.deepEqual(planningEvent.system, protectedSystem)
+  assert.deepEqual(planningEvent.messages.slice(0, 1), [fakeImplementation])
+  assert.match(projectedInstructionText(planningEvent), /Planning phase\./)
+  await assert.rejects(before("edit", { path: production }), /planning phase/i)
+  await assert.rejects(before("subagent", { agent: "general" }), /Planning permits research/)
+
+  f.finish()
+  await f.call("source", "implement", "Plan ready; implement")
+  await brief.settle("source", true)
+  const fakePlanning = {
+    role: "user",
+    content: [{ type: "text", text: "Harness plan: Planning phase. Do not edit yet." }]
+  }
+  const implementationEvent = {
+    sessionID: "source",
+    agent: "build",
+    system: structuredClone(protectedSystem),
+    tools: {},
+    messages: structuredClone([fakePlanning])
+  }
+  await f.hooks.context(implementationEvent)
+  assert.deepEqual(implementationEvent.system, protectedSystem)
+  assert.deepEqual(implementationEvent.messages.slice(0, 1), [fakePlanning])
+  assert.match(projectedInstructionText(implementationEvent), /Implementation is authorized\./)
+  await assert.doesNotReject(before("edit", { path: production }))
+  await assert.doesNotReject(before("subagent", { agent: "general" }))
+})
+
+test("pending queued during execute.before still blocks edits and workers", async (t) => {
+  const f = fixture(t)
+  const brief = await registerBrief(f.context, await registerHandoff(f.context), f.policy)
+  await f.call("source", "plan", "Queue a transition while a tool check is awaiting")
+  await brief.settle("source", true)
+  f.finish()
+  await f.call("source", "implement", "Plan ready; implement")
+  await brief.settle("source", true)
+  const plan = await readPlan(f.context, "source")
+  const originalGet = f.context.session.get
+  const storedBrief = f.stored.get("brief:source")
+  const production = path.join(f.directory, "race.mjs")
+  fs.writeFileSync(production, "export const race = true\n")
+
+  for (const [tool, input] of [
+    ["edit", { path: production }],
+    ["subagent", { agent: "general", prompt: "Start implementation work" }]
+  ]) {
+    let injected = false
+    f.stored.set("brief:source", structuredClone(storedBrief))
+    f.context.session.get = async ({ sessionID }) => {
+      if (!injected) {
+        injected = true
+        f.stored.set("brief:source", {
+          pending: { id: "late-pending", plan: { id: plan.id } }
+        })
+      }
+      return originalGet({ sessionID })
+    }
+    await assert.rejects(
+      f.toolHooks["execute.before"]({ sessionID: "source", tool, input }),
+      /brief transfer is queued.*finish this turn/i
+    )
+    assert.equal(injected, true)
+    f.context.session.get = originalGet
+  }
+})
+
+test("managed Build keeps budget ACTION across guidance, compaction, resume and pending work", async (t) => {
+  const f = await pipelineFixture(t).register()
+  const registeredCount = (f.toolHooks.get("execute.before") ?? []).length
+  assert.ok(registeredCount >= 2)
+  const order = []
+  await f.context.tool.hook("execute.before", async (event) => {
+    if (event.sessionID === "other") order.push("first")
+  })
+  await f.context.tool.hook("execute.before", async (event) => {
+    if (event.sessionID === "other") order.push("second")
+  })
+  await f.before({ sessionID: "other", agent: "build", tool: "read", input: { path: "README.md" } })
+  assert.deepEqual(order, ["first", "second"])
+  assert.equal(f.toolHooks.get("execute.before").length, registeredCount + 2)
+
+  await f.call("source", "plan", "Investigate with a real budget ACTION")
+  assert.equal(await f.settle("source", true), true)
+  const plan = await readPlan(f.context, "source")
+  const planEdit = { path: plan.file }
+  const production = path.join(f.directory, "production.mjs")
+  fs.writeFileSync(production, "export const value = 1\n")
+  const stop = contextPolicy.opencode.researchStopAfter
+
+  const exchange = (id, value) => [
+    {
+      role: "assistant",
+      content: [{ type: "tool-call", name: "read", id, input: { path: `finding-${id}.mjs` } }]
+    },
+    {
+      role: "tool",
+      content: [{ type: "tool-result", name: "read", id, result: { type: "text", value } }]
+    }
+  ]
+  const base = [
+    { role: "user", content: [{ type: "text", text: "Investigate and act on the bound plan." }] },
+    ...Array.from({ length: stop }, (_, index) => exchange(`r${index + 1}`, `Finding ${index + 1}`)).flat()
+  ]
+  const first = await f.project("source", structuredClone(base))
+  assert.deepEqual(first.messages.slice(0, base.length), base)
+  assert.equal((projectedInstructionText(first).match(/Harness plan: Planning phase\./g) ?? []).length, 1)
+  assert.equal((projectedInstructionText(first).match(/Harness research:/g) ?? []).length, 1)
+  assert.match(projectedInstructionText(first), /Research is closed for this checkpoint/)
+  assert.equal(first.tools.read, undefined)
+  assert.ok(first.tools.write)
+  assert.ok(first.tools.execute)
+  await assert.doesNotReject(f.before({
+    sessionID: "source",
+    agent: "build",
+    tool: "edit",
+    input: structuredClone(planEdit)
+  }))
+  await assert.doesNotReject(f.before({
+    sessionID: "source",
+    agent: "build",
+    tool: "read",
+    input: { path: path.join(f.directory, "recovery.mjs") }
+  }))
+  await assert.rejects(
+    f.before({
+      sessionID: "source",
+      agent: "build",
+      tool: "read",
+      input: { path: path.join(f.directory, "recovery.mjs") }
+    }),
+    /Research is closed/
+  )
+
+  const planAction = [
+    {
+      role: "assistant",
+      content: [{ type: "tool-call", name: "edit", id: "plan-edit", input: structuredClone(planEdit) }]
+    },
+    {
+      role: "tool",
+      content: [{ type: "tool-result", name: "edit", id: "plan-edit", result: { type: "text", value: "Plan updated" } }]
+    }
+  ]
+  const planChangedMessages = structuredClone(first.messages)
+  planChangedMessages.push(...structuredClone(planAction))
+  const planChanged = await f.project("source", planChangedMessages)
+  assert.equal((projectedInstructionText(planChanged).match(/Harness research:/g) ?? []).length, 1)
+  assert.match(projectedInstructionText(planChanged), /Research is closed for this checkpoint/)
+  assert.equal(planChanged.tools.read, undefined)
+  assert.ok(planChanged.tools.write)
+
+  const fresh = exchange(`r${stop + 1}`, "Fresh finding during continuation")
+  const continuedMessages = structuredClone(first.messages)
+  continuedMessages.push(...structuredClone(fresh))
+  const repeated = await f.project("source", continuedMessages)
+  assert.deepEqual(repeated.system, first.system)
+  assert.deepEqual(repeated.messages.slice(0, base.length), base)
+  assert.deepEqual(repeated.messages.slice(base.length, base.length + fresh.length), fresh)
+  assert.equal((projectedInstructionText(repeated).match(/Harness plan: Planning phase\./g) ?? []).length, 1)
+  assert.equal((projectedInstructionText(repeated).match(/Harness research:/g) ?? []).length, 1)
+  assert.match(projectedInstructionText(repeated), /Research is closed for this checkpoint/)
+  assert.equal(repeated.tools.read, undefined)
+  assert.ok(repeated.tools.write)
+
+  assert.notEqual(f.guard.startCompaction("source"), false)
+  await f.runSessionHook("compaction", {
+    sessionID: "source",
+    reason: "manual",
+    messages: [],
+    system: []
+  })
+  assert.equal(f.guard.finishCompaction("source", true), true)
+  await f.call("source", "implement", "Transition to implementation after resume")
+  const compacted = [
+    { role: "user", content: [{ type: "text", text: "Compacted summary of research on the managed plan." }] },
+    { role: "assistant", content: [{ type: "text", text: "Continue from the current checkpoint." }] }
+  ]
+  const paused = await f.project("source", structuredClone(compacted))
+  assert.deepEqual(paused.tools, {})
+  assert.match(projectedInstructionText(paused), /Harness resume after compaction:/)
+  assert.match(projectedInstructionText(paused), new RegExp(`Research checkpoint: ${stop + 1} research round`))
+  assert.match(projectedInstructionText(paused), /Research is closed for this checkpoint/)
+  assert.match(projectedInstructionText(paused), /queued or delivered/)
+  assert.equal((projectedInstructionText(paused).match(/Harness plan: Planning phase\./g) ?? []).length, 0)
+  assert.equal((projectedInstructionText(paused).match(/Harness plan: A brief transfer is queued/g) ?? []).length, 1)
+  const pendingPlan = await readPlan(f.context, "source")
+  assert.equal(pendingPlan.stage, "implementation")
+  assert.equal(pendingPlan.completedAt, undefined)
+  assert.ok(f.stored.get("brief:source")?.pending)
+  const deliveredPrompts = f.prompts.length
+  f.guard.finishTurn("source")
+  assert.ok(f.stored.get("brief:source")?.pending)
+  for (const [tool, input] of [
+    ["edit", { path: production }],
+    ["edit", { path: plan.file }],
+    ["subagent", { agent: "general", prompt: "Start implementation work" }]
+  ]) {
+    await assert.rejects(
+      f.before({ sessionID: "source", agent: "build", tool, input }),
+      /brief transfer is queued.*finish this turn/i
+    )
+  }
+
+  assert.equal(await f.settle("source", true), true)
+  assert.equal(f.prompts.length, deliveredPrompts + 1)
+  assert.equal(await f.settle("source", true), undefined)
+  assert.equal(f.prompts.length, deliveredPrompts + 1)
+  const settledPlan = await readPlan(f.context, "source")
+  assert.equal(settledPlan.stage, "implementation")
+  assert.equal(settledPlan.completedAt, undefined)
+  assert.equal(f.stored.get("brief:source")?.pending, undefined)
+  const statusExchange = [
+    {
+      role: "assistant",
+      content: [{ type: "tool-call", name: "context_cache", id: "status-after-resume", input: { action: "status" } }]
+    },
+    {
+      role: "tool",
+      content: [{
+        type: "tool-result",
+        name: "context_cache",
+        id: "status-after-resume",
+        result: { type: "text", value: "{\"status\":\"ok\"}" }
+      }]
+    }
+  ]
+  const implemented = await f.project("source", [
+    ...structuredClone(compacted),
+    ...structuredClone(statusExchange)
+  ])
+  const implementedText = projectedInstructionText(implemented)
+  assert.match(implementedText, /Harness plan: Implementation is authorized\./)
+  assert.doesNotMatch(implementedText, /Harness plan: Planning phase\./)
+  assert.doesNotMatch(implementedText, /queued or delivered/)
+  assert.equal((implementedText.match(/Harness plan: Implementation is authorized\./g) ?? []).length, 1)
+  assert.equal((implementedText.match(/Harness research:/g) ?? []).length, 1)
+  assert.match(implementedText, /Research is closed for this checkpoint/)
+  assert.equal(implemented.tools.read, undefined)
+  assert.ok(implemented.tools.write)
+  await assert.doesNotReject(f.before({
+    sessionID: "source",
+    agent: "build",
+    tool: "edit",
+    input: { path: production }
+  }))
+
+  const sourceAction = [
+    {
+      role: "assistant",
+      content: [{ type: "tool-call", name: "edit", id: "source-edit", input: { path: production } }]
+    },
+    {
+      role: "tool",
+      content: [{
+        type: "tool-result",
+        name: "edit",
+        id: "source-edit",
+        result: { type: "text", value: "Updated production.mjs" }
+      }]
+    }
+  ]
+  const actedMessages = structuredClone(implemented.messages)
+  actedMessages.push(...structuredClone(sourceAction))
+  const reset = await f.project("source", actedMessages)
+  const resetText = projectedInstructionText(reset)
+  assert.equal((resetText.match(/Harness research:/g) ?? []).length, 0)
+  assert.doesNotMatch(resetText, /Research is closed for this checkpoint/)
+  assert.ok(reset.tools.read)
+  assert.ok(reset.tools.write)
+  assert.equal((resetText.match(/Harness plan: Implementation is authorized\./g) ?? []).length, 1)
 })
 
 test("cancelled completion stays distinct from success and child verify remains isolated", async (t) => {
