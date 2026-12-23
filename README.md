@@ -1,83 +1,48 @@
 # Agent Harness
 
-Инструменты для управляемой разработки с AI-агентами в OpenCode: интеграция MCP, структурный и семантический поиск кода, автоматизация рабочих процедур и проверок.
+I use Agent Harness to automate development tasks in OpenCode. It helps a coding agent find the right files, track requirements and show a reviewer which checks passed. The optional [Tasker](tasker/README.md) service connects a Gantus board to GitLab merge requests.
 
-## Возможности
+**Node.js · Python · MCP · OpenCode · Docker**
 
-- Установка и обновление интеграций без замены пользовательских провайдеров и настроек авторизации.
-- Единый реестр MCP, переиспользуемые skills и инструкции для агентов.
-- TokenSave для структурного анализа кода и RAGSave для семантического поиска.
-- Фоновые hooks для обновления существующих индексов и сбора метрик.
-- Tasker — опциональный автономный режим работы с задачами и merge requests.
-- Регрессионные тесты Node.js и проверки через GitHub Actions.
+## From a task to a review
 
-## Архитектура
+Suppose a task asks for a change to a setting that appears in several services. A text search finds the setting name, but callers may use a different name and the deployment guide may describe it in plain language.
 
-```mermaid
-flowchart TD
-    A[OpenCode] --> B[Instructions and skills]
-    A --> C[MCP integration]
-    A --> D[Lifecycle hooks]
-    C --> E[TokenSave]
-    C --> F[RAGSave]
-    D --> G[Existing indexes]
-    H[Tasker] --> A
-```
+| Step | How the harness helps |
+| --- | --- |
+| Find the implementation | TokenSave follows symbols, callers and dependencies. [RAGSave](ragsave/) searches code and documentation by meaning. |
+| Check the scope | [Skills](skills/) guide the agent through the relevant workflow. The [integration map](docs/links/INDEX.md) records relationships that a call graph can miss. |
+| Verify the change | The agent connects acceptance criteria to check results and identifies gaps for the reviewer. |
+| Automate repeat work | Tasker runs OpenCode in Docker with a separate environment for each profile. It can pick up tasks and work with merge requests. |
 
-Правила работы и инструменты отделены от персональной конфигурации. Разрешения, sandbox и политика подтверждений остаются под управлением клиента.
+## Install
 
-## Установка и проверка
+Use Linux, WSL or macOS with OpenCode, `tokensave` and Node.js 22.13+, 23.4+ or 24+. Review the [installer](install.sh) and [MCP registry](mcp/servers.json) before changing your client configuration.
 
-```bash
+```sh
+git clone https://github.com/enkeym/harness.git ~/harness
+cd ~/harness
 ./install.sh
 ./install.sh --check
-./install.sh --venv
-./install.sh --uninstall
-./install.sh --uninstall --purge
 ```
 
-Нужны OpenCode, tokensave и Node 22.13+, 23.4+ или 24+. Linux, WSL и macOS.
-Установщик подключает инструкции, skills и hooks в каталогах клиента
-и регистрирует MCP из mcp/servers.json. Существующие заменяемые файлы
-сохраняются в .bak-<timestamp>; чужие skills и MCP остаются.
-Модель, авторизация, sandbox и approval policy не заменяются.
-Переменные и личные значения хранятся только в `~/harness/.env`
-(шаблон — `.env.example`).
-`--uninstall` убирает интеграции, сохраняя `.env`; `--purge` удаляет его и бэкапы env.
-Нативные `instructions` задают выбор MCP и загрузку skills.
-Плагин OpenCode прогревает модель RAG и обновляет существующие индексы в фоне.
-Доверие к hooks и разрешения управляются клиентом.
---check проверяет установленные файлы и MCP. Поддерживается OPENCODE_CONFIG_DIR;
-opencode.jsonc обновляется с сохранением пользовательских настроек, включая
-providers: персональные провайдеры и модели ставит отдельный `~/personal`.
+The installer registers MCP servers and connects the skills, instructions and hooks. It backs up replaced files and preserves unrelated MCP servers, skills and provider settings. OpenCode controls permissions, approvals and sandboxing. A custom `OPENCODE_CONFIG_DIR` is supported.
 
-- opencode/ — инструкции и конфигурация интеграции клиента.
-- skills/ — рабочие процедуры по областям.
-- ai-hooks/ — запуск MCP, карта связей и ручные задачи индексации.
-- ragsave/ — смысловой поиск; окружение собирается через --venv.
-- mcp/servers.json — единый список серверов.
-- Персональные dotfiles и настройки клиента (VS Code, git) живут в отдельном репозитории `~/personal`; harness их не устанавливает.
+- Keep local credentials in `~/harness/.env`. See [the template](.env.example) for variable names.
+- Run `./install.sh --venv` to prepare the Python environment for semantic search. Background hooks refresh existing indexes.
+- For autonomous runs, follow the [Tasker setup guide](tasker/README.md). Use trusted projects and credentials scoped to the target project.
 
-По умолчанию запускайте тесты затронутого поведения. Команда полного набора
-приведена для случаев, когда он явно требуется:
+## Development
 
-```bash
-node --test --test-concurrency=1 ai-hooks/test/test-*.mjs
-```
+Check the MCP registry and run the focused tests for the integration map:
 
-Проверка реестра MCP:
-
-```bash
+```sh
 node bin/mcp-sync.mjs --check
+node --test ai-hooks/test/test-impact-map.mjs ai-hooks/test/test-seed-impact-map.mjs
 ```
 
-Контракты интеграции: [карта связей](docs/links/INDEX.md). Практики экономии: [optimize](skills/optimize/SKILL.md).
+The full hooks suite is available with `node --test --test-concurrency=1 ai-hooks/test/test-*.mjs`. See [the optimization guide](skills/optimize/SKILL.md) for tracing tool usage and context costs.
 
-Чтение кода: ограниченный нативный поиск и чтение нужных строк. TokenSave —
-структурные связи и область влияния; RAGSave — смысловой поиск. Правки выполняются
-доступным инструментом редактирования; разрешения и sandbox остаются под
-управлением активного клиента.
+## Uninstall
 
-История проверок и прогонов — в Git.
-
-[Tasker (опциональный автономный режим Gantus → OpenCode → GitLab)](tasker/README.md).
+`./install.sh --uninstall` removes the integrations and keeps `.env`. Adding `--purge` also deletes `.env` and its backups.
