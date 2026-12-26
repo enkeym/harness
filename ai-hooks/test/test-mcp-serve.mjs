@@ -58,6 +58,11 @@ function sandbox({ indexes = ['tokensave', 'ragsave'] } = {}) {
 // === tokensave ===
 
 {
+  const res = sandbox().run(['tokensave'], { FAKE_CHANNEL: 'v8.0.0-rc.8 (beta)' });
+  check('несовместимый канал не открывает другую базу', [res.status, res.calls, res.stderr.includes('stable')], [1, [], true]);
+}
+
+{
   const sb = sandbox();
   const res = sb.run(['tokensave']);
   check('tokensave: `serve -p <root>`', res.calls, [['serve', '-p', sb.root]]);

@@ -19,6 +19,15 @@ import { mcpPolicy as policy, retryAllowed, retryDelay } from "./mcp-policy.mjs"
 import { execFileSync } from "node:child_process"
 import { playwrightEnv } from "../../bin/playwright-env.mjs"
 import { prepareTab } from "./playwright-tabs.mjs"
+import {
+  appendNote,
+  freshnessNote,
+  indexKind,
+  realIndexBackend,
+  recheckFreshness,
+  resolveIndexRoot,
+  verifyFreshness
+} from "./index-freshness.mjs"
 
 const args = process.argv.slice(2)
 const split = args.indexOf("--")
@@ -51,6 +60,7 @@ let localRequestSequence = 0
 let backendGeneration = 0
 let backendRequestSequence = 0
 const backendArgs = args.slice(split + 2)
+const realBackend = realIndexBackend(backendArgs)
 const extensionTokenRequired =
   playwrightCompat && !playwrightHeadless && backendArgs.includes("--extension")
 const symbolAliases = new Map([
@@ -469,7 +479,9 @@ function gitHeadIdentity(project) {
     const ref = head.match(/^ref:[ \t]*(.+)$/)
     const identity = ref
       ? ref[1].trim()
-      : /^[0-9a-f]{40,64}$/i.test(head) ? head : ""
+      : /^[0-9a-f]{40,64}$/i.test(head)
+        ? head
+        : ""
     gitHeads.set(gitDir, { stamp, identity })
     return identity
   } catch {
@@ -734,81 +746,129 @@ function prepareCall(message) {
       ? params.arguments?.project
       : params.arguments?.graph_root) ||
     process.cwd()
-  const indexState = safe
-    ? [roots].flat().map((root) => {
-        if (typeof root !== "string") return null
-        if (params.name?.startsWith("rag_")) return indexFingerprint(root, ".ragsave/rag.db")
-        const head = gitHeadIdentity(root)
-        const branch = params.arguments?.graph_branch ||
-          (head.startsWith("refs/heads/") ? head.slice("refs/heads/".length) : "")
-        return indexFingerprint(root, ".tokensave/tokensave.db", branch)
-      })
-    : null
-  const key = hash(
-    JSON.stringify(
-      normalize([
-        command,
-        args.slice(split + 2),
-        process.cwd(),
-        indexState,
-        params
-      ])
+  const rootList = [roots].flat()
+  const kind = indexKind(params.name)
+  const database =
+    kind === "ragsave" ? ".ragsave/rag.db" : ".tokensave/tokensave.db"
+  const branchFor = (root) => {
+    if (kind === "ragsave" || typeof root !== "string") return undefined
+    const head = gitHeadIdentity(root)
+    return (
+      params.arguments?.graph_branch ||
+      (head.startsWith("refs/heads/")
+        ? head.slice("refs/heads/".length)
+        : "")
     )
-  )
-  const previous = failures.get(key)
-  if (
-    policy.errorsEnabled &&
-    safe &&
-    previous?.count >= 2 &&
-    (Date.now() < previous.until || previous.probing)
-  ) {
-    const response = structuredClone(previous.message)
-    const note = ` [harness: repeated ${previous.kind} error suppressed temporarily; retry after ${new Date(previous.until).toISOString()}]`
-    if (response.error) response.error.message += note
-    else
-      response.result.content = [
-        ...(response.result.content || []),
-        { type: "text", text: note }
-      ]
-    send({ ...response, id: message.id })
-    return false
   }
-  if (previous?.count >= 2) previous.probing = true
-  const heldGeneration = currentGeneration()
-  const rangeKey =
-    policy.digestsEnabled && heldGeneration && params.name === "tokensave_read"
-      ? readKey(params.arguments || {}, indexState)
-      : null
-  const held = rangeKey && reads.get(rangeKey)
-  const autoDigest = Boolean(
-    policy.digestsEnabled &&
-    heldGeneration &&
-    held &&
-    !params.arguments?.force &&
-    !Object.hasOwn(params.arguments || {}, "if_digest")
-  )
-  if (autoDigest) params.arguments = { ...params.arguments, if_digest: held }
-  calls.set(message.id, {
+  const targets = safe
+    ? rootList.map((root, index) => {
+        const branch = branchFor(root)
+        return {
+          raw: root,
+          root: typeof root === "string" ? resolveIndexRoot(root, kind) : null,
+          kind,
+          db: indexStateFor(root, branch),
+          index,
+          fingerprint: () =>
+            typeof root === "string"
+              ? kind === "ragsave"
+                ? indexFingerprint(root, database)
+                : indexFingerprint(root, database, branch)
+              : null
+        }
+      })
+    : []
+  function indexStateFor(root, branch) {
+    if (typeof root !== "string") return null
+    if (kind === "ragsave") return indexFingerprint(root, database)
+    return indexFingerprint(root, database, branch)
+  }
+  const indexState = safe ? targets.map((target) => target.db) : null
+  const freshness = safe
+    ? verifyFreshness(targets, { realBackend })
+    : null
+  return {
     message,
-    key,
-    safe,
-    rangeKey,
-    autoDigest,
-    generation: heldGeneration,
-    retries: 0,
-    tabsHint:
-      playwrightCompat &&
-      params.name === "browser_tabs" &&
-      params.arguments?.action === "new" &&
-      !Object.hasOwn(params.arguments || {}, "url"),
-    tabsErrorHint: !params.arguments?.tabId &&
-      playwrightCompat &&
-      params.name === "browser_tabs" &&
-      params.arguments?.action === "new" &&
-      typeof params.arguments?.url === "string" &&
-      params.arguments.url.trim() !== ""
-  })
-  return true
+    freshness,
+    finalize(freshnessResult) {
+      const cacheAllowed = !safe || Boolean(freshnessResult?.confirmed)
+      const freshnessKey = freshnessResult?.key ?? null
+      const key = hash(
+        JSON.stringify(
+          normalize([
+            command,
+            args.slice(split + 2),
+            process.cwd(),
+            indexState,
+            freshnessKey,
+            params
+          ])
+        )
+      )
+      const previous = failures.get(key)
+      if (
+        policy.errorsEnabled &&
+        safe &&
+        cacheAllowed &&
+        previous?.count >= 2 &&
+        (Date.now() < previous.until || previous.probing)
+      ) {
+        const response = structuredClone(previous.message)
+        const note = ` [harness: repeated ${previous.kind} error suppressed temporarily; retry after ${new Date(previous.until).toISOString()}]`
+        if (response.error) response.error.message += note
+        else
+          response.result.content = [
+            ...(response.result.content || []),
+            { type: "text", text: note }
+          ]
+        send({ ...response, id: message.id })
+        return false
+      }
+      if (cacheAllowed && previous?.count >= 2) previous.probing = true
+      const heldGeneration = currentGeneration()
+      const rangeKey =
+        policy.digestsEnabled &&
+        cacheAllowed &&
+        heldGeneration &&
+        params.name === "tokensave_read"
+          ? readKey(params.arguments || {}, indexState)
+          : null
+      const held = rangeKey && reads.get(rangeKey)
+      const autoDigest = Boolean(
+        policy.digestsEnabled &&
+        cacheAllowed &&
+        heldGeneration &&
+        held &&
+        !params.arguments?.force &&
+        !Object.hasOwn(params.arguments || {}, "if_digest")
+      )
+      if (autoDigest)
+        params.arguments = { ...params.arguments, if_digest: held }
+      calls.set(message.id, {
+        message,
+        key,
+        safe,
+        rangeKey,
+        autoDigest,
+        generation: heldGeneration,
+        retries: 0,
+        freshness: freshnessResult,
+        cacheAllowed,
+        tabsHint:
+          playwrightCompat &&
+          params.name === "browser_tabs" &&
+          params.arguments?.action === "new" &&
+          !Object.hasOwn(params.arguments || {}, "url"),
+        tabsErrorHint: !params.arguments?.tabId &&
+          playwrightCompat &&
+          params.name === "browser_tabs" &&
+          params.arguments?.action === "new" &&
+          typeof params.arguments?.url === "string" &&
+          params.arguments.url.trim() !== ""
+      })
+      return true
+    }
+  }
 }
 let child
 let initialization
@@ -1179,6 +1239,14 @@ function launch() {
       trace("ready", { category: "extension", outcome: "ok" })
       return
     }
+    const owner = !message.method && trackedRequests.get(message.id)
+    if (!message.method && calls.get(message.id)?.freshness) {
+      replyQueue = replyQueue.then(() => handleReply(message, owner)).catch(fail)
+    } else handleReply(message, owner).catch(fail)
+  })
+
+  async function handleReply(message, owner) {
+    if (!message.method && trackedRequests.get(message.id) !== owner) return
     const method = !message.method ? pending.get(message.id) : undefined
     if (!message.method && !pending.has(message.id)) return
     const call = !message.method && calls.get(message.id)
@@ -1193,6 +1261,25 @@ function launch() {
       call.generation = currentGeneration()
       write(call.message)
       return
+    }
+    let freshnessReply = null
+    if (call?.freshness) {
+      freshnessReply = await recheckFreshness(call.freshness, { realBackend })
+      if (trackedRequests.get(message.id) !== owner) return
+      if (!freshnessReply.confirmed) call.cacheAllowed = false
+      if (
+        call.autoDigest &&
+        message.result &&
+        !message.result.isError &&
+        !freshnessReply.confirmed
+      ) {
+        delete call.message.params.arguments.if_digest
+        call.autoDigest = false
+        call.rangeKey = null
+        call.cacheAllowed = false
+        write(call.message)
+        return
+      }
     }
     const request = !message.method ? trackedRequests.get(message.id) : undefined
     if (request)
@@ -1225,6 +1312,7 @@ function launch() {
           return
         }
         if (
+          call.cacheAllowed &&
           policy.errorsEnabled &&
           call.safe &&
           ["permission", "missing", "argument"].includes(kind)
@@ -1244,7 +1332,7 @@ function launch() {
           })
           if (failures.size > policy.failureEntries)
             failures.delete(failures.keys().next().value)
-        } else failures.delete(call.key)
+        } else if (call.cacheAllowed) failures.delete(call.key)
         if (call.tabsErrorHint && message.result?.isError) {
           const hint =
             'Harness: the new tab may have been created before this tool error. Use browser_tabs action "list" only if the actual task needs to locate that tab, not as a backend health check; then confirm ownership against the previous tabs before continuing on it. A tab that is about:blank, merely selected, or listed under the same old index does not prove this task created it. Do not select, close or reuse a tab you cannot prove this task owns. For a known HTTP(S) target, call browser_navigate explicitly on your own tab and verify the fresh Page URL and snapshot. Do not auto-retry the rejected URL; use the real HTTP(S) address or a local HTTP fixture.'
@@ -1265,7 +1353,7 @@ function launch() {
             )
         }
       } else {
-        failures.delete(call.key)
+        if (call.cacheAllowed) failures.delete(call.key)
         if (call.tabsHint && message.result) {
           message.result.content = [
             ...(Array.isArray(message.result.content) ? message.result.content : []),
@@ -1276,6 +1364,7 @@ function launch() {
           ]
         }
         if (
+          call.cacheAllowed &&
           call.rangeKey &&
           call.generation &&
           currentGeneration() === call.generation
@@ -1293,6 +1382,20 @@ function launch() {
         }
       }
     }
+    if (call?.freshness) {
+      const novel = []
+      for (const entry of freshnessReply?.meta ?? call.freshness.meta ?? []) {
+        const key = `${entry.kind}:${entry.root}`
+        if (entry.confirmed) freshnessNotified.delete(key)
+        else if (freshnessNotified.get(key) !== entry.status) {
+          novel.push(entry)
+          freshnessNotified.set(key, entry.status)
+          if (freshnessNotified.size > policy.failureEntries)
+            freshnessNotified.delete(freshnessNotified.keys().next().value)
+        }
+      }
+      if (novel.length) appendNote(message, freshnessNote(novel))
+    }
     if (Object.hasOwn(message, "id") && !message.method) {
       if (request)
         traceRequest("outcome", request, {
@@ -1301,7 +1404,7 @@ function launch() {
       finishTrackedRequest(message.id)
     }
     send(message)
-  })
+  }
 }
 
 async function ready() {
@@ -1369,6 +1472,10 @@ function onRequestTimeout(request) {
   else fail(error)
 }
 
+let callQueue = Promise.resolve()
+let replyQueue = Promise.resolve()
+const checking = new Map()
+const freshnessNotified = new Map()
 if (!catalog) launch()
 const input = createInterface({ input: process.stdin })
 input.on("line", (line) => {
@@ -1386,7 +1493,7 @@ input.on("line", (line) => {
   const tracked = Object.hasOwn(message, "id") && message.method
   if (
     tracked &&
-    pending.has(message.id) &&
+    (pending.has(message.id) || checking.has(message.id)) &&
     !(
       legacyFallback &&
       message.method === "initialize" &&
@@ -1413,6 +1520,7 @@ input.on("line", (line) => {
   if (artifactCall(message)) return
   if (message.method === "notifications/cancelled") {
     const requestId = message.params?.requestId
+    if (checking.delete(requestId)) return
     const request = trackedRequests.get(requestId)
     if (!request) return
     traceRequest("cancel", request, { sent: Boolean(request.sent) })
@@ -1481,7 +1589,29 @@ input.on("line", (line) => {
       }
     }
   }
-  if (!prepareCall(message)) return
+  const prepared = prepareCall(message)
+  if (prepared === false) return
+  if (prepared === true) {
+    dispatchMessage(message, tracked)
+    return
+  }
+  if (!prepared.freshness && !checking.size) {
+    if (prepared.finalize(null)) dispatchMessage(message, tracked)
+    return
+  }
+  if (tracked) checking.set(message.id, message)
+  const task = callQueue.then(async () => {
+    const freshnessResult = prepared.freshness
+      ? await prepared.freshness
+      : null
+    if (tracked && checking.get(message.id) !== message) return
+    if (tracked) checking.delete(message.id)
+    if (closing || !prepared.finalize(freshnessResult)) return
+    dispatchMessage(message, tracked)
+  })
+  callQueue = task.catch(fail)
+})
+function dispatchMessage(message, tracked) {
   let request
   if (tracked) {
     const queuedAt = Date.now()
@@ -1523,7 +1653,7 @@ input.on("line", (line) => {
       } else write(message)
     })
     .catch(fail)
-})
+}
 input.on("close", stop)
 process.on("SIGTERM", stop)
 process.on("SIGINT", stop)

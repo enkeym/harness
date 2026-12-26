@@ -37,10 +37,7 @@ import {
   refreshCostReport,
   localDate
 } from "./cost-report.mjs"
-import {
-  applyIndexedRetrievalDirective,
-  registerRetrievalRouting
-} from "./retrieval-routing.mjs"
+import { registerRetrievalRouting } from "./retrieval-routing.mjs"
 import { pruneHarnessState } from "./state-retention.mjs"
 import {
   sanitizeDsmlJsonStream,
@@ -111,13 +108,21 @@ export default {
             ...(warm && script === "ragsave-sync.sh" ? ["--warm"] : []),
             dir
           ],
-          { detached: true, stdio: "ignore" }
+          { detached: true, stdio: "ignore", env: { ...process.env, HARNESS_SYNC_START: warm ? "1" : "0" } }
         )
-        child.on("error", () => {})
+        child.on("error", error => process.stderr.write(`Harness ${script}: ${error.message}\n`))
         child.unref()
       }
     }
-    sync(true)
+    const warmedSessions = new Map()
+    const warming = new Set()
+    const warm = dir => {
+      if (warming.has(dir)) return
+      warming.add(dir)
+      sync(true, dir)
+      setTimeout(() => warming.delete(dir), contextPolicy.opencode.indexSyncDelayMs).unref()
+    }
+    warm(directory)
     const pendingSyncs = new Set()
     const scheduleSync = (dir) => {
       if (pendingSyncs.has(dir)) return
@@ -361,7 +366,6 @@ export default {
     const tasker = process.env.HARNESS_TASKER_SCOPE ? await (await import("./tasker.mjs")).registerTasker(context) : undefined
     await context.tool.hook("execute.before", async (event) => {
       if (event.tool === "subagent") {
-        applyIndexedRetrievalDirective(event, context.location?.directory)
         if (context.model?.list) {
           const route = await routeSubagentLaunch(context, event, listModels, () => opencodeDefaultModel(envOptions))
           if (route?.downgraded)
@@ -375,6 +379,11 @@ export default {
     })
     await context.session.hook("prompt", async (event) => {
       const session = await context.session.get({ sessionID: event.sessionID }).catch(() => undefined)
+      const owner = session?.location?.directory ?? directory
+      if (session && !session.parentID && event.sessionID && warmedSessions.get(event.sessionID) !== owner) {
+        warmedSessions.set(event.sessionID, owner)
+        warm(owner)
+      }
       loopGuard.startTurn(event.sessionID, {
         child: Boolean(session?.parentID),
         continuation: typeof event.prompt?.text === "string" &&
@@ -552,6 +561,7 @@ export default {
           continue
         }
         if (event.type === "session.deleted") {
+          warmedSessions.delete(event.data.sessionID)
           cancelCompactions(
             event.data.sessionID,
             "Session was deleted before compaction finished"

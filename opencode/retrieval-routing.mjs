@@ -4,6 +4,9 @@ import path from "node:path"
 
 const retrieval = "Exact lookup: native. Structural (TokenSave) and semantic (RAGSave): load tokensave-routing. In an indexed project keep the indexed route for structural or semantic questions instead of substituting native grep/read."
 const routePrefix = "Harness indexed retrieval route:"
+const semanticRoute = "Unknown implementation? For a behavior or symptom in code, docs or config use rag_search first, even with a known path."
+const graphRoute = "Use TokenSave for symbols, callers and dependencies."
+const searchOrder = markers => [markers.ragsave && semanticRoute, markers.tokensave && graphRoute].filter(Boolean).join(" ")
 const physical = directory => {
   try {
     return fs.realpathSync(directory)
@@ -60,7 +63,7 @@ export function indexedRetrievalDirective(directory) {
     routes.push("TokenSave (.tokensave/) for structural questions via Code Mode tools.tokensave.tokensave_status, tools.tokensave.tokensave_search, tools.tokensave.tokensave_callers, tools.tokensave.tokensave_impact and read-only tools.tokensave.*")
   if (markers.ragsave)
     routes.push("RAGSave (.ragsave/rag.db) for semantic questions via Code Mode tools.ragsave.rag_status and tools.ragsave.rag_search")
-  return `Harness indexed retrieval: this project has ${routes.join("; ")}. For structural or semantic questions use the indexed route before native grep/read; load tokensave-routing once when its current instructions are missing, reuse status and confirmed evidence, and refresh only affected boundaries. Exact path/text lookup stays native; prefer native read/grep/glob over shell commands such as sed -n or cat when a simple bounded read suffices, and use shell for pipelines, scripting, git or temporary/outside files. Do not re-read evidence already in context or reload a skill whose current text is retained.`
+  return `Harness indexed retrieval: ${searchOrder(markers)} ${routes.join("; ")}. Load tokensave-routing if missing; reuse status and evidence. Exact path/text lookup stays native; prefer native read/grep/glob over shell commands such as sed -n or cat for bounded reads. Use shell for pipelines, scripts, git or temporary/outside files. Do not re-read evidence already in context or reload retained skills.`
 }
 
 export function applyIndexedRetrievalDirective(event, directory) {
@@ -81,7 +84,8 @@ const routeText = markers => {
       : "RAGSave (.ragsave/rag.db) is available for semantic questions; no TokenSave marker (.tokensave/) exists, so use native tools without TokenSave discovery/status for structural questions."
   const lines = [
     `${routePrefix} ${indexed}`,
-    "Exact path/text lookup stays native. For indexed structural or semantic questions do not substitute native grep/read for the indexed route; load tokensave-routing once when its current instructions are missing, reuse status and confirmed evidence, and refresh only affected boundaries.",
+    searchOrder(markers),
+    "Exact path/text lookup stays native. For indexed questions load tokensave-routing once when its current instructions are missing; refresh only affected boundaries.",
     "Prefer native read/grep/glob over shell sed/cat/head/tail for simple bounded reads; use shell when a pipeline, script, git command or temporary/outside file needs it."
   ]
   if (markers.tokensave)
@@ -236,13 +240,24 @@ export async function registerRetrievalRouting(context) {
       })
     }
   })
+  const sessionDirectory = async sessionID => {
+    const session = sessionID && context.session?.get
+      ? await context.session.get({ sessionID }).catch(() => undefined)
+      : undefined
+    return session?.location?.directory ?? context.location?.directory
+  }
   await context.tool.hook("execute.before", event => {
+    if (event.tool === "subagent" && !event.input?.sessionID)
+      return sessionDirectory(event.sessionID).then(directory => {
+        applyIndexedRetrievalDirective(event, directory)
+      })
     if (event.tool !== "execute" || typeof event.input?.code !== "string") return
     const code = repairTools(event.input.code)
     if (code !== event.input.code) event.input = { ...event.input, code }
   })
   if (context.session?.hook)
     await context.session.hook("context", async event => {
-      applyRetrievalRoutingContext(event, context)
+      const directory = await sessionDirectory(event.sessionID)
+      applyRetrievalRoutingContext(event, { location: { directory } })
     })
 }

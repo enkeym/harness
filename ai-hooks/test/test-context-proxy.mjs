@@ -4,10 +4,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { boundToolResult } from '../../opencode/output-bounds.mjs';
+import { databaseVersion, sourceVersion, syncState } from '../bin/sync-state.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 function client(t, automation = true, policy = {}, env = {}) {
@@ -395,4 +396,196 @@ test('RAG circuit observes the explicit project database rather than the proxy w
   fs.writeFileSync(path.join(c.dir, '.ragsave/rag.db'), 'fixture');
   assert.equal((await c.call('rag_search', args)).error, undefined);
   assert.equal(c.calls().length, 3);
+});
+
+async function freshProject(t, kind, { git = false } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fresh-project-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  if (git) {
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    execFileSync('git', ['symbolic-ref', 'HEAD', 'refs/heads/main'], { cwd: root });
+    fs.writeFileSync(path.join(root, 'source.txt'), 'first content');
+    execFileSync('git', ['add', 'source.txt'], { cwd: root });
+    execFileSync('git', ['-c', 'user.email=test@example.com', '-c', 'user.name=Test', 'commit', '-qm', 'init'], { cwd: root });
+  } else {
+    fs.writeFileSync(path.join(root, 'source.txt'), 'first content');
+  }
+  const marker = kind === 'ragsave' ? '.ragsave' : '.tokensave';
+  const db = kind === 'ragsave' ? '.ragsave/rag.db' : '.tokensave/tokensave.db';
+  fs.mkdirSync(path.join(root, marker), { recursive: true });
+  fs.writeFileSync(path.join(root, db), 'db-1');
+  return root;
+}
+
+async function syncSnapshot(root, kind, overrides = {}) {
+  const marker = kind === 'ragsave' ? '.ragsave' : '.tokensave';
+  const source = await sourceVersion(root);
+  const state = {
+    status: 'ok',
+    started: 1000,
+    finished: 2000,
+    generation: '1',
+    head: '',
+    branch: '',
+    source,
+    database: databaseVersion(root, kind),
+    ...overrides
+  };
+  fs.writeFileSync(path.join(root, marker, '.harness-sync.json'), JSON.stringify(state));
+  return state;
+}
+
+test('a sync record without a database version cannot establish freshness', async t => {
+  for (const kind of ['tokensave', 'ragsave']) {
+    const root = await freshProject(t, kind);
+    await syncSnapshot(root, kind, { database: undefined });
+    assert.equal(syncState(root, kind).status, 'unknown');
+  }
+});
+
+function hasFreshnessNote(response) {
+  return (response.result?.content ?? []).some(block => /Harness:.*freshness|Harness:.*index/.test(block.text ?? ''))
+    || /Harness:/.test(response.error?.message ?? '');
+}
+
+test('a freshness warning leaves the JSON response intact', async () => {
+  const { appendNote } = await import('../bin/index-freshness.mjs');
+  const message = { result: { content: [{ type: 'text', text: '{"count":2}' }] } };
+  appendNote(message, 'Harness: index freshness is unconfirmed');
+  assert.deepEqual(JSON.parse(message.result.content[0].text), { count: 2 });
+  assert.match(message.result.content[1].text, /Harness:/);
+});
+
+test('a source change bypasses the held digest until a successful sync refreshes it', async t => {
+  const c = client(t);
+  const project = await freshProject(t, 'tokensave');
+  await syncSnapshot(project, 'tokensave');
+  const file = path.join(project, 'source.txt');
+  const args = { file, graph_root: project };
+  const first = await c.call('tokensave_read', args);
+  assert.match(first.result.content[0].text, /first content/);
+  const cached = await c.call('tokensave_read', args);
+  assert.equal(cached.result.content[0].text, 'unchanged: true');
+  assert.ok(c.calls()[1].arguments.if_digest);
+
+  fs.writeFileSync(file, 'second updated content');
+  const changed = await c.call('tokensave_read', args);
+  assert.match(changed.result.content[0].text, /second updated content/);
+  assert.equal(c.calls().at(-1).arguments.if_digest, undefined);
+  assert.equal(hasFreshnessNote(changed), true);
+  const repeated = await c.call('tokensave_read', args);
+  assert.match(repeated.result.content[0].text, /second updated content/);
+  assert.equal(c.calls().at(-1).arguments.if_digest, undefined);
+  assert.equal(hasFreshnessNote(repeated), false, 'the same stale state is not announced twice');
+
+  fs.writeFileSync(path.join(project, '.tokensave/tokensave.db-wal'), 'wal');
+  await syncSnapshot(project, 'tokensave', { generation: '2', started: 3000, finished: 4000 });
+  const refreshed = await c.call('tokensave_read', args);
+  assert.match(refreshed.result.content[0].text, /second updated content/);
+  assert.equal(c.calls().at(-1).arguments.if_digest, undefined);
+  assert.equal(hasFreshnessNote(refreshed), false);
+  const cachedAgain = await c.call('tokensave_read', args);
+  assert.equal(cachedAgain.result.content[0].text, 'unchanged: true');
+  assert.ok(c.calls().at(-1).arguments.if_digest);
+  fs.appendFileSync(path.join(project, '.tokensave/tokensave.db-wal'), 'later write');
+  const invalidated = await c.call('tokensave_read', args);
+  assert.equal(c.calls().at(-1).arguments.if_digest, undefined);
+  assert.equal(hasFreshnessNote(invalidated), true);
+});
+
+test('running, failed and changed-source states bypass both search circuits', async t => {
+  for (const [kind, tool, argsFor] of [
+    ['tokensave', 'tokensave_search', root => ({ graph_root: root })],
+    ['ragsave', 'rag_search', root => ({ project: root })]
+  ]) {
+    const c = client(t, false);
+    const project = await freshProject(t, kind);
+    await syncSnapshot(project, kind);
+    const args = { ...argsFor(project), failure: 'invalid argument' };
+    await c.call(tool, args);
+    await c.call(tool, args);
+    const suppressed = await c.call(tool, args);
+    assert.match(suppressed.error.message, /suppressed/);
+    assert.equal(c.calls().length, 2);
+
+    await syncSnapshot(project, kind, { status: 'running', generation: '2', started: 3000, finished: 0 });
+    const active = await c.call(tool, args);
+    assert.equal(c.calls().length, 3, `${tool} bypasses circuit while sync is running`);
+    assert.doesNotMatch(active.error.message, /suppressed/);
+    assert.equal(hasFreshnessNote(active), true);
+    await syncSnapshot(project, kind, { status: 'running', generation: '2b', started: 3500, finished: 0 });
+    const activeAgain = await c.call(tool, args);
+    assert.equal(c.calls().length, 4);
+    assert.equal(hasFreshnessNote(activeAgain), false);
+
+    await syncSnapshot(project, kind, { status: 'failed', generation: '3', started: 5000, finished: 6000 });
+    const failed = await c.call(tool, args);
+    assert.equal(c.calls().length, 5);
+    assert.doesNotMatch(failed.error.message, /suppressed/);
+    assert.equal(hasFreshnessNote(failed), true);
+
+    fs.writeFileSync(path.join(project, 'source.txt'), 'changed source before retry');
+    await syncSnapshot(project, kind, { status: 'ok', generation: '4', started: 7000, finished: 8000 });
+    await c.call(tool, args);
+    await c.call(tool, args);
+    const suppressedAgain = await c.call(tool, args);
+    assert.equal(c.calls().length, 7, `${tool} circuit works after successful sync`);
+    assert.match(suppressedAgain.error.message, /suppressed/);
+  }
+});
+
+test('branch switches and nested roots invalidate digest confirmation', async t => {
+  const c = client(t);
+  const repo = await freshProject(t, 'tokensave', { git: true });
+  const nested = path.join(repo, 'packages', 'app');
+  fs.mkdirSync(nested, { recursive: true });
+  fs.writeFileSync(path.join(nested, 'index.js'), 'export const value = 1');
+  const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+  await syncSnapshot(repo, 'tokensave', {
+    head,
+    branch: 'refs/heads/main',
+    source: await sourceVersion(repo)
+  });
+  const file = path.join(repo, 'source.txt');
+  const args = { file, graph_root: nested };
+  await c.call('tokensave_read', args);
+  assert.equal((await c.call('tokensave_read', args)).result.content[0].text, 'unchanged: true');
+  assert.ok(c.calls()[1].arguments.if_digest);
+
+  execFileSync('git', ['symbolic-ref', 'HEAD', 'refs/heads/other'], { cwd: repo });
+  const switched = await c.call('tokensave_read', args);
+  assert.match(switched.result.content[0].text, /first content/);
+  assert.equal(c.calls().at(-1).arguments.if_digest, undefined);
+  assert.equal(hasFreshnessNote(switched), true);
+
+  await syncSnapshot(repo, 'tokensave', {
+    generation: '2',
+    started: 3000,
+    finished: 4000,
+    head,
+    branch: 'refs/heads/other',
+    source: await sourceVersion(repo)
+  });
+  assert.match((await c.call('tokensave_read', args)).result.content[0].text, /first content/);
+  assert.equal((await c.call('tokensave_read', args)).result.content[0].text, 'unchanged: true');
+  assert.ok(c.calls().at(-1).arguments.if_digest);
+});
+
+test('parallel first reads after an edit share one stale verdict and one note', async t => {
+  const c = client(t);
+  const project = await freshProject(t, 'tokensave');
+  await syncSnapshot(project, 'tokensave');
+  const args = { file: path.join(project, 'source.txt'), graph_root: project };
+  await c.call('tokensave_read', args);
+  await c.call('tokensave_read', args);
+  fs.writeFileSync(args.file, 'parallel updated content');
+  const [left, right] = await Promise.all([
+    c.call('tokensave_read', args),
+    c.call('tokensave_read', args)
+  ]);
+  for (const response of [left, right]) {
+    assert.match(response.result.content[0].text, /parallel updated content/);
+  }
+  assert.equal(c.calls().slice(2).filter(call => call.arguments.if_digest).length, 0);
+  assert.equal([left, right].filter(hasFreshnessNote).length, 1);
 });

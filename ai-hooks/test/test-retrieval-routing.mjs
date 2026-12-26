@@ -145,7 +145,7 @@ const skillBody = () => fs.readFileSync(new URL("../../skills/tokensave-routing/
   .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "")
   .trim()
 
-async function routingFixture(t, markers = { tokensave: true, ragsave: true }) {
+async function routingFixture(t, markers = { tokensave: true, ragsave: true }, get) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "harness-retrieval-routing-"))
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }))
   if (markers.tokensave) {
@@ -160,7 +160,7 @@ async function routingFixture(t, markers = { tokensave: true, ragsave: true }) {
   const toolHooks = new Map()
   await registerRetrievalRouting({
     location: { directory },
-    session: { hook: async (name, hook) => sessionHooks.set(name, hook) },
+    session: { get, hook: async (name, hook) => sessionHooks.set(name, hook) },
     tool: {
       transform: async () => {},
       hook: async (name, hook) => toolHooks.set(name, hook)
@@ -187,6 +187,17 @@ const routeText = (event) => event.system
   .map(part => part.text)
   .join("\n")
 
+test("routing follows the session directory for context and child prompts", async t => {
+  const { directory } = await routingFixture(t, { ragsave: true })
+  const { contextHook, toolHooks } = await routingFixture(t, { tokensave: true }, async () => ({ location: { directory } }))
+  const child = { sessionID: "session", tool: "subagent", input: { prompt: "Locate behavior" } }
+  await toolHooks.get("execute.before")(child)
+  for (const text of [routeText(await contextHook()), child.input.prompt]) {
+    assert.match(text, /rag_search first/)
+    assert.doesNotMatch(text, /tools\.tokensave/)
+  }
+})
+
 test("an indexed project keeps one stable compact routing block independent of skill state", async (t) => {
   const { contextHook } = await routingFixture(t)
   const body = skillBody()
@@ -203,6 +214,7 @@ test("an indexed project keeps one stable compact routing block independent of s
   assert.match(route, /tools\.tokensave\.tokensave_impact/)
   assert.match(route, /tools\.ragsave\.rag_status/)
   assert.match(route, /tools\.ragsave\.rag_search/)
+  assert.match(route, /behavior or symptom.*rag_search first.*TokenSave.*callers/)
   assert.match(route, /load tokensave-routing once when its current instructions are missing/)
   assert.match(route, /Do not repeat status\/discovery, re-read evidence already in context, or reload a skill whose current text is retained/)
   assert.equal(route.includes(body), false, "full tokensave-routing body must not be injected into the system route")
@@ -306,6 +318,7 @@ test("subagent prompts get the indexed retrieval directive only in indexed proje
   assert.match(indexedEvent.input.prompt, /Harness indexed retrieval:/)
   assert.match(indexedEvent.input.prompt, /tools\.tokensave\.tokensave_callers/)
   assert.match(indexedEvent.input.prompt, /tools\.ragsave\.rag_search/)
+  assert.match(indexedEvent.input.prompt, /behavior or symptom.*rag_search first.*TokenSave.*callers/)
   assert.match(indexedEvent.input.prompt, /prefer native read\/grep\/glob over shell commands such as sed -n/)
   assert.match(indexedEvent.input.prompt, /Do not re-read evidence already in context/)
   const applied = indexedEvent.input

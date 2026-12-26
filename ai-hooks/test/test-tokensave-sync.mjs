@@ -7,6 +7,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { setTimeout } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { sourceVersion, syncState } from '../bin/sync-state.mjs';
 
 const hooksRoot = fileURLToPath(new URL('../', import.meta.url));
 const script = path.join(hooksRoot, 'bin/tokensave-sync.sh');
@@ -41,6 +42,89 @@ async function waitFor(predicate) {
   while (!predicate() && Date.now() < deadline) await setTimeout(25);
   assert.ok(predicate(), 'фоновая задача завершилась');
 }
+
+for (const kind of ['tokensave', 'ragsave']) {
+  test(`${kind}: окна объединяют прогрев и подхватывают позднюю правку`, async t => {
+    const sb = sandbox(t);
+    const dir = path.join(sb.root, `.${kind}`);
+    if (kind === 'ragsave') {
+      fs.mkdirSync(dir);
+      fs.writeFileSync(path.join(dir, 'rag.db'), '');
+    }
+    const source = path.join(sb.root, 'source.js');
+    const gate = path.join(sb.home, 'gate');
+    const seen = () => fs.readFileSync(`${gate}.seen`, 'utf8').trim().split('\n');
+    const run = () => {
+      const bin = path.join(hooksRoot, 'test/fixtures/fake-indexer.mjs');
+      const args = [path.join(hooksRoot, `bin/${kind}-sync.sh`)];
+      if (kind === 'ragsave') args.push('--warm');
+      const result = spawnSync('bash', [...args, sb.root], { env: { ...process.env, HOME: sb.home,
+        AI_HOOKS_TOKENSAVE_CMD: bin, AI_HOOKS_RAGSAVE_CMD: bin, FAKE_INDEXER_CALLS: sb.calls, FAKE_GATE: gate } });
+      assert.equal(result.status, 0);
+    };
+    fs.writeFileSync(source, 'old');
+    run();
+    await waitFor(() => fs.existsSync(`${gate}.seen`));
+    run();
+    fs.writeFileSync(source, 'new');
+    run();
+    run();
+    fs.writeFileSync(gate, '');
+    await waitFor(() => seen().length >= 2 && fs.existsSync(path.join(dir, 'sync.log')));
+    await waitFor(() => fs.readFileSync(sb.calls, 'utf8').match(/"sync"/g)?.length >= 2);
+    assert.deepEqual(seen(), ['old', 'new']);
+    assert.equal(fs.readFileSync(sb.calls, 'utf8').match(/"warm"/g)?.length ?? 0, kind === 'ragsave' ? 1 : 0);
+  });
+}
+
+test('несовместимый канал не синхронизирует чужую базу', async t => {
+  const sb = sandbox(t);
+  sb.run(sb.root, { FAKE_CHANNEL: 'v8.0.0-rc.8 (beta)' });
+  const state = path.join(sb.root, '.tokensave/.harness-sync.json');
+  await waitFor(() => fs.existsSync(sb.calls) || (fs.existsSync(state) && JSON.parse(fs.readFileSync(state)).status === 'incompatible'));
+  assert.equal(fs.existsSync(sb.calls), false);
+  assert.equal(fs.existsSync(path.join(sb.root, '.tokensave/beta')), false);
+});
+
+test('проверка свежести не вызывает внешний монитор Git из проекта', async t => {
+  const { root, home } = sandbox(t);
+  const monitor = path.join(home, 'monitor');
+  const calls = path.join(home, 'monitor-called');
+  fs.writeFileSync(monitor, `#!/bin/sh\ntouch "${calls}"\n`, { mode: 0o755 });
+  assert.equal(spawnSync('git', ['config', 'core.fsmonitor', monitor], { cwd: root }).status, 0);
+  assert.ok(await sourceVersion(root));
+  assert.equal(fs.existsSync(calls), false);
+});
+
+test('смена ветки на том же коммите меняет версию исходников', async t => {
+  const { root } = sandbox(t);
+  const git = (...args) => assert.equal(spawnSync('git', args, { cwd: root }).status, 0);
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.org', 'commit', '--allow-empty', '-qm', 'one');
+  const version = await sourceVersion(root);
+  assert.ok(version);
+  git('switch', '-qc', 'other');
+  assert.notEqual(await sourceVersion(root), version);
+});
+
+test('после падения владельца окна восстанавливают sync и не дублируют ошибку', async t => {
+  const sb = sandbox(t);
+  const lock = path.join(sb.root, '.tokensave/.harness-sync.json.lock');
+  fs.mkdirSync(lock);
+  fs.writeFileSync(path.join(lock, '2147483647'), '');
+  const failed = { FAKE_INDEXER_EXIT: '7' };
+  sb.run(sb.root, failed);
+  await waitFor(() => syncState(sb.root, 'tokensave').status === 'failed' && !fs.existsSync(lock));
+  for (let i = 0; i < 2; i++) {
+    const last = syncState(sb.root, 'tokensave').checked;
+    sb.run(sb.root, failed);
+    await waitFor(() => syncState(sb.root, 'tokensave').checked !== last && !fs.existsSync(lock));
+  }
+  fs.writeFileSync(path.join(sb.root, 'new.js'), 'updated');
+  sb.run();
+  await waitFor(() => syncState(sb.root, 'tokensave').status === 'ok' && !fs.existsSync(lock));
+  assert.equal(fs.readFileSync(path.join(sb.home, 'logs/errors.log'), 'utf8').match(/exit=7/g)?.length, 1);
+  assert.equal(fs.readFileSync(sb.calls, 'utf8').trim().split('\n').length, 2);
+});
 
 test('sync ближайшего индекса относительно каталога сессии', async (t) => {
   const sb = sandbox(t);
@@ -133,19 +217,20 @@ test('счётчики фонового sync: события и тайминги
   const file = counterFile(sb);
   const events = () => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '').split('\n').filter(Boolean).map((l) => l.split(' ')[1]);
   const count = (e) => events().filter((x) => x === e).length;
+  const idle = () => !fs.existsSync(path.join(sb.root, '.tokensave/.harness-sync.json.lock'));
 
   const sentinel = path.join(sb.root, 'sentinel.txt');
   fs.writeFileSync(sentinel, '✔ sync done — 1 added, 0 modified, 0 removed in 5ms');
   sb.run(sb.root, { FAKE_INDEXER_SENTINEL: 'sentinel.txt' });
-  await waitFor(() => count('changed') >= 1);
+  await waitFor(() => count('changed') >= 1 && idle());
   assert.ok(count('started') >= 1 && count('shell-ms') >= 1 && count('sync-ms') >= 1, 'started, shell-ms и sync-ms записаны');
 
   fs.writeFileSync(sentinel, 'sync done — 0 added, 0 modified, 0 removed in 5ms');
   sb.run(sb.root, { FAKE_INDEXER_SENTINEL: 'sentinel.txt' });
-  await waitFor(() => count('no-change') >= 1);
+  await waitFor(() => count('no-change') >= 1 && idle());
 
   sb.run(sb.root, { FAKE_INDEXER_EXIT: '7' });
-  await waitFor(() => count('failure') >= 1);
+  await waitFor(() => count('failure') >= 1 && idle());
 
   const busy = path.join(sb.home, 'busy');
   fs.writeFileSync(busy, '#!/usr/bin/env bash\necho "another sync is already in progress"\nexit 1\n', { mode: 0o755 });

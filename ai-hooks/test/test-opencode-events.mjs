@@ -95,6 +95,8 @@ for (const type of [
     const moved = indexedProject(directory, "moved project")
     const runner = `
       import fs from 'node:fs';
+      import { verifyFreshness } from ${JSON.stringify(pathToFileURL(path.join(harnessRoot, "ai-hooks/bin/index-freshness.mjs")).href)};
+      const check = () => verifyFreshness([{root:process.env.TEST_PROJECT,kind:'tokensave',fingerprint:()=>['db']}], {realBackend:true});
       import { setTimeout } from 'node:timers/promises';
       import plugin from ${JSON.stringify(pathToFileURL(path.join(harnessRoot, "opencode/harness.js")).href)};
       const calls = () => fs.existsSync(process.env.FAKE_INDEXER_CALLS) ? fs.readFileSync(process.env.FAKE_INDEXER_CALLS, 'utf8').trim().split('\\n') : [];
@@ -103,8 +105,9 @@ for (const type of [
         while (calls().length < count && performance.now() < deadline) await setTimeout(25);
         if (calls().length < count) throw new Error('Sync did not complete');
       };
+      const prompts = [];
       await plugin.setup({
-        location: { directory: process.env.TEST_PROJECT },
+        location: { directory: process.cwd() },
         app: { version: "2.2.5" },
         command: { transform: async () => {} },
         tool: { transform: async () => {}, hook: async () => {} },
@@ -112,7 +115,11 @@ for (const type of [
         storage: { scan: async () => ({ entries: [] }), get: async () => undefined },
         model: { transform: async callback => callback({ list: () => [] }) },
         event: { subscribe: async () => (async function* () {
+          for (const sessionID of ["ses_research", "ses_initial", "ses_initial"])
+            for (const hook of prompts) await hook({ sessionID, prompt: { text: "hello" } });
           await wait(3);
+          if ((await check()).confirmed) throw new Error('Pending index reported fresh');
+          fs.writeFileSync(process.env.FAKE_INDEXER_CALLS + ".returned", "");
           const type = process.env.TEST_EVENT;
           if (type === "session.execution.succeeded") {
             yield { type, data: { sessionID: "ses_research" } };
@@ -121,8 +128,10 @@ for (const type of [
           }
           yield { type, data: { sessionID: "ses_fixture" } };
         })() },
-        session: { hook: async () => {}, get: async ({ sessionID }) =>
-          sessionID === "ses_fixture"
+        session: { update: async () => {}, hook: async (name, fn) => { if (name === "prompt") prompts.push(fn) }, get: async ({ sessionID }) =>
+          sessionID === "ses_initial"
+            ? { location: { directory: process.env.TEST_PROJECT } }
+            : sessionID === "ses_fixture"
             ? { location: { directory: process.env.TEST_MOVED } }
             : {
                 agent: sessionID === "ses_research" ? "explore" : "harness-explore-high",
@@ -132,6 +141,15 @@ for (const type of [
         }
       });
       await wait(5);
+      const deadline = performance.now() + 4000;
+      while (!(await check()).confirmed) {
+        if (performance.now() > deadline) throw new Error('Successful sync not observed');
+        await setTimeout(25);
+      }
+      const database = process.env.TEST_PROJECT + '/.tokensave/tokensave.db';
+      fs.writeFileSync(database + '.replacement', 'older database');
+      fs.renameSync(database + '.replacement', database);
+      if ((await check()).confirmed) throw new Error('Replaced database reported fresh');
       await setTimeout(100);
     `
     const result = runNodeModule(runner, {
@@ -140,11 +158,13 @@ for (const type of [
         ...process.env,
         ...env,
         TEST_PROJECT: project,
+        FAKE_INDEXER_BARRIER: "1",
         TEST_MOVED: moved,
         TEST_EVENT: type
       }
     })
     assert.equal(result.status, 0, result.stderr + result.stdout)
+    assert.ok(!fs.existsSync(`${calls}.timeout`))
     const commands = fs
       .readFileSync(calls, "utf8")
       .trim()
@@ -575,7 +595,8 @@ test("OpenCode shares event claims without losing a plugin instance's compaction
       }
       return calls().length;
     };
-    const startup = await settle(4);
+    await settle(3);
+    const startup = calls().map(line => JSON.parse(line));
     fs.writeFileSync(process.env.FAKE_INDEXER_CALLS, "");
     const projection = { sessionID: "ses_fixture", agent: "build", messages: [], system: [], tools: {}, options: {} };
     for (const hook of hooks.get("compaction")) await hook({ ...projection });
@@ -601,10 +622,7 @@ test("OpenCode shares event claims without losing a plugin instance's compaction
   })
   assert.equal(result.status, 0, result.stderr + result.stdout)
   const { startup, total, resumed } = JSON.parse(result.stdout)
-  assert.ok(
-    startup >= 4,
-    `both instances synced their project first, saw ${startup}`
-  )
+  assert.deepEqual(startup.sort(), [["warm"], ["sync", project], ["sync", project, "--quiet"]].sort())
   assert.equal(total, 2)
   assert.equal(resumed, true)
 })

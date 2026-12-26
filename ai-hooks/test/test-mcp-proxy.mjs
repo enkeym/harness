@@ -8,13 +8,14 @@ import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { boundTextResult, contextOutputDir } from '../bin/context-state.mjs';
+import { databaseVersion, sourceVersion } from '../bin/sync-state.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const proxy = path.resolve(here, '../bin/mcp-proxy.mjs');
 const backend = path.join(here, 'fixtures/fake-mcp.mjs');
 const initialize = { protocolVersion: '2024-11-05', capabilities: { tools: { listChanged: true } }, serverInfo: { name: 'fake', version: '1' } };
 
-function client(t, { lazy = false, playwright = false, restartOnLegacyFallback = false, extension = false, token = true, protocol, policy = {}, stubborn = false, descendant = false, breakOnce = false, name, resources = false, onRequest, onNotification, handshakeDelayMs = 0, recordCalls = false, recordInitialize = false, clock = false, environment = {} } = {}) {
+function client(t, { lazy = false, playwright = false, restartOnLegacyFallback = false, extension = false, token = true, protocol, policy = {}, stubborn = false, descendant = false, breakOnce = false, name, resources = false, onRequest, onNotification, handshakeDelayMs = 0, recordCalls = false, recordInitialize = false, clock = false, environment = {}, backendScript } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-proxy-'));
   const starts = path.join(dir, 'starts');
   const calls = recordCalls ? path.join(dir, 'calls') : undefined;
@@ -26,7 +27,7 @@ function client(t, { lazy = false, playwright = false, restartOnLegacyFallback =
   const tools = playwright
     ? JSON.parse(fs.readFileSync(path.resolve(here, '../../mcp/playwright-tools.json'), 'utf8')).tools.filter(tool => ['browser_navigate', 'browser_tabs', 'browser_click', 'browser_take_screenshot', 'browser_evaluate', 'browser_run_code_unsafe'].includes(tool.name))
     : [{ name: 'read', description: 'Cached description', inputSchema: { type: 'object' } }];
-  const backendArgs = extension ? [backend, '--extension'] : [backend];
+  const backendArgs = extension ? [backendScript ?? backend, '--extension'] : [backendScript ?? backend];
   fs.writeFileSync(catalog, JSON.stringify({ command: process.execPath, args: backendArgs, initialize, tools }));
   const p = spawn(process.execPath, [...(clockFile ? ['--import', path.join(here, 'fixtures/proxy-clock.mjs')] : []), proxy, ...(lazy ? ['--catalog', catalog, ...(playwright ? ['--playwright-compat'] : [])] : ['--compact']), ...(restartOnLegacyFallback ? ['--restart-on-legacy-fallback'] : []), '--', process.execPath, ...backendArgs], {
     env: { ...process.env, HARNESS_ENV_FILE: path.join(dir, 'harness.env'), PLAYWRIGHT_MCP_EXTENSION_TOKEN: token ? 'test-token' : '', HARNESS_MCP_POLICY_FILE: policyFile, FAKE_MCP_STARTS: starts, FAKE_MCP_STUBBORN: stubborn ? '1' : '', FAKE_MCP_DESCENDANT: descendant ? '1' : '', FAKE_MCP_BREAK_ONCE: breakOnce ? '1' : '', FAKE_MCP_NAME: name ?? '', FAKE_MCP_RESOURCES: resources ? '1' : '', FAKE_MCP_HANDSHAKE_DELAY_MS: String(handshakeDelayMs), ...(calls ? { FAKE_MCP_CALLS: calls } : {}), ...(handshake ? { FAKE_MCP_INITIALIZE: handshake } : {}), ...(protocol ? { FAKE_MCP_PROTOCOL: protocol } : {}), ...(clockFile ? { PROXY_CLOCK: clockFile } : {}), ...environment }, stdio: ['pipe', 'pipe', 'pipe'],
@@ -1228,6 +1229,20 @@ test('a lazy handshake longer than the call deadline rejects as unsent and does 
   assert.equal(next.result.content[0].text, 'file content once');
 });
 
+test('cancellation during the freshness probe releases the id before dispatch', async t => {
+  const c = client(t, { lazy: true, recordCalls: true });
+  await c.rpc('initialize', initialize);
+  const id = 'probing';
+  const batch = [
+    { id, method: 'tools/call', params: { name: 'rag_search', arguments: { query: 'first' } } },
+    { method: 'notifications/cancelled', params: { requestId: id } }
+  ];
+  c.p.stdin.write(batch.map(m => JSON.stringify({ jsonrpc: '2.0', ...m })).join('\n') + '\n');
+  const next = await c.rpc('tools/call', { name: 'read' }, id);
+  assert.ifError(next.error);
+  assert.equal(fs.readFileSync(c.calls, 'utf8'), 'probing:read\n');
+});
+
 test('cancelling during a delayed handshake neither sends the call nor breaks the next one', async t => {
   const c = client(t, { lazy: true, handshakeDelayMs: 300, recordCalls: true, policy: { requestTimeoutMs: 1000, shutdownGraceMs: 20 } });
   await c.rpc('initialize', initialize);
@@ -1582,4 +1597,102 @@ test('new-tab hint and error guidance keep ownership and list-only-for-task rule
   assert.match(hint, /about:blank/);
   assert.match(hint, /prove ownership|this task owns/i);
   assert.match(hint, /browser_navigate/);
+});
+
+test('an in-flight DB/WAL change is not cached for held reads and preserves structuredContent', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fresh-in-flight-'));
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'fresh-backend-'));
+  const script = path.join(scratch, 'backend.mjs');
+  const argsLog = path.join(scratch, 'args.jsonl');
+  fs.writeFileSync(script, `import fs from "node:fs"
+import { createInterface } from "node:readline"
+const digest = "c".repeat(64)
+createInterface({ input: process.stdin }).on("line", line => {
+  const message = JSON.parse(line)
+  if (!Object.hasOwn(message, "id")) return
+  if (message.method !== "tools/call") return
+  fs.appendFileSync(process.env.CUSTOM_CALLS, JSON.stringify(message.params) + "\\n")
+  setTimeout(() => process.stdout.write(JSON.stringify(
+    message.params.arguments?.failure
+      ? { jsonrpc: "2.0", id: message.id, error: { code: -32000, message: "permission denied" } }
+      : {
+          jsonrpc: "2.0",
+          id: message.id,
+          result: {
+            content: [{ type: "text", text: "digest: " + digest + "\\nfile content" }],
+            structuredContent: { arguments: message.params.arguments ?? {} }
+          }
+        }
+  ) + "\\n"), 200)
+})
+`);
+  t.after(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(scratch, { recursive: true, force: true });
+  });
+  fs.mkdirSync(path.join(dir, '.tokensave'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'source.txt'), 'source');
+  fs.writeFileSync(path.join(dir, '.tokensave', 'tokensave.db'), 'db');
+  const source = await sourceVersion(dir);
+  const okState = JSON.stringify({
+    database: databaseVersion(dir, 'tokensave'),
+    status: 'ok', started: 1, finished: 2, generation: '1', head: '', branch: '', source
+  });
+  const stateFile = path.join(dir, '.tokensave', '.harness-sync.json');
+  fs.writeFileSync(stateFile, okState);
+  const c = client(t, {
+    backendScript: script,
+    environment: { CUSTOM_CALLS: argsLog }
+  });
+  const args = { graph_root: dir, lines: '1-2' };
+  const pending = c.rpc('tools/call', { name: 'tokensave_read', arguments: args });
+  let dispatched = false;
+  for (let i = 0; i < 100; i++) {
+    if (fs.existsSync(argsLog) && fs.readFileSync(argsLog, 'utf8').includes('tokensave_read')) {
+      dispatched = true;
+      break;
+    }
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.equal(dispatched, true);
+  fs.writeFileSync(path.join(dir, '.tokensave', 'tokensave.db-wal'), 'wal-change');
+  const first = await pending;
+  assert.match(first.result.content[0].text, /file content/);
+  assert.equal(first.result.structuredContent.arguments.lines, '1-2');
+  assert.equal(first.result.structuredContent.arguments.if_digest, undefined);
+  assert.ok(first.result.content.some(block => /Harness:/.test(block.text ?? '')));
+
+  fs.rmSync(path.join(dir, '.tokensave', 'tokensave.db-wal'));
+  const second = await c.rpc('tools/call', { name: 'tokensave_read', arguments: args });
+  assert.equal(second.result.structuredContent.arguments.if_digest, undefined);
+
+  const okFailureState = JSON.stringify({
+    database: databaseVersion(dir, 'tokensave'),
+    status: 'ok', started: 5, finished: 6, generation: '5', head: '', branch: '', source
+  });
+  fs.writeFileSync(stateFile, okFailureState);
+  const failing = { graph_root: dir, failure: 'permission denied' };
+  const failingPending = c.rpc('tools/call', { name: 'tokensave_search', arguments: failing });
+  let failingDispatched = false;
+  for (let i = 0; i < 100; i++) {
+    if (fs.readFileSync(argsLog, 'utf8').includes('"failure":"permission denied"')) {
+      failingDispatched = true;
+      break;
+    }
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.equal(failingDispatched, true);
+  fs.writeFileSync(stateFile, JSON.stringify({
+    status: 'running', started: 10, finished: 0, generation: '2', head: '', branch: '', source
+  }));
+  const failedInFlight = await failingPending;
+  assert.match(failedInFlight.error.message, /permission denied/);
+  assert.match(failedInFlight.error.message, /Harness:/);
+  fs.writeFileSync(stateFile, okFailureState);
+  await c.rpc('tools/call', { name: 'tokensave_search', arguments: failing });
+  await c.rpc('tools/call', { name: 'tokensave_search', arguments: failing });
+  const suppressed = await c.rpc('tools/call', { name: 'tokensave_search', arguments: failing });
+  assert.match(suppressed.error.message, /suppressed/);
+  const searchCalls = fs.readFileSync(argsLog, 'utf8').split('\n').filter(line => line.includes('"failure":"permission denied"'));
+  assert.equal(searchCalls.length, 3, 'the in-flight failure was not stored for the restored state');
 });

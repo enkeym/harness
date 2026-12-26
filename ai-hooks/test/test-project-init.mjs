@@ -62,40 +62,51 @@ function sandbox() {
   return { home, root, logs, run, readCalls, errors, lock, touch };
 }
 
-const TS_INIT = (root) => ['tokensave', 'init', root, '--no-git-hook', '--cpu-usage', 'low'];
-const RAG_INIT = (root) => ['ragsave', 'init', root, '--quiet'];
+const TS_SYNC = (root) => ['tokensave', 'sync', root];
+
+{
+  const sb = sandbox();
+  sb.touch('.tokensave', 'tokensave.db');
+  sb.touch('.ragsave', 'rag.db');
+  const env = { FAKE_CHANNEL: 'v8.0.0-rc.8 (beta)' };
+  sb.run(env);
+  check('несовместимый канал пропускает граф, RAG продолжает работу', sb.readCalls(), [['ragsave', 'sync', sb.root, '--quiet']]);
+  check('writer сообщает о несовместимом канале', sb.run(env, ['--required', sb.root]).status !== 0, true);
+}
+const RAG_SYNC = (root) => ['ragsave', 'sync', root, '--quiet'];
 
 {
   const sb = sandbox();
   const res = sb.run();
-  check('нет обоих индексов — tokensave, затем ragsave', [res.status, sb.readCalls()], [0, [TS_INIT(sb.root), RAG_INIT(sb.root)]]);
+  const detached = sb.run({}, ['--detach', sb.root]);
+  check('нет обоих индексов — без запуска', [res.status, detached.status, detached.stderr, sb.readCalls()], [0, 0, '', []]);
   check('успех — errors.log пуст', sb.errors(), '');
   check('после прогона замок снят', fs.existsSync(sb.lock), false);
-  check('ход в project-init.log', read(path.join(sb.logs, 'project-init.log')).match(/\| (\w+ init: [\w=]+)/g),
-    ['| tokensave init: start', '| tokensave init: exit=0', '| ragsave init: start', '| ragsave init: exit=0']);
-  sb.run();
-  check('повторный прогон — ни одного вызова', sb.readCalls().length, 2);
+  check('не создаются каталоги индексов', ['.tokensave', '.ragsave'].some(dir => fs.existsSync(path.join(sb.root, dir))), false);
 }
 
 {
   const sb = sandbox();
   sb.touch('.tokensave', 'tokensave.db');
   sb.run();
-  check('есть .tokensave — только ragsave', sb.readCalls(), [RAG_INIT(sb.root)]);
+  check('есть .tokensave — только sync графа', sb.readCalls(), [TS_SYNC(sb.root)]);
 }
 
 {
   const sb = sandbox();
   sb.touch('.ragsave', 'rag.db');
   sb.run();
-  check('есть .ragsave — только tokensave', sb.readCalls(), [TS_INIT(sb.root)]);
+  check('есть только .ragsave — без создания графа', sb.readCalls(), [RAG_SYNC(sb.root)]);
+  check('ход в project-init.log', read(path.join(sb.logs, 'project-init.log')).match(/\| (\w+ sync: [\w=]+)/g),
+    ['| ragsave sync: start', '| ragsave sync: exit=0']);
 }
 
 {
   const sb = sandbox();
+  sb.touch('.ragsave', 'rag.db');
   sb.touch('.ragsave-disable');
   sb.run();
-  check('.ragsave-disable — ragsave не вызван', sb.readCalls(), [TS_INIT(sb.root)]);
+  check('.ragsave-disable — ragsave не вызван', sb.readCalls(), []);
 }
 
 {
@@ -104,11 +115,12 @@ const RAG_INIT = (root) => ['ragsave', 'init', root, '--quiet'];
   sb.touch('.tokensave', 'dirty');
   sb.touch('.ragsave', 'rag.db');
   sb.run();
-  check('прерванный tokensave init (dirty) — sync', sb.readCalls(), [['tokensave', 'sync', sb.root]]);
+  check('прерванный tokensave init (dirty) — sync', sb.readCalls(), [TS_SYNC(sb.root), RAG_SYNC(sb.root)]);
 }
 
 {
   const sb = sandbox();
+  sb.touch('.ragsave', 'rag.db');
   fs.mkdirSync(sb.lock, { recursive: true });
   fs.writeFileSync(path.join(sb.lock, 'pid'), `${process.pid}\n`);
   sb.run();
@@ -118,40 +130,48 @@ const RAG_INIT = (root) => ['ragsave', 'init', root, '--quiet'];
 
 {
   const sb = sandbox();
+  sb.touch('.ragsave', 'rag.db');
   const dead = spawnSync('true').pid;
   fs.mkdirSync(sb.lock, { recursive: true });
   fs.writeFileSync(path.join(sb.lock, 'pid'), `${dead}\n`);
   sb.run();
-  check('замок мёртвого pid — прогон идёт', sb.readCalls().length, 2);
+  check('замок мёртвого pid — прогон идёт', sb.readCalls(), [RAG_SYNC(sb.root)]);
 }
 
 {
   const sb = sandbox();
+  sb.touch('.ragsave', 'rag.db');
   fs.mkdirSync(sb.lock, { recursive: true });
   fs.writeFileSync(path.join(sb.lock, 'pid'), `${process.pid}\n`);
   const old = new Date(Date.now() - 25 * 3600 * 1000);
   fs.utimesSync(sb.lock, old, old);
   sb.run();
-  check('замок старше суток — прогон идёт', sb.readCalls().length, 2);
+  check('замок старше суток — прогон идёт', sb.readCalls(), [RAG_SYNC(sb.root)]);
 }
 
 {
   const sb = sandbox();
+  sb.touch('.tokensave', 'tokensave.db');
+  sb.touch('.tokensave', 'dirty');
+  sb.touch('.ragsave', 'rag.db');
   sb.run({ FAKE_INIT_FAIL: 'tokensave' });
-  check('сбой tokensave — ragsave всё равно идёт', sb.readCalls(), [TS_INIT(sb.root), RAG_INIT(sb.root)]);
-  check('сбой tokensave — запись в errors.log', sb.errors().includes(`] tokensave init | ${sb.root} | exit=1`), true);
-  check('сбой tokensave — хвост вывода в записи', sb.errors().includes(`    fake tokensave init ${sb.root}`), true);
+  check('сбой tokensave — ragsave всё равно идёт', sb.readCalls(), [TS_SYNC(sb.root), RAG_SYNC(sb.root)]);
+  check('сбой tokensave — запись в errors.log', sb.errors().includes(`] tokensave sync | ${sb.root} | exit=1`), true);
+  check('сбой tokensave — хвост вывода в записи', sb.errors().includes(`    fake tokensave sync ${sb.root}`), true);
   check('сбой tokensave — временного файла не остаётся',
     fs.readdirSync(sb.logs).filter((f) => f.endsWith('.out')), []);
 }
 
 {
   const sb = sandbox();
+  sb.touch('.tokensave', 'tokensave.db');
+  sb.touch('.tokensave', 'dirty');
+  sb.touch('.ragsave', 'rag.db');
   const res = sb.run({}, ['--detach', sb.root]);
   check('--detach — код 0 и строка про оба индекса',
     [res.status, res.stderr.includes('индекс tokensave и ragsave строится в фоне')], [0, true]);
   check('--detach — шаги идут в фоне', waitFor(() => sb.readCalls().length === 2) && sb.readCalls(),
-    [TS_INIT(sb.root), RAG_INIT(sb.root)]);
+    [TS_SYNC(sb.root), RAG_SYNC(sb.root)]);
   check('--detach — фон снял замок', waitFor(() => !fs.existsSync(sb.lock)), true);
 }
 
@@ -159,15 +179,18 @@ const RAG_INIT = (root) => ['ragsave', 'init', root, '--quiet'];
   const sb = sandbox();
   sb.touch('.tokensave', 'tokensave.db');
   sb.touch('.ragsave', 'rag.db');
+  sb.touch('.tokensave-disable');
+  sb.touch('.ragsave-disable');
   const res = sb.run({}, ['--detach', sb.root]);
-  check('--detach, оба индекса есть — молчит', [res.status, res.stderr], [0, '']);
+  check('--detach, оба индекса отключены — молчит', [res.status, res.stderr], [0, '']);
 }
 
 {
   const sb = sandbox();
+  sb.touch('.ragsave', 'rag.db');
   fs.mkdirSync(path.join(sb.root, 'sub'));
   sb.run({}, [path.join(sb.root, 'sub')]);
-  check('подкаталог — шаги от корня репозитория', sb.readCalls(), [TS_INIT(sb.root), RAG_INIT(sb.root)]);
+  check('подкаталог — шаги от корня репозитория', sb.readCalls(), [RAG_SYNC(sb.root)]);
 }
 
 {
@@ -187,6 +210,7 @@ const RAG_INIT = (root) => ['ragsave', 'init', root, '--quiet'];
 
 {
   const sb = sandbox();
+  sb.touch('.ragsave', 'rag.db');
   const state = path.join(sb.home, 'custom-state');
   const res = sb.run({ AI_HOOKS_STATE_DIR: undefined, XDG_STATE_HOME: state });
   check('общий init использует XDG_STATE_HOME',
@@ -197,17 +221,29 @@ const RAG_INIT = (root) => ['ragsave', 'init', root, '--quiet'];
 {
   const sb = sandbox();
   const args = ['--required', sb.root];
+  for (const mode of ['none', 'tokensave', 'ragsave']) {
+    const project = sandbox();
+    if (mode === 'tokensave') project.touch('.tokensave', 'tokensave.db');
+    if (mode === 'ragsave') project.touch('.ragsave', 'rag.db');
+    const result = project.run({}, ['--required', project.root]);
+    const calls = mode === 'none' ? [] : mode === 'tokensave'
+      ? [TS_SYNC(project.root)] : [RAG_SYNC(project.root)];
+    check(`writer: ${mode} — только существующий индекс`, [result.status, project.readCalls()], [0, calls]);
+  }
+  sb.touch('.ragsave', 'rag.db');
+  const ragSync = RAG_SYNC(sb.root);
   const failure = sb.run({ FAKE_INIT_FAIL: 'ragsave' }, args);
   check('writer reports a failed index before starting OpenCode',
-    [failure.status, failure.stdout, sb.readCalls()], [1, '', [TS_INIT(sb.root), RAG_INIT(sb.root)]]);
+    [failure.status, failure.stdout, sb.readCalls()], [1, '', [ragSync]]);
 
+  sb.touch('.tokensave', 'tokensave.db');
   const resumed = sb.run({}, args);
-  check('writer resumes with existing TokenSave and rebuilds missing RAGSave',
-    [resumed.status, sb.readCalls().slice(2)], [0, [['tokensave', 'sync', sb.root], RAG_INIT(sb.root)]]);
+  check('writer resumes with both existing indexes',
+    [resumed.status, sb.readCalls().slice(1)], [0, [TS_SYNC(sb.root), ragSync]]);
 
   sb.touch('.ragsave-disable');
   sb.run({}, args);
-  check('writer respects project opt-out of RAGSave', sb.readCalls().slice(4), [['tokensave', 'sync', sb.root]]);
+  check('writer respects project opt-out of RAGSave', sb.readCalls().slice(3), [TS_SYNC(sb.root)]);
 }
 
 process.stdout.write(failed ? `\n=== ${failed} проверок упало ===\n` : '\n=== все проверки прошли ===\n');

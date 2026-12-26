@@ -1,22 +1,8 @@
 #!/usr/bin/env bash
-# Достраивает недостающий индекс проекта. Ручной `tokensave init` или
-# `ragsave init` — решение человека индексировать репозиторий (git-хуки
-# tokensave `.tokensave/` сами не создают), поэтому второй индекс собирается
-# без второй команды. Скрипт запускается явно после решения об индексации.
-#
 # Использование: project-init.sh [--detach] <каталог>
 # --detach — проверить, есть ли что делать, напечатать одну строку в stderr и
 # уйти в фон (отвязка и приоритет — background.sh); без него шаги идут здесь же.
 #
-# Каждый шаг сначала смотрит состояние, повтор после обрыва доделывает своё:
-# - нет .tokensave/tokensave.db → `tokensave init`; `--no-git-hook`, иначе init
-#   спрашивает про git-хуки и в фоне без stdin висит;
-# - есть .tokensave/dirty → `tokensave sync`: прерванный init оставляет эту
-#   метку, повторный init отказывается («already initialized»), а sync
-#   доиндексирует всё; `tokensave verify` обрыв не отличает — на живом индексе
-#   он тоже бывает ненулевым;
-# - нет .ragsave/rag.db → `ragsave init`. Прерванный init оставляет частичный
-#   rag.db, его добирает ragsave-sync.sh. `.ragsave-disable` — ragsave не трогаем.
 # Сбой шага — запись в errors.log, следующий шаг всё равно идёт; ход —
 # строками в ~/.ai-hooks/logs/project-init.log.
 #
@@ -43,29 +29,25 @@ rag_bin="${AI_HOOKS_RAGSAVE_CMD:-$HOME/.local/bin/ragsave}"
 log_dir="${AI_HOOKS_LOG_DIR:-$HOME/.ai-hooks/logs}"
 log_file="$log_dir/project-init.log"
 
-init_tokensave() {
-  if [ -f "$repo_root/.tokensave/tokensave.db" ]; then
-    run_step "tokensave sync" "$ts_bin" sync "$repo_root"
-  else
-    run_step "tokensave init" "$ts_bin" init "$repo_root" --no-git-hook --cpu-usage low
-  fi
+need_ts() {
+  [ -f "$repo_root/.tokensave/tokensave.db" ] && [ ! -f "$repo_root/.tokensave-disable" ] &&
+    { [ "$required" = 1 ] || [ -x "$ts_bin" ]; }
+}
+need_rag() {
+  [ -f "$repo_root/.ragsave/rag.db" ] && [ ! -f "$repo_root/.ragsave-disable" ] &&
+    { [ "$required" = 1 ] || [ -x "$rag_bin" ]; }
 }
 
 if [ "$required" = 1 ]; then
-  run_step() { shift; "$@" >&2; }
-  init_tokensave || exit "$?"
-  if [ ! -f "$repo_root/.ragsave-disable" ]; then
-    "$rag_bin" init "$repo_root" --quiet >&2 || exit "$?"
+  if need_ts; then
+    node "$here/sync-state.mjs" --check-channel "$ts_bin" "$repo_root" || exit 1
+    "$ts_bin" sync "$repo_root" >&2 || exit "$?"
+  fi
+  if need_rag; then
+    "$rag_bin" sync "$repo_root" --quiet >&2 || exit "$?"
   fi
   exit 0
 fi
-
-need_ts() {
-  [ -x "$ts_bin" ] && { [ ! -f "$repo_root/.tokensave/tokensave.db" ] || [ -f "$repo_root/.tokensave/dirty" ]; }
-}
-need_rag() {
-  [ -x "$rag_bin" ] && [ ! -f "$repo_root/.ragsave-disable" ] && [ ! -f "$repo_root/.ragsave/rag.db" ]
-}
 
 # Ключ замка: sha256 корня, 16 символов.
 key="$(printf '%s' "$repo_root" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-16)"
@@ -124,10 +106,12 @@ run_step() {
   rm -f "$tmp"
 }
 
-need_ts && init_tokensave
+if need_ts && node "$here/sync-state.mjs" --check-channel "$ts_bin" "$repo_root" 2>/dev/null; then
+  run_step "tokensave sync" "$ts_bin" sync "$repo_root"
+fi
 
 # Потоков ONNX не больше 6, как у фонового синка; RAGSAVE_THREADS из окружения главнее.
 export RAGSAVE_THREADS="${RAGSAVE_THREADS:-6}"
-need_rag && run_step "ragsave init" "$rag_bin" init "$repo_root" --quiet
+need_rag && run_step "ragsave sync" "$rag_bin" sync "$repo_root" --quiet
 
 exit 0

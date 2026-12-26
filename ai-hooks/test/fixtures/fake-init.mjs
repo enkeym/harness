@@ -9,6 +9,10 @@ import path from 'node:path';
 
 const name = path.basename(process.argv[1]);
 const args = process.argv.slice(2);
+if (args[0] === 'channel') {
+  process.stderr.write(process.env.FAKE_CHANNEL || 'stable');
+  process.exit(0);
+}
 fs.appendFileSync(process.env.FAKE_INIT_CALLS, `${JSON.stringify([name, ...args])}\n`);
 process.stdout.write(`fake ${name} ${args.join(' ')}\n`);
 if (process.env.FAKE_INIT_FAIL === name) process.exit(1);

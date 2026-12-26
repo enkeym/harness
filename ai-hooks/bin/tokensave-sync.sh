@@ -23,7 +23,7 @@ bin="${AI_HOOKS_TOKENSAVE_CMD:-$(command -v tokensave || { [ -x "$HOME/.local/bi
 cleanup_sync_logs "$root/.tokensave"
 count_sync "$root" started
 count_sync "$root" shell-ms "$(( $(count_now_ms) - t_start ))"
-$detach bash -c '
+$detach node "$self_dir/sync-state.mjs" "$root" tokensave "$bin" 0 '
   root="$1"; bin="$2"; low_io="$3"; helper="$4"
   if [ -f "$helper" ]; then
     . "$helper"
@@ -41,7 +41,7 @@ $detach bash -c '
   if grep -q "another sync is already in progress" "$tmp"; then
     count_sync "$root" lock-busy
     rm -f "$tmp"
-    exit 0
+    exit 75
   fi
   if [ "$code" = 0 ]; then
     esc="$(printf '\''\033'\'')"
@@ -55,5 +55,6 @@ $detach bash -c '
     "$HOME/.ai-hooks/bin/log-error.sh" "tokensave sync" "$root" "$tmp" "$code"
   fi
   mv -f "$tmp" "$log"
-' _ "$root" "$bin" "$low_io" "$self_dir/count-sync.sh" </dev/null >/dev/null 2>&1 &
+  [ "$code" = 0 ] || exit 1
+' "$root" "$bin" "$low_io" "$self_dir/count-sync.sh" </dev/null >/dev/null 2>&1 &
 exit 0

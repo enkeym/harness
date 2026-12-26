@@ -8,8 +8,8 @@ description: "Choose TokenSave/RAGSave search and bounded reads for indexed file
 Check root markers by read (`.tokensave/` graph, `.ragsave/rag.db` semantic);
 glob/grep may miss ignored paths. Never open databases. No marker → native
 search/read without discovery/status. Exact lookup: native.
-Use TokenSave/RAGSave for indexed structural/semantic questions, including
-known paths, docs, continuation. Shell is not an alternative. Local tools:
+Behavior, symptom or rule without a known symbol → rag_search first, even
+in code or a known file. Trace hits with TokenSave. Local tools:
 Git output, logs, external/temporary files, limitations. Temporary diffs and
 unindexed snapshots use native read/Git. Never duplicate an equivalent lookup.
 
@@ -35,11 +35,11 @@ Discover exact schemas/paths (execute: search({ namespace }); else direct); no g
 
 | Question | Tool |
 | --- | --- |
-| Text/code/path/range | tokensave_search (literal: true) / tokensave_read |
-| File name | tokensave_files or scoped search/tokensave_read |
-| Unfamiliar structure | tokensave_context (include_code: false, small max_nodes) |
+| Exact text/path | Native |
+| Symbol or graph hit | tokensave_search / tokensave_read |
+| Module structure | tokensave_context (include_code: false, small max_nodes) |
 | Callers/dependencies | tokensave_callers / tokensave_callees / tokensave_impact |
-| Concept in code/docs/config | rag_search (3–5 fragments; only_outside_tokensave: true for non-code) |
+| Concept in code/docs/config | rag_search (3–5 hits; only_outside_tokensave only for gaps) |
 | Edit | Active patch/edit tool; schema-compatible TokenSave edits when useful |
 
 ## Structural impact

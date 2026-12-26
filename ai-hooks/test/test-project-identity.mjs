@@ -58,6 +58,7 @@ function sandbox({ indexes = ['tokensave', 'ragsave'], servers = 'No tokensave s
   fs.writeFileSync(ts, [
     '#!/usr/bin/env bash',
     'echo "tokensave $*" >> "$FAKE_CALLS"',
+    'if [ "$1" = status ]; then read -r answer; [ "$answer" = n ] || echo "implicit init" >> "$FAKE_CALLS"; fi',
     'if [ "$1" = status ] && [ "${2:-}" = -j ]; then cat "$FAKE_TS_JSON";',
     'elif [ "$1" = status ]; then cat "$FAKE_TS_STATUS";',
     'else cat "$FAKE_TS_SERVERS"; fi'

@@ -31,6 +31,7 @@ case "$kind" in
     # install.sh) и /usr/local/bin — на случай урезанного PATH у процесса клиента.
     # Переменная — подмена в тестах.
     bin="${AI_HOOKS_TOKENSAVE_CMD:-$(command -v tokensave || { [ -x "$HOME/.local/bin/tokensave" ] && echo "$HOME/.local/bin/tokensave" || echo /usr/local/bin/tokensave; })}"
+    node "${BASH_SOURCE%/*}/sync-state.mjs" --check-channel "$bin" "$root" || exit 1
     exec "$bin" serve -p "$root"
     ;;
   ragsave)

@@ -98,7 +98,8 @@ function run(cmd, cmdArgs, cwd, env = {}) {
       encoding: 'utf8',
       timeout: 60000,
       env: { ...process.env, ...env },
-      stdio: ['ignore', 'pipe', 'pipe']
+      input: 'n\n',
+      stdio: ['pipe', 'pipe', 'pipe']
     });
   } catch {
     return '';

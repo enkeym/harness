@@ -55,8 +55,8 @@ cleanup_sync_logs "$root/.ragsave"
 # считает поиск всех сессий. setsid, ionice и их замены на macOS — background.sh.
 count_sync "$root" started
 count_sync "$root" shell-ms "$(( $(count_now_ms) - t_start ))"
-$detach bash -c '
-  root="$1"; bin="$2"; log="$3"; warm="$4"; threads="$5"; low_io="$6"; helper="$7"; tmp="$log.$$"
+$detach node "$self_dir/sync-state.mjs" "$root" ragsave "$rag_bin" "$warm" '
+  root="$1"; bin="$2"; log="$3"; warm="$HARNESS_SYNC_WARM"; threads="$4"; low_io="$5"; helper="$6"; tmp="$log.$$"
   if [ -f "$helper" ]; then
     . "$helper"
   else
@@ -73,7 +73,7 @@ $detach bash -c '
   RAGSAVE_THREADS="$threads" nice -n 19 $low_io "$bin" sync "$root" --quiet >"$tmp" 2>&1
   code=$?
   count_sync "$root" sync-ms "$(( $(count_now_ms) - t ))"
-  [ "$code" = 3 ] && { count_sync "$root" lock-busy; rm -f "$tmp"; exit 0; }
+  [ "$code" = 3 ] && { count_sync "$root" lock-busy; rm -f "$tmp"; exit 75; }
   if [ "$code" = 0 ]; then
     counts="$(tr -d "\n " < "$tmp" | sed -n "s/.*\"added\":\([0-9][0-9]*\),\"updated\":\([0-9][0-9]*\),\"removed\":\([0-9][0-9]*\).*/\1 \2 \3/p" | head -1)"
     if [ -n "$counts" ]; then
@@ -87,6 +87,7 @@ $detach bash -c '
   # sync.log — единственный источник last_sync, и пустой файл rag_status читает
   # как «синк упал». Пустой успешный отчёт оставляем прошлый, неудачный — пишем.
   if [ "$code" = 0 ] && [ ! -s "$tmp" ]; then rm -f "$tmp"; else mv -f "$tmp" "$log"; fi
-' _ "$root" "$rag_bin" "$log" "$warm" "${RAGSAVE_THREADS:-6}" "$low_io" "$self_dir/count-sync.sh" </dev/null >/dev/null 2>&1 &
+  [ "$code" = 0 ] || exit 1
+' "$root" "$rag_bin" "$log" "${RAGSAVE_THREADS:-6}" "$low_io" "$self_dir/count-sync.sh" </dev/null >/dev/null 2>&1 &
 
 exit 0

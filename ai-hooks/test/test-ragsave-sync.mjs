@@ -291,19 +291,20 @@ function macRun(sb, { taskpolicy = false } = {}) {
   const file = path.join(sb.home, 'logs', 'sync-counters', `${slug}.log`);
   const events = () => read(file).split('\n').filter(Boolean).map((l) => l.split(' ')[1]);
   const count = (e) => events().filter((x) => x === e).length;
+  const idle = () => !fs.existsSync(path.join(sb.dir, '.harness-sync.json.lock'));
 
   fs.writeFileSync(path.join(sb.home, 'sentinel.json'), '{"added": 2, "updated": 0, "removed": 0}\n');
   sb.run({ FAKE_INDEXER_SENTINEL: 'sentinel.json' });
-  check('счётчики: changed после непустого sync', waitFor(() => count('changed') >= 1), true);
+  check('счётчики: changed после непустого sync', waitFor(() => count('changed') >= 1 && idle()), true);
   check('счётчики: started, shell-ms и sync-ms записаны',
     [count('started') >= 1, count('shell-ms') >= 1, count('sync-ms') >= 1], [true, true, true]);
 
   fs.writeFileSync(path.join(sb.home, 'sentinel.json'), '{"added": 0, "updated": 0, "removed": 0}\n');
   sb.run({ FAKE_INDEXER_SENTINEL: 'sentinel.json' }, ['--warm', sb.root]);
-  check('счётчики: no-change и warm-ms', waitFor(() => count('no-change') >= 1 && count('warm-ms') >= 1), true);
+  check('счётчики: no-change и warm-ms', waitFor(() => count('no-change') >= 1 && count('warm-ms') >= 1 && idle()), true);
 
   sb.run({ FAKE_INDEXER_EXIT: '3' });
-  check('счётчики: lock-busy при занятом замке', waitFor(() => count('lock-busy') >= 1), true);
+  check('счётчики: lock-busy при занятом замке', waitFor(() => count('lock-busy') >= 1 && idle()), true);
 
   sb.run({ FAKE_INDEXER_EXIT: '7' });
   check('счётчики: failure при ошибке sync', waitFor(() => count('failure') >= 1), true);
