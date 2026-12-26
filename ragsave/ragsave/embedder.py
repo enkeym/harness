@@ -88,12 +88,14 @@ class Embedder:
     """Ленивый энкодер. Держит одну модель на процесс."""
 
     def __init__(
-        self, model_name: str | None = None, *, use_daemon: bool | None = None
+        self, model_name: str | None = None, *, use_daemon: bool | None = None,
+        threads: int | None = None,
     ) -> None:
         self._model_name = model_name or config.EMBED_MODEL
         self._model: object | None = None
         # None — по config.DAEMON; сам демон держит свой Embedder с False.
         self._use_daemon = use_daemon
+        self._threads = config.EMBED_THREADS if threads is None else threads
         self._daemon_refused = False
         self._engine: str | None = None
         # cuda/cpu — где считает загруженная модель; None — ещё не грузилась.
@@ -128,7 +130,7 @@ class Embedder:
             model = TextEmbedding(
                 model_name=self._model_name,
                 cache_dir=config.MODEL_CACHE,
-                threads=config.EMBED_THREADS,
+                threads=self._threads,
                 cuda=cuda,
             )
         self.device = _session_device(model, "cuda" if cuda else "cpu")

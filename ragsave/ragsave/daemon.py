@@ -377,6 +377,7 @@ def serve(embedder: Any = None, idle: float | None = None, warm: bool = False) -
     sock.parent.mkdir(parents=True, exist_ok=True)
     idle = config.IDLE_UNLOAD if idle is None else idle
     lock = _lock_path(sock).open("a")
+    budget = None
     try:
         if not _take_lock(lock):
             _say("демон уже запущен — выхожу")
@@ -384,7 +385,15 @@ def serve(embedder: Any = None, idle: float | None = None, warm: bool = False) -
         if embedder is None:
             from .embedder import Embedder
 
-            embedder = Embedder(use_daemon=False)
+            threads = config.EMBED_THREADS
+            if (config.RAGSAVE_HOME / "auto-cpu").is_file():
+                from . import cpu_budget
+
+                budget = cpu_budget.start()
+                threads = budget.limit if budget else 1
+                if budget:
+                    _say(f"CPU auto: {budget.group.name}, ONNX: {threads}")
+            embedder = Embedder(use_daemon=False, threads=threads)
         # Сокет под замком может остаться только от упавшего демона.
         sock.unlink(missing_ok=True)
         server = _Server(str(sock), _Handler)
@@ -423,4 +432,6 @@ def serve(embedder: Any = None, idle: float | None = None, warm: bool = False) -
         _say(reason)
         return 0
     finally:
+        if budget:
+            budget.close()
         lock.close()
