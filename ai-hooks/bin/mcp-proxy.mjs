@@ -18,6 +18,7 @@ import { artifactInput, mcpArtifactReaderName, readArtifactResult } from "./cont
 import { mcpPolicy as policy, retryAllowed, retryDelay } from "./mcp-policy.mjs"
 import { execFileSync } from "node:child_process"
 import { playwrightEnv } from "../../bin/playwright-env.mjs"
+import { prepareTab } from "./playwright-tabs.mjs"
 
 const args = process.argv.slice(2)
 const split = args.indexOf("--")
@@ -75,6 +76,10 @@ if (playwrightCompat) {
         "Operation to perform. Defaults to list when omitted. Upstream list is not passive: when the backend has no current tab it creates an about:blank tab, so use list only when the actual browser task needs to inspect or continue its target tab, never as a backend health check; use the tool catalog for health checks. Never select, close or reuse a tab unless you can prove ownership of this task's tab, including Welcome or unrelated about:blank tabs; prefer browser_navigate only for the current confirmed tab or action new with a known HTTP(S) url for a separate tab."
       schema.properties.url.description =
         "HTTP(S) URL for action \"new\". Create a separate owned tab with action new and this url; do not assume an existing tabs or bootstrap tab belongs to this task. Verify the fresh Page URL and snapshot after opening, and do not select, reuse or clean up another session's about:blank tab."
+      if (extensionTokenRequired) {
+        schema.properties.action.description = "With tabId: new opens only if absent, otherwise returns the existing snapshot. list checks that ID. select focuses it; close closes it. Omit index. Without tabId list is not passive: it can create about:blank. Use the catalog for health checks."
+        schema.properties.url.description = "HTTP(S) initial URL for new. To change page, use browser_navigate with the same tabId."
+      }
     } else if (tool.name === "browser_click") {
       schema.properties.ref = { type: "string", description: "Alias for target" }
       schema.required = (schema.required || []).filter((key) => key !== "target")
@@ -88,6 +93,14 @@ if (playwrightCompat) {
     } else if (tool.name === "browser_run_code_unsafe") {
       schema.properties.code.description =
         `${schema.properties.code.description} Event listeners added to page or its context are removed when the snippet finishes.`
+    }
+    if (extensionTokenRequired && tool.name.startsWith("browser_")) {
+      schema.required = [...(schema.required ?? []), "tabId"]
+      schema.properties.tabId = {
+        type: "string",
+        description: "Pass sessionID + ':main' on every call. Use another suffix only for a parallel page. Same ID reuses the page across calls, errors and reconnects."
+      }
+      if (tool.name === "browser_close") tool.description = "Close only the named tab."
     }
   }
 }
@@ -641,6 +654,18 @@ function prepareCall(message) {
     if (params.name === "browser_click") delete input.ref
     if (params.name === "browser_evaluate") delete input.expression
     params.arguments = input
+    if (extensionTokenRequired && params.name?.startsWith("browser_")) {
+      try {
+        const response = prepareTab(message)
+        if (response) {
+          reply(message, response)
+          return false
+        }
+      } catch (error) {
+        send({ jsonrpc: "2.0", id: message.id, error: { code: -32602, message: error.message } })
+        return false
+      }
+    }
   }
   const aliases = symbolAliases.get(params.name)
   if (aliases) {
@@ -776,7 +801,7 @@ function prepareCall(message) {
       params.name === "browser_tabs" &&
       params.arguments?.action === "new" &&
       !Object.hasOwn(params.arguments || {}, "url"),
-    tabsErrorHint:
+    tabsErrorHint: !params.arguments?.tabId &&
       playwrightCompat &&
       params.name === "browser_tabs" &&
       params.arguments?.action === "new" &&
@@ -1003,7 +1028,9 @@ function restartBackend(error) {
     const base = request?.sent && !error.message.includes("completion unknown")
       ? `${error.message}; completion unknown`
       : error.message
-    const message = request?.sent
+    const message = call?.message?.params?.arguments?.tabId
+      ? `${base}\nCheck browser_tabs list with the same tabId, then take a fresh snapshot. Do not replay actions or create a duplicate.`
+      : request?.sent
       ? browser
         ? `${base}\n\n${browserRestartGuidance()}`
         : base
@@ -1060,11 +1087,16 @@ function launch() {
     }
   }
   const browserRoot = path.resolve(import.meta.dirname, "../../tasker/browser")
+  const packageIndex = backendArgs.findIndex(arg => arg.startsWith("@playwright/mcp@"))
+  const routedArgs = extensionTokenRequired && command === "npx" && packageIndex >= 0
+    ? [...backendArgs.slice(0, packageIndex), `--package=${backendArgs[packageIndex]}`, "--", process.execPath,
+      path.join(import.meta.dirname, "playwright-backend.mjs"), ...backendArgs.slice(packageIndex + 1)]
+    : backendArgs
   const launched = spawn(playwrightHeadless ? path.join(browserRoot, "node_modules/.bin/playwright-mcp") : command,
     playwrightHeadless ? [
       "--headless", "--isolated", "--no-sandbox", "--executable-path", path.join(browserRoot, "chromium"),
       ...backendArgs.slice(backendArgs.indexOf("--timeout-action"))
-    ] : backendArgs, {
+     ] : routedArgs, {
     detached: process.platform !== "win32",
     env,
     stdio: ["pipe", "pipe", "inherit"]

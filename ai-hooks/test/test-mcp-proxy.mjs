@@ -71,6 +71,24 @@ function client(t, { lazy = false, playwright = false, restartOnLegacyFallback =
   return { rpc, send, starts, calls, handshake, clock: clockFile, notifications, messages, exited, p };
 }
 
+test('managed Playwright tabs expose stable routing and list an unused workspace without starting Chrome', async t => {
+  const c = client(t, { lazy: true, playwright: true, extension: true });
+  await c.rpc('initialize', initialize);
+  const list = await c.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'list', tabId: 'ses_test:main' } });
+  assert.ifError(list.error);
+  assert.equal(fs.existsSync(c.starts), false);
+  const { result } = await c.rpc('tools/list');
+  for (const tool of result.tools.filter(tool => tool.name.startsWith('browser_'))) {
+    assert.equal(tool.inputSchema.properties.tabId.type, 'string');
+    assert.ok(tool.inputSchema.required.includes('tabId'));
+  }
+  for (const args of [{ tabId: 'main' }, { tabId: 'ses_test:main', index: 0 }, { tabId: 'ses_test:main', action: 'new', url: 'file:///tmp/example' }]) {
+    const invalid = await c.rpc('tools/call', { name: 'browser_tabs', arguments: args });
+    assert.equal(invalid.error.code, -32602);
+  }
+  assert.equal(fs.existsSync(c.starts), false);
+});
+
 test('legacy fallback starts a fresh backend after stdio discovery times out', { timeout: 5000 }, async (t) => {
   const discovery = Promise.withResolvers();
   const c = client(t, {
